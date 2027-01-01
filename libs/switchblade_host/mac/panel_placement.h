@@ -1,0 +1,39 @@
+// AppKit screen points (bottom-left origin). Pure geometry: no window or display required.
+#pragma once
+#import <Foundation/NSGeometry.h>
+#include <math.h>
+
+static inline NSRect panel_placement(NSRect work, NSSize logical, CGFloat scale,
+                                     NSRect current, NSRect *automatic) {
+    CGFloat w = round(logical.width * scale);
+    CGFloat h = round(logical.height * scale);
+    // Reserve the expanded panel even for a one-line search. Keep the existing top
+    // gap as a ceiling on large displays where the panel already sits higher.
+    CGFloat free_x = fmax(0, NSWidth(work) - w);
+    CGFloat free_y = fmax(0, NSHeight(work) - round(460 * scale));
+    CGFloat x = NSMinX(work) + round(free_x / 2);
+    CGFloat top = NSMaxY(work) - round(fmin(free_y * 0.40, NSHeight(work) * 0.22));
+
+    // A drag or a restored origin moves the top center. Height changes leave it
+    // pinned, and scaling can shift it by half a point when rounding the width.
+    BOOL moved = !NSIsEmptyRect(*automatic) &&
+        (fabs(NSMidX(current) - NSMidX(*automatic)) > 1 || fabs(NSMaxY(current) - NSMaxY(*automatic)) > 1);
+    *automatic = NSMakeRect(x, top - h, w, h);
+    if (moved && NSPointInRect(NSMakePoint(NSMidX(current), NSMidY(current)), work)) {
+        x = fmin(fmax(NSMinX(current), NSMinX(work)), NSMinX(work) + free_x);
+        top = fmin(fmax(NSMaxY(current), NSMaxY(work) - free_y), NSMaxY(work));
+    }
+    return NSMakeRect(x, top - h, w, h);
+}
+
+// Forget any dragged offset so the next panel_placement call returns the default anchor.
+static inline void panel_placement_reset(NSRect *automatic) {
+    *automatic = NSZeroRect;
+}
+
+// AppKit screen frames are unflipped (bottom-left origin) and [NSEvent mouseLocation]
+// reports y == NSMaxY(frame) on a display's top row. NSMouseInRect(..., NO) includes
+// the top edge and excludes the bottom edge, unlike NSPointInRect.
+static inline BOOL panel_screen_contains_mouse(NSPoint mouse, NSRect frame) {
+    return NSMouseInRect(mouse, frame, NO);
+}

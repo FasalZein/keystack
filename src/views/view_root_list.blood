@@ -1,0 +1,518 @@
+/// Root list viewport and section geometry extracted from view.blood.
+namespace switchblade
+
+/// Whether a row whose top edge is `ry` shows any part of itself inside `clip`.
+@budget(max_heap_allocs: 0)
+priv fn root_row_shows(ry: f32, h: f32, clip: ui.Rect) -> bool {
+    ry + h > clip.y && ry < clip.bottom()
+}
+
+/// Root's rows mid pin-glide at factor `flip_f`: every row at its sprung offset, culled where it is
+/// drawn (a row gliding in from past the edge shows from its first frame), then the moved row last,
+/// on the overlay over its frosted lift, so it passes above the rows making room for it.
+priv fn view_emit_flip_rows(
+    mut vs: LauncherViewState,
+    st: LauncherState,
+    rows: Vec<DisplayRow>,
+    lv: ListViewport,
+    glass: GlassConfig,
+    selected: u64,
+    strip_focused: bool,
+    scroll_y: f32,
+    flip_f: f32,
+    actions_open: bool,
+    cmd_held: bool,
+    hide_row_types: bool,
+    list_clip: ui.Rect,
+) needs { TextMeasure } {
+    let grouped = root_groups_pins(lv)
+    let pill_w = ROOT_PILL_W
+    let hero: u64 = match vs.row_flip.hero_idx {
+        .Some(h) => h
+        .None => rows.len()
+    }
+    if !strip_focused && selected < rows.len() && selected != hero {
+        let sel_y = lv.row_y(scroll_y, selected) + RootRowFlip.row_offset(vs.row_flip, selected, flip_f)
+        if root_row_shows(sel_y, lv.row_height(selected), list_clip) {
+            view_emit_selection_surface(mut vs, glass, ui.Rect { x: ROOT_PILL_X, y: sel_y, w: pill_w, h: lv.row_height(selected) }, RADIUS_INNER, list_clip)
+        }
+    }
+    for i: u64 in 0..lv.count {
+        let ry = lv.row_y(scroll_y, i) + RootRowFlip.row_offset(vs.row_flip, i, flip_f)
+        if i != hero && root_row_shows(ry, lv.row_height(i), list_clip) {
+            view_emit_root_row(mut vs, st, rows[i], i, ry, lv.row_height(i), ROOT_PILL_X, ROOT_PILL_W, !strip_focused && i == selected, grouped, actions_open, cmd_held, hide_row_types, glass, LAYER_BASE, list_clip)
+        }
+    }
+    if hero < rows.len() {
+        let hy = lv.row_y(scroll_y, hero) + RootRowFlip.row_offset(vs.row_flip, hero, flip_f)
+        // A dropped card may still hang past the list's edge, where the drag drew it whole.
+        let hero_clip = if vs.row_flip.held { ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: vs.panel_h } } else { list_clip }
+        if root_row_shows(hy, lv.row_height(hero), hero_clip) {
+            let hero_sel = !strip_focused && hero == selected
+            let pill = ui.Rect { x: ROOT_PILL_X, y: hy, w: pill_w, h: lv.row_height(hero) }
+            if vs.row_flip.held {
+                view_emit_held_card(mut vs, glass, pill, hero_clip, flip_f, hero_sel)
+            } else {
+                view_emit_flip_lift(mut vs, pill, flip_f, list_clip)
+                if hero_sel { view_emit_selection_surface_on(mut vs, glass, pill, RADIUS_INNER, list_clip, 4) }
+            }
+            view_emit_root_row(mut vs, st, rows[hero], hero, hy, lv.row_height(hero), ROOT_PILL_X, ROOT_PILL_W, hero_sel, grouped, actions_open, cmd_held, hide_row_types, glass, LAYER_OV, hero_clip)
+        }
+    }
+}
+
+/// True when Root's leading row is an inline `$TICKER` Stock quote (uses full-stage Stock Card).
+@budget(max_heap_allocs: 0)
+priv fn root_uses_stock_card(rows: Vec<DisplayRow>, has_widgets: bool) -> bool {
+    !has_widgets && rows.len() > 0 && rows[0].kind is DisplayRowKind.Stock
+}
+
+/// True when an overflowing Root row title middle-truncates so its trailing distinguishing name and
+/// extension stay visible (files, folders, screenshots, and direct-path rows).
+@budget(max_heap_allocs: 0)
+priv fn root_row_middle_truncates(row: DisplayRow) -> bool {
+    row.kind is DisplayRowKind.Entry || (row.kind is DisplayRowKind.Command && row.uri_key == DIRECT_PATH_URI_KEY)
+}
+
+/// Floor for a Root row title when a subtitle competes for width, matching the prior fixed cap.
+priv const ROOT_TITLE_MIN_LIMIT: f32 = 340.0
+/// Minimum width a Root row subtitle needs before it is drawn at all.
+priv const ROOT_SUBTITLE_MIN_W: f32 = 40.0
+/// Maximum width reserved for a Root row subtitle ahead of a long title.
+priv const ROOT_SUBTITLE_RESERVE: f32 = 120.0
+
+/// Root aliases are searchable and spoken, but take no room on the row.
+priv fn root_row_title_limit(row: DisplayRow, hide_row_types: bool, meta_l: f32) -> f32 needs { TextMeasure } {
+    let room = std.num.max(meta_l - ROOT_TEXT_X - ROOT_GAP, 0.0)
+    if !root_row_show_subtitle(row, hide_row_types) { return room }
+    let sub_w = view_text_w(row.subtitle, TYPE_LABEL, root_detail_face(row.subtitle).to_u64())
+    let sub_reserve = std.num.clamp(sub_w + 1.0, ROOT_SUBTITLE_MIN_W + 1.0, ROOT_SUBTITLE_RESERVE)
+    let floor = std.num.min(ROOT_TITLE_MIN_LIMIT, room)
+    std.num.max(room - sub_reserve - GAP_ITEM, floor)
+}
+
+/// Never read the file system while painting. Synthetic third-party bundles
+/// are placeholders, not promises about the apps installed on this machine.
+@budget(max_heap_allocs: 0)
+priv fn root_needs_app_tile(st: LauncherState, row: DisplayRow) -> bool {
+    if !(row.kind is DisplayRowKind.App) { return false }
+    if row.copy_text.len() == 0 { return true }
+    let i = row.app_idx.to_u64()
+    if i >= st.catalog.cat.apps.len() { return false }
+    let app = st.catalog.cat.apps[i]
+    app.path == row.copy_text && (!app.has_icon || (st.demo && st.platform is Platform.MacOS && !app.bundle_id.starts_with("com.apple.")))
+}
+
+priv fn view_root_app_tile(mut vs: LauncherViewState, icon: ui.Rect, clip: ui.Rect, layer: u32, selected: bool) {
+    let tint = if selected && lit_light_controls(vs) { ExtTint.Blue } else { ExtTint.Accent }
+    if ember_draw_tinted(mut vs, "ember.app", icon, clip, layer, tint) { return () }
+    view_emit_row_symbol_tile(mut vs, cmd_icon_tile_rect(icon), RowSymbolTile { symbol: "macwindow", selected }, clip, layer)
+}
+
+/// Fit the quoted argument rather than cutting away the closing quote. The
+/// full string stays on the row for accessibility, copy and activation.
+priv fn root_fitted_title(row: DisplayRow, limit: f32) -> str needs { TextMeasure } {
+    let title = row_said_view(row)
+    if !(plugin_row_is_fallback(row) || root_file_recovery(row)) || !title.ends_with("”") { return row_said(row) }
+    let open = std.text.find_sub_in(title, 0, title.len(), "“") ?? return row_said(row)
+    let split = open + "“".len()
+    let prefix = title[0..split]
+    let room = limit - view_text_w("$prefix”", TYPE_ROW, 1) - 2.0
+    if room < 32.0 { return row_said(row) }
+    let arg = view_fit_text(title[split..title.len() - "”".len()].clone(), room, TYPE_ROW, 1)
+    "$prefix$arg”"
+}
+
+/// Keep times, counts and percentages stable as the value refreshes.
+@budget(max_heap_allocs: 0)
+priv fn root_detail_face(detail: str) -> u8 {
+    for i in 0..detail.len() {
+        if std.text.is_ascii_digit(detail.byte(i)) { return WEIGHT_TABULAR }
+    }
+    ui.FACE_REGULAR
+}
+
+/// Only snippets show a trigger. Keep the whole trigger and at least 80 pt of
+/// title, then let the subtitle use the rest of the line.
+/// `dx` moves the title off Root's own text column (Create Extension's preview pane).
+priv fn view_root_title(mut vs: LauncherViewState, st: LauncherState, row: DisplayRow, y: f32, right: f32, keyword: bool, hide_row_types: bool, selected: bool, layer: u32, clip: ui.Rect, dx: f32) -> (f32, bool) needs { TextMeasure } {
+    let text_x = ROOT_TEXT_X + dx
+    if !keyword {
+        let limit = root_row_title_limit(row, hide_row_types, right - dx)
+        // His own screen quotes his own words; screenshots and inspect refuse or mask them.
+        let title = root_fitted_title(row, limit)
+        return view_emit_weighted_title(mut vs, title, "", row.hl_mask64, y, right, limit, selected, layer, clip, text_x, 1, root_row_middle_truncates(row))
+    }
+    let trigger = row.subtitle
+    let aw = if trigger.len() > 0 { view_text_w(trigger, TYPE_BODY, ui.FACE_MONO.to_u64()) } else { 0.0 }
+    let show = aw > 0.0 && right - text_x >= aw + ROOT_GAP * 2.0 + 80.0
+    let room = right - text_x - (if show { aw + ROOT_GAP * 2.0 } else { ROOT_GAP })
+    let limit = if room > 340.0 && row.snippet_preview.len() > 0 {
+        let detail = row.snippet_preview
+        std.num.max(340.0, room - ROOT_GAP - view_text_w(detail, TYPE_LABEL, root_detail_face(detail).to_u64()))
+    } else { room }
+    let title = root_fitted_title(row, limit)
+    let (end, _) = view_emit_weighted_title(mut vs, title, "", row.hl_mask64, y, right, limit, selected, layer, clip, text_x, 1, false)
+    if !show { return (end, false) }
+    let r = ui.Rect.new(end - 4.0 + ROOT_GAP, y + (ROW_H - 18.0) * 0.5, aw, 18.0)
+    let ov: u8 = if (layer & ui.QUAD_OVERLAY) != 0 { RUN_OV } else { 0 }
+    view_text(mut vs, r, clip, trigger, size: TYPE_BODY, weight: ui.FACE_MONO, align: ov, ink: Ink.Quiet)
+    (r.right(), true)
+}
+
+priv fn root_kind_text(t: InterfaceTexts, row: DisplayRow) -> str needs { TextMeasure } {
+    if row.kind is DisplayRowKind.App && row.kind_label == "Application" { text_for(t, "Application") }
+        else if row.kind is DisplayRowKind.Quicklink && row.kind_label == "Search Web" { text_for(t, "Link") }
+        else { view_fit_text(kind_said(t, row), ROOT_KIND_W, TYPE_BODY, 0) }
+}
+
+priv const ROOT_NUMBERS: [str; 10] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+
+priv fn view_root_kind(mut vs: LauncherViewState, row: DisplayRow, right: f32, y: f32, selected: bool, ov: u8, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    let kind = root_kind_text(vs.texts, row)
+    let w = view_text_w(kind, TYPE_BODY, 0)
+    let r = ui.Rect.new(right - w, y, w, 20.0)
+    view_text(mut vs, r, clip, kind, size: TYPE_BODY, align: 2 | ov, ink: if selected { Ink.Quiet } else { Ink.Faint })
+    r.x
+}
+
+
+/// Root reserves 30 pt for a native app icon, with a 24 pt optical body.
+priv const ROOT_ROW_H: f32 = ROW_H
+priv const ROOT_ICON_SIZE: f32 = 30.0
+priv const ROOT_TEXT_X: f32 = ROW_TEXT_X
+
+/// No direct match: existing spelling suggestions and configured fallback
+/// commands remain real rows, not an inert illustration of commands.
+priv const ROOT_RECOVERY_H: f32 = 58.0
+
+@budget(max_heap_allocs: 0)
+priv fn root_file_recovery(row: DisplayRow) -> bool {
+    row.files_query.len() > 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_recovery_only(rows: Vec<DisplayRow>) -> bool {
+    for row in rows {
+        if !(row.receipt.class is MatchClass.TypoOsa1) && !plugin_row_is_fallback(row) && !root_file_recovery(row) { return false }
+    }
+    true
+}
+
+/// Run once after ranking and inline providers, never during painting. An
+/// explicit fallback list, including an empty one, wins over the defaults.
+priv fn root_add_recovery(mut st: LauncherState) {
+    // Normalize presentation only on assembled launcher rows. Do not change
+    // quicklink URLs, user input or the results returned by the search API.
+    for i: u64 in 0..st.rows.len() {
+        let row = st.rows[i]
+        if !plugin_row_is_fallback(row) || !row.title.ends_with("\"") { continue }
+        if find_sub_from(row.title, "\"", 0) is .Some(pos) && pos < row.title.len() - 1 {
+            let prefix = row.title[0..pos]
+            let arg = row.title[pos + 1..row.title.len() - 1]
+            st.rows[i].title = "$prefix“$arg”"
+        }
+    }
+    if part_off(st.overrides.parts, PART_FALLBACKS) || st.overrides.fallbacks_set || st.query.len() < 2 || !root_recovery_only(st.rows) { return () }
+    let q = std.text.trim(st.query)
+    if q.len() < 2 || q.contains("\n") || q.contains("\r") || ports_question(q) is .Some || is_emoji_shortcode_query(q) || chat_has_ask_prefix(q) { return () }
+    let offers: Vec<DisplayRow> = []
+    // Ranked fallbacks may already contain both offers. Reuse the same identities.
+    if !chat_off(st.overrides) && !OverrideStore.is_hidden(st.overrides, fallback_ask_ai_key()) && fallback_ask_ai_row(st.catalog.cmds, q) is .Some(ask) {
+        offers.push(DisplayRow { title: "Ask AI about “$q”", kind_label: "", ..ask })
+    }
+    if root_files_on(st.overrides.parts) && !OverrideStore.is_hidden(st.overrides, fallback_search_files_key()) && fallback_search_files_row(st.catalog.cmds, q) is .Some(files) {
+        offers.push(DisplayRow { title: "Find files named “$q”", subtitle: "Indexed files", run_label: "Find files", kind_label: "", ..files })
+    }
+    // A narrowed list keeps only the offers of its own kind: Files keeps the
+    // file search; no kind keeps Ask AI.
+    let kind = st.root_kind
+    if !(kind is .All) { offers.retain(|r: DisplayRow| -> bool { root_kind_of(r) == kind }) }
+    st.rows.retain(|r: DisplayRow| -> bool { r.ask_prompt.is_empty() && !root_file_recovery(r) })
+    if offers.len() == 0 { return () }
+    let at: u64 = 0
+    while at < st.rows.len() && st.rows[at].receipt.class is MatchClass.TypoOsa1 { at += 1 }
+    for offer in move offers {
+        let _ = (try st.rows.insert(at, move offer)).ok()
+        at += 1
+    }
+    st.rows.truncate(MAX_RESULTS)
+}
+
+/// Fit the input, not the instruction. Replace after translation so the
+/// package can put the query anywhere without interpreting user text.
+priv fn root_empty_line(t: InterfaceTexts, source: str, query: str, width: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    let fixed = view_text_w(text_fill(t, source, "$$query", ""), size, weight)
+    let room = width - fixed - 2.0
+    // A narrow translated sentence may not even fit the ellipsis. Keep
+    // the recovery instruction instead of clipping the final word.
+    if room < view_text_w("…", size, weight) {
+        return text_for(t, if source.starts_with("No actions") { "No actions. Press Esc to clear." } else { "No results. Type ? for examples." })
+    }
+    let q = view_fit_text(std.text.trim(query), room, size, weight)
+    text_fill(t, source, "$$query", q)
+}
+
+priv fn view_root_recovery_heading(mut vs: LauncherViewState, t: InterfaceTexts, query: str, y: f32, clip: ui.Rect, spoken: bool, kind: RootKind) needs { TextMeasure } {
+    let line = ui.Rect.new(ROOT_SPINE_X, y + 18.0, PANEL_W - ROOT_SPINE_X * 2.0, 22.0)
+    // Narrowed: the way back is to every kind, not to examples.
+    if !(kind is .All) {
+        let message = text_for(t, kind_empty_text(kind))
+        if spoken { vs.lit_nodes.push(LitElement { id: LIT_AX_RECOVERY, parent: 0, rect: line, role: .Heading, label: message.clone(), guidance: message.clone() }) }
+        // Too narrow for the whole sentence: keep the way back, not the start.
+        let shown = if view_text_w(message, EMBER_EMPTY_TITLE, 2) <= line.w { message } else { text_for(t, KIND_WAY_BACK) }
+        return view_text(mut vs, line, clip, view_fit_text(shown, line.w, EMBER_EMPTY_TITLE, 2), size: EMBER_EMPTY_TITLE, weight: 2)
+    }
+    if spoken {
+        let message = text_for(t, "No results. Type ? for examples.")
+        vs.lit_nodes.push(LitElement { id: LIT_AX_RECOVERY, parent: 0, rect: line, role: .Heading,
+            label: message.clone(), guidance: message })
+    }
+    let label = root_empty_line(t, "No results for “$$query”. Type ? for examples.", query, line.w, EMBER_EMPTY_TITLE, 2)
+    view_text(mut vs, line, clip, label, size: EMBER_EMPTY_TITLE, weight: 2)
+}
+
+/// An ellipsis stands in for whole characters left of the viewport. Keep
+/// the native caret, selection and click math in the unabridged coordinate
+/// system; only the first glyph that we encode changes.
+priv fn view_root_input(mut vs: LauncherViewState, query: str, width: f32, placeholder: str, rect: ui.Rect, options: SearchInputOptions, clip: ui.Rect) needs { TextMeasure } {
+    let scroll = ti_scroll_x(width, vs.query_caret_x, rect.w)
+    if scroll <= 0.0 {
+        view_emit_search_input(mut vs, query, width, placeholder, rect.x, rect.w, options, clip)
+        return ()
+    }
+    let mark_w = view_text_w("…", ROOT_TYPE_SEARCH, 0).ceil() + 1.0
+    // The last letter that starts before the end of the mark is drawn too, and cut there.
+    let lo: u64 = 0
+    let hi = query.len()
+    while lo < hi {
+        let mid = ti_clamp(query, (lo + hi) / 2)
+        let w = view_text_w(query[0..mid], ROOT_TYPE_SEARCH, 0)
+        if w < scroll + mark_w { lo = ti_next_char(query, mid) } else { hi = mid }
+    }
+    while lo > 0 { lo -= 1; if ti_clamp(query, lo) == lo { break } }
+    let skipped = view_text_w(query[0..lo], ROOT_TYPE_SEARCH, 0)
+    let opts = SearchInputOptions { skip_bytes: lo, skip_width: skipped, mark_w, ..options.clone() }
+    view_emit_search_input(mut vs, query, width, placeholder, rect.x, rect.w, opts, clip)
+}
+
+/// Name the action's target for ordinary apps and commands. Keep explicit
+/// custom verbs, staged prompts and content-derived labels as supplied.
+priv fn root_primary_hint(row: DisplayRow, clip_enter: ClipEnterAction) -> str needs { TextMeasure } {
+    if row.uri_key == "cmd:port_manager" { return "Open Ports" }
+    let label = row_primary_label_for(row, clip_enter)
+    if (row.kind is DisplayRowKind.App && row.app_lifecycle is .None) || (row.kind is DisplayRowKind.Command && label == "Run") {
+        let title = view_fit_text(row.title, 210.0, TYPE_LABEL, 1)
+        return "$label $title"
+    }
+    label
+}
+
+/// The standard list, from `LIST_TOP` down to `LIST_BOTTOM`.
+@budget(max_heap_allocs: 0)
+priv fn root_list_viewport(count: u64) -> ListViewport {
+    ListViewport { top: LIST_TOP, h: LIST_BOTTOM - LIST_TOP, row_h: ROW_H, count }
+}
+
+/// The strip scrolls with the rows and shares their fade under the search field.
+@budget(max_heap_allocs: 0)
+priv fn root_list_viewport_ex(count: u64, has_banner: bool) -> ListViewport {
+    let leading_h = if !has_banner { 0.0 } else if count == 0 { ROOT_BANNER_H } else { ROOT_BANNER_OFFSET }
+    ListViewport { root: true, top: ROOT_LIST_TOP, h: ROOT_LIST_BOTTOM - ROOT_LIST_TOP, row_h: ROOT_ROW_H, count, leading_h }
+}
+
+/// Empty Root: no query, the Root scope and no quicklink taking input. Outside compact mode the
+/// widget strip shows, and the list groups its pinned favorites above the suggestions.
+@budget(max_heap_allocs: 0)
+priv fn root_is_empty(st: LauncherState) -> bool {
+    st.mode is ViewMode.Root && st.query.len() == 0 && st.scope is SearchScope.Root && (st.input.active_arg is .None)
+}
+
+priv const ROOT_SECTION_PINNED: str = "Pinned"
+
+/// How Root groups its list: empty Root, a Root search, or one flat list (the Files scope and a
+/// quicklink or script taking its argument).
+@derive(Eq, Copy)
+pub enum RootListShape {
+    Empty,
+    Search,
+    Flat,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_list_shape(st: LauncherState) -> RootListShape {
+    if st.use_in.open {
+        RootListShape.Flat
+    } else if root_is_empty(st) {
+        RootListShape.Empty
+    } else if st.mode is ViewMode.Root && st.scope is SearchScope.Root && (st.input.active_arg is .None) {
+        RootListShape.Search
+    } else {
+        RootListShape.Flat
+    }
+}
+
+/// Whether a row is an inline answer Root pins above its search results.
+@budget(max_heap_allocs: 0)
+priv fn row_is_answer(row: DisplayRow) -> bool {
+    row.kind is DisplayRowKind.Calc || row.kind is DisplayRowKind.Convert || row.kind is DisplayRowKind.Stock || row.kind is DisplayRowKind.Color || row.kind is DisplayRowKind.DateTime || (row.kind is DisplayRowKind.Dictionary && row.answer_from.len() > 0) || (row.kind is DisplayRowKind.Transform && row.answer_from.len() > 0) || row.kind is DisplayRowKind.Timer || row.kind is DisplayRowKind.CalendarCreate
+}
+
+/// Root's sections, so row 0 rests one header below the list top whether or not the query is empty.
+/// Empty Root: `Pinned` above `Suggestions` when both exist, `Suggestions` alone when nothing is
+/// pinned, or `Pinned` alone when every row is pinned. Search sections follow the ranked groups.
+priv fn root_fill_headers(rows: Vec<DisplayRow>, shape: RootListShape, mut sections: Vec<ListSection>) {
+    let n = rows.len()
+    if shape is RootListShape.Flat || n == 0 { return }
+    if shape is RootListShape.Search { root_search_sections(rows, mut sections); return }
+    let pinned: u64 = 0
+    while pinned < n && rows[pinned].is_pinned { pinned = pinned + 1 }
+    for i: u64 in pinned..n { if rows[i].is_pinned { return } }
+    if pinned > 0 { sections.push(ListSection { start_row: 0, title: ROOT_SECTION_PINNED }) }
+    while pinned < n && place_group_row(rows[pinned]) {
+        if !rows[pinned].plugin_completion.is_empty() { sections.push(ListSection { start_row: pinned, title: rows[pinned].plugin_completion.clone() }) }
+        pinned += 1
+    }
+    if pinned < n { sections.push(ListSection { start_row: pinned, title: "Suggestions" }) }
+}
+
+/// Whether `lv` gathers its pinned rows under `Pinned`, so they need no pin glyph of their own.
+@budget(max_heap_allocs: 0)
+priv fn root_groups_pins(lv: ListViewport) -> bool {
+    lv.sections.len() > 0 && lv.sections[0].title == ROOT_SECTION_PINNED
+}
+
+/// Focused Search compact capsule height (pure floating search bar).
+priv const COMPACT_SEARCH_H: f32 = HEADER_H
+
+/// True when Root is in Focused Search compact mode: empty Root query, no modal/actions/knobs,
+/// and the user has not explicitly pressed ↓ to expand the full list.
+@budget(max_heap_allocs: 0)
+priv fn focused_compact(st: LauncherState) -> bool {
+    st.overrides.labs_focused_search
+        && st.overlay.develop is .None
+        && (st.mode is ViewMode.Root)
+        && st.query.len() == 0
+        && (st.scope is SearchScope.Root)
+        && (st.input.active_arg is .None)
+        && !st.overlay.actions.open
+        && (st.overlay.card is PanelCard.None)
+        && !st.panel.knobs_open
+        && !st.panel.labs_root_expanded
+}
+
+/// True when the widget strip is shown: non-compact empty Root, or the live preview in Widgets.
+@budget(max_heap_allocs: 0)
+priv fn root_widgets_visible(st: LauncherState) -> bool {
+    (root_is_empty(st) && !focused_compact(st)) || st.mode is ViewMode.Widgets
+}
+
+/// Target panel height for the active launcher state: input-only capsule in compact rest, else `PANEL_H`.
+@budget(max_heap_allocs: 0)
+priv fn app_target_panel_height(st: LauncherState) -> f32 {
+    if focused_compact(st) { COMPACT_SEARCH_H } else { PANEL_H }
+}
+
+/// The rest of the chosen row's name after `query`, drawn grey after the caret and taken by Right;
+/// "" when no row is chosen, the row is an answer, or it does not begin with the typed text.
+priv fn root_ghost_suffix(query: str, rows: Vec<DisplayRow>, selected: u64) -> str {
+    if selected >= rows.len() || row_is_answer(rows[selected]) { return "" }
+    inline_ghost_suffix(query, rows[selected].title)
+}
+
+/// The suggestion Root shows now: the caret stands at the end of a plain Root query with no
+/// selection, mark or argument, and inline autocomplete is on.
+priv fn root_ghost_now(st: LauncherState) -> str {
+    let plain = st.mode is ViewMode.Root && st.scope is SearchScope.Root && (st.input.active_arg is .None) && !screenshots_is_active(st)
+    if !plain || !st.overrides.labs_inline_ghost || st.input.query_sel_all || st.input.preedit.marked.len() > 0 { return "" }
+    if st.input.query_cursor != st.query.len() || st.input.query_anchor != st.query.len() { return "" }
+    root_ghost_suffix(st.query, st.rows, st.selected)
+}
+
+/// A suggestion wider than `room` ends in dots inside it, before the Ask AI hint; with no
+/// letter left before the dots it shows nothing.
+priv fn root_ghost_fit(ghost: str, room: f32) -> str needs { TextMeasure } {
+    let fit = view_fit_text(ghost, room, ROOT_TYPE_SEARCH, 0)
+    if fit == "…" { "" } else { fit }
+}
+
+/// Cursor-Tab-style inline ghost completion suffix: when `top_title` starts with `query`
+/// (ASCII case-insensitive) and is strictly longer, returns the remaining suffix; else `""`.
+priv fn inline_ghost_suffix(query: str, top_title: str) -> str {
+    if query.len() == 0 || top_title.len() <= query.len() {
+        return ""
+    }
+    for i: u64 in 0..query.len() {
+        if std.text.ascii_lower(query.byte(i)) != std.text.ascii_lower(top_title.byte(i)) {
+            return ""
+        }
+    }
+    if (top_title.byte(query.len()) & 0xc0) == 0x80 {
+        return ""
+    }
+    top_title[query.len()..top_title.len()].clone()
+}
+
+/// Root uses the resolved app path in an extension row's `copy_text` for its badged icon.
+/// Reserve space for a provider label only when the command has a symbol alone.
+@budget(max_heap_allocs: 0)
+priv fn root_row_show_kind_label(row: DisplayRow, hide_row_types: bool) -> bool {
+    if row.kind is DisplayRowKind.Extension { return row.copy_text.len() == 0 }
+    !hide_row_types || row_is_answer(row) || (row.app_lifecycle is .Some) || row.kind is DisplayRowKind.Transform || row.kind is DisplayRowKind.OpenCodeSession
+}
+
+/// Whether a Root row draws its subtitle: when `hide_row_types` is on, noisy `/Applications`
+/// directory paths on App rows are hidden while File paths and other subtitles remain visible.
+@budget(max_heap_allocs: 0)
+priv fn root_row_show_subtitle(row: DisplayRow, hide_row_types: bool) -> bool {
+    row.subtitle.len() > 0 && !(hide_row_types && (row.kind is DisplayRowKind.App) && (row.app_lifecycle is .None))
+}
+
+/// Map a Root item index to its `root_viewport` row (tile row in the Screenshots grid).
+@budget(max_heap_allocs: 0)
+priv fn root_viewport_row(st: LauncherState, idx: u64) -> u64 {
+    if screenshots_is_grid(st) { idx / SCREENSHOT_GRID_COLS } else { idx }
+}
+
+/// The Root list as Root draws, hit-tests, scrolls and steps it: a 3-column grid in Search
+/// Screenshots grid view, empty in compact rest, or under the widget strip when it shows, grouped
+/// on empty Root and in a Root search.
+priv fn root_viewport(st: LauncherState) -> ListViewport {
+    root_layout(st, [])
+}
+
+/// The render path lends its four reserved header slots to the same layout used
+/// by geometry, pointer hits and keyboard reveal. Reuse capacity, never old data.
+priv fn root_layout(st: LauncherState, move headers: Vec<ListSection>) -> ListViewport {
+    headers.clear()
+    if screenshots_is_grid(st) {
+        screenshots_grid_viewport(st.rows.len())
+    } else if focused_compact(st) {
+        let lv = root_list_viewport_ex(0, false)
+        lv.h = 0.0
+        lv.sections = headers
+        lv
+    } else {
+        let lv = root_list_viewport_ex(st.rows.len(), st.live.root_widgets.len() > 0)
+        lv.sections = headers
+        let shape = root_list_shape(st)
+        if shape is RootListShape.Search && root_recovery_only(st.rows) {
+            lv.leading_h = lv.leading_h + ROOT_RECOVERY_H
+            return lv
+        }
+        if !part_off(st.overrides.parts, PART_GROUPS) { root_fill_headers(st.rows, shape, mut lv.sections) }
+        if shape is RootListShape.Search {
+            // A quicklink or another inline answer can precede the calculation.
+            for i: u64 in 0..lv.count {
+                let row = st.rows[i]
+                if row_is_calc_history_candidate(row) || row.is_quote_status() {
+                    lv.expanded_row = i
+                    lv.extra_h = CALC_PREVIEW_H - ROOT_ROW_H
+                    break ()
+                }
+                if !row_is_answer(row) && !(row.kind is DisplayRowKind.Quicklink) { break () }
+            }
+        }
+        lv
+    }
+}

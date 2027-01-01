@@ -1,0 +1,259 @@
+/// What the running launcher counted and has not saved yet, and how it is saved. A turn only adds to
+/// memory. A worker of the frame loop then reads the file, adds the counts and writes it, all against
+/// the lock of that file, so a second running copy loses nothing. A failed save waits longer each time.
+namespace switchblade
+
+/// The part switch "Record of what extensions used": off, nothing is counted and the files go.
+priv const PART_USED_RECORD: u64 = 119
+
+priv const PLUGIN_USED_WAIT_NS: u64 = 30_000_000_000
+priv const PLUGIN_USED_WAIT_MAX_NS: u64 = 3_600_000_000_000
+
+/// Counts of one extension that are not on disk yet.
+@derive(Eq)
+pub struct PluginUsedEntry {
+    pub slug: str
+    /// The extension's description. Once this file is gone the extension is removed: its counts go too.
+    pub manifest: str = ""
+    /// Which installation was counted: another one in its place gets none of it.
+    installed: str = ""
+    pub rec: PluginUsed = PluginUsed {}
+}
+
+@derive(Eq, Copy)
+pub enum PluginUsedWrite {
+    Idle
+    /// Counts wait for `at_ns`; `wait_ns` is how long this wait was.
+    Waiting { at_ns: u64, wait_ns: u64 }
+    /// A worker has the counts in `sent`.
+    Writing { wait_ns: u64 }
+}
+
+@derive(Eq)
+pub struct PluginUsedBook {
+    pub entries: Vec<PluginUsedEntry> = []
+    priv sent: Vec<PluginUsedEntry> = []
+    pub write: PluginUsedWrite = .Idle
+}
+
+pub enum PluginUsedEvent {
+    Noted { entry: PluginUsedEntry, at: i64, now_ns: u64 }
+    /// The frame loop, or quit with `closing`: hand out what is due.
+    Start { now_ns: u64, closing: bool }
+    /// The save ended; `left` names the extensions whose file could not be written.
+    Finished { left: Vec<str>, at: i64, now_ns: u64 }
+    /// The extension was removed.
+    Forget(str)
+    /// The part went off.
+    Clear
+}
+
+priv fn plugin_used_join(mut entries: Vec<PluginUsedEntry>, add: PluginUsedEntry, at: i64) {
+    for i in 0..entries.len() {
+        if entries[i].slug != add.slug { continue }
+        if !add.manifest.is_empty() && entries[i].installed != add.installed { entries[i] = add.clone(); return () }
+        let rec = entries[i].rec.clone()
+        for line in add.rec.lines { plugin_used_merge(mut rec, line, at) }
+        entries[i].rec = move rec
+        if !add.manifest.is_empty() { entries[i].manifest = add.manifest.clone() }
+        return ()
+    }
+    entries.push(add.clone())
+}
+
+/// The one place that changes the book. Returns what `Start` hands to the save.
+pub fn plugin_used_step(mut book: PluginUsedBook, event: PluginUsedEvent) -> Vec<PluginUsedEntry> {
+    match event {
+        .Noted { entry, at, now_ns } => {
+            plugin_used_join(mut book.entries, entry, at)
+            if book.write is .Idle { book.write = .Waiting { at_ns: now_ns + PLUGIN_USED_WAIT_NS, wait_ns: PLUGIN_USED_WAIT_NS } }
+        }
+        .Start { now_ns, closing } => {
+            let .Waiting { at_ns, wait_ns } = book.write else { return [] }
+            if !closing && now_ns < at_ns { return [] }
+            book.write = .Writing { wait_ns }
+            book.sent = std.mem.replace(mut book.entries, [])
+            return book.sent.clone()
+        }
+        .Finished { left, at, now_ns } => {
+            let .Writing { wait_ns } = book.write else { return [] }
+            let sent = std.mem.replace(mut book.sent, [])
+            // An extension that was removed meanwhile is no longer in `sent`.
+            for entry in sent {
+                let newer = book.entries.any(|e: PluginUsedEntry| -> bool { e.slug == entry.slug && e.installed != entry.installed })
+                if left.contains(entry.slug) && !newer { plugin_used_join(mut book.entries, entry, at) }
+            }
+            let wait = if left.is_empty() { PLUGIN_USED_WAIT_NS } else { std.num.min<u64>(wait_ns * 2, PLUGIN_USED_WAIT_MAX_NS) }
+            book.write = if book.entries.is_empty() { .Idle } else { .Waiting { at_ns: now_ns + wait, wait_ns: wait } }
+        }
+        .Forget(slug) => {
+            book.entries.retain(|e: PluginUsedEntry| -> bool { e.slug != slug })
+            book.sent.retain(|e: PluginUsedEntry| -> bool { e.slug != slug })
+        }
+        .Clear => {
+            book.entries = []
+            book.sent = []
+        }
+    }
+    []
+}
+
+/// Memory only: the notes of one turn.
+pub fn plugin_used_book_take(mut book: PluginUsedBook, parts: PartStates, slug: str, package: PluginPackage,
+    notes: Vec<plugin.UseNote>, at: i64, now_ns: u64) {
+    if notes.is_empty() || !ext_slug_valid(slug) || part_off(parts, PART_USED_RECORD) { return () }
+    let rec = PluginUsed {}
+    plugin_used_take(mut rec, notes, at)
+    let entry = PluginUsedEntry { slug: slug.clone(), manifest: package.manifest.clone(), installed: package.installed.clone(), rec: move rec }
+    let _ = plugin_used_step(mut book, .Noted { entry: move entry, at, now_ns })
+}
+
+/// The file of a record, for the frame loop's worker and for the launcher itself at quit.
+priv service PluginUsedDisk {
+    fn read(path: str) -> ConfigRead
+    fn installed(manifest: str) -> str
+    /// Under the lock of removals and the lock of the file: write `text` when the extension is still there and the file still is `expected`.
+    fn publish(home: str, change: PluginPublication) -> bool
+}
+
+priv layer PluginUsedDiskWorker: PluginUsedDisk needs { std.sys.Fs, UsageDisk } {
+    fn read(path: str) -> ConfigRead { store_read_private_checked(path) }
+    fn installed(manifest: str) -> str { ext_installation(manifest) }
+    fn publish(home: str, change: PluginPublication) -> bool {
+        let removal = plugin_save_lock(home) ?? return false
+        defer std.sys.Fs.close_quiet(move removal)
+        let lock = host_try_commit_lock(home, change.name) ?? return false
+        defer std.sys.Fs.close_quiet(move lock)
+        let path = plugin_publish_target(home, change).ok() ?? return false
+        let pb = std.bytes.of_str(path)
+        let data = std.bytes.of_str(change.text)
+        UsageDisk.replace(pb.view_of(), data.view_of()) != 0
+    }
+}
+
+priv layer PluginUsedDiskLauncher: PluginUsedDisk needs { Store, Extensions } {
+    fn read(path: str) -> ConfigRead { Store.read_private_checked(path) }
+    fn installed(manifest: str) -> str { Store.installed(manifest) }
+    fn publish(home: str, change: PluginPublication) -> bool { Extensions.publish(home, change) is .Saved }
+}
+
+priv fn plugin_used_gone(entry: PluginUsedEntry) -> bool needs { PluginUsedDisk } {
+    // A built-in extension has a name here ("bundled:..."), not a file: it is never removed.
+    if !file_absolute(entry.manifest) { return false }
+    let now = PluginUsedDisk.installed(entry.manifest)
+    now.is_empty() || (now != EXT_INSTALL_UNKNOWN && !entry.installed.is_empty() && now != entry.installed)
+}
+
+/// Add the counts to the file. True when nothing is left to do: written, the extension is gone, or the
+/// file is not ours to change. Another copy that wrote in between makes it read again.
+priv fn plugin_used_commit(home: str, entry: PluginUsedEntry, at: i64) -> bool needs { PluginUsedDisk } {
+    let path = plugin_kind_path(home, entry.slug, .Used)
+    if path.is_empty() { return true }
+    for _ in 0..3 {
+        if plugin_used_gone(entry) { return true }
+        let old = PluginUsedDisk.read(path)
+        let rec = match plugin_used_file(old, at) { .Alone => return true, .Fresh => PluginUsed {}, .Kept(kept) => kept.clone() }
+        for line in entry.rec.lines { plugin_used_merge(mut rec, line, at) }
+        let package = PluginPackage { manifest: if entry.manifest.is_empty() { "built in" } else { entry.manifest.clone() }, installed: entry.installed.clone() }
+        if PluginUsedDisk.publish(home, PluginPublication { name: plugin_kind_file(entry.slug, .Used), expected: old.clone(), text: plugin_used_text(rec, at), package: .Some(move package) }) { return true }
+    }
+    false
+}
+
+/// Save `entries`; names those whose file could not be written.
+priv fn plugin_used_commit_all(home: str, entries: Vec<PluginUsedEntry>, at: i64) -> Vec<str> needs { PluginUsedDisk } {
+    let left: Vec<str> = []
+    for entry in entries { if !plugin_used_commit(home, entry, at) { left.push(entry.slug.clone()) } }
+    left
+}
+
+/// The part went off: forget every record and delete every saved one.
+pub fn plugin_used_book_off(mut book: PluginUsedBook, home: str) needs { Store, std.sys.Fs } {
+    let _ = plugin_used_step(mut book, .Clear)
+    if home.is_empty() { return () }
+    for entry in (std.sys.Fs.list(host_data_dir(home)) ?? []) {
+        let slug = plugin_kind_slug(entry.name) ?? continue
+        if entry.name == plugin_kind_file(slug, .Used) { Store.unlink(plugin_kind_path(home, slug, .Used)) }
+    }
+}
+
+/// What a turn of `slug` used and was refused, for every way to run an extension. Memory only.
+priv fn plugin_used_turn(mut st: LauncherState, slug: str, notes: Vec<plugin.UseNote>) needs { std.sys.Clock } {
+    if notes.is_empty() || !st.is_live() { return () }
+    // Not in the catalog any more: the place of its package tells that it was removed.
+    let package = PluginPackage { manifest: "${host_extensions_dir(st.home)}/$slug/switchblade.toml" }
+    for pack in st.catalog.exts.packs { if pack.slug == slug { package = PluginPackage { manifest: pack.manifest_path.clone(), installed: pack.installed.clone() }; break } }
+    plugin_used_book_take(mut st.live.plugin_root.used, st.overrides.parts, slug, package, notes, plugin_used_now(), std.sys.Clock.now())
+}
+
+/// The launcher itself refused `slug` the thing `what`, one of the fixed names.
+priv fn plugin_used_refused(mut st: LauncherState, slug: str, what: str) needs { std.sys.Clock } {
+    plugin_used_turn(mut st, slug, [plugin.UseNote { what: what.clone(), refused: true }])
+}
+
+/// The extension a command belongs to, "" when there is none.
+priv fn ext_cmd_slug(st: LauncherState, cmd: ExtCmd) -> str {
+    let i = cmd.pack_id.to_u64()
+    if i < st.catalog.exts.packs.len() { st.catalog.exts.packs[i].slug.clone() } else { "" }
+}
+
+/// The frame loop: when a save is due, a worker does it while the loop goes on.
+priv fn plugin_used_drain(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { UsageDisk, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if !(st.live.plugin_root.used.write is .Waiting { .. }) || !st.is_live() || st.should_quit { return () }
+    let sent = plugin_used_step(mut st.live.plugin_root.used, .Start { now_ns: std.sys.Clock.now(), closing: false })
+    if sent.is_empty() {
+        // Every waiting extension was removed: end the wait.
+        if st.live.plugin_root.used.write is .Writing { .. } { plugin_used_finish(mut st, []) }
+        return ()
+    }
+    let home = st.home.clone()
+    let at = plugin_used_now()
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            let left = provide { std.sys.SystemFs, UsageDisk, PluginUsedDiskWorker } { plugin_used_commit_all(home, sent, at) }
+            done.notify_all()
+            left
+        }
+        join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    let left = match joined { .Ok(names) => names, .Err => [entry.slug.clone() for entry in sent] }
+    plugin_used_finish(mut st, left)
+    // Switched off while the worker wrote: what it wrote goes as well.
+    if part_off(st.overrides.parts, PART_USED_RECORD) { plugin_used_book_off(mut st.live.plugin_root.used, st.home) }
+}
+
+priv fn plugin_used_finish(mut st: LauncherState, left: Vec<str>) needs { std.sys.Clock } {
+    if !left.is_empty() { host_log(mut st.logs, "Could not save what extensions used: file busy or unavailable") }
+    let _ = plugin_used_step(mut st.live.plugin_root.used, .Finished { left: left.clone(), at: plugin_used_now(), now_ns: std.sys.Clock.now() })
+}
+
+/// The launcher closes: everything not yet written is written now.
+priv fn plugin_used_at_quit(mut st: LauncherState) needs { Store, Extensions, std.sys.Clock } {
+    if !st.is_live() { return () }
+    let sent = plugin_used_step(mut st.live.plugin_root.used, .Start { now_ns: std.sys.Clock.now(), closing: true })
+    if sent.is_empty() { return () }
+    let left = provide { PluginUsedDiskLauncher } { plugin_used_commit_all(st.home, sent, plugin_used_now()) }
+    // Another copy may hold the lock for a moment; there is no later save.
+    for _ in 0..5 {
+        if left.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let rest: Vec<PluginUsedEntry> = [e.clone() for e in sent if left.contains(e.slug)]
+        left = provide { PluginUsedDiskLauncher } { plugin_used_commit_all(st.home, rest, plugin_used_now()) }
+    }
+    plugin_used_finish(mut st, left)
+}
+
+/// The extension was removed, with or without its data: the launcher forgets it in the same moment.
+priv fn plugin_used_removed(mut st: LauncherState, slug: str) {
+    let _ = plugin_used_step(mut st.live.plugin_root.used, .Forget(slug.clone()))
+}
+
+/// The part switch went off: the record stops and its files go.
+priv fn plugin_used_parts_changed(mut st: LauncherState, before: PartStates, after: PartStates) needs { Store, std.sys.Fs } {
+    if st.is_live() && part_off(after, PART_USED_RECORD) && !part_off(before, PART_USED_RECORD) {
+        plugin_used_book_off(mut st.live.plugin_root.used, st.home)
+    }
+}

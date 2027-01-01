@@ -1,0 +1,167 @@
+/// Properties of the scratchpad three-way merge. Blood has no Hegel binding, so each test draws
+/// hundreds of cases from a fixed-seed generator (multi-byte letters included) and checks the
+/// property on every one; a failing case is replayed by its seed.
+namespace switchblade
+
+@derive(Copy)
+priv struct SpGen {
+    s: u64
+}
+
+priv fn sp_gen(seed: u64) -> SpGen {
+    SpGen { s: seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
+}
+
+priv fn sp_next(mut g: SpGen, below: u64) -> u64 {
+    g.s = g.s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    if below == 0 { 0 } else { (g.s >> 33) % below }
+}
+
+priv fn sp_gen_text(mut g: SpGen, max: u64) -> str {
+    let letters = ["a", "b", "é", "\n", "🌤️", " ", "字"]
+    let out = ""
+    for _ in 0..sp_next(mut g, max + 1) { out.push(letters[sp_next(mut g, letters.len())]) }
+    out
+}
+
+priv fn sp_gen_pos(mut g: SpGen, text: str) -> u64 {
+    text.floor_char_boundary(sp_next(mut g, text.len() + 1))
+}
+
+/// `text` with one span replaced by `piece`.
+priv fn sp_gen_edit(mut g: SpGen, text: str, piece: str) -> str {
+    let a = sp_gen_pos(mut g, text)
+    let b = sp_gen_pos(mut g, text)
+    let lo = std.num.min(a, b)
+    let hi = if sp_next(mut g, 3) == 0 { std.num.max(a, b) } else { lo }
+    "${text[0..lo]}$piece${text[hi..text.len()]}"
+}
+
+priv fn sp_count(hay: str, needle: str) -> u64 {
+    if needle.is_empty() || needle.len() > hay.len() { return 0 }
+    let n: u64 = 0
+    for i: u64 in 0..(hay.len() - needle.len() + 1) {
+        let same = for k: u64 in 0..needle.len() {
+            if hay.byte(i + k) != needle.byte(k) { break false }
+        } else { true }
+        if same { n += 1 }
+    }
+    n
+}
+
+/// One running copy: the text it last read or wrote, its text in memory and its caret.
+priv struct SpSimCopy {
+    base: str
+    text: str
+    cursor: u64
+}
+
+/// Save `c` against `disk` the way `app_scratchpad_flush` does; returns the new file text.
+priv fn sp_sim_save(mut c: SpSimCopy, disk: str) -> str {
+    if disk != c.base {
+        let m = sp_merge3(c.base, c.text, disk, c.cursor)
+        assert m.cursor <= m.text.len() && m.text.is_char_boundary(m.cursor)
+        c.text = m.text
+        c.cursor = m.cursor
+    }
+    c.base = c.text.clone()
+    c.text.clone()
+}
+
+/// A caret position outside every typed `<...>` piece, so a piece stays whole and countable.
+priv fn sp_gen_caret(mut g: SpGen, text: str) -> u64 {
+    let pos = sp_gen_pos(mut g, text)
+    let open: u64 = pos
+    for i: u64 in 0..pos {
+        if text.byte(i) == '<' { open = i } else if text.byte(i) == '>' { open = pos }
+    }
+    open
+}
+
+/// Type `piece` at a caret the person may have moved, then save.
+priv fn sp_sim_type(mut g: SpGen, mut c: SpSimCopy, disk: str, piece: str) -> str {
+    let at = if sp_next(mut g, 2) == 0 { c.cursor } else { sp_gen_caret(mut g, c.text) }
+    c.text = "${c.text[0..at]}$piece${c.text[at..c.text.len()]}"
+    c.cursor = at + piece.len()
+    let next = sp_sim_save(mut c, disk)
+    // The caret stays right after the letters the person typed.
+    assert c.cursor >= piece.len() && c.text[(c.cursor - piece.len())..c.cursor] == piece
+    next
+}
+
+test "merge: theirs unchanged gives ours, ours unchanged gives theirs" {
+    for seed: u64 in 0..400 {
+        let g = sp_gen(seed)
+        let base = sp_gen_text(mut g, 12)
+        let side = sp_gen_edit(mut g, base, sp_gen_text(mut g, 4))
+        let c = sp_gen_pos(mut g, side)
+        let a = sp_merge3(base, side, base, c)
+        assert a.text == side && a.cursor == c
+        let b = sp_merge3(base, base, side, sp_gen_pos(mut g, base))
+        assert b.text == side && b.cursor <= side.len() && side.is_char_boundary(b.cursor)
+    }
+}
+
+test "merge: nothing one side added is lost or doubled" {
+    for seed: u64 in 0..400 {
+        let g = sp_gen(seed)
+        let base = sp_gen_text(mut g, 12)
+        let ours = sp_gen_edit(mut g, base, "{o${seed}é}")
+        let theirs = sp_gen_edit(mut g, base, "{t${seed}字}")
+        let m = sp_merge3(base, ours, theirs, sp_gen_pos(mut g, ours))
+        assert sp_count(m.text, "{o${seed}é}") == 1 && sp_count(m.text, "{t${seed}字}") == 1
+        assert m.cursor <= m.text.len() && m.text.is_char_boundary(m.cursor)
+    }
+}
+
+test "merge: two copies typing in turn keep every piece once and the summed length" {
+    for seed: u64 in 0..120 {
+        let g = sp_gen(seed)
+        let start = sp_gen_text(mut g, 10)
+        let disk = start.clone()
+        let a = SpSimCopy { base: start.clone(), text: start.clone(), cursor: start.len() }
+        let b = SpSimCopy { base: start.clone(), text: start.clone(), cursor: 0 }
+        let rounds = 1 + sp_next(mut g, 24)
+        let typed: u64 = 0
+        for r: u64 in 0..rounds {
+            let pa = "<a${r}>"
+            let pb = if r % 2 == 0 { "<b${r}é>" } else { "<b${r}>" }
+            disk = sp_sim_type(mut g, mut a, disk, pa)
+            disk = sp_sim_type(mut g, mut b, disk, pb)
+            typed += pa.len() + pb.len()
+        }
+        disk = sp_sim_save(mut a, disk)
+        disk = sp_sim_save(mut b, disk)
+        assert a.text == disk && b.text == disk
+        assert disk.len() == start.len() + typed
+        for r: u64 in 0..rounds {
+            assert sp_count(disk, "<a${r}>") == 1
+            assert sp_count(disk, if r % 2 == 0 { "<b${r}é>" } else { "<b${r}>" }) == 1
+        }
+    }
+}
+
+test "merge: an outside editor that saves its old text again adds nothing" {
+    for seed: u64 in 0..200 {
+        let g = sp_gen(seed)
+        let old = sp_gen_text(mut g, 10)
+        let disk = old.clone()
+        let c = SpSimCopy { base: old.clone(), text: old.clone(), cursor: old.len() }
+        let typed: u64 = 0
+        for r: u64 in 0..8 {
+            let piece = "<p${r}>"
+            let at = sp_gen_caret(mut g, c.text)
+            c.text = "${c.text[0..at]}$piece${c.text[at..c.text.len()]}"
+            c.cursor = at + piece.len()
+            typed += piece.len()
+            // Before this copy saves, the editor, which never reloaded, writes its old buffer again.
+            disk = sp_sim_save(mut c, old)
+            assert sp_count(disk, piece) == 1
+            assert disk.len() <= old.len() + typed
+            for k: u64 in 0..(r + 1) { assert sp_count(disk, "<p${k}>") <= 1 }
+        }
+        // The same text saved again is no change at all.
+        let same = c.text.clone()
+        assert sp_merge3(same, same, same, 0).text == same
+    }
+}

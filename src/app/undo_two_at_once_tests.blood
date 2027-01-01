@@ -1,0 +1,317 @@
+/// Undo where two things happen at once: each test replays one such case on the
+/// real code. Helpers uf_* are in undo_trash_order_tests.blood.
+namespace switchblade
+
+/// While on, clipboard.tsv cannot be written: a real refused save. macOS locks the file; Linux, which
+/// has no such lock without root, takes the right to write from the folder the new file would go to.
+priv fn us_deny(home: str, on: bool) -> bool needs { std.sys.Host } {
+    if std.os.linux() { return shell_exec_ok("/bin/chmod", [if on { "0500" } else { "0700" }, host_data_dir(home)]) }
+    shell_exec_ok("/usr/bin/chflags", [if on { "uchg" } else { "nouchg" }, host_data_path(home, "clipboard.tsv")])
+}
+
+priv fn us_name(home: str, text: str) -> str needs { std.sys.Fs } {
+    for e in load_clipboard_history(home).items { if e.text == text { return e.name.clone() } }
+    "(gone)"
+}
+
+/// Copy "x" with `rtf` and `html`, delete it, copy the same words again with `html2` and press Cmd+Z.
+priv fn us_copied_again(home: str, rtf: str, html: str, html2: str) -> LauncherState needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let host = HostHandle { raw: 0 }
+    let vs = LauncherViewState.new()
+    let a = uf_copy(home)
+    assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s() - 50)
+    assert ClipboardHistory.set_top_rich(mut a.clipboard, rtf, html)
+    assert app_save_clipboard(mut a)
+    assert app_clip_delete_kept(mut a, uf_id(a, "x"), 10)
+    assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s())
+    assert ClipboardHistory.set_top_rich(mut a.clipboard, "", html2)
+    app_after_clip_recorded(mut a, .None)
+    assert undo_offer_open(a)
+    app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+    a
+}
+
+test "Undo gives a clip its formatting back when the same words were copied again without it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = uf_home("us-rv17")
+            let a = us_copied_again(home, "{\\rtf1 x}", "<b>x</b>", "")
+            let d = load_clipboard_history(home).items
+            assert d.len() == 1 && d[0].html == "<b>x</b>" && d[0].rtf == "{\\rtf1 x}"
+            assert a.overlay.toast == "Brought back 1 clip"
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "Undo keeps newer formatting of the same words and says so" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = uf_home("us-newer")
+            let a = us_copied_again(home, "{\\rtf1 x}", "<b>x</b>", "<i>x</i>")
+            let d = load_clipboard_history(home).items
+            assert d.len() == 1 && d[0].html == "<i>x</i>" && d[0].rtf.is_empty()
+            assert a.overlay.toast == "Already in clipboard history, with newer formatting"
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "Undo makes a file clip a file clip again when its path was copied as text" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-files")
+            let a = uf_copy(home)
+            assert ClipboardHistory.record(mut a.clipboard, "/tmp/demo.txt", now_epoch_s() - 50)
+            clip_mark_files(mut a.clipboard.items[0])
+            assert app_save_clipboard(mut a)
+            assert app_clip_delete_kept(mut a, uf_id(a, "/tmp/demo.txt"), 10)
+            assert ClipboardHistory.record(mut a.clipboard, "/tmp/demo.txt", now_epoch_s())
+            app_after_clip_recorded(mut a, .None)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            let d = load_clipboard_history(home).items
+            assert d.len() == 1 && d[0].files
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a held Cmd+Z on a full disk keeps the offer of a clip" {
+    // No save is refused here on Windows: it has neither chflags nor the rights of a folder.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-rv2")
+            let a = uf_copy(home)
+            assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            assert app_clip_delete_kept(mut a, uf_id(a, "x"), 10)
+            assert us_deny(home, true)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert undo_offer_open(a)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD | MOD_REPEAT, 30)
+            assert us_deny(home, false)
+            assert undo_offer_open(a) && a.overlay.toast.contains("try again")
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 40)
+            let n = uf_count(load_clipboard_history(home).items, "x")
+            assert n == 1
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a held Cmd+Z on a refused alias save keeps the offer" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-rv8")
+            let a = test_launcher(ViewMode.Root, false)
+            a.visible = true
+            a.home = home.clone()
+            OverrideStore.add_alias(mut a.overrides, "em", "cmd:emoji")
+            assert app_save_bindings(mut a)
+            app_clear_alias(mut a, mut vs, host, "cmd:emoji", "Emoji", 10)
+            let lock = host_try_commit_lock(home, OVERRIDES_FILE) ?? { assert false; return () }
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert undo_offer_open(a)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD | MOD_REPEAT, 30)
+            std.sys.Fs.close_quiet(move lock)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 40)
+            let n = OverrideStore.get_aliases(load_override_store(home), "cmd:emoji").len()
+            assert n == 1
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "Pinned Copies: a Delete since taken back at once leaves the clips of the other copy" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-rv3")
+            let a = uf_copy(home)
+            a.overrides.clip_keep = .Pinned
+            assert ClipboardHistory.record(mut a.clipboard, "both", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            let b = uf_copy(home)
+            b.overrides.clip_keep = .Pinned
+            assert ClipboardHistory.record(mut b.clipboard, "both", now_epoch_s() - 50)
+            assert ClipboardHistory.record(mut b.clipboard, "only b", now_epoch_s() - 40)
+            assert app_save_clipboard(mut b)
+            app_clip_delete_since(mut a, 5, 10)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert app_save_clipboard(mut b)
+            assert b.clipboard.items.len() == 2
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a Delete since taken back at once leaves the hour clip of the other copy" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-rv16")
+            let a = uf_copy(home)
+            assert ClipboardHistory.record(mut a.clipboard, "both", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            let b = uf_copy(home)
+            b.clipboard.capture = .Hour
+            assert ClipboardHistory.record(mut b.clipboard, "hour b", now_epoch_s() - 40)
+            assert app_save_clipboard(mut b)
+            app_clip_delete_since(mut a, 5, 10)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert app_save_clipboard(mut b)
+            assert uf_count(b.clipboard.items, "hour b") == 1
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a refused rename does not later wipe the name another copy gave" {
+    // No save is refused here on Windows: it has neither chflags nor the rights of a folder.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = uf_home("us-rv1")
+            let a = uf_copy(home)
+            assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            let b = uf_copy(home)
+            assert clip_rename_store(mut b, uf_id(b, "x"), "B name").is_empty()
+            assert us_deny(home, true)
+            let said = clip_rename_store(mut a, uf_id(a, "x"), "A name")
+            assert us_deny(home, false)
+            assert !said.is_empty()
+            assert app_save_clipboard(mut a)
+            let got = us_name(home, "x")
+            assert got == "B name"
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a refused delete keeps the same clip selected though another copy saved a newer one" {
+    // No save is refused here on Windows: it has neither chflags nor the rights of a folder.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = uf_home("us-row")
+            let a = uf_copy(home)
+            for i: u64 in 0..3 { assert ClipboardHistory.record(mut a.clipboard, "x$i", now_epoch_s() - 50 + i.to_i64()) }
+            assert app_save_clipboard(mut a)
+            app_refresh_clip_keep(mut a, .None)
+            a.selected = 1
+            let b = uf_copy(home)
+            assert ClipboardHistory.record(mut b.clipboard, "y", now_epoch_s() - 20)
+            assert app_save_clipboard(mut b)
+            assert us_deny(home, true)
+            app_exec_clip_action(mut a, HostHandle { raw: 0 }, .DeleteClip, 10)
+            assert us_deny(home, false)
+            assert a.overlay.toast == CLIP_SAVE_FAILED_TOAST
+            assert a.clipboard.items.len() == 3
+            assert a.input.clip_indices.len() == 3
+            assert app_selected_clip_id(a) == .Some(uf_id(a, "x1"))
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a held Cmd+Z on a refused quicklink save keeps the offer" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-link")
+            assert host_write_config_text(home, "quicklinks.tsv", "uf\tDemo\thttps://a.example\tglobe\nzz\tLast\thttps://z.example\tglobe\n")
+            let st = test_launcher(ViewMode.Quicklinks, false)
+            st.visible = true
+            st.home = home.clone()
+            app_reload_user_config(mut st, host)
+            assert app_quicklink_delete_kept(mut st, "uf", 10)
+            link_deleted_toast(mut st, "uf", 10)
+            let mine = host_read_config_text(home, "quicklinks.tsv")
+            assert host_write_config_text(home, "quicklinks.tsv", "{\n")
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD | MOD_REPEAT, 30)
+            assert undo_named(st) == .Quicklink
+            assert host_write_config_text(home, "quicklinks.tsv", mine)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 40)
+            assert quicklink_find_idx(st.catalog.quicklinks, "uf") is .Some
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "the delete key held too long leaves the offer of the clip it deleted" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-held")
+            let a = uf_copy(home)
+            for t in ["x", "y"] { assert ClipboardHistory.record(mut a.clipboard, t, now_epoch_s() - 50) }
+            assert app_save_clipboard(mut a)
+            assert app_clip_delete_kept(mut a, uf_id(a, "x"), 10)
+            app_handle_key(mut a, mut vs, host, KEY_BACKSPACE, MOD_CMD | MOD_REPEAT, 20)
+            assert undo_offer_open(a) && uf_count(a.clipboard.items, "y") == 1
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 30)
+            assert uf_count(load_clipboard_history(home).items, "x") == 1
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a copy started while Undo was offered keeps what the Undo brought back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-started")
+            let a = uf_copy(home)
+            assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            app_clip_delete_since(mut a, 5, 10)
+            // It reads the file with the cleared span in it, and no clip.
+            let b = uf_copy(home)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert app_save_clipboard(mut b)
+            assert app_save_clipboard(mut a)
+            assert uf_count(a.clipboard.items, "x") == 1 && uf_count(b.clipboard.items, "x") == 1
+            assert load_clipboard_history(home).cleared.is_empty()
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "Pinned Copies: a Delete since whose clips were all copied again is still taken back for the other copy" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let home = uf_home("us-there")
+            let a = uf_copy(home)
+            a.overrides.clip_keep = .Pinned
+            assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s() - 50)
+            assert app_save_clipboard(mut a)
+            let b = uf_copy(home)
+            b.overrides.clip_keep = .Pinned
+            assert ClipboardHistory.record(mut b.clipboard, "only b", now_epoch_s() - 40)
+            app_clip_delete_since(mut a, 5, 10)
+            assert ClipboardHistory.record(mut a.clipboard, "x", now_epoch_s())
+            app_after_clip_recorded(mut a, .None)
+            app_handle_key(mut a, mut vs, host, 'z', MOD_CMD, 20)
+            assert a.overlay.toast == "Already back in clipboard history"
+            assert app_save_clipboard(mut b)
+            assert uf_count(b.clipboard.items, "only b") == 1
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}

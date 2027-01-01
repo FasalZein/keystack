@@ -1,0 +1,82 @@
+/// A single child in its own process group (Job Object on Windows). ACP also writes
+/// to the slot; tools use a null stdin. Keep the status while draining buffered data.
+namespace switchblade
+
+pub struct ChildPipe {
+    pub slot: Vec<std.sys.IoChild>,
+    priv exit: Option<i64>,
+}
+
+pub fn ChildPipe.new() -> ChildPipe {
+    ChildPipe { slot: Vec.new_linear<std.sys.IoChild>(), exit: .None }
+}
+
+pub fn child_pipe_spawn(mut pipe: ChildPipe, cmd: std.sys.Command, options: std.sys.SpawnOptions) -> Option<u32> needs { std.sys.Process } {
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match spawned {
+        .Some(c) => {
+            let pid = std.sys.IoChild.pid(c)
+            pipe.slot.push_linear(move c)
+            .Some(pid)
+        }
+        .None => .None
+    }
+}
+
+/// At most one read per stream, including after exit. Check status *before* reading:
+/// only an empty read after a confirmed exit proves there are no last messages left.
+/// ACP treats an early stdout EOF as a disconnect; tools wait for the actual status.
+pub fn child_pipe_read(mut pipe: ChildPipe, wait_ns: u64, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> (Option<i64>, bool) {
+    let eof = false
+    let _ = try {
+        let c = pipe.slot.pop_linear()?
+        if pipe.exit is .None {
+            let done: Option<std.sys.Exit> = try {
+                std.sys.IoChild.try_wait(mut c)?
+            } catch {
+                std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
+            }
+            if done is .Some(e) {
+                pipe.exit = match e {
+                    std.sys.Exit.Code { code } => .Some(code.to_i64())
+                    _ => .Some(-1)
+                }
+            }
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.IoChild.read_stdout_within(mut c, mut out, wait_ns)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { .None } else { .Some(0) }
+        }
+        eof = got is .Some(0)
+        let _ = try {
+            std.sys.IoChild.read_stderr_within(mut c, mut err, 0)?
+        } catch {
+            std.sys.IoError { .. } => 0
+        }
+        pipe.slot.push_linear(move c)
+        true
+    } catch {
+        NotFound {} => false
+    }
+    if out.len() > 0 || err.len() > 0 { return (.None, false) }
+    (pipe.exit, eof)
+}
+
+pub fn child_pipe_kill(mut pipe: ChildPipe) needs { std.sys.Process } {
+    let _ = try {
+        let c = pipe.slot.pop_linear()?
+        std.sys.IoChild.abort(move c)
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+pub fn child_pipe_close(move pipe: ChildPipe) needs { std.sys.Process } {
+    for c in move pipe.slot { std.sys.IoChild.abort(move c) }
+}

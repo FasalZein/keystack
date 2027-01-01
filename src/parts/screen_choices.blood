@@ -1,0 +1,152 @@
+/// Which extension names the rows of which screen.
+namespace switchblade
+
+/// Keep PartStates a copyable mask on the search path. Only settings and the
+/// current screen need the package names. An empty name never starts a turn.
+@derive(Eq)
+pub struct ScreenChoice {
+    id: str
+    slug: str
+}
+
+@derive(Eq)
+pub struct ScreenChoices {
+    entries: Vec<ScreenChoice> = []
+}
+
+priv fn screen_choice(s: ScreenChoices, id: str) -> str {
+    for entry in s.entries { if entry.id == id { return entry.slug.clone() } }
+    ""
+}
+
+priv fn screen_set_choice(mut s: ScreenChoices, id: str, slug: str) {
+    if !screen_supported(id) && !design_supported(id) { return }
+    s.entries.retain(|e: ScreenChoice| -> bool { e.id != id })
+    if !slug.is_empty() { s.entries.push(ScreenChoice { id: id.clone(), slug: slug.clone() }) }
+}
+
+priv fn screen_setting(mut choices: ScreenChoices, mut parts: PartStates, previous: PartStates, id: str, value: str) -> str {
+    let key = id.clone()
+    for mode in DEEP_LINK_ALL_VIEWS {
+        let part = screen_part(mode)
+        if part.canonical == id { key = part.id; break }
+    }
+    if design_supported(key) {
+        let .Some(.Str { value: slug }) = json_parse(value) else { return part_setting(mut parts, previous, key, value) }
+        if !ext_slug_valid(slug) { return part_setting(mut parts, previous, key, value) }
+        screen_set_choice(mut choices, key, if slug == "built-in" || slug == "off" { "" } else { slug.clone() })
+        if slug == "off" { return part_setting(mut parts, previous, key, value) }
+        if key != "root.screen" && key != "root.header" && key != "root.row" && key != ICON_PART {
+            return part_setting(mut parts, previous, key, "\"built-in\"")
+        }
+        return ""
+    }
+    if screen_supported(key) {
+        screen_set_choice(mut choices, key, "")
+        if json_parse(value) is .Some(.Str { value: slug }) && slug != "off" && slug != "built-in" && ext_slug_valid(slug) {
+            screen_set_choice(mut choices, key, slug)
+            return part_setting(mut parts, previous, key, "\"built-in\"")
+        }
+    }
+    part_setting(mut parts, previous, id, value)
+}
+
+priv fn screen_offer(pack: ExtPackSummary, id: str, ov: OverrideStore) -> Result<ScreenReplace, str> {
+    for r in pack.replaces {
+        if r.part != id { continue }
+        if !ov.ext_allows("ext:${pack.slug}/${r.command}") { return .Err("Disabled") }
+        return .Ok(r.clone())
+    }
+    .Err("Screen not offered")
+}
+
+priv fn screen_package(reg: ExtRegistry, id: str, slug: str, ov: OverrideStore) -> Result<(ExtPackSummary, ScreenReplace), str> {
+    for p in reg.packs {
+        if p.slug != slug { continue }
+        let offer = screen_offer(p, id, ov)?
+        return .Ok((p.clone(), offer))
+    }
+    .Err("Package not found")
+}
+
+priv fn screen_review(home: str, pack: ExtPackSummary, code: [u8]) -> Result<str, str> needs { Extensions } {
+    if code.is_empty() { return .Err("Module missing") }
+    let review = ext_review_bytes(home, pack, code) ?? return .Err("Package changed")
+    if !review.approved { return .Err("Approval needed or changed") }
+    .Ok(ext_review_digest(review))
+}
+
+priv fn screen_check(home: str, reg: ExtRegistry, id: str, slug: str, ov: OverrideStore) -> Result<str, str> needs { Extensions } {
+    let (pack, _) = screen_package(reg, id, slug, ov)?
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    screen_review(home, pack, bytes.view_of())
+}
+
+/// A package a person can choose for a part.
+@derive(Eq)
+pub struct PartOffer {
+    pub slug: str
+    pub title: str
+    /// The digest of the package as it was read then; empty where nobody has read it yet.
+    mark: str = ""
+}
+
+/// A package with a design or icons, as it was at the last look (pack_approved): the digest of what was approved, empty
+/// without an approval, and the files that was read from as they were just before. No manifest: read it each time.
+priv struct PartLook { slug: str, mark: str, files: PackFiles }
+
+priv fn part_mark(st: LauncherState, slug: str) -> str {
+    for l in st.catalog.exts.looks { if l.slug == slug { return l.mark.clone() } }
+    ""
+}
+
+priv fn part_package(choice: str) -> bool { !choice.is_empty() && choice != "off" && choice != "built-in" }
+
+priv fn part_pack_title(st: LauncherState, slug: str) -> str {
+    for p in st.catalog.exts.packs { if p.slug == slug { return p.title.clone() } }
+    slug.clone()
+}
+
+/// Whether a package draws or answers for this part, before any look at its approval.
+priv fn part_offered(p: ExtPackSummary, id: str, ov: OverrideStore) -> bool {
+    if p.designs.any(|d: NativeDesign| -> bool { d.mode == "replace" && design_for(d, id) }) && ov.ext_allows(ext_pack_key(p.slug)) { return true }
+    if id == ICON_PART { return !p.texts.drawings.is_empty() && ov.ext_allows(ext_pack_key(p.slug)) }
+    screen_supported(id) && screen_offer(p, id, ov) is .Ok
+}
+
+/// Every package that offers itself for a part, for a menu. A pick looks at the approval.
+priv fn part_listed(st: LauncherState, id: str) -> Vec<PartOffer> {
+    let out: Vec<PartOffer> = []
+    if st.catalog.exts.safe_start || !(screen_supported(id) || design_supported(id)) { return out }
+    for p in st.catalog.exts.packs { if part_offered(p, id, st.overrides) { out.push(PartOffer { slug: p.slug.clone(), title: p.title.clone(), mark: part_mark(st, p.slug) }) } }
+    out
+}
+
+/// The approved packages for a part, in the order of the catalog. Reads approvals: only after a press or a catalog change.
+priv fn part_offers(st: LauncherState, id: str) -> Vec<PartOffer> needs { Extensions } {
+    let out: Vec<PartOffer> = []
+    for p in st.catalog.exts.packs {
+        if !st.catalog.exts.safe_start && part_offered(p, id, st.overrides) && ext_approval_review(st.home, p) is .Some(review) && review.approved {
+            out.push(PartOffer { slug: p.slug.clone(), title: p.title.clone(), mark: ext_review_digest(review) })
+        }
+    }
+    out
+}
+
+/// Whether a chosen package may draw or answer now, for the command line.
+priv fn part_check(home: str, reg: ExtRegistry, id: str, slug: str, ov: OverrideStore) -> Result<(), str> needs { Extensions } {
+    if id != ICON_PART && !design_only(reg, id, slug) { let _ = screen_check(home, reg, id, slug, ov)?; return .Ok(()) }
+    if !ov.ext_allows(ext_pack_key(slug)) { return .Err("Disabled") }
+    for p in reg.packs { if p.slug == slug && ext_approval_review(home, p) is .Some(review) && review.approved { return .Ok(()) } }
+    .Err("Approval needed or changed")
+}
+
+priv fn screen_label(st: LauncherState, id: str, fallback: str) -> str {
+    let slug = screen_choice(st.settings_file.screens, id)
+    if slug.is_empty() { return fallback.clone() }
+    if !screen_supported(id) || design_only(st.catalog.exts, id, slug) { return part_pack_title(st, slug) }
+    let why = screen_choice(st.settings_file.screen_errors, id)
+    if !why.is_empty() { return "Built-in · $why" }
+    if screen_package(st.catalog.exts, id, slug, st.overrides) is .Err(reason) { return "Built-in · $reason" }
+    part_pack_title(st, slug)
+}

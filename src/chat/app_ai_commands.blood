@@ -1,0 +1,372 @@
+/// Prompt commands always show the answer before writing to another app.
+namespace switchblade
+
+priv const AI_TOAST_ERR_MS: u64 = 2400
+
+/// Show `msg` where the user is looking: the panel toast while it is visible (and in demo or headless
+/// runs), else the floating toast.
+priv fn app_ai_notify(mut st: LauncherState, host: HostHandle, msg: str, ttl_ms: u64, now_ns: u64) needs { Notify } {
+    if st.visible || !st.is_live() {
+        app_set_toast(mut st, msg, now_ns)
+    } else {
+        host_ai_toast(host, msg, ttl_ms)
+    }
+}
+
+/// Run prompt command `cmd` (`ExtExec.Prompt`) with inline argument `arg`.
+priv fn app_ai_launch(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, arg: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if screen_refused(mut st, .Chat) { return () }
+    if !ask_on(st.overrides) {
+        st.live.ai.awaiting = .None
+        return app_ai_notify(mut st, host, OC_DISABLED_TOAST, 2500, now_ns)
+    }
+    if part_off(st.overrides.parts, PART_PROMPTS) { return app_set_toast(mut st, part_ext_reason(st.overrides.parts, cmd), now_ns) }
+    st.live.ai.awaiting = .None
+    st.live.translator.pending_open_seq = 0
+    st.live.plugin.pending_launch = .None
+    let hidden = st.is_live() && !st.visible
+    let need_target = st.platform.is_windows() && ai_run_mode(cmd.mode) is AiRunMode.Paste
+    let capture = (hidden && need_target) ||
+        (st.is_live() && (hidden || st.platform.is_macos()) && ai_cmd_wants_selection(cmd))
+    if capture && part_off(st.overrides.parts, PART_SELECTION) { return app_set_toast(mut st, "Selected text is turned off", now_ns) }
+    if capture {
+        app_ai_cancel_paste(mut st, host)
+        let seq = host_ai_capture_selection(host)
+        app_ai_await_selection(mut st, host, cmd, arg, seq, now_ns)
+        return ()
+    }
+    let sel = if hidden { "" } else { app_script_selection(st) }
+    let sel_app = if hidden { "" } else { st.chat.ctx.app_name.clone() }
+    app_ai_start(mut st, mut vs, host, cmd, arg, sel, sel_app, now_ns)
+}
+
+/// Reserve the source before yielding key. A nonactivating Mac panel can
+/// disconnect the editor's AX focus even though the source app is still active.
+/// app_hide cancels older runs, so install this continuation only afterwards.
+priv fn app_ai_await_selection(mut st: LauncherState, host: HostHandle, cmd: ExtCmd, arg: str, seq: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if seq == 0 {
+        host_log(mut st.logs, "ai-selection stage=start result=unavailable")
+        app_ai_notify(mut st, host, "Can't start selection capture — reopen Keystack", AI_TOAST_ERR_MS, now_ns)
+        return ()
+    }
+    let pending = AiPendingRun {
+        capture_seq: if st.platform.is_macos() || st.platform.is_linux() { seq } else { 0 },
+        cmd: cmd.clone(), arg: arg.clone(),
+    }
+    if st.platform.is_macos() && st.visible {
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+    }
+    st.live.ai.awaiting = .Some(pending)
+}
+
+/// A queued wake can be older than the capture. Only consume a final, matching snapshot;
+/// neither the cached Chat attachment nor the last clipboard entry is a substitute.
+priv fn app_ai_on_context(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ctx: ContextAttachment, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !ask_on(st.overrides) { st.live.ai.awaiting = .None; return () }
+    let pending = match st.live.ai.awaiting {
+        .Some(p) => p.clone()
+        .None => return ()
+    }
+    if ctx.capture_seq < pending.capture_seq && ctx.capture_seq != 0 { return () }
+    if ctx.capture_seq == pending.capture_seq && ctx.status is AxStatus.Pending { return () }
+    st.live.ai.awaiting = .None
+    if ctx.capture_seq > pending.capture_seq { return () }
+    if ai_cmd_wants_selection(pending.cmd) {
+        let err = if ctx.capture_seq != pending.capture_seq || ctx.from_clipboard { "Focus changed — select the text again" }
+            else if ctx.status is AxStatus.NoGrant { "Allow Accessibility to read the selection" }
+            else if ctx.status is AxStatus.ExcludedSecure { "Secure field excluded" }
+            else if ctx.status is AxStatus.TimedOut { "App didn't respond — wait until it's ready" }
+            else if ctx.status is AxStatus.NoFocus { "Couldn't confirm the editor — nothing was sent" }
+            else if ctx.status is AxStatus.Unsupported { "Selection unavailable — use another editor" }
+            else if ctx.status is AxStatus.Changed { "Selection changed — select the text again" }
+            else if ctx.status is AxStatus.Incomplete { "Incomplete selection — select one block of text" }
+            else if ctx.status is AxStatus.TooLarge { "Selection too large — select less text" }
+            else if !(ctx.status is AxStatus.Ready) || std.text.trim(ctx.selected_text).len() == 0 { "Select some text first" }
+            else { "" }
+        if err.len() > 0 {
+            app_ai_notify(mut st, host, err, AI_TOAST_ERR_MS, now_ns)
+            return ()
+        }
+    }
+    app_ai_start(mut st, mut vs, host, pending.cmd, pending.arg, ctx.selected_text, ctx.app_name, now_ns)
+}
+
+priv fn app_ai_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cmd: ExtCmd, arg: str, sel: str, sel_app: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let (template, input) = match cmd.exec {
+        ExtExec.Prompt { template, input, .. } => (template.clone(), input)
+        _ => return ()
+    }
+    let clip = if (input is ScriptInput.Clipboard) || std.text.contains(template, "{clipboard}") { app_read_clipboard_context(st, host) } else { "" }
+    let err = ai_input_error(input, sel, clip)
+    if err.len() > 0 {
+        app_ai_notify(mut st, host, err, AI_TOAST_ERR_MS, now_ns)
+        return ()
+    }
+    let ctx = AiPromptContext {
+        selection: sel.clone(),
+        clipboard: clip.clone(),
+        date: ai_date_today(now_epoch_s(), st.rt.tz_offset_s),
+        arg: arg.clone(),
+        arg_name: cmd.arg_name.clone(),
+    }
+    let prompt = ai_expand_prompt(template, ctx, input)
+    let model = ai_command_model(st.catalog.exts, cmd, st.overrides.ai_model)
+    app_ai_cancel_paste(mut st, host)
+    if ChatState.is_adopted(st.chat) {
+        ChatState.finalize_for_steer(mut st.chat, now_ns)
+    } else {
+        app_chat_stop(mut st, host, now_ns)
+    }
+    st.live.ai.seq = st.live.ai.seq + 1
+    let chat = ChatState.new(st.chat.gen)
+    chat.run_sid = ai_run_sid(now_epoch_s().to_u64(), st.live.ai.seq)
+    chat.gen_read_failed = st.chat.gen_read_failed
+    let source = if input is ScriptInput.Clipboard { clip } else { sel }
+    chat.ctx = ContextAttachment {
+        status: AxStatus.Ready,
+        app_name: if input is ScriptInput.Selection { sel_app.clone() } else { "" },
+        selected_text: source.clone(),
+        attached: source.len() > 0 && !(input is ScriptInput.None),
+        from_clipboard: input is ScriptInput.Clipboard,
+    }
+    chat.result_title = cmd.title.clone()
+    chat.server = st.live.http.oc.status.clone()
+    if st.overrides.opencode_url.len() > 0 { chat.server.endpoint = st.overrides.opencode_url.clone() }
+    if ai_cmd_wants_selection(cmd) {
+        chat.review_original = sel.clone()
+    }
+    // Every command result offers Paste; the host says when it cannot remember the app in front.
+    chat.review_pinned = host_ai_pin_target(host)
+    chat.agent.backend = agent_backend(st.overrides.ai_assistant)
+    chat.pi_no_tools = chat.agent.backend is .Some(AcpBackendId.Pi)
+    chat.model = .Some(if chat.agent.backend is .None { model.clone() } else { "" })
+    ai_load_choices(mut st)
+    st.live.ai.command = cmd.uri_key.clone()
+    for saved in st.live.ai.choices {
+        if saved.command == cmd.uri_key && (st.overrides.opencode_enabled || saved.assistant != "opencode") { command_saved_pick(mut chat, saved); break () }
+    }
+    let _ = ChatState.begin_turn(mut chat, cmd.title, now_ns)
+    // A live run is staged until the person confirms the displayed destination.
+    chat.phase = ChatPhase.Staged
+    app_ai_show_result(mut st, mut vs, host, chat, now_ns)
+    st.live.ai.run_sid = st.chat.run_sid.clone()
+    st.live.ai.run_prompt = prompt
+    st.live.ai.run_model = model
+    if !st.is_live() || command_confirmed(st) { app_ai_send(mut st, host, now_ns) }
+    st.dirty = true
+}
+
+priv fn ai_command_staged(chat: ChatState) -> bool {
+    chat.result_title.len() > 0 && chat.phase == ChatPhase.Staged
+}
+
+priv fn app_ai_send(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if !ai_command_staged(st.chat) || !app_ai_result_open(st) || st.chat.run_sid != st.live.ai.run_sid { return () }
+    if st.chat.agent.backend is .Some(id) && id != AcpBackendId.Pi {
+        app_set_toast(mut st, "Choose Pi or OpenCode to run a command without tools.", now_ns)
+        return ()
+    }
+    if chat_blocked(st) { return app_set_toast(mut st, OC_DISABLED_TOAST, now_ns) }
+    // Pin a known default for the request as well: a server-side change
+    // after discovery must not silently redirect this turn.
+    let destination = command_destination(st, st.live.ai.command)
+    ai_remember_choice(mut st, now_ns)
+    if destination.server_default && ai_model_valid(destination.model) { st.chat.model = .Some(destination.model.clone()) }
+    if !chat_is_direct(st.chat) { st.chat.assistant_choice = if st.chat.agent.backend is .Some { "pi" } else { "opencode" } }
+    st.live.ai.run_model = ChatState.active_model(st.chat)
+    st.chat.turns[0].sent_prompt = st.live.ai.run_prompt.clone()
+    chat_arm_turn_wait(mut st.chat, now_ns)
+    if !st.is_live() {
+        app_ai_fill_demo_result(mut st.chat, now_ns)
+    } else {
+        let sid = st.chat.run_sid.clone()
+        let prompt = st.live.ai.run_prompt.clone()
+        app_ai_retry(mut st, host, sid, prompt)
+    }
+    st.dirty = true
+}
+
+/// Put the run's transcript in Chat as a result view, setting the Ask AI thread aside until it ends.
+priv fn app_ai_show_result(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, move chat: ChatState, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.visible { app_summon_with_pin(mut st, mut vs, host, now_ns, chat.review_pinned) }
+    if st.live.ai.stash is .Some {
+        if chat_uses_oc(st.chat) && !ai_command_staged(st.chat) {
+            let old_sid = ChatState.session_id(st.chat)
+            app_oc_delete(mut st, host, old_sid)
+        }
+    } else {
+        if st.chat.source_call.is_some() { source_step(mut st, .None) }
+        st.live.ai.stash = .Some(st.chat.clone())
+    }
+    st.chat = chat
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+}
+
+/// `--demo` result views answer from a fixed synthetic reply instead of a server.
+priv fn app_ai_fill_demo_result(mut chat: ChatState, now_ns: u64) {
+    let _r = ChatState.apply_event(mut chat, OcEvent.Reasoning, now_ns + 380_000_000)
+    let _f = ChatState.apply_event(mut chat, OcEvent.TextEnded { msg_id: "msg_demo_ai", ordinal: 0, text: ai_demo_answer() }, now_ns + 900_000_000)
+    let _e = ChatState.apply_event(mut chat, OcEvent.Idle, now_ns + 910_000_000)
+    chat_relayout(mut chat)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_ai_result_open(st: LauncherState) -> bool {
+    st.live.ai.stash is .Some
+}
+
+/// End a result view: delete its session (unless kept by Continue in Chat) and bring the Ask AI thread back.
+priv fn app_ai_dismiss_result(mut st: LauncherState, host: HostHandle, end: AiRunEnd) needs { Http } {
+    let stash = match st.live.ai.stash {
+        .Some(c) => c.clone()
+        .None => return ()
+    }
+    st.live.ai.stash = .None
+    if chat_is_direct(st.chat) { direct_cancel(mut st, host) }
+    if chat_uses_oc(st.chat) && !ai_command_staged(st.chat) && !ai_run_end_keeps_session(end) {
+        let sid = ChatState.session_id(st.chat)
+        if ChatState.is_live(st.chat) { app_oc_interrupt(mut st, host, sid) }
+        app_oc_delete(mut st, host, sid)
+    }
+    st.chat = stash
+    st.dirty = true
+}
+
+/// Continue in Chat: the result becomes the Ask AI thread and keeps its session; the set-aside thread
+/// goes the way New Thread sends it.
+priv fn app_ai_continue_in_chat(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if ai_command_staged(st.chat) { return () }
+    let old = match st.live.ai.stash {
+        .Some(c) => c.clone()
+        .None => return ()
+    }
+    st.live.ai.stash = .None
+    if chat_uses_oc(old) && !ChatState.is_adopted(old) && (old.turns.len() > 0 || old.session_created) {
+        let old_sid = ChatState.session_id(old)
+        app_oc_delete(mut st, host, old_sid)
+    }
+    if chat_uses_oc(st.chat) {
+        let cur_sid = ChatState.session_id(st.chat)
+        host_ai_unrestrict(mut st, host, cur_sid)
+    }
+    st.chat.result_title = ""
+    st.chat.review_original = ""
+    st.chat.review_pinned = false
+    chat_relayout(mut st.chat)
+    app_say(mut st, "Continued in Chat", now_ns)
+}
+
+/// Retry an AI command run's first turn with its expanded prompt: with its model and tool rules while
+/// the result shows, as a plain Ask AI turn once it was continued in Chat.
+priv fn app_ai_retry(mut st: LauncherState, host: HostHandle, sid: str, prompt: str) needs { Http } {
+    app_ai_cancel_paste(mut st, host)
+    if !chat_uses_oc(st.chat) { return app_chat_dispatch_ask(mut st, host, sid, prompt, []) }
+    if !st.is_live() { return () }
+    let dir = st_user_home(st)
+    let ok = if app_ai_result_open(st) {
+        let model = st.live.ai.run_model.clone()
+        host_ai_prompt(mut st, host, OcPrompt { sid: sid.clone(), dir: dir.clone(), prompt: prompt.clone(), model })
+    } else {
+        let model = ChatState.active_model(st.chat)
+        app_oc_ask(mut st, host, OcPrompt { sid: sid.clone(), dir, prompt: prompt.clone(), model })
+    }
+    if !ok {
+        st.chat.phase = ChatPhase.Failed
+        st.chat.error_msg = oc_conn_error_msg(st.live.http.oc.status.conn, "OpenCode server isn't reachable")
+    }
+}
+
+/// Paste the result view's answer over the selection, then end the run.
+priv fn app_ai_paste_result(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    app_ai_apply_result(mut st, host, now_ns, false)
+}
+
+priv fn app_ai_apply_result(mut st: LauncherState, host: HostHandle, now_ns: u64, insert: bool) needs { AppServices, std.sys.Clock } {
+    if ChatState.is_live(st.chat) {
+        app_say(mut st, "Wait for answer to finish", now_ns)
+        return ()
+    }
+    if st.chat.phase != ChatPhase.Complete {
+        app_set_toast(mut st, "No answer to paste", now_ns)
+        return ()
+    }
+    let txt = ai_clean_answer(ChatState.last_assistant_text(st.chat), st.chat.ctx.selected_text)
+    if txt.len() == 0 {
+        app_set_toast(mut st, "No answer to paste", now_ns)
+    } else if st.is_live() {
+        if st.platform.is_macos() && app_ax_primer_if_untrusted(mut st, host, txt, false) { return () }
+        // Only the original selection pin can authorize replacement. Never
+        // fall back to an unverified paste into the current foreground app.
+        let pinned = st.chat.review_pinned
+        let replacement = if insert { "${st.chat.review_original}\n$txt" } else { txt.clone() }
+        if pinned { app_hide(mut st, host) }
+        if !pinned || !host_ai_paste_back(host, replacement) {
+            if !st.visible { app_show_panel(mut st, host) }
+            app_copy_to_clipboard(mut st, host, txt, "Could not verify the selection. Answer copied instead.", now_ns)
+            return ()
+        }
+        st.panel.reset_to_root_on_show = true
+        app_ai_dismiss_result(mut st, host, AiRunEnd.Pasted)
+    } else {
+        st.panel.reset_to_root_on_show = true
+        app_report(mut st, "Pasted answer", now_ns)
+        app_ai_dismiss_result(mut st, host, AiRunEnd.Pasted)
+    }
+}
+
+/// True while a background paste run or a translation owns the OpenCode wire.
+@budget(max_heap_allocs: 0)
+priv fn app_ai_owns_wire(st: LauncherState) -> bool {
+    st.live.ai.paste_live || app_tr_owns_wire(st)
+}
+
+priv fn app_ai_end_paste(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if st.live.ai.paste_live {
+        let sid = ChatState.session_id(st.live.ai.paste_chat)
+        if ChatState.is_live(st.live.ai.paste_chat) { app_oc_interrupt(mut st, host, sid) }
+        app_oc_delete(mut st, host, sid)
+    }
+    st.live.ai.paste_live = false
+    st.live.ai.paste_chat = ChatState {}
+}
+
+/// Cancel a background paste run or translation (a newer run or an Ask AI turn needs the wire).
+priv fn app_ai_cancel_paste(mut st: LauncherState, host: HostHandle) needs { Http } {
+    st.live.ai.awaiting = .None
+    if st.live.ai.paste_live { app_ai_end_paste(mut st, host) }
+    app_tr_cancel(mut st, host)
+}
+
+/// Apply OpenCode wire events to a background paste run; paste its answer once complete, only into the
+/// app the run started over. When that app lost focus, the panel is showing or pasting is not allowed,
+/// the answer is copied instead and the toast says so.
+priv fn app_ai_apply_wire(mut st: LauncherState, host: HostHandle, evs: Vec<OcEvent>, now_ns: u64) needs { AppServices } {
+    if app_tr_owns_wire(st) { return app_tr_apply_wire(mut st, host, evs, now_ns) }
+    if !st.live.ai.paste_live { return () }
+    let _ = ChatState.apply_batch(mut st.live.ai.paste_chat, evs, now_ns)
+    let phase = st.live.ai.paste_chat.phase
+    if phase == ChatPhase.Complete {
+        let txt = ai_clean_answer(ChatState.last_assistant_text(st.live.ai.paste_chat), st.live.ai.paste_chat.ctx.selected_text)
+        if txt.len() == 0 {
+            app_ai_end_paste(mut st, host)
+            app_ai_notify(mut st, host, "No answer from OpenCode", AI_TOAST_ERR_MS, now_ns)
+        } else {
+            let pasted = host_ai_paste_back(host, txt)
+            app_ai_end_paste(mut st, host)
+            if !pasted {
+                let msg = if host_write_clipboard(host, txt) {
+                    ai_paste_fallback_toast(host_ax_is_trusted(), st.platform.mod_symbol())
+                } else {
+                    "Couldn’t copy to clipboard"
+                }
+                app_ai_notify(mut st, host, msg, AI_TOAST_ERR_MS, now_ns)
+            }
+        }
+    } else if phase == ChatPhase.Failed {
+        let msg = st.live.ai.paste_chat.error_msg.clone()
+        app_ai_end_paste(mut st, host)
+        let fallback = if msg.len() > 0 { msg } else { "OpenCode request failed" }
+        app_ai_notify(mut st, host, oc_conn_error_msg(st.live.http.oc.status.conn, fallback), AI_TOAST_ERR_MS, now_ns)
+    }
+}

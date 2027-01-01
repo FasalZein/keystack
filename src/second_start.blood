@@ -1,0 +1,117 @@
+/// A second start of the launcher while another copy may hold the control socket. One type for the
+/// states (`SecondStart`), one place for the steps (`second_start_step`); `second_start_run` does the
+/// socket work each state asks for. The same on macOS and Linux (Windows keeps its own single-instance path).
+namespace switchblade
+
+/// How many times a second start asks a copy that lives but has not answered ok. Each ask already
+/// waits up to the socket's own 5 s (server deadline and client SO_RCVTIMEO in
+/// libs/switchblade_host/mac/ctl_mac.m), so six asks give a first copy that is still scanning apps,
+/// or busy, about 30 s to answer.
+priv const SECOND_START_ASKS: u64 = 6
+/// How many times in a row the socket may neither bind nor answer before this start goes on without it,
+/// as it did before (the socket file cannot be bound and nobody listens on it). With the pause below
+/// that is 2 s, long enough for a quitting copy to close and remove its socket.
+priv const SECOND_START_QUIET_TRIES: u64 = 20
+/// Pause between two tries, so a copy that answers at once with an error is not asked in a tight loop.
+priv const SECOND_START_PAUSE_MS: i64 = 100
+/// A call that comes back empty after this long connected and waited for a reply (the client's own
+/// 5 s read timeout on macOS and Linux): the copy lives. A socket nobody listens on fails at once.
+priv const SECOND_START_HUNG_NS: u64 = 1_000_000_000
+
+/// The phase of a second start.
+@derive(Copy, Eq)
+pub enum SecondPhase {
+    /// Try to take the control socket.
+    Bind
+    /// The socket is held: ask the copy behind it to show itself (or only whether it is there).
+    Ask
+    /// This start took the socket: start normally.
+    Run
+    /// The running copy answered ok: this start ends.
+    Shown
+    /// A copy lives but has not answered ok: say so and end, never a second full copy beside it.
+    Silent
+    /// Nobody listens on the socket and it cannot be taken: start without it, as before.
+    Alone
+}
+
+/// Where a second start stands: its phase, the asks that got no ok, and the tries in a row with no answer at all.
+@derive(Copy)
+pub struct SecondStart {
+    pub phase: SecondPhase = SecondPhase.Ask
+    pub asks: u64 = 0
+    pub quiet: u64 = 0
+}
+
+/// What the socket did in the last step.
+@derive(Copy)
+pub enum SecondStartEvent {
+    Bound
+    Held
+    ReplyOk
+    /// A timeout, an error, an empty reply or a call that waited for a reply in vain: the copy lives but did not show itself.
+    ReplyNotOk
+    /// Nothing could connect: the socket is gone, or is being closed or set up.
+    NoAnswer
+}
+
+/// The one place where a second start moves on.
+@budget(max_heap_allocs: 0)
+priv fn second_start_step(s: SecondStart, e: SecondStartEvent) -> SecondStart {
+    match s.phase {
+        SecondPhase.Bind => if e is .Bound {
+            SecondStart { phase: SecondPhase.Run, asks: s.asks, quiet: s.quiet }
+        } else {
+            SecondStart { phase: SecondPhase.Ask, asks: s.asks, quiet: s.quiet }
+        }
+        SecondPhase.Ask => match e {
+            SecondStartEvent.ReplyOk => SecondStart { phase: SecondPhase.Shown, asks: s.asks, quiet: s.quiet }
+            SecondStartEvent.NoAnswer => if s.quiet + 1 >= SECOND_START_QUIET_TRIES {
+                SecondStart { phase: SecondPhase.Alone, asks: s.asks, quiet: s.quiet + 1 }
+            } else {
+                SecondStart { phase: SecondPhase.Bind, asks: s.asks, quiet: s.quiet + 1 }
+            }
+            SecondStartEvent.ReplyNotOk => if s.asks + 1 >= SECOND_START_ASKS {
+                SecondStart { phase: SecondPhase.Silent, asks: s.asks + 1, quiet: 0 }
+            } else {
+                SecondStart { phase: SecondPhase.Bind, asks: s.asks + 1, quiet: 0 }
+            }
+            // A bind result never answers an ask.
+            _ => s
+        }
+        _ => s
+    }
+}
+
+/// An empty call: one that took long waited on a living copy, one that came back at once found nobody.
+@budget(max_heap_allocs: 0)
+priv fn second_start_no_reply(t0: u64, t1: u64) -> SecondStartEvent {
+    if t1 >= t0 && t1 - t0 >= SECOND_START_HUNG_NS { SecondStartEvent.ReplyNotOk } else { SecondStartEvent.NoAnswer }
+}
+
+/// The plain sentence a second start says when a copy lives but does not answer.
+priv const SECOND_START_SILENT_TEXT: str = "Keystack is already running but does not answer; quit it or wait, then start it again."
+
+/// Run a second start after a first bind of `sock` failed. `op` is what to ask (`show` or `status`).
+priv fn second_start_run(host: HostHandle, sock: str, op: str) -> SecondPhase needs { ControlSocket, std.sys.Clock } {
+    let s = SecondStart {}
+    let req = ctl_op_req_json(op)
+    loop {
+        let e = match s.phase {
+            SecondPhase.Bind => {
+                std.sys.Clock.sleep(std.time.millis(SECOND_START_PAUSE_MS))
+                if ControlSocket.start_at(host, sock) { SecondStartEvent.Bound } else { SecondStartEvent.Held }
+            }
+            SecondPhase.Ask => {
+                let t0 = std.sys.Clock.now()
+                match ControlSocket.call(sock, req) {
+                    .Some(reply) => if ctl_response_is_ok(reply) { SecondStartEvent.ReplyOk } else { SecondStartEvent.ReplyNotOk }
+                    // The call returns nothing both when nothing could connect and when its read timed out.
+                    .None => second_start_no_reply(t0, std.sys.Clock.now())
+                }
+            }
+            _ => return s.phase
+        }
+        s = second_start_step(s, e)
+    }
+}

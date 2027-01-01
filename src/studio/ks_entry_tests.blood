@@ -1,0 +1,157 @@
+/// Real input handlers over simulated platform services, with optional offscreen proof.
+namespace switchblade
+
+priv fn ks_entry_state(p: Platform) -> LauncherState {
+    let st = ss_test_launcher(p)
+    st.headless = false
+    st
+}
+
+test "command, status menu, primary comma and setting rows request the same window" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let dir = std.os.env("KS_ENTRY_PROOF_DIR") ?? ""
+        let host = HostHandle { raw: 0 }
+        for p in [Platform.MacOS, .Windows, .Linux] {
+            for entry in ["command", "menu", "comma", "row"] {
+                let st = ks_entry_state(p)
+                let vs = LauncherViewState.new()
+                match entry {
+                    "menu" => {
+                        st.visible = false
+                        app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_MENU, a: MENU_STATUS_SETTINGS, b: 0, t_ns: 0, mods: 0 }, 10)
+                    }
+                    "comma" => app_handle_key(mut st, mut vs, host, ',', MOD_CMD, 10)
+                    _ => {
+                        app_set_query_plain(mut st, if entry == "row" { "clipboard retention" } else { "Keystack Settings" })
+                        app_refresh_results(mut st, mut vs, host)
+                        if entry == "command" { assert st.rows.len() > 0 && st.rows[0].uri_key == "cmd:settings" }
+                        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 10)
+                    }
+                }
+                let .Some(asked) = st.rt.settings_entry else { assert false; return () }
+                if entry == "row" { assert asked == (KsEntry.Row { row: .ClipRetention }) } else { assert asked is .Settings }
+                let route = ks_entry_route(asked)
+                assert route.page == "settings" && route.sub == (if asked == KsEntry.Settings { "" } else { "clipboard" })
+                if p.is_macos() && (entry == "command" || entry == "row") && dir.len() > 0 {
+                    provide { ui.WindowHost } {
+                        assert ks_window_render(mut st, KsProof { path: "$dir/settings-$entry.png", route: route.clone(), audit: true })
+                    }
+                }
+                // A refused open after hiding the launcher restores it, even for a hidden menu request.
+                st.visible = false
+                let _ = ks_entry_finish(mut st, mut vs, host, ks_life_step(.Closed, .Refused).to)
+                assert st.visible && st.panel.pending_show && st.mode is .Settings && st.rt.settings_entry is .None
+                if asked is .Row { row } { assert settings_selected_row(st) == .Some(row) }
+            }
+        }
+    }
+}
+
+test "asking again raises the single open window, preserving its page unless a row was selected" {
+    provide { std.sys.Host, AppTest, ui.WindowHost } {
+        let host = HostHandle { raw: 0 }
+        for p in [Platform.MacOS, .Windows, .Linux] {
+            let st = ks_entry_state(p)
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.send(.Go { route: KsRoute { page: "settings", sub: "appearance" } })
+            let shell = KsShell { sh: ui.WindowShell.headless(.Dark), win: move k }
+            let slot = KsSlot { life: .Open, shell: .Some(move shell) }
+            for row in [false, true] {
+                st.visible = true
+                if row { app_open_setting_from_root(mut st, mut vs, host, .ClipRetention, "") }
+                else { app_run_system_action(mut st, mut vs, host, .OpenSettings, 1) }
+                assert slot.life is .Open && ks_life_step(slot.life, .Ask).act is .Raise
+                ks_window_step(host, mut st, mut vs, mut slot)
+                assert !st.visible && st.rt.settings_entry is .None
+                let .Some(open) = slot.shell else { assert false; return () }
+                assert open.win.app.route.sub == (if row { "clipboard" } else { "appearance" })
+                if row { assert open.win.app.focus == ks_set_row_id(.ClipRetention) }
+            }
+        }
+    }
+}
+
+test "launcher-only editors show a hidden panel without reopening the window" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for p in [Platform.MacOS, .Windows, .Linux] {
+            for row in [SettingRow.Widgets, .Hyperkey] {
+                if !row.support().supports(p) { continue }
+                let st = ks_entry_state(p)
+                st.visible = false
+                let vs = LauncherViewState.new()
+                let k = kt_open(st)
+                k.send(ks_set_msg(.Activate { row }))
+                assert ks_apply(mut k, mut st, mut vs, host, 10)
+                assert st.visible && st.panel.pending_show && st.rt.settings_entry is .None
+                if row is .Widgets { assert st.mode is .Widgets }
+                if row is .Hyperkey { assert st.panel.settings.page is .Hyperkey { .. } }
+            }
+        }
+    }
+}
+
+test "both Settings IDs work for bound keys, aliases, ctl and deep links" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for p in [Platform.MacOS, .Windows, .Linux] {
+            let st = ks_entry_state(p)
+            let vs = LauncherViewState.new()
+            for id in ["full_window", "settings"] {
+                let slug = "cmd:$id"
+                assert dl_parse("switchblade://command/$id") == .Ok(DeepLink.OpenCommand { action: .OpenSettings })
+                let .Some((cid, exact)) = ctl_find_exact_cmd(st.catalog.cmds, slug) else { assert false; return () }
+                assert exact && cmd_at(st.catalog.cmds, cid).action is .OpenSettings
+                OverrideStore.set_hotkey(mut st.overrides, slug, KEYCODE_SPACE.to_u32(), MOD_ALT, "Shortcut")
+                app_run_custom_hotkey(mut st, mut vs, host, 0, 10)
+                assert st.rt.settings_entry is .Some(.Settings)
+                st.rt.settings_entry = .None
+                OverrideStore.set_alias(mut st.overrides, "go$id", slug)
+            }
+            for q in ["gofull_window", "gosettings"] {
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                assert st.rows.len() > 0 && st.rows[0].uri_key == "cmd:settings"
+            }
+            assert ctl_find_exact_cmd(st.catalog.cmds, "Keystack Window (Preview)") is .Some
+        }
+    }
+}
+
+test "each available launcher setting focuses its own visible row or the folder menu entry" {
+    provide { std.sys.Host, AppTest } {
+        for p in [Platform.MacOS, .Windows, .Linux] {
+            let st = ks_entry_state(p)
+            let k = kt_open(st)
+            k.resize(KS_MIN_W, KS_MIN_H)
+            k.win.prefer(.Instant)
+            let seen: u64 = 0
+            for row in settings_visible_rows_for("", p) {
+                if !row.section().support().supports(p) { continue }
+                // A launcher group row (#1517) has no row of its own here: its settings are listed one by one.
+                if row.as_group() is .Some { continue }
+                k.send(.Go { route: ks_entry_route(.Row { row }) })
+                kt_step(mut k)
+                seen += 1
+                assert k.app.route.sub == ks_section_of(row).slug()
+                if row is .ExtensionsFolder {
+                    let .Actions { sel } = k.app.overlay else { assert false; return }
+                    assert ks_menu_items(k.app)[sel].title == "Open extensions folder"
+                    assert k.app.editing
+                    kt_key(mut k, .Escape, ui.slab.Mods {})
+                    continue
+                }
+                let target = ks_set_row_id(row)
+                assert k.app.focus == target && k.app.ringed(target)
+                let .Some(node) = k.win.slab.v.decl.find(target) else { assert false; return }
+                let .Some(list) = k.win.slab.v.decl.find(ks_set_list_id()) else { assert false; return }
+                let area = k.win.slab.shown.presented[list.to_u64()]
+                let rect = k.win.slab.shown.presented[node.to_u64()]
+                assert rect.y >= area.y && rect.bottom() <= area.bottom()
+                assert k.app.wants.is_empty()
+            }
+            assert seen > 20
+        }
+    }
+}

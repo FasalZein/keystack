@@ -1,0 +1,702 @@
+namespace switchblade
+
+/// A made-up service: takes the code exchange, a renewal and the question who signed in. Every answer
+/// comes from the test itself.
+pub layer Http.AccountRowProof: Http {
+    fn send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool {
+        let _ = host; let _ = body
+        req_id != 0 && (spec.flags & HTTP_NO_REDIRECT) != 0 && (spec.url == "https://auth.example.test/token" && spec.method == "POST" || spec.url == "https://api.example.test/me" && spec.method == "GET")
+    }
+    fn cancel(host: HostHandle, req_id: u64) -> bool { let _ = host; let _ = req_id; true }
+    fn drain(host: HostHandle) -> Vec<HttpEvent> { let _ = host; [] }
+}
+
+/// Files as the app writes them. Opening a page only counts as done for the made-up service: no browser opens.
+priv layer ExtAccountDisk: Extensions needs { switchblade_host.DesktopHost, std.sys.Fs, ScriptImage } {
+    fn open_url(url: str) -> bool { url.starts_with("https://auth.example.test/authorize?") }
+    fn publish(home: str, change: PluginPublication) -> plugin.host.SaveResult { provide { Extensions.Live } { Extensions.publish(home, change) } }
+    fn read_manifest(path: str) -> str { std.sys.Fs.read_text(path) ?? "" }
+    fn read_wasm(path: str) -> Vec<u8> { std.sys.Fs.read(path) ?? [] }
+    fn stamp(path: str) -> Option<std.sys.Stat> { (try std.sys.Fs.stat(path)).ok() }
+    fn approval_matches(path: str, expected: str) -> bool { ext_approval_matches(path, expected) ?? false }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn program_digest(_path: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(_path: str) -> str { "" }
+    fn approved_programs(_path: str) -> Vec<str> { [] }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(_app_path: str) -> bool { false }
+    fn resolve_exec(_bin: str, _app_path: str) -> str { "" }
+    fn run_argv(_host: HostHandle, _tag: str, _argv: Vec<str>, _mode_code: u64, _ctx: ExtRunContext) -> bool { false }
+    fn scan_scripts_raw(_dir: str, _cap: u64) -> str { "" }
+    fn run_script(_host: HostHandle, _path: str, _mode_code: u64, _ctx: ScriptRunContext) -> bool { false }
+    fn script_read(_host: HostHandle) -> str { "" }
+}
+
+priv const KSA_TOKENS: str = "{\"access_token\":\"demo-access-1\",\"refresh_token\":\"demo-refresh-1\",\"expires_in\":3600}"
+
+/// An approved extension on disk whose one setting is an account.
+priv fn ksa_fixture(mut st: LauncherState, tmp: str) -> bool needs { std.sys.Fs, Extensions, Store } {
+    st.home = resolve_store_home("/demo", tmp)
+    st.visible = true
+    let dir = "${host_extensions_dir(st.home)}/demo"
+    if !(try std.sys.Fs.make_dir_all("$tmp/share")).is_ok() || !(try std.sys.Fs.make_dir_all(dir)).is_ok() { return false }
+    let raw = asn_manifest("[\"auth.example.test\", \"api.example.test\"]").replace("title = \"Demo\"", "title = \"Orchard\"").replace("type = \"account\"", "type = \"account\"\ntitle = \"Orchard account\"\nwho = \"https://api.example.test/me\"")
+    let path = "$dir/switchblade.toml"
+    if !(try std.sys.Fs.write(path, std.bytes.of_str(raw))).is_ok() || !(try std.sys.Fs.write("$dir/plugin.wasm", std.bytes.of_str("demo"))).is_ok() { return false }
+    let seen: Map<str, bool> = Map.new()
+    st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(raw, true).manifest, .UserExt, path, "", "")
+    if st.catalog.exts.packs.is_empty() { return false }
+    let pack = st.catalog.exts.packs[0].clone()
+    let shown = ext_approval_review(st.home, pack) ?? return false
+    ext_approval_approve(st.home, pack, shown)
+}
+
+priv fn ksa_port(st: LauncherState) -> u64 {
+    if st.live.http.accounts.is_empty() { return 0 }
+    if st.live.http.accounts[0].listener is .Some(l) { l.port } else { 0 }
+}
+
+/// The browser comes back with a good code; gives the token request's number.
+priv fn ksa_browser(mut st: LauncherState, host: HostHandle) -> u64 needs { Http, Store, Extensions, SignInLock, std.os.Libc, std.sys.Clock } {
+    let port = ksa_port(st)
+    if port == 0 { return 0 }
+    let url = st.live.http.accounts[0].page.clone()
+    let at = (try url.find("&state=")).ok() ?? return 0
+    let rest = url[(at + 7)..url.len()]
+    let end = (try rest.find("&")).ok() ?? rest.len()
+    let conn = (try std.os.tcp_connect(0x7f00_0001, port.to_u16(), .Some(std.os.Timespec { sec: 2, nsec: 0 }))).ok() ?? return 0
+    let _ = (try std.os.send_all(conn, std.bytes.of_str("GET /signin?code=demo-code&state=${rest[0..end]} HTTP/1.1\r\n\r\n").view_of())).is_ok()
+    for _ in 0..100_000 {
+        app_accounts_step(mut st, host, account_now_ms())
+        if st.live.http.accounts[0].listener is .None { break }
+    }
+    std.os.close_quiet(move conn)
+    st.live.http.accounts[0].req
+}
+
+priv fn ksa_refused(port: u64) -> bool needs { std.os.Libc } {
+    match try std.os.tcp_connect(0x7f00_0001, port.to_u16(), .Some(std.os.Timespec { sec: 1, nsec: 0 })) {
+        .Ok(c) => { std.os.close_quiet(move c); false }
+        .Err(_) => true
+    }
+}
+
+/// One turn of the app's loop as the window sees it.
+priv fn ksa_turn(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    let _ = ks_apply(mut k, mut st, mut vs, host, std.sys.Clock.now())
+    account_row_step(mut st, host, std.sys.Clock.now())
+    ks_account_follow(mut k, st)
+    if ks_sync_changed(mut k.app, st) { k.win.invalidate() }
+    kt_step(mut k); kt_step(mut k)
+}
+
+priv fn ksa_tab(mut k: KsWindow, word: str) -> bool {
+    for _i: u64 in 0..40 {
+        if k.win.a11y.speak(k.win.eph.focus).contains(word) { return true }
+        kt_key(mut k, .Tab, ui.slab.Mods {})
+    }
+    false
+}
+
+priv fn ksa_empty(st: LauncherState) -> bool needs { Store } {
+    let kv = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+    for key in [account_access_key("open", "login"), account_refresh_key("open", "login"), account_ends_key("open", "login"), account_who_key("open", "login"), account_since_key("open", "login")] { if kv.get(key) is .Some { return false } }
+    true
+}
+
+test "account row by keyboard: Sign In, page again, Cancel, late answers, signed in as a name, Sign Out asks first" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let bare = ui.slab.Mods {}
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, "orchard")
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Not signed in. Opens auth.example.test in your browser.")
+            assert ksa_tab(mut k, "Sign In")
+            let main = k.win.eph.focus
+            assert k.win.a11y.speak(main).contains("Orchard account")
+            // Nothing opens before the press.
+            assert st.live.http.accounts.is_empty()
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Finish signing in at auth.example.test in your browser.")
+            assert k.win.eph.focus == main && k.win.a11y.speak(main).contains("Open the page again")
+            // The page again: the same wait goes on, on the same address.
+            let port = ksa_port(st)
+            let page = st.live.http.accounts[0].page.clone()
+            let opened = st.live.http.accounts[0].opened
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            // A second quick press opens nothing; a later one does.
+            assert st.live.http.accounts[0].opened == opened
+            st.live.http.accounts[0].opened = 0
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert st.live.http.accounts[0].opened != 0
+            assert ksa_port(st) == port && st.live.http.accounts.len() == 1 && st.live.http.accounts[0].page == page
+            assert !ks_test_draw_bytes(k).contains("code_challenge")
+            // Cancel: the listener is gone, the row is back, and the focus stands on Sign In.
+            kt_key(mut k, .Tab, ui.slab.Mods { shift: true })
+            assert k.win.a11y.speak(k.win.eph.focus).contains("Cancel")
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert st.live.http.accounts.is_empty() && ksa_refused(port)
+            assert ks_test_draw_bytes(k).contains("Not signed in.") && k.win.eph.focus == main
+            // Cancel while the service is asked: its late answer saves nothing.
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            let late = ksa_browser(mut st, host)
+            assert late != 0
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signing in at auth.example.test") && ks_window_notice(k.app).contains("Signing in at auth.example.test")
+            // The focus stayed on the dimmed button: Return there cancels nothing.
+            assert k.win.eph.focus == main && k.win.a11y.speak(main).contains("not available")
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert st.live.http.accounts.len() == 1 && st.live.http.accounts[0].req == late
+            kt_key(mut k, .Tab, ui.slab.Mods { shift: true })
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            app_account_on_http(mut st, late, asn_reply(late, 200, KSA_TOKENS), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ksa_empty(st) && ks_test_draw_bytes(k).contains("Not signed in.")
+            // No network: said in the row, and Sign In stays.
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            let lost = ksa_browser(mut st, host)
+            app_account_on_http(mut st, lost, HttpEvent { kind: .Error, req_id: lost }, account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Couldn’t reach auth.example.test. Check your connection.") && k.win.eph.focus == main && ksa_empty(st)
+            // The good way.
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            let good = ksa_browser(mut st, host)
+            app_account_on_http(mut st, good, asn_reply(good, 200, KSA_TOKENS), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            let who = st.live.http.accounts[0].who_req
+            assert who != 0
+            app_account_on_http(mut st, who, asn_reply(who, 200, "{\"name\":null,\"user\":{\"login\":\"mira.demo\"}}"), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signed in as mira.demo") && !ks_test_draw_bytes(k).contains("demo-access") && !ks_test_draw_bytes(k).contains("demo-refresh")
+            assert k.win.eph.focus == main && k.win.a11y.speak(main).contains("Sign Out")
+            // A new run reads the name from the disk, before any request.
+            let again = test_launcher(.Root, false)
+            again.home = st.home.clone()
+            again.catalog.exts.packs = st.catalog.exts.packs.clone()
+            let .Package { page: open } = k.app.pages.settings.ext.page else { assert false; return }
+            let read = ks_load_review(again, open.row)
+            assert read.fields[0].account is .Some(a) && a.phase is .In && a.who == "mira.demo"
+            // Sign Out asks; plain Return is Cancel; only the shortcut signs out.
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert k.app.overlay is .Ask { ask } && ask.shortcut_only && ask.title.contains("mira.demo") && k.app.wants.is_empty()
+            kt_key(mut k, .Enter, bare)
+            kt_step(mut k)
+            assert k.app.wants.is_empty() && !ksa_empty(st) && k.win.eph.focus == main
+            kt_key(mut k, .Enter, bare)
+            ksa_turn(mut k, mut st, mut vs, host)
+            // An answer before the question stood for 700 ms is none, and the question stays.
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert !ksa_empty(st) && k.app.overlay is .Ask { .. }
+            k.app.pages.settings.ext.account_asked -= DELIVERY_SETTLE_NS
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ksa_empty(st) && ks_test_draw_bytes(k).contains("Not signed in.")
+        }
+    }
+}
+
+test "account row: a refused Sign Out stays signed in and says so; the open menu keeps its entry" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-kept")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, "orchard")
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            ksa_turn(mut k, mut st, mut vs, host)
+            // The highlighted entry goes away while the menu is open: Return never lands on Cancel sign-in.
+            kt_cmd(mut k, .Actions)
+            let items = ks_menu_items(k.app)
+            let at = for n: u64 in 0..items.len() { if items[n].title == "Open the page again" { break n } } else { assert false; return }
+            k.app.overlay = .Actions { sel: at }
+            let r = ksa_browser(mut st, host)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert k.app.overlay is .Actions { sel } && !ks_menu_items(k.app)[sel].title.contains("Cancel")
+            kt_key(mut k, .Escape, ui.slab.Mods {})
+            app_account_on_http(mut st, r, asn_reply(r, 200, KSA_TOKENS), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            // The disk refuses the deletion.
+            let home = st.home.clone()
+            st.home = ""
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_NOT_DELETED
+            st.home = home
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains(ACCOUNT_NOT_DELETED) && !ksa_empty(st) && ksa_tab(mut k, "Sign Out")
+            assert app_account_sign_out(mut st, "demo", "login", .None) == "Signed out" && ksa_empty(st)
+        }
+    }
+}
+
+test "account row: signed out by the service, and a name that comes after Sign Out is dropped" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-out")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, "orchard")
+            ksa_turn(mut k, mut st, mut vs, host)
+            for leaves in [true, false] {
+                assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+                let r = ksa_browser(mut st, host)
+                app_account_on_http(mut st, r, asn_reply(r, 200, KSA_TOKENS), account_now_ms())
+                app_accounts_step(mut st, host, account_now_ms())
+                let who = st.live.http.accounts[0].who_req
+                assert who != 0
+                if leaves {
+                    let _ = app_account_sign_out(mut st, "demo", "login", .None)
+                    app_account_on_http(mut st, who, asn_reply(who, 200, "{\"login\":\"mira.demo\"}"), account_now_ms())
+                    assert ksa_empty(st) && st.live.http.accounts[0].who.is_empty()
+                    continue
+                }
+                asn_send(mut st, 1, "https://api.example.test/me")
+                asn_answer(mut st, host, 1, 401)
+                let renew = st.live.http.accounts[0].req
+                assert renew != 0
+                app_account_on_http(mut st, renew, asn_reply(renew, 400, "{\"error\":\"invalid_grant\"}"), account_now_ms())
+                ksa_turn(mut k, mut st, mut vs, host)
+                assert ks_test_draw_bytes(k).contains("Signed out: auth.example.test refused to renew the sign-in.")
+                assert ksa_empty(st) && ksa_tab(mut k, "Sign In")
+            }
+        }
+    }
+}
+
+test "leaving the page or closing the window ends a waiting sign-in, and its late answer changes nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest, ui.WindowHost } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-left")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            for closes in [false, true] {
+                let k = kt_open(st)
+                ks_test_ext_open(mut k, "orchard")
+                ksa_turn(mut k, mut st, mut vs, host)
+                let shell = KsShell { sh: ui.WindowShell.headless(.Dark), win: move k }
+                let slot = KsSlot { life: .Open, shell: .Some(move shell) }
+                st.live.http.account_ask = .Some(AccountAsk { slug: "demo", name: "login" })
+                ks_account_watch(host, mut st, mut slot)
+                let port = ksa_port(st)
+                assert port != 0
+                // Still on the page: the wait goes on.
+                ks_account_watch(host, mut st, mut slot)
+                assert ksa_port(st) == port
+                let req = if closes { ksa_browser(mut st, host) } else { 0 }
+                if closes { assert req != 0; ks_slot_drop(mut slot) }
+                else {
+                    let taken = std.mem.replace(mut slot.shell, .None)
+                    let .Some(open) = move taken else { assert false; return }
+                    ks_ext_back(mut open.win.app)
+                    slot.shell = .Some(move open)
+                }
+                ks_account_watch(host, mut st, mut slot)
+                assert st.live.http.accounts.is_empty() && ksa_refused(port)
+                if closes { app_account_on_http(mut st, req, asn_reply(req, 200, KSA_TOKENS), account_now_ms()) }
+                else { ks_slot_drop(mut slot) }
+                assert st.live.http.accounts.is_empty() && ksa_empty(st)
+            }
+        }
+    }
+}
+
+test "the service's word for who signed in is short, one line, and never a token" {
+    assert account_who_name("{\"login\":\"mira\",\"email\":\"mira@example.org\"}", []) == "mira@example.org"
+    assert account_who_name("{\"email\":null,\"login\":\" mi\\nra\\u202e \"}", []) == "mira"
+    assert account_who_name("{\"data\":{\"username\":\"mira\"}}", []) == "mira"
+    assert account_who_name("{\"name\":\"x demo-access-1\"}", [account_mark("demo-access-1")]).is_empty()
+    for body in ["", "[]", "not json", "{\"name\":7}", "{}"] { assert account_who_name(body, [account_mark("")]).is_empty() }
+    // At most 64 characters with the dots, counted so that a letter under many marks is short too.
+    for (raw, want) in [("é".repeat(64), "é".repeat(64)), ("é".repeat(65), "${"é".repeat(63)}…"), ("a${"\u{301}".repeat(5000)}", "a${"\u{301}".repeat(62)}…"), ("${"x".repeat(62)}e\u{301}yy", "${"x".repeat(62)}…"), ("mira\u{2028}Signed\u{2029} \u{85}out\u{2067}", "miraSigned out")] {
+        assert account_who_name("{\"name\":\"$raw\"}", []) == want
+    }
+}
+
+/// The page is open and the person is signed in as mira.demo.
+priv fn ksa_signed(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    ks_test_ext_open(mut k, "orchard")
+    ksa_turn(mut k, mut st, mut vs, host)
+    if app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Err(_) { return false }
+    let r = ksa_browser(mut st, host)
+    app_account_on_http(mut st, r, asn_reply(r, 200, KSA_TOKENS), account_now_ms())
+    app_accounts_step(mut st, host, account_now_ms())
+    let who = st.live.http.accounts[0].who_req
+    if who == 0 { return false }
+    app_account_on_http(mut st, who, asn_reply(who, 200, "{\"login\":\"mira.demo\"}"), account_now_ms())
+    ksa_turn(mut k, mut st, mut vs, host)
+    ks_test_draw_bytes(k).contains("Signed in as mira.demo")
+}
+
+/// Sign Out with the keyboard, the question answered after it could be read.
+priv fn ksa_out(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    if !ksa_tab(mut k, "Sign Out") { return false }
+    kt_key(mut k, .Enter, ui.slab.Mods {})
+    ksa_turn(mut k, mut st, mut vs, host)
+    if !(k.app.overlay is .Ask { .. }) { return false }
+    k.app.pages.settings.ext.account_asked -= DELIVERY_SETTLE_NS
+    kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+    ksa_turn(mut k, mut st, mut vs, host)
+    true
+}
+
+test "a kept account shows Sign Out while the extension is off or not approved, and signing out there deletes the tokens" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            for revoke in [true, false] {
+                assert ksa_signed(mut k, mut st, mut vs, host)
+                let act: KsExtMsg = if revoke { .Revoke } else { .Switch { key: "ext:demo" } }
+                let under = if revoke { "The extension is off until you approve this version." } else { "The extension is off." }
+                ks_test_ext_seen(mut k.app, act)
+                ks_ext_apply(mut k.app, mut st, mut vs, host, act, std.sys.Clock.now())
+                ks_sync(mut k.app, st)
+                app_accounts_step(mut st, host, account_now_ms())
+                k.win.invalidate()
+                ksa_turn(mut k, mut st, mut vs, host)
+                assert st.live.http.accounts.is_empty() && !ksa_empty(st)
+                assert ks_test_draw_bytes(k).contains("Signed in as mira.demo") && ks_test_draw_bytes(k).contains(under)
+                assert ks_account_spoken(k.app) == "Orchard account · open: Signed in as mira.demo. $under"
+                if !revoke {
+                    // On again with the page open: still signed in.
+                    ks_ext_apply(mut k.app, mut st, mut vs, host, act, std.sys.Clock.now())
+                    ks_sync(mut k.app, st)
+                    k.win.invalidate()
+                    ksa_turn(mut k, mut st, mut vs, host)
+                    assert ks_test_draw_bytes(k).contains("Signed in as mira.demo") && !ks_test_draw_bytes(k).contains(under)
+                    ks_ext_apply(mut k.app, mut st, mut vs, host, act, std.sys.Clock.now())
+                    ks_sync(mut k.app, st)
+                    k.win.invalidate()
+                    ksa_turn(mut k, mut st, mut vs, host)
+                }
+                assert ksa_out(mut k, mut st, mut vs, host) && ksa_empty(st)
+                assert ks_test_draw_bytes(k).contains("Not signed in.") && !ks_test_draw_bytes(k).contains(under)
+                if revoke {
+                    ks_test_ext_seen(mut k.app, .Approve)
+                    ks_ext_apply(mut k.app, mut st, mut vs, host, .Approve, std.sys.Clock.now())
+                    ks_ext_back(mut k.app)
+                    ksa_turn(mut k, mut st, mut vs, host)
+                }
+            }
+        }
+    }
+}
+
+test "after Sign Out a screen reader gets the state that is drawn, and nothing on another page" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            assert ks_window_notice(k.app) == "Orchard account · open: Signed in as mira.demo"
+            assert ksa_out(mut k, mut st, mut vs, host) && ksa_empty(st) && ks_window_notice(k.app) == ACCOUNT_SIGNED_OUT
+            st.overlay.toast = ""
+            assert ks_sync_changed(mut k.app, st)
+            assert ks_window_notice(k.app) == "Orchard account · open: Not signed in. Opens auth.example.test in your browser."
+            ks_ext_back(mut k.app)
+            assert ks_window_notice(k.app).is_empty()
+        }
+    }
+}
+
+test "the name is not hidden from the extension's own answers, and the tokens are" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let kv = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+            let forms = plugin.host.sited_forms(st.catalog.exts.packs[0].wasm_grants, kv, [])
+            assert forms.contains("demo-access-1") && forms.contains("demo-refresh-1") && !forms.contains("mira.demo")
+        }
+    }
+}
+
+test "a token that was just replaced is never shown as the name" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, "orchard")
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            let r = ksa_browser(mut st, host)
+            app_account_on_http(mut st, r, asn_reply(r, 200, "{\"access_token\":\"demo-access-1\",\"refresh_token\":\"demo-refresh-1\",\"expires_in\":30}"), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            let who = st.live.http.accounts[0].who_req
+            let renew = st.live.http.accounts[0].req
+            assert who != 0 && renew != 0
+            app_account_on_http(mut st, renew, asn_reply(renew, 200, "{\"access_token\":\"demo-access-2\",\"refresh_token\":\"demo-refresh-2\",\"expires_in\":3600}"), account_now_ms())
+            app_account_on_http(mut st, who, asn_reply(who, 200, "{\"email\":\"demo-access-1\",\"login\":\"demo-refresh-1\"}"), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signed in") && !ks_test_draw_bytes(k).contains("demo-access") && !ks_test_draw_bytes(k).contains("demo-refresh")
+            assert plugin_load_kv(plugin_secrets_path(st.home, "demo")).get(account_who_key("open", "login")) is .None
+        }
+    }
+}
+
+test "an update that adds a site keeps the account in the row, with Sign Out" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let path = st.catalog.exts.packs[0].manifest_path.clone()
+            let raw = std.sys.Fs.read_text(path)?
+            let more = raw.replace("\"api.example.test\"]", "\"api.example.test\", \"new.example.test\"]")
+            assert more != raw
+            std.sys.Fs.write(path, std.bytes.of_str(more))?
+            let next = test_launcher(.Root, false)
+            next.home = st.home.clone()
+            next.visible = true
+            let seen: Map<str, bool> = Map.new()
+            next.catalog.exts.register_manifest(mut seen, parse_ext_manifest(more, true).manifest, .UserExt, path, "", "")
+            for approved in [false, true] {
+                if approved {
+                    let pack = next.catalog.exts.packs[0].clone()
+                    let .Some(shown) = ext_approval_review(next.home, pack) else { assert false; return }
+                    assert ext_approval_approve(next.home, pack, shown)
+                }
+                let w = kt_open(next)
+                w.win.prefer(.Instant)
+                ks_test_ext_open(mut w, "orchard")
+                ksa_turn(mut w, mut next, mut vs, host)
+                assert ks_test_draw_bytes(w).contains("Signed in as mira.demo")
+                assert ks_test_draw_bytes(w).contains(if approved { "This version uses more sites." } else { "The extension is off until you approve this version." })
+                // Its old tokens are not renewed into the new sites.
+                account_load_slug(mut next, "demo", account_now_ms(), account_wall_ms())
+                assert next.live.http.accounts.is_empty()
+                if approved { assert ksa_out(mut w, mut next, mut vs, host) && ksa_empty(next) && ks_test_draw_bytes(w).contains("Not signed in. Opens") }
+            }
+        }
+    }
+}
+
+test "a renewal under way never writes over what another running copy did" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            for renewed in [false, true] {
+                for refused in [false, true] {
+                    assert ksa_signed(mut k, mut st, mut vs, host)
+                    asn_send(mut st, 1, "https://api.example.test/me")
+                    asn_answer(mut st, host, 1, 401)
+                    let renew = st.live.http.accounts[0].req
+                    assert renew != 0
+                    let other = test_launcher(.Root, false)
+                    other.home = st.home.clone()
+                    other.catalog.exts.packs = st.catalog.exts.packs.clone()
+                    if renewed {
+                        let t = AccountTokens { signed_in: true, access_ends: 0, renewing: true }
+                        assert account_save_tokens(AccountPlace { home: st.home.clone(), slug: "demo", command: "open", name: "login", manifest: PluginPackage { manifest: "demo" } }, ["auth.example.test", "api.example.test"], AccountGot { access: "other-access-2", refresh: "other-refresh-2", life_ms: 3_600_000 }, false, mut t, 0, account_wall_ms()) is .Written
+                    } else { assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT && ksa_empty(other) }
+                    app_account_on_http(mut st, renew, if refused { asn_reply(renew, 400, "{\"error\":\"invalid_grant\"}") } else { asn_reply(renew, 200, KSA_TOKENS) }, account_now_ms())
+                    ksa_turn(mut k, mut st, mut vs, host)
+                    if renewed {
+                        assert account_kept_refresh(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", "login") == "other-refresh-2"
+                        assert ks_test_draw_bytes(k).contains("Signed in as mira.demo") && st.live.http.accounts[0].tokens.signed_in
+                        assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+                    } else {
+                    assert ksa_empty(other) && ks_test_draw_bytes(k).contains("Not signed in. Opens")
+                    // The other copy signs in again: the page, opened again here, says so.
+                    let t = AccountTokens { signed_in: false, access_ends: 0, renewing: false }
+                    assert account_save_tokens(AccountPlace { home: st.home.clone(), slug: "demo", command: "open", name: "login", manifest: PluginPackage { manifest: "demo" } }, ["auth.example.test", "api.example.test"], AccountGot { access: "other-access-3", refresh: "other-refresh-3", life_ms: 3_600_000 }, true, mut t, 0, account_wall_ms()) is .Written
+                    ks_ext_apply(mut k.app, mut st, mut vs, host, .Refresh, std.sys.Clock.now())
+                    k.win.invalidate()
+                    ksa_turn(mut k, mut st, mut vs, host)
+                    assert ks_test_draw_bytes(k).contains("Signed in") && !ks_test_draw_bytes(k).contains("Not signed in")
+                    assert ksa_out(mut k, mut st, mut vs, host) && ksa_empty(st) && ks_test_draw_bytes(k).contains("Not signed in.")
+                }
+                    ks_ext_back(mut k.app)
+                    ksa_turn(mut k, mut st, mut vs, host)
+                }
+            }
+        }
+    }
+}
+
+test "Return then Command Return before the question was drawn signs nothing out" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host) && ksa_tab(mut k, "Sign Out")
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            ksa_turn(mut k, mut st, mut vs, host)
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert !ksa_empty(st)
+        }
+    }
+}
+
+test "the service ends the sign-in and the disk refuses the deletion: the row says both and keeps Sign Out" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            for renewal in [true, false] {
+                assert ksa_signed(mut k, mut st, mut vs, host)
+                asn_send(mut st, 1, "https://api.example.test/me")
+                asn_answer(mut st, host, 1, 401)
+                let renew = st.live.http.accounts[0].req
+                assert renew != 0
+                if !renewal {
+                    // The second way: the renewed token is refused as well.
+                    app_account_on_http(mut st, renew, asn_reply(renew, 200, KSA_TOKENS), account_now_ms())
+                    asn_send(mut st, 2, "https://api.example.test/me")
+                }
+                let dir = path_parent_dir(plugin_secrets_path(st.home, "demo"))
+                assert shell_exec_ok("/bin/chmod", ["0500", dir.clone()])
+                if renewal { app_account_on_http(mut st, renew, asn_reply(renew, 400, "{\"error\":\"invalid_grant\"}"), account_now_ms()) }
+                else { asn_answer(mut st, host, 2, 401) }
+                ksa_turn(mut k, mut st, mut vs, host)
+                let kept = !ksa_empty(st)
+                // The short message of the round before.
+                st.overlay.toast = ""
+                ksa_turn(mut k, mut st, mut vs, host)
+                let drawn = ks_test_draw_bytes(k)
+                let refused = ksa_out(mut k, mut st, mut vs, host)
+                let still = ks_test_draw_bytes(k)
+                assert shell_exec_ok("/bin/chmod", ["0700", dir.clone()])
+                assert kept && refused && !ksa_empty(st)
+                assert drawn.contains(ACCOUNT_UNDELETED) && !drawn.contains("Signed out")
+                assert still.contains(ACCOUNT_NOT_DELETED) && !still.contains("Not signed in")
+                // The disk is back: Sign Out works, and only then the row says it.
+                assert ksa_out(mut k, mut st, mut vs, host) && ksa_empty(st) && ks_test_draw_bytes(k).contains("Not signed in.")
+                ks_ext_back(mut k.app)
+                ksa_turn(mut k, mut st, mut vs, host)
+            }
+        }
+    }
+}
+
+test "an account sends its tokens only to the scheme, host and port the extension may reach" {
+    let raw = asn_manifest("[\"auth.example.test\", \"api.example.test\", \"open.example.test:8443\"]").replace("http = [", "http = [\"open.example.test:8443\", ").replace("type = \"account\"", "type = \"account\"\nwho = \"https://api.example.test/me\"")
+    for (who, fine) in [("https://api.example.test/me", true), ("https://api.example.test:443/me", true), ("https://open.example.test:8443/me", true), ("https://api.example.test:8443/me", false), ("https://open.example.test/me", false), ("http://api.example.test/me", false), ("https://api.example.test@evil.example/me", false)] {
+        let p = parse_ext_manifest(raw.replace("https://api.example.test/me", who), true)
+        assert p.ok && (ext_account_spec(p.manifest.accounts, p.manifest.wasm_grants.settings, "login") is .Ok(_)) == fine
+    }
+    let tokens = parse_ext_manifest(raw.replace("https://auth.example.test/token", "https://auth.example.test:8443/token"), true)
+    assert tokens.ok && ext_account_spec(tokens.manifest.accounts, tokens.manifest.wasm_grants.settings, "login") is .Err(_)
+}
+
+test "a run that needs its account opens the sign-in on the extension's page, never the password form" {
+    provide { std.sys.Host, std.os.Libc, AppTest, ui.WindowHost } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-account-first")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let grants = st.catalog.exts.packs[0].wasm_grants.clone()
+            grants.settings[0].required = true
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Open", grants, wasm_path: st.catalog.exts.packs[0].wasm_path.clone() }
+            plugin_launch_or_prompt(mut st, mut vs, host, meta, [0u8], 1_000_000)
+            assert st.live.plugin.argument_prompt is .None && st.rt.settings_entry == .Some(KsEntry.Extensions) && st.overlay.toast.contains("Sign in first")
+            // The window is not there yet: the request waits for it.
+            let slot = KsSlot {}
+            ks_account_watch(host, mut st, mut slot)
+            assert st.live.http.account_show == "demo"
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            slot = KsSlot { life: .Open, shell: .Some(KsShell { sh: ui.WindowShell.headless(.Dark), win: move k }) }
+            ks_account_watch(host, mut st, mut slot)
+            let taken = std.mem.replace(mut slot.shell, .None)
+            let .Some(open) = move taken else { assert false; return }
+            ksa_turn(mut open.win, mut st, mut vs, host)
+            assert st.live.http.account_show.is_empty() && ks_account_slug(open.win.app) == "demo"
+            assert open.win.win.a11y.speak(open.win.win.eph.focus).contains("Sign In")
+            // Nothing opens before the person's own press.
+            assert st.live.http.accounts.is_empty() && st.live.http.account_ask is .None
+            slot.shell = .Some(move open)
+            ks_slot_drop(mut slot)
+        }
+    }
+}

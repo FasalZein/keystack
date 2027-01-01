@@ -1,0 +1,102 @@
+/// `keystack ext upgrade FOLDER`: write schema 3 beside the old description and show the
+/// difference. It never overwrites, and an installed package is not changed.
+namespace switchblade
+
+priv fn v2_to_v3_text(src: str, keep_level: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let section = ""
+    let lines = std.text.split(src, "\n")
+    let name = ""
+    let answers: Vec<str> = []
+    for i: u64 in 0..lines.len() {
+        let line = lines[i]
+        let t = std.text.trim(line)
+        let key = v3_key(line)
+        let nl = i + 1 < lines.len()
+        if section == "[hooks]" && (key == "on_show" || key == "on_hide") {
+            // One place for each event that is on; an event that is off needs no words.
+            if !v3_value(line).starts_with("true") { continue }
+            out.push_str("[[places]]\nat = \"${if key == "on_show" { PLACE_SHOWN } else { PLACE_HIDDEN }}\"")
+        } else if t == "[hooks]" {
+            section = t.clone()
+            continue
+        } else if t.starts_with("[") {
+            section = t.clone()
+            let head = if t == "[[widgets]]" { "[[places]]\nat = \"$PLACE_CARD\"" } else if t == "[capabilities]" { "[needs]" } else if t == "[[adds]]" || t == "[[replaces]]" { "[[places]]" } else { line.clone() }
+            out.push_str(head)
+            if t == "[[commands]]" { name = v3_table_name(lines, i) }
+        } else if section == "[[commands]]" && key == "mode" && !name.is_empty() && v3_unquote(v3_value(line)) == "inline" {
+            answers.push(name.clone())
+            continue
+        } else if section.is_empty() && key == "schema" {
+            out.push_str("schema = 3")
+        } else if section.is_empty() && (key == "abi" || key == "features") && !keep_level {
+            continue
+        } else if section.is_empty() && (key == "wasm" || key == "script") {
+            out.push_str("run = ${v3_value(line)}")
+        } else if section == "[capabilities]" && (key == "http" || key == "notify" || key == "ask_ai") {
+            let name = if key == "http" { "internet" } else if key == "notify" { "notices" } else { "ai" }
+            out.push_str("$name = ${v3_value(line)}")
+        } else if (section == "[[adds]]" || section == "[[replaces]]") && key == "part" {
+            out.push_str("at = ${v3_value(line)}")
+        } else {
+            out.push_str(line)
+        }
+        if nl { out.push_byte('\n') }
+    }
+    if !answers.is_empty() && !src.ends_with("\n") { out.push_byte('\n') }
+    for command in answers { out.push_str("\n[[places]]\nat = \"$PLACE_ANSWER\"\ncommand = \"$command\"\n") }
+    bytes_into_str(out)
+}
+
+/// The name in the table that starts at `head`; "" when it is not a plain word.
+priv fn v3_table_name(lines: Vec<str>, head: u64) -> str {
+    for i: u64 in (head + 1)..lines.len() {
+        if std.text.trim(lines[i]).starts_with("[") { return "" }
+        if v3_key(lines[i]) == "name" { let name = v3_unquote(v3_value(lines[i])); return if ext_slug_valid(name) { name } else { "" } }
+    }
+    ""
+}
+
+priv fn v3_same_reading(a: ExtManifest, b: ExtManifest) -> bool {
+    a.wasm_grants == b.wasm_grants && a.adds == b.adds && a.replaces == b.replaces && a.wasm == b.wasm && a.script == b.script
+        && a.slug == b.slug && a.title == b.title && a.version == b.version && a.hooks == b.hooks && a.widgets == b.widgets
+        && a.designs == b.designs && v3_same_answers(a, b) && ext_rights(a) == ext_rights(b)
+}
+
+/// The same commands, and the same ones answer what is typed.
+priv fn v3_same_answers(a: ExtManifest, b: ExtManifest) -> bool {
+    if a.commands.len() != b.commands.len() { return false }
+    for i: u64 in 0..a.commands.len() { if a.commands[i].name != b.commands[i].name || a.commands[i].wasm_inline != b.commands[i].wasm_inline { return false } }
+    true
+}
+
+/// The schema 3 text of a schema 2 description that reads back the same; .None when no such text is found.
+priv fn ext_v3_upgrade(src: str) -> Option<str> {
+    let old = parse_ext_manifest(src, true)
+    if !old.ok || old.manifest.schema != 2 { return .None }
+    for keep in [false, true] {
+        let text = v2_to_v3_text(src, keep)
+        let again = parse_ext_manifest(text, true)
+        if again.ok && v3_same_reading(old.manifest, again.manifest) { return .Some(text) }
+    }
+    .None
+}
+
+priv fn ext_cli_upgrade(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc } {
+    if args.len() != 3 { return ext_test_error("usage: keystack ext upgrade FOLDER", false) }
+    let folder = args[2]
+    let from = "$folder/switchblade.toml"
+    let dest = "$folder/switchblade.v3.toml"
+    if (try std.sys.Fs.lstat(dest)).is_ok() { return ext_test_error("$dest already exists; nothing was written", false) }
+    let bytes = (try std.sys.Fs.read(from)).ok() ?? return ext_test_error("cannot read $from", false)
+    let src = bytes.to_str() ?? return ext_test_error("$from is not UTF-8", false)
+    let text = ext_v3_upgrade(src) ?? return ext_test_error("$from is not a schema 2 description that schema 3 can say the same way", false)
+    if !ext_cli_write_text(dest, text) { return ext_test_error("cannot write $dest", false) }
+    let _ = std.os.print("Wrote $dest beside $from (unchanged). Differences:\n") ?? ()
+    let old_lines = std.text.split(src, "\n")
+    let new_lines = std.text.split(text, "\n")
+    for l in old_lines { if !new_lines.any(|n: str| -> bool { n == l }) { let _ = std.os.print("- ${plugin.sanitize_text(l, false)}\n") ?? () } }
+    for l in new_lines { if !old_lines.any(|o: str| -> bool { o == l }) { let _ = std.os.print("+ ${plugin.sanitize_text(l, false)}\n") ?? () } }
+    0
+}

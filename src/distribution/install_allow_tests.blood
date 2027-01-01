@@ -1,0 +1,79 @@
+/// One question for one version: the review that installs an extension also allows it, and nothing else does.
+namespace switchblade
+
+priv fn ia_text(version: str, needs: str) -> str {
+    "schema = 2\nabi = 1\nfeatures = 1\nslug = 'local'\ntitle = 'Local'\nversion = '$version'\nscript = 'main.ts'\n\n[capabilities]\n$needs\n\n[[commands]]\nname = 'open'\ntitle = 'Open Local'\n"
+}
+
+priv fn ia_folder(dir: str, version: str, needs: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/switchblade.toml", std.bytes.of_str(ia_text(version, needs)))?
+    std.sys.Fs.write("$dir/main.ts", std.bytes.of_str(ext_typescript_starter("local")))?
+}
+
+priv fn ia_allowed(st: LauncherState) -> Option<(str, bool)> needs { Extensions } {
+    for p in st.catalog.exts.packs { if p.slug == "local" { let shown = ext_approval_review(st.home, p) ?? return .None; return .Some((p.version.clone(), shown.approved)) } }
+    .None
+}
+
+priv fn ia_answer(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Env } {
+    kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+    kt_apply(mut k, mut st, mut vs, now)
+    let _ = develop_begin(HostHandle { raw: 0 }, mut st, .Settings)
+}
+
+test "one Command Return installs and allows the version on screen; an update with more rights is asked again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-allow")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", "$tmp/home")
+            st.visible = false
+            std.sys.Fs.make_dir_all("$tmp/home/share")?
+            let vs = LauncherViewState.new()
+            ia_folder("$tmp/local", "1.0.0", "clipboard = 'write'")?
+            let k = rv_review(mut st, mut vs, "$tmp/local")
+            ia_answer(mut k, mut st, mut vs, std.sys.Clock.now())
+            assert ia_allowed(st) is .None
+            ia_answer(mut k, mut st, mut vs, ses_later())
+            assert ia_allowed(st) is .Some((first, allowed)) && first == "1.0.0" && allowed
+            ia_folder("$tmp/local", "2.0.0", "clipboard = 'write'\nhttp = ['api.example.org']")?
+            let next = rv_review(mut st, mut vs, "$tmp/local")
+            let w = next.app.pages.settings.ext.work ?? { assert false; return }
+            let first_right = for line in w.lines { if line.kind is .Right { break line.text.clone() } } else { "" }
+            assert w.review && first_right == "Can contact api.example.org"
+            ia_answer(mut next, mut st, mut vs, std.sys.Clock.now())
+            assert ia_allowed(st) is .Some((kept, _)) && kept == "1.0.0"
+            ia_answer(mut next, mut st, mut vs, ses_later())
+            assert ia_allowed(st) is .Some((now, both)) && now == "2.0.0" && both
+        }
+    }
+}
+
+test "an answer allows nothing but the reviewed manifest, code, rights and programs" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for changed in ["nothing", "manifest", "code", "rights", "programs"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-exact")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                std.sys.Fs.make_dir_all("$tmp/share")?
+                let code = std.bytes.of_str(ext_typescript_starter("local"))
+                let .Ok(review) = delivery_offer(home, "$tmp/source", ia_text("1.0.0", "clipboard = 'write'"), code) else { assert false; return }
+                let .Ok(written) = delivery_write(home, review) else { assert false; return }
+                let dest = "${host_extensions_dir(home)}/local"
+                let packs = ExtRegistry.load(home, CatalogIndex.new()).packs
+                match changed {
+                    "manifest" => { assert Store.write_private("$dest/switchblade.toml", "$written# another\n") }
+                    "code" => std.sys.Fs.write("$dest/${ext_module_path(parse_ext_manifest(written, true).manifest)}", std.bytes.of_str("export default () => {}"))?
+                    "rights" => review.rights.truncate(review.rights.len() - 1)
+                    "programs" => review.pins.push("other")
+                    _ => ()
+                }
+                assert delivery_allow(home, packs, review, written) == (changed == "nothing")
+                for p in packs { if p.slug == "local" { assert (ext_approval_review(home, p) is .Some(now) && now.approved) == (changed == "nothing") } }
+            }
+        }
+    }
+}

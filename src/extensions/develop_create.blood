@@ -1,0 +1,128 @@
+/// Authoring jobs are offline. The worker's only host access is bounded file
+/// input and the compiler subprocess; it cannot publish or approve an extension.
+namespace switchblade
+
+/// Outcomes by the kind index the scaffold reads: 0–2 Blood, 3 link, 4 TypeScript, 5 program, 6 AI, 7 recipe.
+priv const DEV_KINDS: [str; 8] = ["Run an action", "Show a list you can search", "Show a page that reacts", "Open a link", "Show a page in TypeScript", "Run a program", "Ask AI", "Show rows from a site"]
+priv const DEV_HINTS: [str; 8] = ["Like copying today’s date", "Rows match what you type", "Redraws on each key", "A site or a search address", "Runs without a build step", "Like a script in your bin folder", "Like making a sentence polite", "A recipe of a few lines, no code"]
+priv const DEV_KIND_ICONS: [str; 8] = ["ember.speed", "ember.textsearch", "ember.keyboard", "ember.link", "ember.snippet", "ember.terminal", "ember.ai", "ember.textsearch"]
+priv const DEV_KIND_TINTS: [ExtTint; 8] = [.Green, .Blue, .Purple, .Teal, .Blue, .Gray, .Purple, .Teal]
+priv const DEV_KIND_COUNT: u64 = 8
+/// Rows top to bottom, each the kind it makes: the recipe first, TypeScript last.
+priv const DEV_KIND_ORDER: [u64; 8] = [7, 0, 1, 2, 3, 5, 6, 4]
+/// The one field a no-code outcome needs, by kind (3, 5, 6).
+priv const DEV_TARGET_LABELS: [str; 8] = ["", "", "", "Address", "", "Program", "Prompt", ""]
+priv const DEV_TARGET_HINTS: [str; 8] = ["https://example.org/?q={arg}", "", "", "", "", "Full path, like /usr/bin/open", "Turn what I type into a polite reply", ""]
+priv const DEV_TARGET_NOTES: [str; 8] = ["", "", "", "{arg} stands for what you type after the name.", "", "Starts with no arguments.", "", ""]
+
+/// A host name: no scheme, path, port or spaces.
+priv fn develop_site_ok(site: str) -> bool {
+    if site.is_empty() || site.len() > 253 || !site.contains(".") { return false }
+    for ch: u32 in site.chars() { if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-') { return false } }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn develop_no_code(kind: u64) -> bool { kind == 3 || kind == 5 || kind == 6 }
+
+@budget(max_heap_allocs: 0)
+priv fn develop_kind_pos(kind: u64) -> u64 {
+    for pos: u64 in 0..DEV_KIND_COUNT { if DEV_KIND_ORDER[pos] == kind { return pos } }
+    0
+}
+/// Rights by the index the request reads. Sentence, icon and order come from the
+/// shared table (rights_table.blood): clipboard, internet, messages, then the rest.
+priv const DEV_CAP_KINDS: [RightKind; 4] = [.Clipboard, .Notifications, .Internet, .Store]
+priv const DEV_CAP_AT: [u64; 4] = [0, 2, 1, 3]
+
+priv struct DevelopRequest {
+    folder: str
+    create: bool = false
+    worker: str = ""
+    curl: Option<DeliveryTool> = .None
+    tools: Option<ExtAuthorTools> = .None
+    fetch: Option<DeliveryFetch> = .None
+    kind: u64 = 1
+    /// Address, program or prompt of a no-code outcome.
+    target: str = ""
+    /// The one site the internet right names.
+    site: str = "example.org"
+    slug: str = ""
+    title: str = ""
+    clipboard: bool = false
+    notify: bool = false
+    internet: bool = false
+    store: bool = false
+}
+
+priv fn develop_manifest(req: DevelopRequest) -> str {
+    let slug = req.slug
+    let title = jstr(req.title)
+    if develop_no_code(req.kind) {
+        let target = jstr(req.target)
+        let line = match req.kind { 3 => "url = $target\n", 5 => "argv = [$target]\n", _ => "prompt = $target\ninput = \"none\"\nmode = \"result\"\n" }
+        let arg = if req.kind == 3 && req.target.contains("{arg}") { "\n[[commands.arguments]]\nname = \"arg\"\nplaceholder = \"Search term\"\n" } else { "" }
+        return "schema = 1\nslug = ${jstr(slug)}\ntitle = $title\nversion = \"0.1.0\"\n\n[[commands]]\nname = \"open\"\ntitle = $title\n$line$arg"
+    }
+    if req.kind == 7 { return develop_recipe_manifest(req) }
+    let file = if req.kind == 4 { "main.ts" } else { "plugin.wasm" }
+    let mode = if req.kind == 0 { "no-view" } else { "view" }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("schema = 3\nslug = ${jstr(slug)}\ntitle = $title\nversion = \"0.1.0\"\nrun = \"$file\"\n")
+    if req.clipboard || req.notify || req.internet || req.store {
+        buf.push_str("\n[needs]\n")
+        if req.clipboard { buf.push_str("clipboard = \"write\"\n") }
+        if req.notify { buf.push_str("notices = true\n") }
+        if req.internet { buf.push_str("internet = [${jstr(req.site)}]\n") }
+        if req.store { buf.push_str("store = true\n") }
+    }
+    buf.push_str("\n[[commands]]\nname = \"open\"\ntitle = $title\nmode = \"$mode\"\n")
+    bytes_into_str(buf)
+}
+
+priv fn develop_source(req: DevelopRequest) -> str {
+    if req.kind == 4 { return ext_typescript_starter(req.slug) }
+    if req.kind == 7 { return develop_recipe_source(req) }
+    let head = "namespace ${ext_slug_to_namespace(req.slug)}\n\n"
+    if req.kind == 0 {
+        if req.notify { return "${head}pub fn run() needs { plugin.Notify } { plugin.Notify.toast(\"Done\") }\n" }
+        return "${head}pub fn run() { () }\n"
+    }
+    if req.kind == 1 {
+        return "${head}pub fn search(query: str) -> plugin.View {\n    plugin.list(placeholder: \"Filter items…\", filter: .Host, sections: [plugin.section(\"Results\", [\n        plugin.item(\"first\", \"Hello\", subtitle: query.clone()),\n        plugin.item(\"second\", \"Sample item\"),\n    ])])\n}\n"
+    }
+    if req.clipboard && req.notify { return ext_scaffold_plugin(req.slug) }
+    "${head}pub struct State { pub text: str = \"Hello\" }\n\npub fn on(mut s: State, ev: plugin.Event) {\n    if ev is .Query { text, .. } { s.text = text.clone() }\n}\n\npub fn draw(s: State) -> plugin.View { plugin.detail(s.text) }\n"
+}
+
+priv fn develop_absolute(path: str) -> bool {
+    if path.is_empty() || path.len() > 3800 || plugin.sanitize_text(path, false) != path { return false }
+    if std.os.windows() { return windows_path_absolute(path) }
+    path.starts_with("/")
+}
+
+priv fn develop_create(req: DevelopRequest, sdk: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !ext_slug_valid(req.slug) { return .Err("Use a short name with 1–64 lowercase letters, digits, - or _.") }
+    if req.title.is_empty() || req.title.len() > 256 { return .Err(if req.title.is_empty() { "Enter a name." } else { "Use a shorter name." }) }
+    if !develop_no_code(req.kind) && req.internet && !develop_site_ok(req.site) { return .Err("Enter one site, like example.org.") }
+    if develop_no_code(req.kind) && (req.target.is_empty() || req.target.len() > 4096) { return .Err("Enter the ${std.text.lower(DEV_TARGET_LABELS[req.kind])} it should use.") }
+    let manifest = develop_manifest(req)
+    let parsed = parse_ext_manifest(manifest, true)
+    if !parsed.ok || parsed.manifest.slug != req.slug || parsed.manifest.title != req.title { return .Err("Use a short name made of a–z, 0–9, - or _.") }
+    let template = if develop_no_code(req.kind) { "manifest" } else if req.kind == 4 { "typescript" } else if req.kind == 7 { "recipe" } else { "wasm" }
+    let types = if req.kind == 4 {
+        let base = if sdk.is_empty() { ext_author_resources(req.worker) } else { sdk.clone() }
+        if !develop_absolute(base) { return .Err("Cannot find the installed TypeScript starter.") }
+        std.sys.Fs.read_text("$base/src/exthost/keystack.d.ts") ?? return .Err("Missing keystack.d.ts. Check your SDK or reinstall Keystack.")
+    } else { "" }
+    let path = req.folder
+    if !develop_absolute(path) { return .Err("Enter an absolute path for the new folder.") }
+    if (try std.sys.Fs.lstat(path)).is_ok() { return .Err("Folder already exists. Choose a new folder.") }
+    if (try std.sys.Fs.make_dir_all(path_parent_dir(path))) is .Err { return .Err("Cannot create the parent folder.") }
+    // Single exclusive mkdir: never reuse a directory created by a competing request.
+    if (try std.sys.Fs.create_dir_mode(path, 448)) is .Err { return .Err("Cannot create folder. Check its name and permissions.") }
+    if !ext_write_template(path, ExtTemplate { slug: req.slug.clone(), kind: template, manifest, types, source: develop_source(req), fixtures: develop_recipe_fixtures(req) }) {
+        return .Err("Cannot write the project. Check the new folder before retrying.")
+    }
+    .Ok(())
+}

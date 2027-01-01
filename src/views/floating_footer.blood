@@ -1,0 +1,314 @@
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn footer_menu_rect() -> ui.Rect {
+    ui.Rect.new(INSET_OUTER, FOOTER_FLOAT_Y, FOOTER_FLOAT, FOOTER_FLOAT)
+}
+
+/// The host owns just the panel. Never punch a second AppKit window into it.
+@budget(max_heap_allocs: 0)
+priv fn view_smoke(mut vs: LauncherViewState, pane: ui.Rect, clip: ui.Rect, radius: f32, at: u64, drop: f32) {
+    let gradient = smoke_gradient(vs.th.mode == .Light, if vs.th.colors is .Some { .Some(vs.th.ember(.Menu, false)) } else { .None })
+    if vs.lit_plain || vs.more_contrast {
+        let fill = ui.Color { a: 1.0, ..gradient.from }
+        quad_insert(mut vs.buffers, at, ui.quad(pane, clip, ui.QUAD_RECT, LAYER_OV, radius, EMBER_RING_W, fill, vs.th.ember(.Rim, vs.more_contrast), 0.0, 0.0, 0.0, vs.fade))
+        return
+    }
+    // Leave menu sheets smoked. The smaller floating controls pick up
+    // a faint reflection at their lower edge instead of a grey shadow.
+    if lit_light_controls(vs) && pane.h == FOOTER_FLOAT {
+        gradient.to = lit_reflection(color_from_rgb(vs.lit_rgb), 0.82, 0.18, gradient.to.a)
+    }
+    let q = ui.gradient_quad(pane, clip, LAYER_OV, radius, gradient.from, gradient.to, true, 0.0, 0.0, vs.fade)
+    quad_insert(mut vs.buffers, at, ui.frosted(q, vs.fade))
+    smoke_finish(mut vs.buffers, at, clip, radius, drop)
+}
+
+priv fn view_footer_pane(mut vs: LauncherViewState, pane: ui.Rect, clip: ui.Rect) {
+    let at = vs.buffers.quads.len()
+    view_smoke(mut vs, pane, clip, pane.h * 0.5, at, SMOKE_DROP)
+}
+
+/// Other views reserve the lane beside the menu for their own controls.
+priv fn view_root_footer_bar(mut vs: LauncherViewState, clip: ui.Rect) needs { TextMeasure } {
+    view_footer_menu(mut vs, clip, 0.0)
+}
+
+priv fn view_footer_menu(mut vs: LauncherViewState, clip: ui.Rect, lane_end: f32) needs { TextMeasure } {
+    if vs.launcher_menu { vs.footer_tip = .Hidden; return }
+    vs.footer_menu_visible = true
+    let button = footer_menu_rect()
+    view_footer_pane(mut vs, button, clip)
+    let hover = view_track_hover(mut vs, button)
+    let available = std.num.min(lane_end, clip.right() - INSET_OUTER) - button.right() - TIP_GAP
+    let prior = vs.footer_tip
+    vs.footer_tip = .Hidden
+    if (hover || prior.visible()) && available > 0.0 {
+        let label = "Keystack menu"
+        let key = if vs.menu_key_free { root_keycap_w("F9") } else { 0.0 }
+        let width = tooltip_width(label, TYPE_LABEL, key)
+        if width <= available {
+            let tip = tooltip_rect(button, clip, width)
+            let bridge = tip.offset(-TIP_GAP, 0.0).with_w(tip.w + TIP_GAP)
+            let inside = hover || (prior.visible() && view_hovered(vs, bridge))
+            vs.footer_tip = prior.step(if inside { .Enter } else { .Leave }, vs.frame_ns).step(.Tick, vs.frame_ns)
+            if vs.footer_tip.visible() {
+                let _ = view_track_hover(mut vs, bridge)
+                let cap = tooltip_content(mut vs, tip, clip, label, TYPE_LABEL, key)
+                if cap.w > 0.0 { view_emit_root_key(mut vs, cap.x, cap.y, cap.w, "F9", tip, LAYER_OV_ROUND) }
+            }
+        }
+    }
+    let ink = if lit_light_controls(vs) {
+        let (r, g, b, _) = lit_glyph(vs, if hover { .Title } else { .Quiet }, .Rest)
+        color_from_srgb_u8(r, g, b, 1.0)
+    } else { vs.th.ember(if hover { .T1 } else { .T2 }, vs.more_contrast) }
+    for i: u64 in 0..2 {
+        let line = ui.Rect.new(button.x + 11.0, button.y + 15.0 + i.to_f32() * 4.5, if i == 0 { 14.0 } else { 10.0 }, 1.5)
+        view_layer_box(mut vs, line, clip, LAYER_OV, 0.75, 0.0, ink, ui.Color.clear())
+    }
+}
+
+/// Compare only the existing heading, without copying the frame's text.
+@budget(max_heap_allocs: 0)
+priv fn footer_repeats_title(vs: LauncherViewState, label: str) -> bool {
+    for run in vs.buffers.runs {
+        if uh_rect_from_simd(run.rect).y >= HEADER_H || run.size_milli.to_f32() != TYPE_SEARCH * 16.0 || run.byte_len.to_u64() != label.len() { continue }
+        let bytes = vs.text.view_of()
+        let same = for i: u64 in 0..label.len() {
+            if bytes[run.byte_off.to_u64() + i] != label.byte(i) { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+/// Wake only for the deadline, not for every frame of the hover delay.
+@budget(max_heap_allocs: 0)
+priv fn footer_tip_delay(vs: LauncherViewState, now_ns: u64) -> Option<u64> {
+    let due = match vs.footer_tip {
+        .Waiting { since } => since + TIP_ENTER_NS
+        .Leaving { since } => since + TIP_LEAVE_NS
+        _ => return .None
+    }
+    .Some(if due <= now_ns { 0 } else { (due - now_ns + 999_999) / 1_000_000 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn dismiss_footer_tip(mut st: LauncherState, mut vs: LauncherViewState, now_ns: u64) -> bool {
+    let shown = vs.footer_tip.visible()
+    vs.footer_tip = vs.footer_tip.step(.Escape, now_ns)
+    if shown { st.dirty = true }
+    shown
+}
+
+/// Where the active mode draws its overlay scrollbar thumb.
+@budget(max_heap_allocs: 0)
+priv fn mode_scrollbar_x(mode: ViewMode) -> f32 {
+    if mode is ViewMode.Storage { return STORAGE_ROW_W + 2.0 * ROW_PILL_X - SCROLLBAR_X_INSET }
+    if mode is .Snippets | .Notes { return SNIP_SPLIT - SCROLLBAR_X_INSET }
+    if mode is ViewMode.Clipboard || mode is ViewMode.Quicklinks || mode is ViewMode.Contacts { CLIP_SPLIT_X - SCROLLBAR_X_INSET } else { PANEL_W - SCROLLBAR_X_INSET }
+}
+
+priv fn app_scrollbar_x(st: LauncherState) -> f32 {
+    if proc_panel_active(st) && st.live.inspector.page == .Ports { return PROC_SPLIT - SCROLLBAR_X_INSET }
+    if ql_picker_open(st) { PANEL_W - SCROLLBAR_X_INSET } else { mode_scrollbar_x(st.mode) }
+}
+
+/// The row of list `lv` under (`px`, `py`) at scroll `scroll_y`; rows reach to 8 pt from the panel's sides.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_list_row(lv: ListViewport, px: f32, py: f32, scroll_y: f32) -> Option<u64> {
+    if px < 8.0 || px > PANEL_W - 8.0 { .None } else { lv.hit(py, scroll_y) }
+}
+
+priv fn hit_test_row(px: f32, py: f32, scroll_y: f32, row_count: u64) -> Option<u64> {
+    hit_test_list_row(root_list_viewport(row_count), px, py, scroll_y)
+}
+
+/// The glass preset pill in the Root footer, drawn only while the Knobs panel is open.
+@budget(max_heap_allocs: 0)
+priv fn footer_glass_pill_rect() -> ui.Rect {
+    ui.Rect { x: SPINE_X, y: FOOTER_CAP_Y, w: 144.0, h: 20.0 }
+}
+
+/// The Knobs button right of the glass preset pill.
+@budget(max_heap_allocs: 0)
+priv fn footer_knobs_pill_rect() -> ui.Rect {
+    ui.Rect { x: SPINE_X + 152.0, y: FOOTER_CAP_Y, w: 28.0, h: 20.0 }
+}
+
+/// A click on the glass preset pill: its left half steps to the previous preset, its right half to the next.
+priv fn hit_test_footer_glass(px: f32, py: f32, cur: GlassConfig, slots: GlassSlots) -> Option<GlassConfig> {
+    let r = footer_glass_pill_rect()
+    if hit_test_rect(r, 2.0, px, py) {
+        .Some(GlassSlots.step(slots, cur, px >= r.x + r.w * 0.5))
+    } else {
+        .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hit_test_footer_knobs(px: f32, py: f32) -> bool {
+    hit_test_rect(footer_knobs_pill_rect(), 2.0, px, py)
+}
+
+/// The footer's Actions ⌘K hint, which every footer ends with on the right spine, plus a forgiving margin.
+@budget(max_heap_allocs: 0)
+priv fn hit_test_footer_actions(px: f32, py: f32) -> bool {
+    py >= FOOTER_CAP_Y - 6.0 && py <= PANEL_H - 4.0 && px >= PANEL_W - 126.0 && px <= PANEL_W - 14.0
+}
+
+/// Tab may be claimed by a quicklink, completion or other contextual action.
+@budget(max_heap_allocs: 0)
+priv fn should_show_ask_hint(target: RootTabTarget) -> bool {
+    target is RootTabTarget.AskStage || target is RootTabTarget.AskSubmit
+}
+
+priv fn view_ask_hint_w(label: str) -> f32 needs { TextMeasure } {
+    view_text_w(label, TYPE_BODY, 0) + 8.0 + root_keycap_w("Tab")
+}
+
+priv fn root_ask_rect(t: InterfaceTexts) -> ui.Rect needs { TextMeasure } {
+    let w = view_ask_hint_w(texts_ask_label(t))
+    ui.Rect.new(PANEL_W - ROOT_SPINE_X - w, (ROOT_HEADER_H - 20.0) * 0.5, w, 20.0)
+}
+
+priv fn root_query_rect(x: f32, ask: bool, t: InterfaceTexts) -> ui.Rect needs { TextMeasure } {
+    let right = if ask { root_ask_rect(t).x - ROOT_GAP } else { PANEL_W - ROOT_SPINE_X }
+    ui.Rect.new(x, (ROOT_HEADER_H - 34.0) * 0.5, right - x, 34.0)
+}
+
+priv fn view_emit_ask_hint(mut vs: LauncherViewState, full_clip: ui.Rect, t: InterfaceTexts) needs { TextMeasure } {
+    let r = root_ask_rect(t)
+    let cw = root_keycap_w("Tab")
+    view_text(mut vs, r.with_w(r.w - cw - 4.0), full_clip, texts_ask_label(t), size: TYPE_BODY, align: RUN_OV, ink: Ink.Faint, state: State.Selected)
+    view_emit_root_key(mut vs, r.right() - cw, r.y, cw, "Tab", full_clip, LAYER_OV_ROUND)
+}
+
+/// Keep the primary action and keyboard hints on the right spine.
+priv fn view_emit_root_footer(
+    mut vs: LauncherViewState,
+    st: LauncherState,
+    rows: Vec<DisplayRow>,
+    widgets: Vec<ActiveWidget>,
+    strip_sel: Option<u64>,
+    query: str,
+    selected: u64,
+    tab_target: RootTabTarget,
+    glass: GlassConfig,
+    opts: FrameOptions,
+    toast: str,
+    full_clip: ui.Rect,
+) needs { TextMeasure } {
+    let confirm = st.overlay.confirm_slug is .Some || (st.overlay.actions.open && (st.live.plugin_root.inline_confirm is .Some || (st.overlay.actions.all_items.len() == 1 && st.overlay.actions.all_items[0].confirmation is .Some)))
+    if !root_footer_on(st) {
+        // Confirmation and transient feedback are host-owned, never optional.
+        let edge = if confirm { view_footer_hints_said(mut vs, [confirm_hint(st.platform)], full_clip) } else { PANEL_W - ROOT_SPINE_X }
+        if toast.len() > 0 { view_emit_footer_left(mut vs, FooterLeft { symbol: "", phase: st.overlay.feedback.phase, label: "", x: INSET_OUTER }, toast, edge, full_clip) }
+        return ()
+    }
+    let left_x: f32 = if opts.knobs_open {
+        let pill_r = footer_glass_pill_rect()
+        if !vs.native_controls || !view_control_glass(mut vs, pill_r, full_clip, 10.0, vs.fade) {
+            view_layer_box(mut vs, pill_r, full_clip, LAYER_OV, 10.0, 0.0, view_glass_themed(vs.th, GlassTone.Card), ui.Color.clear())
+        }
+        view_text(mut vs, pill_r, full_clip, glass_footer_pill_text(st.panel.glass_slots.preset_name(glass.preset)), size: TYPE_CHIP, weight: 1, align: 1 | RUN_OV, ink: Ink.Quiet)
+        let knobs_r = footer_knobs_pill_rect()
+        if !vs.native_controls || !view_control_glass(mut vs, knobs_r, full_clip, 10.0, vs.fade) {
+            view_layer_box(mut vs, knobs_r, full_clip, LAYER_OV, 10.0, RULE_W, view_glass_themed(vs.th, GlassTone.ControlRim), view_glass_themed(vs.th, GlassTone.ChipRim))
+        }
+        view_emit_icon(
+            mut vs, ui.Rect { x: knobs_r.x + 7.0, y: knobs_r.y + 3.0, w: 14.0, h: 14.0 },
+            full_clip, "slider.horizontal.3", ICON_SF_SYMBOL | RUN_OV, 1, 11.5,
+            IconTint.Role { ink: Ink.Title, state: State.Selected },
+        )
+        knobs_r.right() + FOOTER_PANE_GAP
+    } else {
+        FOOTER_START
+    }
+    let strip_idx: Option<u64> = match strip_sel {
+        .Some(si) => if si < widgets.len() { Option<u64>.Some(si) } else { Option<u64>.None }
+        .None => Option<u64>.None
+    }
+    let is_ask = !chat_off(st.overrides) && chat_has_ask_prefix(query)
+    let has_sel = selected < rows.len() && !inline_status(rows[selected])
+    let is_ext_opt_arg = (tab_target is RootTabTarget.ExtEnterArg { .. }) && has_sel && rows[selected].ext_arg_optional
+    let has_arg_tab = (tab_target is RootTabTarget.QuicklinkEnterArg { .. }) || (tab_target is RootTabTarget.ScriptEnterArg { .. }) || ((tab_target is RootTabTarget.ExtEnterArg { .. }) && !is_ext_opt_arg)
+    let is_dev_inspect_tab = tab_target is RootTabTarget.DevInspect
+    let recovery = query.len() > 0 && opts.scope is SearchScope.Root && opts.active_ql_name.len() == 0 && !st.use_in.open && root_recovery_only(rows)
+    let reuse = false
+    let hints: Vec<FooterHint> = if confirm {
+        [confirm_hint(st.platform)]
+    } else if strip_idx is .Some(si) {
+        [FooterHint { label: widget_strip_primary_label(widgets[si]), keys: ["↵"], primary: true }, footer_actions_hint()]
+    } else if recovery && has_sel && rows[selected].ask_prompt.len() > 0 {
+        [FooterHint { label: "Ask AI", keys: ["↵"], primary: true }, footer_actions_hint()]
+    } else if has_sel && rows[selected].find is .Folder {
+        [FooterHint { label: "Open", keys: ["↵"], primary: true }, FooterHint { label: "Browse", keys: ["⇥"] }, footer_actions_hint()]
+    } else if has_sel && rows[selected].find is .Loading | .Status {
+        [FooterHint { label: "Parent folder", keys: ["⇧", "⇥"] }]
+    } else if is_ask {
+        [FooterHint { label: "Ask", keys: ["↵"], primary: true }]
+    } else if selected < rows.len() && inline_status(rows[selected]) {
+        [footer_actions_hint()]
+    } else if is_ext_opt_arg {
+        [FooterHint { label: "Run", keys: ["↵"], primary: true }, FooterHint { label: "Arguments", keys: ["⇥"] }, footer_actions_hint()]
+    } else if has_arg_tab {
+        [FooterHint { label: "Arguments", keys: ["⇥"], primary: true }, footer_actions_hint()]
+    } else if tab_target is RootTabTarget.DictionaryEnter { tab } {
+        let fh = FooterHint { label: dict_tab_root_label(tab), keys: ["⇥"], primary: true }
+        if has_sel { [fh, footer_actions_hint()] } else { [fh] }
+    } else if has_sel && (tab_target is .PluginComplete | .PathComplete || folder_file_needs_completion(query, rows[selected])) {
+        [FooterHint { label: row_primary_label_for(rows[selected], st.overrides.clip_enter_action), keys: ["↵"], primary: true }, FooterHint { label: "Complete", keys: ["⇥"] }, footer_actions_hint()]
+    } else if is_dev_inspect_tab && has_sel {
+        [FooterHint { label: row_primary_label_for(rows[selected], st.overrides.clip_enter_action), keys: ["↵"], primary: true }, FooterHint { label: "Inspect", keys: ["⇥"] }, footer_actions_hint()]
+    } else if has_sel && st.use_in.open {
+        // Use In: Return runs the taker; Shift+Tab steps back to an earlier list while there is one,
+        // else Esc goes back to Root. Root's ⌘K menu does not belong here.
+        // "Use In ⌘U" while the selected taker's result can be handed on.
+        let t = st.catalog.exts.strings
+        let back = if st.use_in.steps.is_empty() { FooterHint { label: "Back", caption: text_for(t, "Back"), keys: ["esc"] } } else { FooterHint { label: "Go Back", caption: text_for(t, "Go Back"), keys: ["⇧", "⇥"] } }
+        let shown = use_in_matching(st.use_in, st.query)
+        let chain = selected < shown.len() && use_in_output(shown[selected], st.use_in.held) is .Some
+        if chain { [FooterHint { label: root_primary_hint(rows[selected], st.overrides.clip_enter_action), keys: ["↵"], primary: true }, FooterHint { label: "Use In", caption: text_for(t, "Use In"), keys: ["⌘", "U"] }, back] }
+        else { [FooterHint { label: root_primary_hint(rows[selected], st.overrides.clip_enter_action), keys: ["↵"], primary: true }, back] }
+    } else if has_sel {
+        // Borrow the two default key lists back from the preceding frame.
+        // Customized bindings still go through search_footer_keys below.
+        reuse = st.overrides.search_keys.own.is_empty() && st.overrides.search_keys.provided.is_empty()
+        if reuse && !vs.root_hints.is_empty() {
+            let pair = std.mem.replace(mut vs.root_hints, [])
+            pair[0].label = root_primary_hint(rows[selected], st.overrides.clip_enter_action)
+            pair
+        } else {
+            [FooterHint { label: root_primary_hint(rows[selected], st.overrides.clip_enter_action), keys: ["↵"], primary: true }, footer_actions_hint()]
+        }
+    } else {
+        []
+    }
+    if !reuse { search_footer_keys(st, mut hints) }
+    if !confirm && strip_idx is .None && !vs.asks { texts_footer(st, mut hints, selected) }
+    if !hints.is_empty() { hints[0].spoken = "" }
+    let hints_l = view_footer_hints_said(mut vs, hints, full_clip)
+    if reuse {
+        hints[0].label = ""
+        hints[0].caption = ""
+        hints[1].caption = ""
+        vs.root_hints = hints
+    }
+    let label = if !opts.knobs_open && search_normal_active(st) { search_mode_label(st.input.key_mode) } else if !opts.knobs_open { update_footer_label(st.rt.updater.status) } else { "" }
+    let before_place = vs.buffers.runs.len()
+    if toast.is_empty() && !confirm { place_footer_draw(mut vs, st, label, left_x + PAD_INNER, hints_l, full_clip) }
+    if !opts.knobs_open {
+        // Only lend the lane to the tip if neither an extension nor native feedback used it.
+        let free = toast.is_empty() && label.is_empty() && vs.buffers.runs.len() == before_place
+        view_footer_menu(mut vs, full_clip, if free { hints_l - PAD_INNER - TIP_GAP } else { 0.0 })
+    }
+    view_emit_footer_left(
+        mut vs,
+        FooterLeft { symbol: "", phase: st.overlay.feedback.phase, label, x: left_x },
+        toast,
+        hints_l,
+        full_clip,
+    )
+}

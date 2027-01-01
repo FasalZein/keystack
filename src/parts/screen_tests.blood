@@ -1,0 +1,123 @@
+namespace switchblade
+
+priv fn screen_render_history(st: LauncherState) -> str needs { TextMeasure } {
+    let vs = LauncherViewState.new()
+    let clip = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    render_calc_history_view(mut vs, GlassConfig {}, st.calc_history, true, st.query, 0.0, 0, 0.0, 1_795_608_000,
+        FrameOptions { mode: .CalcHistory, headless: true }, st.overlay.actions, "", clip, st.overlay.screen)
+    bytes_into_str(vs.text)
+}
+
+test "screen data is limited to displayed calculations or the completed dictionary lookup" {
+    let st = test_launcher(.CalcHistory, true)
+    st.query = "private search"
+    st.calc_history.items = [CalcHistoryItem { expr: "filtered" }, CalcHistoryItem { expr: "2+2", title: "4", copy_text: "secret", category: "private" }]
+    st.calc_history.filtered = [1]
+    assert screen_record(st) == "{\"calculations\":[{\"expression\":\"2+2\",\"result\":\"4\"}]}"
+    st.mode = .Dictionary
+    st.dict = DictState { query: "lake", history: ["private"], entry: DictEntry { status: .Ready,
+        pos_groups: [DictPosGroup { senses: [DictSense { definition: "Water", example1: "example" }] }] } }
+    assert screen_record(st) == "{\"word\":\"lake\",\"entry\":[\"Water\"]}"
+    st.dict.entry.status = .Loading
+    assert screen_record(st).is_empty()
+    st.mode = .Settings
+    assert screen_record(st).is_empty()
+}
+
+test "history accepts only one complete ordered list and preserves rows when a turn fails or loses authority" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.CalcHistory, true)
+        st.calc_history = CalcHistory.demo(1_795_608_000)
+        st.calc_history.filtered = [0]
+        let native = screen_render_history(st)
+        assert native.contains("0.5 BTC")
+        let offer = ScreenReplace { part: "calculator.history", mode: "replace", command: "show" }
+        for view in [plugin.detail(""), plugin.list(items: []), plugin.list(items: [plugin.item("1", "wrong slot")]), plugin.detail("hides rows")] {
+            assert screen_body(offer, view, 1) is .Err
+        }
+        for cause in ["Timed out", "Invalid view", "Trap", "Revoke", "Off", "Leave"] {
+            screen_step(mut st.overlay.screen, .Reset)
+            screen_step(mut st.overlay.screen, .Begin)
+            if cause == "Revoke" { screen_forget(mut st, "") }
+            else if cause == "Off" { screen_step(mut st.overlay.screen, .Disable) }
+            else if cause == "Leave" { screen_step(mut st.overlay.screen, .Reset) }
+            else { screen_failure(mut st, offer.part, "ledger", cause) }
+            let .Ok(body) = screen_body(offer, plugin.list(items: [plugin.item("0", "Late")]), 1) else { assert false; return }
+            screen_step(mut st.overlay.screen, .Finish { id: offer.part.clone(), slug: "ledger", approval: "old", input: "", body: move body })
+            assert screen_render_history(st) == native
+        }
+        screen_step(mut st.overlay.screen, .Begin)
+        let .Ok(body) = screen_body(offer, plugin.list(items: [plugin.item("0", "Answer first")]), 1) else { assert false; return }
+        screen_step(mut st.overlay.screen, .Finish { id: offer.part.clone(), slug: "ledger", approval: "ok", input: "", body: move body })
+        let shown = screen_render_history(st)
+        assert shown.contains("Answer first") && !shown.contains("0.5 BTC")
+    }
+}
+
+test "Return turns a replaced screen off and back to built-in on all platforms; code edits, removal, disable and revoke undo a visible choice" {
+    provide { std.os.Libc, std.sys.Host, AppTest, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-screen")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let path = "$tmp/switchblade.toml"
+            let code = "$tmp/main.wasm"
+            let raw = screen_test_manifest()
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            let parsed = parse_ext_manifest(raw, true)
+            assert parsed.ok
+            for platform in [Platform.MacOS, .Linux, .Windows] {
+                let st = test_launcher(.Settings, false)
+                st.visible = true
+                st.home = home.clone()
+                st.platform = platform
+                st.settings_file.enabled = true
+                let vs = LauncherViewState.new()
+                let seen: Map<str, bool> = Map.new()
+                assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+                let pack = st.catalog.exts.packs[0].clone()
+                std.sys.Fs.write(code, pt_checked_call(.ClipRead { max_bytes: 10 }, .Ok))?
+                let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+                assert ext_approval_approve(home, pack, review)
+                assert host_write_config_text(home, SETTINGS_FILE, "[parts]\n")
+                app_set_query_plain(mut st, "parts calculator.history")
+                app_settings_select_ext(mut st, "part:calculator.history")
+                // Return turns the part off and on; a package is taken by its name.
+                for choice in ["off", "built-in", "ledger", "off", "built-in", "ledger"] {
+                    if choice == "ledger" { part_pick(mut st, mut vs, host, "part:calculator.history", choice, "", 1) }
+                    else { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1) }
+                    let text = std.sys.Fs.read_text(settings_file_path(home))?
+                    assert text.contains(jstr(choice))
+                }
+                app_enter_mode(mut st, mut vs, host, .CalcHistory)
+                st.calc_history = CalcHistory.demo(1_795_608_000)
+                let native = screen_render_history(st)
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                screen_run(host, mut st, mut vs, mut events, mut clip)
+                assert st.overlay.screen is .Failed && screen_render_history(st) == native
+                assert Store.read_private(plugin_log_path(home, "ledger")).contains("Invalid module")
+                assert pub_unsaved(st) == ["ledger: refused clipboard 1"]
+                for change in ["disable", "edit", "remove", "revoke"] {
+                    screen_step(mut st.overlay.screen, .Reset)
+                    screen_step(mut st.overlay.screen, .Begin)
+                    let record = screen_record(st)
+                    screen_step(mut st.overlay.screen, .Finish { id: "calculator.history", slug: "ledger", approval: ext_review_digest(review),
+                        input: record, body: .Footer("Counter") })
+                    assert screen_render_history(st).contains("Counter")
+                    if change == "disable" { let _ = st.overrides.set_ext_on("ext:ledger", false) }
+                    if change == "edit" { std.sys.Fs.write(code, std.bytes.of_str("changed"))? }
+                    if change == "remove" { st.catalog.exts = ExtRegistry.new() }
+                    if change == "revoke" { assert ext_approval_revoke(home, "ledger") }
+                    screen_watch(mut st)
+                    assert screen_render_history(st) == native && !screen_choice(st.settings_file.screen_errors, "calculator.history").is_empty()
+                    let _ = st.overrides.set_ext_on("ext:ledger", true)
+                    std.sys.Fs.write(code, pt_checked_call(.ClipRead { max_bytes: 10 }, .Ok))?
+                    st.catalog.exts.packs = [pack.clone()]
+                }
+            }
+        }
+    }
+}

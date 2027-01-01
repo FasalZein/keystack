@@ -1,0 +1,372 @@
+/// One command surface on top of Root. Publication requires a confirmed review. The last project is remembered only for this session.
+namespace switchblade
+
+@derive(Copy, Eq)
+priv enum DevelopPage { Create, Tests, Logs }
+
+priv enum DevelopPhase { Ready, Folder, Queued(DevelopRequest), Running, Review(str), Details, Browse, Inspect(str), Consent(DeliveryReview), Commit(DeliveryReview) }
+priv enum DevelopStep { Edit, Queue(DevelopRequest), Start, Review(str), Details, Finish, Cancel, Browse, Inspect(str), Consent(DeliveryReview), Commit }
+
+priv struct DevelopProject {
+    title: str = ""
+    slug: str = ""
+    folder: str = ""
+    source: bool = false
+    /// The manifest that is really in the folder: manifest.toml in older ones.
+    manifest: str = "switchblade.toml"
+}
+
+priv struct DevelopLog {
+    at: str
+    precise: str = ""
+    context: str = "plugin"
+    level: str
+    message: str
+    detail: str = ""
+    location: str = ""
+    source: str = "plugin.blood"
+}
+
+priv struct Develop {
+    page: DevelopPage
+    /// Which window shows it; it is given back to that window's slot (develop_session.blood).
+    home: DevelopHome = .Launcher
+    phase: DevelopPhase = .Ready
+    /// Name, short name, folder, the filter of the list pages, the target of a no-code outcome and the internet site.
+    fields: Vec<ui.TextField> = [ui.TextField {}, ui.TextField {}, ui.TextField {}, ui.TextField {}, ui.TextField {}, ui.TextField {}]
+    focus: u64 = 0
+    kind: u64 = 1
+    caps: Vec<ControlChoice> = [ControlChoice { kind: .Toggle }, ControlChoice { kind: .Toggle }, ControlChoice { kind: .Toggle }, ControlChoice { kind: .Toggle }]
+    /// Create Extension shows switchblade.toml instead of the launcher preview.
+    file: bool = false
+    /// Create Extension shows the short name field beside the folder.
+    more: bool = false
+    manual_slug: bool = false
+    manual_folder: bool = false
+    projects: Vec<DevelopProject> = []
+    project: u64 = 0
+    choice: ControlChoice = ControlChoice { kind: .Dropdown }
+    menu: ActionsMenuState = ActionsMenuState {}
+    report: DevelopReport = DevelopReport {}
+    logs: Vec<DevelopLog> = []
+    last_logs: str = ""
+    next_read: u64 = 0
+    filtered: Vec<u64> = []
+    selected: u64 = 0
+    first: u64 = 0
+    preview: u64 = 0
+    notice: str = ""
+    error_field: u64 = 0
+    full: Vec<str> = []
+    scroll_delta: f32 = 0.0
+    fixture: bool = false
+    /// Find Extensions: one item per row of the report, the lines of the open
+    /// page or review, the package it is about, and the time of the last press.
+    finding: bool = false
+    found: Vec<DeliveryItem> = []
+    lines: Vec<DeliveryLine> = []
+    review: DeliveryItem = DeliveryItem { slug: "", title: "" }
+    /// The chosen package's page stands over the list, with its exact details folded or shown.
+    opened: bool = false
+    exact: bool = false
+    pressed_ns: u64 = 0
+    /// When the open review or question went on screen. No confirmation counts right after it (delivery_confirm).
+    asked_ns: u64 = 0
+}
+
+/// A cancelled/closed page cannot accept an old completion. Only one queued
+/// request is consumed per outer frame, even if another command was opened.
+priv fn develop_step(mut d: Develop, move step: DevelopStep) -> bool {
+    d.phase = match move step {
+        .Browse if d.phase is .Ready | .Inspect(_) | .Consent(_) | .Commit(_) => .Browse
+        .Inspect(action) if d.phase is .Browse => .Inspect(move action)
+        .Consent(plan) if d.phase is .Inspect(_) => .Consent(move plan)
+        .Commit if d.phase is .Consent(_) => {
+            let .Consent(plan) = std.mem.replace(mut d.phase, .Ready) else { return false }
+            .Commit(move plan)
+        }
+        .Edit if d.phase is .Ready => .Folder
+        .Queue(req) if d.phase is .Ready | .Folder | .Inspect(_) => .Queued(move req)
+        .Start if d.phase is .Queued(_) => .Running
+        .Review(text) if d.phase is .Ready => .Review(move text)
+        .Details if d.phase is .Ready => .Details
+        .Finish if d.phase is .Running => .Ready
+        .Cancel => .Ready
+        _ => return false
+    }
+    d.notice = ""
+    true
+}
+
+/// Accented Latin letters as their base letters, so a name keeps its sound in its short name.
+priv fn develop_fold(name: str) -> str {
+    let out = ""
+    for ch: u32 in name.chars() {
+        let base = for i: u64 in 0..DEV_FOLD.len { if DEV_FOLD[i].0.contains(std.text.from_scalar(ch)) { break DEV_FOLD[i].1.clone() } } else { std.text.from_scalar(ch) }
+        out.push(if ch < 128 { std.text.from_scalar(ch) } else { base })
+    }
+    out
+}
+
+priv const DEV_FOLD: [(str, str); 17] = [("àáâãäåāăą", "a"), ("çćĉċč", "c"), ("ďđð", "d"), ("èéêëēĕėęě", "e"), ("ĝğġģ", "g"), ("ìíîïĩīĭįı", "i"), ("ķ", "k"), ("ĺļľł", "l"), ("ñńņň", "n"), ("òóôõöøōŏő", "o"), ("ŕŗř", "r"), ("śŝşšș", "s"), ("ţťțþ", "t"), ("ùúûüũūŭůűų", "u"), ("ýÿŷ", "y"), ("źżž", "z"), ("ß", "ss")]
+
+priv fn develop_slug(name: str) -> str {
+    let lower = develop_fold(std.text.lower(name))
+    let buf = std.bytes.Bytes.with_capacity(64)
+    let gap = false
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) {
+            if gap && buf.len() > 0 && buf.len() < 63 { buf.push_byte('-') }
+            buf.push_byte(b)
+            if buf.len() == 64 { break }
+            gap = false
+        } else { gap = true }
+    }
+    bytes_into_str(buf)
+}
+
+priv fn develop_changed(mut d: Develop, index: u64) {
+    if index == 1 { d.manual_slug = !d.fields[1].value.is_empty() }
+    if index == 2 { d.manual_folder = !d.fields[2].value.is_empty() }
+    if !d.manual_slug { d.fields[1].set(develop_slug(d.fields[0].value)) }
+    if !d.manual_folder {
+        let slug = d.fields[1].value
+        d.fields[2].set("~/dev/keystack-ext/$slug")
+    }
+    d.preview = 0
+}
+
+priv fn develop_request(d: Develop, home: str) -> DevelopRequest {
+    let raw = std.text.trim(d.fields[2].value)
+    let folder = if raw.starts_with("~/") && !home.is_empty() { "$home${raw[1..raw.len()]}" } else { raw }
+    DevelopRequest { folder, create: d.page == .Create, kind: d.kind, title: std.text.trim(d.fields[0].value), slug: d.fields[1].value.clone(), target: std.text.trim(d.fields[4].value), site: std.text.trim(d.fields[5].value),
+        clipboard: d.caps[0].value != 0, notify: d.caps[1].value != 0, internet: d.caps[2].value != 0, store: d.caps[3].value != 0 }
+}
+
+priv fn develop_current(d: Develop) -> DevelopProject {
+    if d.project < d.projects.len() { d.projects[d.project].clone() } else { DevelopProject {} }
+}
+
+priv fn develop_refilter(mut d: Develop) {
+    d.filtered.clear()
+    if !d.report.error.is_empty() { d.first = 0; d.selected = 0; return }
+    let q = std.text.lower(std.text.trim(d.fields[3].value))
+    if d.page == .Logs {
+        for i in 0..d.logs.len() {
+            let row = d.logs[i]
+            if d.choice.value > 0 && row.level != DEV_LEVELS[d.choice.value] { continue }
+            if q.is_empty() || std.text.lower(row.message).contains(q) || row.level.contains(q) || row.at.contains(q) { d.filtered.push(i) }
+        }
+    } else {
+        for i in 0..d.report.checks.len() {
+            let row = d.report.checks[i]
+            if d.finding && !delivery_shown(d, i) { continue }
+            if q.is_empty() || std.text.lower(row.title).contains(q) || std.text.lower(row.label).contains(q) { d.filtered.push(i) }
+        }
+    }
+    d.selected = 0
+    d.first = 0
+    d.preview = 0
+}
+
+priv fn develop_select(mut d: Develop, i: u64) {
+    if i >= d.filtered.len() { return }
+    d.selected = i
+    let count: u64 = if d.page == .Tests { 8 } else { 11 }
+    if i < d.first { d.first = i }
+    if i >= d.first + count { d.first = i + 1 - count }
+    d.preview = 0
+}
+
+priv fn develop_selected(d: Develop) -> Option<u64> {
+    if d.selected >= d.filtered.len() { .None } else { .Some(d.filtered[d.selected]) }
+}
+
+priv fn develop_pick(mut d: Develop, i: u64) {
+    if i >= d.projects.len() { return }
+    d.project = i
+    d.fields[2].set(d.projects[i].folder)
+    d.choice = ControlChoice { kind: .Dropdown, value: if d.page == .Logs { 0 } else { i } }
+    d.report = DevelopReport {}
+    d.logs.clear()
+    d.last_logs = ""
+    d.next_read = 0
+    d.fields[3].set("")
+    develop_refilter(mut d)
+}
+
+priv fn develop_open(mut st: LauncherState, page: DevelopPage) needs { Extensions, Store, std.sys.Fs } {
+    let d = develop_fresh(st, page, .Launcher)
+    st.overlay.develop = .Some(Box.new(move d))
+    st.dirty = true
+}
+
+priv fn develop_fresh(st: LauncherState, page: DevelopPage, home: DevelopHome) -> Develop needs { Extensions, Store, std.sys.Fs } {
+    let d = Develop { page, home }
+    if page == .Create {
+        d.kind = DEV_KIND_ORDER[0]
+        develop_changed(mut d, 0)
+    } else {
+        if !st.rt.develop_recent.folder.is_empty() { d.projects.push(st.rt.develop_recent.clone()) }
+        if st.is_live() {
+            for pack in st.catalog.exts.packs {
+                if !(pack.source is .UserExt) || !ext_slug_valid(pack.slug) || pack.manifest_path.is_empty() { continue }
+                let dest = path_parent_dir(pack.manifest_path)
+                let record = ext_recorded_source(dest, host_ext_read_manifest(pack.manifest_path)) ?? ""
+                let folder = if record.starts_with("dev:") { record[4..record.len()].clone() } else { record.clone() }
+                let source = develop_absolute(folder) && folder != dest
+                let path = if source { folder } else { dest }
+                if path == st.rt.develop_recent.folder { continue }
+                d.projects.push(DevelopProject { title: pack.title.clone(), slug: pack.slug.clone(), manifest: path_basename(ext_manifest_path_in(path), st.platform), folder: path, source })
+            }
+        }
+        if d.projects.is_empty() {
+            if page == .Tests { let _ = develop_step(mut d, .Edit) }
+        } else { develop_pick(mut d, 0) }
+    }
+    move d
+}
+
+/// The Logs page of one installed extension, opened from Settings.
+priv fn develop_open_logs(mut st: LauncherState, slug: str) needs { Extensions, Store, std.sys.Fs } {
+    develop_open(mut st, .Logs)
+    let box = std.mem.replace(mut st.overlay.develop, .None) ?? return
+    let d = box.take()
+    // The named one or, for a package that is not in the person's own folder, a line of its own: never another's logs.
+    let i = for i: u64 in 0..d.projects.len() { if d.projects[i].slug == slug { break i } } else { d.projects.len() }
+    if i == d.projects.len() {
+        for p in st.catalog.exts.packs { if p.slug == slug { d.projects.push(DevelopProject { title: p.title.clone(), slug: p.slug.clone(), manifest: path_basename(p.manifest_path, st.platform), folder: path_parent_dir(p.manifest_path) }); break } }
+        if !(d.phase is .Ready) { let _ = develop_step(mut d, .Cancel) }
+    }
+    develop_pick(mut d, i)
+    st.overlay.develop = .Some(Box.new(move d))
+}
+
+priv fn develop_publish(mut st: LauncherState, home: DevelopHome, req: DevelopRequest, move report: DevelopReport) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_step(mut d, .Finish) {
+        if req.create && !report.created {
+            d.notice = report.error.clone()
+            // Only an error about the folder stands at its field; a missing compiler is no fault of it.
+            let folder = (report.error.contains("older") || report.error.contains("absolute path")) && !report.error.contains("temporary build folder")
+            d.focus = 3
+            d.error_field = if folder { 3 } else { 0 }
+        } else {
+            d.page = .Tests
+            let project = DevelopProject { title: if report.title.is_empty() { req.folder.clone() } else { report.title.clone() },
+                slug: if report.slug.is_empty() { req.slug.clone() } else { report.slug.clone() }, folder: req.folder.clone(), source: true }
+            let i = for i in 0..d.projects.len() { if d.projects[i].folder == req.folder { break i } } else { d.projects.len() }
+            if i == d.projects.len() { d.projects.push(project.clone()) }
+            st.rt.develop_recent = d.projects[i].clone()
+            develop_pick(mut d, i)
+            d.report = move report
+            develop_refilter(mut d)
+            for i in 0..d.report.checks.len() {
+                if !d.report.checks[i].ok { develop_select(mut d, i); break }
+            }
+            if req.create { d.notice = "Created" }
+        }
+    }
+    develop_put(mut st, move box, move d)
+}
+
+/// The request is being worked on and its window is still there to show the result.
+priv fn develop_active(st: LauncherState, home: DevelopHome) -> bool {
+    if st.should_quit || !develop_shown(st, home) { return false }
+    match home {
+        .Launcher => st.overlay.develop is .Some(box) && box.view_of()[0].phase is .Running
+        .Settings => st.rt.develop_settings is .Some(box) && box.view_of()[0].phase is .Running
+    }
+}
+
+/// A request on its way: what the worker gets and the folder it may write to.
+priv struct DevelopJob { req: DevelopRequest, sdk: str, tmp: str }
+
+/// The part of a frame that needs no worker: reviews, writes and logs. Gives back a request that needs one.
+priv fn develop_begin(host: HostHandle, mut st: LauncherState, home: DevelopHome) -> Option<DevelopJob>
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let box = develop_take(mut st, home) ?? return .None
+    let d = box.take()
+    if d.phase is .Inspect(_) | .Commit(_) {
+        delivery_pump(mut st, host, mut d)
+        develop_put(mut st, move box, move d)
+        return .None
+    }
+    let request: Option<DevelopRequest> = if d.phase is .Queued(req) { .Some(req.clone()) } else { .None }
+    if request is .Some { let _ = develop_step(mut d, .Start) }
+    else if d.page == .Logs && st.is_live() { develop_refresh_logs(mut d, st.home, std.sys.Clock.now(), mut st.dirty) }
+    box.set(move d)
+    develop_give(mut st, move box)
+    let req = request ?? return .None
+    if !develop_active(st, home) || !st.is_live() { develop_home_close(mut st, home); return .None }
+    req.worker = Extensions.script_worker_path()
+    let sdk = std.os.env("KEYSTACK_SDK") ?? ""
+    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-author") ?? {
+        develop_publish(mut st, home, req, DevelopReport { error: "Cannot create a temporary build folder." })
+        return .None
+    }
+    if req.fetch is .Some { req.curl = delivery_system_curl() }
+    else if !sdk.is_empty() { req.tools = ext_author_tools() }
+    .Some(DevelopJob { req: move req, sdk: move sdk, tmp: move tmp })
+}
+
+/// A result reaches only the session that still waits for it: one left, closed or cancelled meanwhile takes none.
+priv fn develop_finish(mut st: LauncherState, home: DevelopHome, req: DevelopRequest, move joined: Option<DevelopReport>) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !develop_active(st, home) {
+        // Stopped by a Quit that may still be called off: nobody works on it any more.
+        let left = match home { .Launcher => st.overlay.develop is .Some(box) && box.view_of()[0].phase is .Running, .Settings => st.rt.develop_settings is .Some(box) && box.view_of()[0].phase is .Running }
+        if left { let _ = develop_home_decline(mut st, home) }
+        return
+    }
+    let report = move joined ?? DevelopReport { error: "The extension check stopped unexpectedly." }
+    if req.fetch is .Some(fetch) {
+        let result = std.mem.replace(mut report.download, .None) ?? .Err("Download failed")
+        delivery_downloaded(mut st, home, fetch, move result)
+    } else { develop_publish(mut st, home, req, move report) }
+}
+
+priv fn develop_pump(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let asked = st.overlay.develop is .Some(box) && box.view_of()[0].phase is .Inspect(_)
+    let job = develop_begin(host, mut st, .Launcher) ?? {
+        // Drawn now: the next poll may sleep longer than a review has to stand.
+        if !st.should_quit && st.visible && st.dirty { develop_present(host, mut st, mut vs, asked) }
+        return
+    }
+    let (req, sdk, tmp) = (job.req.clone(), job.sdk.clone(), job.tmp.clone())
+    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+    let build = ext_author_build_cmd(req.folder, tmp, sdk)
+    let cancel = std.sync.WaitFlag.new()
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            let report = provide { std.sys.SystemFs, std.sys.SystemProcess } { develop_work(req, tmp, sdk, build, cancel) }
+            done.notify_all()
+            report
+        }
+        while !done.is_set() && develop_active(st, .Launcher) {
+            app_pump_frame(host, mut st, mut vs, std.num.min<u64>(8, app_next_wait_ms(st, vs)), mut events, mut clip)
+        }
+        if !develop_active(st, .Launcher) { cancel.notify_all() }
+        std.tasks.Task.join(move task)
+    }
+    std.sync.WaitFlag.close(move done)
+    std.sync.WaitFlag.close(move cancel)
+    let shown = develop_active(st, .Launcher)
+    develop_finish(mut st, .Launcher, req, (move joined).ok())
+    if shown { develop_present(host, mut st, mut vs, true) }
+}
+
+/// Draw what the session has now. The wait of a review that is new in this frame (`fresh`) runs from the end of the
+/// frame: however long the drawing took, no confirmation counts before the review stood there.
+priv fn develop_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, fresh: bool) needs { AppServices, std.sys.Clock } {
+    app_present(host, mut st, mut vs, std.sys.Clock.now())
+    if !fresh { return }
+    let box = develop_take(mut st, .Launcher) ?? return
+    let d = box.take()
+    if d.phase is .Consent(_) { d.asked_ns = std.sys.Clock.now() }
+    box.set(move d)
+    develop_give(mut st, move box)
+}

@@ -1,0 +1,117 @@
+/// The Bookmarks view: opening it, its actions and keys.
+namespace switchblade
+
+priv fn bookmarks_open(mut st: LauncherState) needs { BookmarkReader } {
+    if !st.is_live() {
+        st.live.bookmarks = bookmark_demo()
+    } else {
+        let home = st_user_home(st)
+        BookmarkReader.refresh(mut st.live.bookmarks, home, st.platform)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bookmarks_wait(st: LauncherState, base: u64, now_ns: u64) -> u64 {
+    if st.visible || st.panel.last_hidden_ns == 0 || (st.live.bookmarks.rows.len() == 0 && st.live.bookmarks.files.len() == 0) { return base }
+    let due = st.panel.last_hidden_ns + SUMMON_GRACE_READONLY_NS
+    if now_ns >= due { 1 } else { std.num.min(base, (due - now_ns) / 1_000_000 + 1) }
+}
+
+priv fn bookmarks_expire(mut st: LauncherState, now_ns: u64) {
+    if !st.visible && st.panel.last_hidden_ns > 0 && now_ns > st.panel.last_hidden_ns
+        && now_ns - st.panel.last_hidden_ns > SUMMON_GRACE_READONLY_NS
+        && (st.live.bookmarks.rows.len() > 0 || st.live.bookmarks.files.len() > 0) {
+        st.live.bookmarks = BookmarksState {}
+    }
+}
+
+priv fn bookmark_actions(marks: BookmarksState, selected: u64) -> Vec<RowAction> {
+    let actions: Vec<RowAction> = []
+    if selected >= marks.filtered.len() {
+        if marks.skipped.len() > 0 { act_push_refresh(mut actions, .TabRefresh, "Read Bookmarks Again") }
+        return actions
+    }
+    let row = marks.rows[marks.filtered[selected]]
+    let safe = bookmark_safe(row.leaf.url)
+    if safe {
+        actions.push(act_make(.OpenUrl, "Open in Default Browser", "safari", "↵"))
+        actions.push(act_make(.OpenWith, "Open in ${row.browser}", "globe", "⌘O"))
+    }
+    actions.push(act_make(.CopyUrl, "Copy Address", "doc.on.doc", "⌘C"))
+    if safe {
+        actions.push(act_make(.CopyMarkdownLink, "Copy as Markdown Link", "link", "⌘⇧C"))
+        actions.push(act_make(.SaveCurrentPageQuicklink, "Save as Quicklink", "bookmark.fill", "⌘S"))
+    }
+    // Last, so Return on the first Actions row still opens the bookmark.
+    if marks.skipped.len() > 0 { act_push_refresh(mut actions, .TabRefresh, "Read Bookmarks Again") }
+    actions
+}
+
+priv fn bookmark_markdown(leaf: BookmarkLeaf) -> str {
+    let title = leaf.title.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    let url = leaf.url.replace("(", "%28").replace(")", "%29").replace("<", "%3C").replace(">", "%3E")
+    "[$title]($url)"
+}
+
+priv fn bookmark_browser_app(browser: str, platform: Platform) -> str {
+    if platform.is_windows() { return browser.clone() }
+    match browser {
+        "Chrome" => "Google Chrome"
+        "Brave" => if platform.is_linux() { "brave-browser" } else { "Brave Browser" }
+        "Edge" => "Microsoft Edge"
+        _ => browser.clone()
+    }
+}
+
+priv fn bookmark_copy(mut st: LauncherState, host: HostHandle, text: str, label: str, now_ns: u64) needs { Clipboard } {
+    let ok = host_clipboard_set_secret(host, text)
+    if ok { app_set_toast(mut st, label, now_ns) } else { app_fail_toast(mut st, "Could not copy bookmark", now_ns) }
+}
+
+priv fn bookmark_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if action is .TabRefresh { return bookmarks_retry(mut st, mut vs, host) }
+    if st.selected >= st.live.bookmarks.filtered.len() { return }
+    let row = st.live.bookmarks.rows[st.live.bookmarks.filtered[st.selected]].clone()
+    let url = row.leaf.url
+    if action is .CopyUrl { return bookmark_copy(mut st, host, url, "Copied address", now_ns) }
+    if !bookmark_safe(url) { return app_set_toast(mut st, "Only HTTP and HTTPS bookmarks can be opened", now_ns) }
+    if action is .CopyMarkdownLink {
+        return bookmark_copy(mut st, host, bookmark_markdown(row.leaf), "Copied Markdown link", now_ns)
+    }
+    if action is .SaveCurrentPageQuicklink {
+        app_open_quicklink_from_page(mut st, mut vs, host, url, row.leaf.title, row.browser, .Bookmarks, now_ns)
+        return app_set_toast(mut st, "Review bookmark before saving", now_ns)
+    }
+    if !(action is .OpenUrl | .OpenWith) { return }
+    if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this bookmark", now_ns) }
+    let ok = if !st.is_live() { true } else if action is .OpenUrl { open_url_opened(url) }
+        else if st_quicklink_launch_cmd(st, url, bookmark_browser_app(row.browser, st.platform)) is .Some(cmd) {
+            if st.platform.is_windows() { host_open_file_with(url, cmd.prog) } else { run_process_ok(cmd.prog, cmd.args) }
+        } else { false }
+    if ok { app_hide(mut st, host) } else { app_fail_toast(mut st, "Couldn't open the bookmark. Check that a default browser is set.", now_ns) }
+}
+
+priv fn bookmark_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if key == KEY_RETURN { bookmark_action(mut st, mut vs, host, .OpenUrl, now_ns) }
+    else if mods.only_cmd() && key == 'o' { bookmark_action(mut st, mut vs, host, .OpenWith, now_ns) }
+    else if mods.only_cmd() && key == 's' { bookmark_action(mut st, mut vs, host, .SaveCurrentPageQuicklink, now_ns) }
+    else if mods.only_cmd() && key == 'r' { bookmarks_retry(mut st, mut vs, host) }
+    else { app_step_list(mut st, mut vs, tabs_list_viewport(st.live.bookmarks.filtered.len()), key, mods, now_ns) }
+}
+
+/// Read the browsers' bookmark files again (footer Retry, ⌘R and the Actions row).
+priv fn bookmarks_retry(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    bookmarks_open(mut st)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+priv fn bookmark_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if hit_test_tab_row(px, py, st.scroll_y, st.live.bookmarks.filtered.len()) is .Some(i) {
+        st.selected = i
+        bookmark_action(mut st, mut vs, host, .OpenUrl, now_ns)
+    }
+}
+
+priv fn bookmark_editor_open(st: LauncherState) -> bool {
+    st.overlay.ql_editor.editing && st.overlay.ql_editor.return_mode is .Bookmarks
+}

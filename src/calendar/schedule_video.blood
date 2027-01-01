@@ -1,0 +1,172 @@
+/// Video-conferencing provider metadata and meeting-link extraction for `schedule.blood`.
+namespace switchblade
+
+priv fn video_provider_join_label(p: VideoProvider) -> str {
+    match p {
+        VideoProvider.GoogleMeet => "Join Meet",
+        VideoProvider.Zoom => "Join Zoom",
+        VideoProvider.Teams => "Join Teams",
+        VideoProvider.FaceTime => "Join FaceTime",
+        VideoProvider.Webex => "Join Webex",
+        VideoProvider.Web => "Open Link",
+        VideoProvider.None => "Open",
+    }
+}
+
+/// Fallback SF Symbol for a video provider when no native app bundle is installed.
+priv fn video_provider_symbol(p: VideoProvider) -> str {
+    match p {
+        VideoProvider.GoogleMeet => "video.fill",
+        VideoProvider.Zoom => "video.fill",
+        VideoProvider.Teams => "person.2.fill",
+        VideoProvider.FaceTime => "video.fill",
+        VideoProvider.Webex => "video.fill",
+        VideoProvider.Web => "link",
+        VideoProvider.None => "calendar",
+    }
+}
+
+/// Resolve an installed native macOS app bundle path for a video provider from the in-memory app
+/// catalog (zero disk I/O), returning empty when the call opens in a browser.
+priv fn video_provider_app_path(p: VideoProvider, cat: CatalogIndex) -> str {
+    match p {
+        VideoProvider.None | .Webex | .Web => "",
+        VideoProvider.FaceTime => {
+            for a in cat.apps {
+                if a.bundle_id == "com.apple.FaceTime" || a.title_lower == "facetime" { return a.path.clone() }
+            }
+            "/System/Applications/FaceTime.app"
+        }
+        VideoProvider.Zoom => {
+            for a in cat.apps {
+                if a.bundle_id == "us.zoom.xos" || a.title_lower == "zoom.us" || a.title_lower == "zoom" || a.title_lower == "zoom workplace" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+        VideoProvider.Teams => {
+            for a in cat.apps {
+                if a.bundle_id == "com.microsoft.teams2" || a.bundle_id == "com.microsoft.teams" || a.title_lower == "microsoft teams" || a.title_lower == "teams" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+        VideoProvider.GoogleMeet => {
+            for a in cat.apps {
+                if a.title_lower == "google meet" || a.title_lower == "meet" {
+                    return a.path.clone()
+                }
+            }
+            ""
+        }
+    }
+}
+
+priv fn sched_trim_token(tok: str) -> str {
+    let s: u64 = 0
+    let e: u64 = tok.len()
+    while s < e {
+        let b = tok.byte(s)
+        if b == '<' || b == '"' || b == '\'' || b == '(' || b == '[' { s = s + 1 } else { break () }
+    }
+    while e > s {
+        let b = tok.byte(e - 1)
+        if b == '>' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' { e = e - 1 } else { break () }
+    }
+    if e > s { tok[s..e].clone() } else { "" }
+}
+
+priv fn sched_is_url_delim(b: u8) -> bool { b <= ' ' || b == 0x7f || b == '<' || b == '>' || b == '"' }
+
+priv fn sched_match_ci_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    for j: u64 in 0..lit.len() {
+        let b = s.byte(at + j)
+        if (if b >= 'A' && b <= 'Z' { b + ('a' - 'A') } else { b }) != lit.byte(j) { return false }
+    }
+    true
+}
+
+/// Byte offset of the first scheme in `tok` not preceded by an ASCII alphanumeric (e.g. `Join:https://…`).
+priv fn sched_url_scheme_start(tok: str) -> u64 {
+    let schemes = ["https://", "http://", "zoommtg://", "zoomus://", "msteams://", "facetime://", "facetime-audio://"]
+    for i: u64 in 0..tok.len() {
+        if i > 0 && std.text.is_ascii_alnum(tok.byte(i - 1)) { continue }
+        for sc in schemes { if sched_match_ci_at(tok, i, sc) { return i } }
+    }
+    0
+}
+
+/// A meeting path needs an actual room, not just a separator, a query or a fragment.
+priv fn sched_room_path(path: str, prefix: str) -> bool {
+    if path.len() <= prefix.len() || !path.starts_with(prefix) { return false }
+    let b = path.byte(prefix.len())
+    b != '/' && b != '?' && b != '#'
+}
+
+priv fn sched_classify_url(raw: str) -> (VideoProvider, str) {
+    let trimmed = sched_trim_token(raw)
+    let start = sched_url_scheme_start(trimmed)
+    let tok = if start > 0 { trimmed[start..trimmed.len()].clone() } else { trimmed }
+    if tok.len() < 8 { return (VideoProvider.None, "") }
+    for (sc, prov) in [("zoommtg://", VideoProvider.Zoom), ("zoomus://", VideoProvider.Zoom), ("msteams://", VideoProvider.Teams), ("facetime://", VideoProvider.FaceTime), ("facetime-audio://", VideoProvider.FaceTime)] {
+        if tok.len() > sc.len() && sched_match_ci_at(tok, 0, sc) { return (prov, tok) }
+    }
+    let has_scheme = sched_match_ci_at(tok, 0, "https://") || sched_match_ci_at(tok, 0, "http://")
+    // A bare room may touch a label (Join:zoom.us/j/...). Never promote a provider
+    // mentioned inside another host's URL, user info, query or path.
+    let pos: u64 = 0
+    if !has_scheme {
+        let end = std.text.skip_bytes(tok, 0, |b: u8| -> bool { b != '/' && b != '?' && b != '#' })
+        for i: u64 in 0..end { if tok.byte(i) == ':' { pos = i + 1 } }
+    }
+    let candidate = tok[pos..tok.len()].clone()
+    let url = parse_destination(candidate, std.text.lower(candidate)) ?? return (.None, "")
+    let low = std.text.lower(url)
+    let offset: u64 = if low.starts_with("https://") { 8 } else { 7 }
+    let end = std.text.skip_bytes(low, offset, |b: u8| -> bool { b != '/' && b != '?' && b != '#' })
+    let domain = low[offset..end]
+    let path = low[end..low.len()]
+    let provider: VideoProvider = if domain == "meet.google.com" || domain == "g.co" {
+        if sched_room_path(path, if domain == "g.co" { "/meet/" } else { "/" }) { .GoogleMeet } else { .None }
+    } else if domain == "zoom.us" || domain.ends_with(".zoom.us") {
+        if sched_room_path(path, "/j/") || sched_room_path(path, "/w/") || sched_room_path(path, "/my/") { .Zoom } else { .None }
+    } else if domain == "teams.microsoft.com" || domain == "teams.live.com" {
+        if sched_room_path(path, "/l/meetup-join/") || sched_room_path(path, "/meet/") { .Teams } else { .None }
+    } else if domain == "facetime.apple.com" {
+        if sched_room_path(path, "/") { .FaceTime } else { .None }
+    } else if domain == "webex.com" || domain.ends_with(".webex.com") {
+        if sched_room_path(path, "/") { .Webex } else { .None }
+    } else if has_scheme { .Web } else { .None }
+    if provider is .None { (.None, "") } else { (provider, url) }
+}
+
+priv fn sched_scan_text_for_video(text: str) -> (VideoProvider, str) {
+    let fallback = ""
+    let at: u64 = 0
+    while at < text.len() {
+        while at < text.len() && sched_is_url_delim(text.byte(at)) { at = at + 1 }
+        let st = at
+        while at < text.len() && !sched_is_url_delim(text.byte(at)) { at = at + 1 }
+        if at > st {
+            let (p, u) = sched_classify_url(text[st..at])
+            if p is .Web {
+                if fallback.is_empty() { fallback = u.clone() }
+            } else if !(p is .None) { return (p, u) }
+        }
+    }
+    if fallback.is_empty() { (.None, "") } else { (.Web, fallback) }
+}
+
+/// Prefer a meeting anywhere in the invitation to a generic web address.
+priv fn extract_video_link(url: str, location: str, notes: str) -> (VideoProvider, str) {
+    let (p1, u1) = sched_scan_text_for_video(url)
+    if !(p1 is .None | .Web) { return (p1, u1) }
+    let (p2, u2) = sched_scan_text_for_video(location)
+    if !(p2 is .None | .Web) { return (p2, u2) }
+    let (p3, u3) = sched_scan_text_for_video(notes)
+    if !(p3 is .None | .Web) { return (p3, u3) }
+    if p1 is .Web { (p1, u1) } else if p2 is .Web { (p2, u2) } else { (p3, u3) }
+}

@@ -1,0 +1,134 @@
+namespace switchblade
+
+test "Placeholders off uses literal text without fetching context, opening arguments, or invoking fills" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Snippets, true)
+        st.visible = true
+        let content = "{clipboard}{cursor}{date}"
+        let id = st.catalog.snippets.add(SnippetInput { keyword: ";demo", name: "Demo", symbol: "", content: content.clone() })
+        let fields = st.catalog.snippets.add(SnippetInput { keyword: ";fields", name: "Fields", symbol: "", content: "{argument name=\"Test\"} {{keystack:signature/closing}}" })
+        app_refilter_snippets(mut st, .Some(id))
+        app_open_snippet_editor(mut st, .Some(id))
+        for enabled in [true, false, true] {
+            let src = if enabled { "[parts]" } else { "[parts]\nsnippets.placeholders='off'" }
+            assert settings_file_apply(mut st, host, src, 2) is .Ok
+            assert app_snippet_has_args(st, fields) == enabled
+            assert app_snippet_reads_clip(st, content) == enabled
+            assert st.overlay.snip_ed.preview_line.is_empty() != enabled
+            let ctx = app_snippet_preview_ctx(st, 0)
+            assert (snippet_expand(content, ctx) != content) == enabled
+            let .Some(exp) = app_expand_pending_snippet(mut st, host, "5\n$content") else { assert false; return }
+            assert (exp.text != content) == enabled
+            if !enabled {
+                assert st.catalog.snippet_clip.is_empty() && exp.cursor_back == 0
+                assert !app_try_open_snippet_template(mut st, host, fields, false, "")
+                assert !fill_queue(mut st, fields, false, [], 3)
+            }
+        }
+    }
+}
+
+priv fn fill_fixture() -> str {
+    "schema=2\nabi=1\nfeatures=2\nslug='signature'\ntitle='Sign-off'\nwasm='main.wasm'\n[[commands]]\nname='closing'\ntitle='Closing'\n[[adds]]\npart='snippets.placeholders'\ncommand='closing'\n"
+}
+
+test "placeholder right excludes effects and other entry points in live and strict parsing" {
+    let raw = fill_fixture()
+    for strict in [true, false] {
+        let parsed = parse_ext_manifest(raw, strict)
+        assert parsed.ok && ext_right_words(ext_rights(parsed.manifest)) == ["Fill a snippet placeholder without reading the snippet"]
+        for suffix in ["dangerous=true", "snippet_text=true", "order=2", "[capabilities]\nclipboard='write'", "[capabilities]\nselection=true",
+            "[capabilities]\nnotify=true", "[capabilities]\nstore=true", "[capabilities]\nsnippets_read=true", "[[adds]]\npart='app.row.actions'\ncommand='closing'"] {
+            assert !parse_ext_manifest("$raw$suffix", strict).ok
+        }
+        let legacy = parse_ext_manifest(std.text.replace(raw, "features=2", "features=1"), strict)
+        assert legacy.ok == !strict && legacy.manifest.adds.is_empty()
+    }
+}
+
+test "placeholder values are opaque plain text and cannot reach global expansion" {
+    let token = "{{keystack:signature/closing}}"
+    let body = "$token{cursor}$token"
+    assert fill_token(body) is .Some
+    for invalid in ["{{keystack:/}}", "{{keystack:signature}}", "{{keystack:signature/closing}", "$body{{keystack:other/line}}", std.text.repeat(token, 17)] {
+        assert fill_token(invalid) is .None
+    }
+    let store = SnippetStore.new()
+    let _ = store.add(SnippetInput { keyword: ";x", name: "Demo", symbol: "", content: body.clone() })
+    assert snippet_encode_expander_tsv(store).is_empty() && !snip_ref_insertable(body)
+    for raw in ["{clipboard}", "{selection}", "{cursor}", token.clone(), std.text.repeat("é", 128)] {
+        assert fill_body(plugin.detail(raw)) is .Ok(.Footer(t)) && t == raw
+        let ctx = SnippetExpandContext { now_s: 0, tz_offset_s: 0, fill_token: token.clone(), fill_text: raw.clone() }
+        let result = snippet_expand_with_cursor(body, ctx)
+        assert result.text == "$raw$raw" && result.cursor_back == raw.grapheme_count()
+        assert snippet_pending_expand("2\n$body", ctx) is .None
+    }
+    for bad in ["", "   ", "a\nb", std.text.repeat("é", 129)] { assert fill_body(plugin.detail(bad)) is .Err }
+}
+
+priv fn fill_guest() -> Vec<u8> {
+    let encoded = plugin.encode_view(plugin.detail("Done"))
+    let body: Vec<u8> = [0x41, 0, 0x41]
+    pt_push_sleb_i32(mut body, encoded.len().to_i32())
+    body.push(0x10); body.push(0); body.push(0x41); body.push(0)
+    pt_build_wasm([0x42, 1], body, encoded)
+}
+
+test "launcher defers fills, refuses stale work and only pastes after an approved turn" {
+    provide { std.os.Libc, std.sys.Host, AppTest, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-fill")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let st = test_launcher(.Root, true)
+            st.home = resolve_store_home("/demo", tmp)
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let raw = fill_fixture()
+            let path = "$tmp/switchblade.toml"
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(raw, true).manifest, .UserExt, path, "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let dir = std.os.env("SB_PLUGIN_PROOF_DIR") ?? ""
+            let id = st.catalog.snippets.add(SnippetInput { keyword: ";x", name: "Demo", symbol: "", content: "{{keystack:signature/closing}}" })
+            for (name, code) in [("trap", pt_build_wasm([0], [0x41, 0], [])), ("timeout", pt_build_wasm([3, 0x40, 0x0c, 0, 0x0b, 0x42, 1], [0x41, 0], [])), ("success", fill_guest())] {
+                std.sys.Fs.write("$tmp/main.wasm", code)?
+                app_paste_snippet(mut st, host, id, 1)
+                assert st.overlay.actions.row_run is .Queued(_)
+                st.rt.turn_grace_ns = 5_000_000_000
+                row_run(host, mut st, mut vs, mut events, mut clip)
+                assert st.overlay.toast.contains("Approval")
+                let .Some(review) = ext_approval_review(st.home, pack) else { assert false; return }
+                if name == "trap" && !dir.is_empty() {
+                    provide { ui.WindowHost, Panel.Live, TextMeasure.Live } {
+                        assert ks_window_render(mut st, KsProof { path: "$dir/placeholder-approval.png", audit: true,
+                            route: KsRoute { page: "settings", sub: "extensions" }, keys: ["find", "=sign-off", "down", "enter"] })
+                    }
+                }
+                assert ext_approval_approve(st.home, pack, review)
+                app_paste_snippet(mut st, host, id, 2)
+                fill_cancel(mut st.overlay.actions)
+                assert st.overlay.actions.row_run is .Idle
+                app_paste_snippet(mut st, host, id, 3)
+                row_run(host, mut st, mut vs, mut events, mut clip)
+                assert st.overlay.actions.row_run is .Idle
+                if name == "success" {
+                    assert st.overlay.toast == "Pasted snippet"
+                    provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "placeholder-success") }
+                } else {
+                    assert st.overlay.toast.contains("not filled") && !place_error(st.catalog.exts, "signature").is_empty()
+                    if name == "trap" { provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "placeholder-failure") } }
+                }
+                screen_step(mut st.catalog.exts.places[0].phase, .Reset)
+                screen_step(mut st.catalog.exts.places[0].phase, .Begin)
+                assert app_extension_revoke(mut st, host, "signature")
+                assert !(st.catalog.exts.places[0].phase is .Starting)
+            }
+        }
+    }
+}

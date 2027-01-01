@@ -1,0 +1,432 @@
+/// Clipboard polling, eviction cleanup, and link-preview sync extracted from app_modes.blood.
+namespace switchblade
+
+/// Paste `text` into the app Switchblade was summoned over and hide. Without the Accessibility grant the
+/// primer opens instead (with `text` on the clipboard); when the paste itself fails `text` is copied
+/// and the toast says so. `label` names the text in toasts; demo and headless runs only toast.
+priv fn app_paste_back_text(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let _ = app_paste_back_text_hide(mut st, host, text, label, emoji, true, now_ns)
+}
+
+/// The same, and true when `text` was pasted or at least copied.
+priv fn app_paste_back_text_hide(mut st: LauncherState, host: HostHandle, text: str, label: str, emoji: bool, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_report(mut st, "Pasted $label", now_ns)
+        true
+    } else if app_ax_primer_if_untrusted(mut st, host, text, emoji) {
+        ax_primer_copied(st.overlay.card)
+    } else if host_paste_hiding(host, hide, .Text, text) {
+        if hide { app_hide(mut st, host) }
+        true
+    } else {
+        app_copy_to_clipboard_ok(mut st, host, text, "Copied $label", now_ns)
+    }
+}
+
+/// Paste a secret into the previous frontmost app while preserving concealed and transient clipboard
+/// markers so clipboard managers and Switchblade's own history skip it. Never writes unconcealed text.
+priv fn app_paste_back_secret(mut st: LauncherState, host: HostHandle, text: str, label: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        host_haptic(host, HapticKind.Alignment)
+        app_report(mut st, "Pasted $label", now_ns)
+    } else if !host_ax_is_trusted() {
+        if host_clipboard_set_secret(host, text) {
+            host_haptic(host, HapticKind.Alignment)
+            st.overlay.card = PanelCard.AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+            st.dirty = true
+        } else {
+            app_secret_copy_failed_toast(mut st, now_ns)
+        }
+    } else if host_ax_paste_back_secret(host, text) {
+        host_haptic(host, HapticKind.Alignment)
+        app_hide(mut st, host)
+    } else {
+        root_copy_secret_haptic(mut st, host, text, "Copied $label", now_ns)
+    }
+}
+
+/// Paste the image at `path` into the previous frontmost app, hiding when `hide` is true; falls back to copying or the AX primer.
+priv fn app_paste_back_image(mut st: LauncherState, host: HostHandle, path: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_report(mut st, "Pasted image", now_ns)
+        true
+    } else if app_ax_primer_if_untrusted_image(mut st, host, path) {
+        ax_primer_copied(st.overlay.card)
+    } else if host_paste_hiding(host, hide, .Image, path) {
+        if hide { app_hide(mut st, host) }
+        true
+    } else if host_write_clipboard_image(host, path) {
+        app_report(mut st, "Copied image", now_ns)
+        true
+    } else {
+        false
+    }
+}
+
+/// Paste the file or folder at `path` into the previous frontmost app, hiding when `hide` is true; falls back to copying or the AX primer.
+priv fn app_paste_back_file(mut st: LauncherState, host: HostHandle, path: str, label: str, hide: bool, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        host_haptic(host, HapticKind.Alignment)
+        app_report(mut st, "Pasted $label", now_ns)
+        true
+    } else if !host_ax_is_trusted() {
+        if host_write_clipboard_file(host, path) {
+            host_haptic(host, HapticKind.Alignment)
+            st.overlay.card = PanelCard.AxPrimer { copied: "the file", emoji: false, window_mgmt: false }
+            st.dirty = true
+            true
+        } else {
+            false
+        }
+    } else if host_paste_hiding(host, hide, .File, path) {
+        host_haptic(host, HapticKind.Alignment)
+        if hide { app_hide(mut st, host) }
+        true
+    } else if host_write_clipboard_file(host, path) {
+        host_haptic(host, HapticKind.Alignment)
+        app_report(mut st, "Copied $label", now_ns)
+        true
+    } else {
+        false
+    }
+}
+
+/// Persist clipboard history in live runs; demo and headless runs stay in memory.
+/// Never writes over a `clipboard.tsv` that cannot be read: the save goes beside it (clip_beside.blood), or is refused. Rows the
+/// loader skipped are written back raw by the encoder, so they never block a save.
+priv fn app_save_clipboard(mut st: LauncherState) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if !st.is_live() || screen_off(st.overrides.parts, .Clipboard) { return true }
+    if st.clipboard.read_failed || !clip_unlock_allows_write(st.clipboard.unlock) { return false }
+    let keep = clip_keep_now(mut st)
+    if !clip_join_disk(mut st, false) { return false }
+    let raw = clip_file_tsv(st.clipboard, keep)
+    let stamp: Vec<u8> = []
+    if st.clipboard.beside.len() > 0 {
+        if raw.len() > STORE_HISTORY_MAX_BYTES || !host_write_private_data(st.home, st.clipboard.beside, raw) { return false }
+    } else if !save_clipboard_stamped(st.home, raw, clip_encrypt_active(st), st.rt.clip_enc_key.view_of(), mut stamp) { return false }
+    clip_beside_saved(mut st)
+    clip_mark_written(mut st.clipboard, move raw)
+    st.clipboard.disk_stamp = move stamp
+    // Under Everything a missing row reads as deleted again: the delete marks are done.
+    if keep is .Everything { st.clipboard.deleted = [] }
+    if clip_encrypt_active(st) { st.clipboard.disk_gen = clip_gen_stored_store(st.home) ?? st.clipboard.disk_gen }
+    st.clipboard.save_failed = false
+    true
+}
+
+priv const CLIP_NOT_SAVED_TOAST: str = "Couldn’t save clipboard history · Copies are kept and saved on the next try"
+
+/// Save after a copy was recorded. A failed write is told once and stays shown until a save works.
+priv fn app_clip_save_or_tell(mut st: LauncherState) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if app_save_clipboard(mut st) { return true }
+    if st.is_live() && !st.clipboard.read_failed && !st.clipboard.save_failed {
+        st.clipboard.save_failed = true
+        app_set_toast(mut st, CLIP_NOT_SAVED_TOAST, std.sys.Clock.now())
+    }
+    false
+}
+
+/// Try a failed save again: every 30 s from the prune tick and once at quitting.
+priv fn app_clip_save_retry(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if st.clipboard.save_failed && app_save_clipboard(mut st) { app_unlink_evicted_clip_files(mut st) }
+}
+
+/// True when a raw row kept back by the loader names `path`; its file must stay on disk.
+priv fn clip_kept_rows_name(h: ClipboardHistory, path: str) -> bool {
+    for row in h.kept_rows {
+        if row.contains(path) { return true }
+    }
+    false
+}
+
+priv fn app_link_preview_cache_dir(home: str) -> str {
+    host_cache_dir(home, "link-previews")
+}
+
+priv fn app_unlink_clip_paths(st: LauncherState, paths: Vec<str>) needs { Store } {
+    if !st.is_live() || screen_off(st.overrides.parts, .Clipboard) || paths.len() == 0 { return () }
+    // A clipboard.tsv that cannot be read, or a file beside it, may name the same picture: the sweep after the join decides.
+    if st.clipboard.beside.len() > 0 || clip_beside_waits(st.home) { return () }
+    let live = clip_referenced_paths(st.clipboard.items)
+    // The same picture deleted twice is one file: the open offer still needs it.
+    for p in undo_held_files(st) { live.insert_str_view(p, true) }
+    let img_dir = host_data_path(st.home, "clip-images")
+    let lp_dir = app_link_preview_cache_dir(st.home)
+    let kept = clip_kept_read(st.home)
+    for p in paths {
+        if clip_kept_holds(kept, p) { continue }
+        if !live.contains_str(p)
+            && !clip_kept_rows_name(st.clipboard, p)
+            && !st.catalog.last_import.deferred_unlinks.contains(p)
+            && (preview_unlink_ok(p, lp_dir) || preview_unlink_ok(p, img_dir)) {
+            host_unlink_file(p)
+        }
+    }
+}
+
+/// Unlink cached clip files held back for a clipboard import undo once that undo can no longer run.
+priv fn app_flush_import_undo_unlinks(mut st: LauncherState) needs { Store } {
+    if st.catalog.last_import.deferred_unlinks.len() == 0 { return () }
+    let pending = std.mem.take(mut st.catalog.last_import.deferred_unlinks)
+    if clip_sweep_allowed(st.clipboard) {
+        app_unlink_clip_paths(st, pending)
+    }
+}
+
+/// Release deferred clipboard-import unlinks once a later save changed `clipboard.tsv` past `after`.
+priv fn app_flush_stale_clip_import_undo(mut st: LauncherState) needs { Store } {
+    if st.catalog.last_import.file == "clipboard.tsv"
+        && st.catalog.last_import.deferred_unlinks.len() > 0
+        && ClipboardHistory.encode_tsv(st.clipboard) != st.catalog.last_import.after {
+        app_flush_import_undo_unlinks(mut st)
+    }
+}
+
+priv fn app_unlink_evicted_clip_files(mut st: LauncherState) needs { Store } {
+    let evicted = ClipboardHistory.drain_evicted_images(mut st.clipboard)
+    app_flush_stale_clip_import_undo(mut st)
+    app_unlink_clip_paths(st, evicted)
+}
+
+priv fn app_after_clip_recorded(mut st: LauncherState, keep: Option<ClipId>) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if app_clip_save_or_tell(mut st) {
+        app_unlink_evicted_clip_files(mut st)
+    }
+    if st.mode is ViewMode.Clipboard { app_refresh_clip_keep(mut st, keep) }
+    if widget_tick_visible(st) && st.live.widgets_cfg.is_enabled(WidgetKind.Clipboard) {
+        app_sync_live_widgets(mut st, now_epoch_s())
+        st.dirty = true
+    }
+}
+
+/// Resolve a local image preview path for the selected plain-text Clipboard row once per selection.
+/// Skips non-live runs and macOS `SF_DATALESS` placeholders; `ICON_IMAGE_FILE` also guards decoding.
+priv fn app_sync_selected_clip_image_path(mut st: LauncherState) needs { std.sys.Fs, std.os.Libc } {
+    if !st.visible || !(st.mode is ViewMode.Clipboard) || !st.is_live() {
+        st.live.clip_img_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let idx = clip_selected_item_idx(st) ?? {
+        st.live.clip_img_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let cid = st.clipboard.items[idx].id
+    if st.live.clip_img_sel_id.raw == cid.raw { return () }
+    st.live.clip_img_sel_id = cid
+    if !(st.clipboard.items[idx].kind is ClipKind.Text) { return () }
+    let resolved = clip_resolve_local_image_path(st.clipboard.items[idx].text, st.platform, st_user_home(st))
+    let safe = if resolved.len() > 0 && idx_dir_is_dataless(resolved) { "" } else { resolved }
+    if st.clipboard.items[idx].preview_image_path != safe {
+        st.clipboard.items[idx].preview_image_path = safe
+        st.dirty = true
+    }
+}
+
+/// Pure gate deciding whether selected Clipboard links may trigger background rich link-preview fetches.
+@budget(max_heap_allocs: 0)
+priv fn link_preview_fetch_allowed(st: LauncherState) -> bool {
+    st.overrides.link_previews && st.visible && (st.mode is ViewMode.Clipboard) && st.clipboard.recording && st.is_live()
+}
+
+/// Pure gate deciding whether Clipboard History may emit `ICON_FAVICON` runs for copied links.
+/// On a cache miss the macOS icon loader queries third-party favicon services, so keep this
+/// behind the Link Previews switch and off in demo or headless frames. Off while clipboard
+/// encryption is on, so no host name of a copied link is written to the favicon cache.
+@budget(max_heap_allocs: 0)
+priv fn clip_favicon_allowed(st: LauncherState, headless: bool) -> bool {
+    st.overrides.link_previews && !headless && st.is_live() && !clip_encrypt_active(st)
+}
+
+/// Cancel in-flight link-preview HTTP jobs and reset pending entries when Link Previews is turned off.
+priv fn app_cancel_link_previews(mut st: LauncherState, host: HostHandle) needs { Http } {
+    st.live.link_in_flight_url = ""
+    lp_net_cancel_all(mut st.live.http, host)
+    for i: u64 in 0..st.clipboard.items.len() {
+        if clip_link_status(st.clipboard.items[i]) is LinkPreviewStatus.Pending {
+            clip_set_link_status(mut st.clipboard.items[i], LinkPreviewStatus.LocalOnly)
+        }
+    }
+}
+
+/// Lazy, debounced (250 ms) rich link preview trigger strictly for the selected Clipboard link row.
+priv fn app_maybe_fetch_selected_link(mut st: LauncherState, host: HostHandle, now_ns: u64, now_s: i64) needs { AppServices, std.sys.Clock } {
+    if !link_preview_fetch_allowed(st) { return () }
+    let idx = clip_selected_item_idx(st) ?? return ()
+    if st.clipboard.items[idx].temporary || !(st.clipboard.items[idx].kind is ClipKind.Link) {
+        st.live.link_sel_id = ClipId { raw: 0 }
+        return ()
+    }
+    let cid = st.clipboard.items[idx].id
+    if st.live.link_sel_id.raw != cid.raw {
+        st.live.link_sel_id = cid
+        st.live.link_sel_since_ns = now_ns
+        return ()
+    }
+    if now_ns < st.live.link_sel_since_ns + LINK_SETTLE_NS { return () }
+    let meta = clip_link_meta_or(st.clipboard.items[idx], CLIP_NO_LINK_META)
+    let meta_status = meta.status
+    let fetched_s = meta.fetched_at_s
+    let failed_s = meta.refresh_failed_at_s
+    let need = match meta_status {
+        LinkPreviewStatus.LocalOnly => true,
+        LinkPreviewStatus.Pending => false,
+        LinkPreviewStatus.Ready => fetched_s > 0 && now_s > fetched_s + LINK_TTL_S
+            && (failed_s == 0 || now_s > failed_s + LINK_NEG_TTL_S),
+        LinkPreviewStatus.Failed => fetched_s > 0 && now_s > fetched_s + LINK_NEG_TTL_S,
+    }
+    if !need { return () }
+    if !(preview_policy(st.clipboard.items[idx].text) is PreviewPolicy.Fetchable) { return () }
+    let url = lp_normalize_fetch_url(st.clipboard.items[idx].text)
+    if st.live.link_in_flight_url == url { return () }
+    if st.live.link_budget_window_ns == 0 || now_ns >= st.live.link_budget_window_ns + 60_000_000_000 {
+        st.live.link_budget_window_ns = now_ns
+        st.live.link_budget_used = 0
+    }
+    if st.live.link_budget_used >= 20 { return () }
+    st.live.http.lp.skip_media = clip_encrypt_active(st)
+    let cache_dir = app_link_preview_cache_dir(st.home)
+    let key_hex = link_cache_key_hex(url)
+    let queued = lp_net_fetch(mut st.live.http, host, url, cache_dir, key_hex, now_ns, now_s)
+    if queued {
+        // Keep a Ready preview marked Ready while refreshing so saves and failed refreshes preserve it.
+        if !(meta_status is LinkPreviewStatus.Ready) {
+            clip_set_link_status(mut st.clipboard.items[idx], LinkPreviewStatus.Pending)
+        }
+        st.live.link_in_flight_url = url
+        st.live.link_budget_used = st.live.link_budget_used + 1
+        st.dirty = true
+    }
+    let errs = lp_net_drain_pending_errs(mut st.live.http)
+    if errs.len() > 0 { app_apply_lp_errs_at(mut st, errs, now_s) }
+}
+
+/// True when a known frontmost source app `(front_bid, front_name)` permits clipboard image capture
+/// before `host_poll_clipboard_image_raw` writes any PNG bytes to disk.
+priv fn clip_image_preflight_allowed(ov: OverrideStore, front_bid: str, front_name: str) -> bool {
+    let has_front = (front_bid.len() > 0 || front_name.len() > 0) && !quit_front_is_self(front_bid, front_name)
+    !has_front || !clip_should_skip_source(ov, front_bid, front_name)
+}
+
+/// True when a freshly written clipboard PNG from a skipped source app is unreferenced and safe to unlink.
+priv fn clip_should_unlink_skipped_image(items: Vec<ClipEntry>, path: str, img_dir: str) -> bool {
+    (clip_find_image(items, path) is .None) && preview_unlink_ok(path, img_dir)
+}
+
+priv fn app_known_frontmost_source(st: LauncherState, host: HostHandle) -> (str, str) needs { Input } {
+    if !st.visible { return ("", "") }
+    let ax_raw = host_ax_read_context(host)
+    if ax_raw.len() > 0 {
+        let parsed = ContextAttachment.parse_wire(ax_raw)
+        (parsed.bundle_id, parsed.app_name)
+    } else {
+        (st.chat.ctx.bundle_id.clone(), st.chat.ctx.app_name.clone())
+    }
+}
+
+/// Update clipboard recording and keep the host change watcher in sync, skipping existing contents when enabled.
+priv fn app_set_clip_recording(mut st: LauncherState, host: HostHandle, on: bool) needs { Clipboard } {
+    let allowed = on && !st.clipboard.read_failed && history_recording_allowed(st.overrides)
+    if allowed { host_clipboard_sync(host) }
+    ClipboardHistory.set_recording(mut st.clipboard, allowed)
+    host_clipboard_watch(host, allowed)
+}
+
+priv fn app_poll_clipboard(mut st: LauncherState, host: HostHandle, mut clip_buf: [u8]) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !history_recording_allowed(st.overrides) { return }
+    if st.clipboard.recording {
+        // Expire before any recording can prune away the timer identity and leave stale search rows.
+        if st.clipboard.next_expiry_s != 0 { app_clip_expire(mut st, now_epoch_s()) }
+        if st.platform.is_macos() && st.clipboard.watched.is_some() && host_clipboard_read_rich(host, .Concealed) == "1" {
+            let keep = app_selected_clip_id(st)
+            if clip_retract(mut st.clipboard) { app_clip_removed(mut st, keep, now_epoch_s()) }
+            return
+        }
+        let keep = app_selected_clip_id(st)
+        if host_poll_clipboard_into(host, mut clip_buf) is .Some(text) {
+            st.clipboard.watched = .None
+            let (sb, sn) = host_clipboard_source(host)
+            if !clip_should_skip_source(st.overrides, sb, sn) && !clip_should_skip_text(st.overrides, text) {
+                let projection = host_clipboard_read_rich(host, .FilePaths)
+                let files = projection == "1" && clip_file_paths_valid(text)
+                let fallback = projection == "2" || (projection == "1" && !files)
+                if files && !(st.clipboard.capture is .Saved) { return }
+                if ClipboardHistory.record(mut st.clipboard, text, now_epoch_s()) {
+                    clip_set_top_source(mut st.clipboard, sb, sn)
+                    st.clipboard.watched = .Some(st.clipboard.items[0].id)
+                    if files { clip_mark_files(mut st.clipboard.items[0]) }
+                    // Plain-only capture ignores incoming flavors. It is not a request to
+                    // erase the original rich copy when the plain string already exists.
+                    if files || (fallback && st.clipboard.capture is .Saved) { let _ = ClipboardHistory.set_top_rich(mut st.clipboard, "", "") }
+                    else if st.clipboard.capture is .Saved { app_clip_capture_rich(mut st, host) }
+                    app_after_clip_recorded(mut st, keep)
+                    if fallback {
+                        app_notify_hud(mut st, host, "File group unavailable · Kept text only", 2500, std.sys.Clock.now())
+                    }
+                }
+            }
+        } else {
+            if !(st.clipboard.capture is .Saved) { return }
+            let (pre_bid, pre_name) = app_known_frontmost_source(st, host)
+            // While unlocking, a picture is held in memory and stored encrypted once the key is in.
+            let holding = clip_unlock_holds_copies(st.clipboard.unlock)
+            let enc = clip_encrypt_active(st) || holding
+            if enc && !holding && (st.clipboard.read_failed || st.rt.clip_enc_key.len() != CLIP_ENC_KEY_LEN) {
+                host_clipboard_sync(host)
+                return ()
+            }
+            if !clip_image_preflight_allowed(st.overrides, pre_bid, pre_name) {
+                host_clipboard_sync(host)
+                return ()
+            }
+            if enc { KeyStore.blob_set_capture(true) }
+            if host_poll_clipboard_image_raw(host, st.home) is .Some(raw) {
+                st.clipboard.watched = .None
+                let (sb, sn) = host_clipboard_source(host)
+                let cols: Vec<str> = std.text.split(raw, "\t")
+                if !clip_should_skip_source(st.overrides, sb, sn) {
+                    if cols.len() >= 3 {
+                        if enc && !holding && !app_clip_persist_captured_image(st, cols[0]) {
+                            return ()
+                        }
+                        let w = (std.num.parse_u64(cols[1]) ?? 0).to_u32()
+                        let h = (std.num.parse_u64(cols[2]) ?? 0).to_u32()
+                        // Charge the saved PNG now so a restart doesn't suddenly shrink history.
+                        let image_bytes = clip_stat_image_bytes(cols[0])
+                        if ClipboardHistory.record_image_sized(mut st.clipboard, cols[0], w, h, image_bytes, now_epoch_s()) {
+                            clip_set_top_source(mut st.clipboard, sb, sn)
+                            st.clipboard.watched = .Some(st.clipboard.items[0].id)
+                            ocr_auto_read_newest(mut st, host)
+                            app_after_clip_recorded(mut st, keep)
+                        }
+                    }
+                } else if cols.len() >= 1 {
+                    if enc { KeyStore.blob_remove(cols[0]) }
+                    if st.clipboard.beside.is_empty() && clip_should_unlink_skipped_image(st.clipboard.items, cols[0], host_data_path(st.home, "clip-images")) {
+                        host_unlink_file(cols[0])
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Delete Entries From the Last `mins` minutes (asked first in ⌘K): pinned rows stay; on a failed
+/// save the history goes back as it was and says so. The clips another running copy saved are taken in
+/// first: they go too, so they are counted and Undo brings them back.
+priv fn app_clip_delete_since(mut st: LauncherState, mins: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !clip_beside_first(mut st, now_ns) { return () }
+    let _ = clip_join_first(mut st)
+    let prev = st.clipboard.clone()
+    let n = ClipboardHistory.delete_since(mut st.clipboard, now_epoch_s(), (mins * 60).to_i64())
+    if n == 0 {
+        // The span it noted goes too: kept, it would later take a clip that another copy brings back.
+        st.clipboard = prev
+        return app_set_toast(mut st, "Nothing copied in that time", now_ns)
+    }
+    let gone = clip_removal_of(prev, st.clipboard)
+    if !app_commit_clipboard(mut st, move prev, now_ns) { return () }
+    app_clip_offer_removal(mut st, move gone, if n == 1 { "Deleted 1 entry" } else { "Deleted $n entries" }, now_ns)
+    app_refresh_clip_keep(mut st, .None)
+    st.selected = 0
+    st.scroll_y = 0.0
+}

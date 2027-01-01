@@ -1,0 +1,180 @@
+/// The offscreen proof and the seeded suite use the same presenter. A pump sends at most
+/// one frame. Check it before processing launcher replies, not just at the end of a step.
+namespace switchblade
+
+priv fn ks_window_cli_render(mut st: LauncherState, p: KsProof) -> bool needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if st.demo && st.headless && std.sys.Env.var("SB_PROOF_FRAMES") == .Some("1") {
+        let log = ""
+        let issue = ks_frame_walk(mut st, "rc+-gxacxg.", mut log)
+        if !issue.is_empty() { log.push("FAIL $issue\n") }
+        if !(try std.sys.write_text("${p.path}.frames", log)).is_ok() || !issue.is_empty() { return false }
+    }
+    ks_window_render(mut st, p)
+}
+
+priv fn ks_walk_check(k: KsShell, asked: KsRoute, mut log: str) -> str needs { ui.WindowHost } {
+    let m = k.win.app
+    let w = k.win.win
+    let d = w.slab.v.decl
+    let shown = if m.pages.settings.ext.page is .Package { page } && ks_ext_inside(m) { ks_side_route(page.row.key).key() } else { m.route.key() }
+    log.push("frame ${k.sent} asked=${asked.key()} shown=$shown y=${m.scroll.y}\n")
+    if !m.wants.is_empty() { return "presented before reply" }
+    if m.scroll.y < 0.0 || m.scroll.y > m.scroll.most { return "page outside scroll range" }
+    if m.route.sub != asked.sub || m.route.page != asked.page || ks_ext_inside(m) != !asked.extension.is_empty() { return "wrong page" }
+    let own = ks_nav_id(asked)
+    // A package with no side row of its own (not installed) marks Extensions.
+    let nav = if asked.extension.is_empty() || m.sidebar.items.any(|it: KsSideItem| -> bool { it.hit == own }) { own } else { ks_nav_id(KsRoute { page: "settings", sub: "extensions" }) }
+    let marked: u64 = 0
+    let title = ""
+    for item in m.sidebar.items {
+        if item.hit == nav { title = item.nav.title.clone() }
+        // A modal hides the background from accessibility, not from the display.
+        let index = d.find(item.hit) ?? continue
+        for mark in d.marks {
+            if mark.node != index || mark.flags & ui.slab.SELECTED == 0 { continue }
+            if item.hit != nav { return "wrong sidebar mark" }
+            marked += 1
+        }
+    }
+    if title.is_empty() || marked != 1 { return "missing sidebar mark" }
+    // A package page is headed by the package's own name, whichever side row stands for it.
+    if m.sidebar.packages.lookup(asked.extension) is .Some(i) { title = m.pages.settings.ext.all[i].title.clone() }
+    let id = ks_body_id().child("head")
+    let label = if asked.extension.is_empty() { id.child("heading").child("title") } else { id.child("hero").child("title").child("name") }
+    let index = d.find(label) ?? return "missing heading"
+    let box = w.slab.shown.presented[index.to_u64()]
+    let bytes = d.bytes.view_of()
+    let found = for run in k.sh.core.fb.runs {
+        let r = uh_rect_from_simd(run.rect)
+        if !box.contains(r.x + r.w * 0.5, r.y + r.h * 0.5) || run.rgba[3] == 0 { continue }
+        let off = run.byte_off.to_u64()
+        let end = off + run.byte_len.to_u64()
+        if end <= bytes.len() && (std.bytes.to_str(bytes[off..end]) ?? "") == title { break true }
+    } else { false }
+    if !found { return "wrong heading" }
+    if asked.extension.is_empty() {
+        let row: SettingRow = match asked.sub { "general" => .SummonHotkey, "appearance" => .Appearance, _ => .ClipboardHistory }
+        if d.find(ks_set_row_id(row)) is .None { return "wrong content" }
+    } else if !(m.pages.settings.ext.page is .Package { page } && page.row.key == asked.extension) { return "wrong extension" }
+    if !w.eph.focus.is_none() && d.find(w.eph.focus) is .None { return "missing keyboard focus" }
+    if m.overlay is .None {
+        // Compare the painted sidebar plate with the actual pointer router, not its own bounds.
+        let at = d.find(nav) ?? return "missing navigation row"
+        let r = w.slab.shown.presented[at.to_u64()]
+        let target = w.control(nav) ?? return "unreachable navigation row"
+        let x = r.x + r.w * 0.5
+        let y = r.y + r.h * 0.5
+        for edge in [r.x, r.right()] {
+            for dx in [-0.25f32, 0.25] {
+                let hit = w.pick(.Control, edge + dx, y) is .Some(pick) && pick.target == target.target
+                if hit != r.contains(edge + dx, y) { return "sidebar horizontal hit" }
+            }
+        }
+        for edge in [r.y, r.bottom()] {
+            for dy in [-0.25f32, 0.25] {
+                let hit = w.pick(.Control, x, edge + dy) is .Some(pick) && pick.target == target.target
+                if hit != r.contains(x, edge + dy) { return "sidebar vertical hit" }
+            }
+        }
+    }
+    if m.overlay is .Actions { sel } && ks_dropdown(m.picker) {
+        if sel >= ks_menu_items(m).len() { return "missing menu selection" }
+        let panel_id = ks_overlay_id().child("place").child("line").child("panel")
+        let panel = d.find(panel_id) ?? return "missing menu"
+        let list = panel_id.child("list")
+        let view = d.find(list) ?? return "missing menu list"
+        let focus = d.find(list.child("$sel").child("hit")) ?? return "missing selected menu row"
+        let bounds = w.slab.shown.presented[view.to_u64()]
+        let row = w.slab.shown.presented[focus.to_u64()]
+        if row.y < bounds.y || row.bottom() > bounds.bottom() { return "menu selection clipped" }
+        let r = w.slab.shown.presented[panel.to_u64()]
+        let mid = m.anchor.y + m.anchor.h * 0.5
+        if r.y < mid + KS_BUTTON_H * 0.5 && r.bottom() > mid - KS_BUTTON_H * 0.5 { return "covered menu anchor" }
+    }
+    let (_, _, warnings) = ks_window_warnings(k)
+    for issue in warnings { return "settings ${issue.kind.slug()} ${issue.ref_id} ${issue.detail} at ${issue.rect.x}, ${issue.rect.y}" }
+    ""
+}
+
+priv fn ks_frame_walk(mut st: LauncherState, trace: str, mut log: str) -> str needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let asked = KsRoute { page: "settings", sub: "general" }
+    let k = ks_window_with(st, asked, .Headless {}, 900.0, 640.0) ?? return "window unavailable"
+    defer k.sh.close()
+    k.win.win.prefer(.Instant)
+    let vs = LauncherViewState.new()
+    let ext = for it in k.win.app.sidebar.items {
+        if it.nav.route.extension.starts_with("ext:") { break it.nav.route.clone() }
+    } else {
+        // The side list holds only what he installed; the demo then walks a listed package's page.
+        let row = for r in k.win.app.pages.settings.ext.all {
+            if k.win.app.sidebar.packages.lookup(r.key) is .Some { break r.clone() }
+        } else { return "missing demo extension" }
+        ks_side_route(row.key)
+    }
+    for i: u64 in 0..(trace.len() + 2) {
+        let op: u8 = if i == 0 { 'g' } else if i > trace.len() { 'e' } else { trace.byte(i - 1) }
+        let before = k.sent
+        let y = k.win.app.scroll.y
+        let most = k.win.app.scroll.most
+        let recording = !(k.win.app.pages.settings.keys.recording is .Off)
+        let popup = !(k.win.app.overlay is .None) || recording
+        let wheel = !popup && (op == '+' || op == '-')
+        let delta: i32 = if op == '+' { -896 } else { 640 }
+        let go = !popup && (op == 'g' || op == 'c' || op == 'a' || op == 'x')
+        let listen = op == 'q' && !popup && asked.sub == "general" && !st.platform.is_linux() && y == 0.0
+        if recording && (op == 'k' || op == '!') {
+            let chord = if op == 'k' { KsCmd.Actions.chord() } else { KsChord { key: .Enter } }
+            k.win.input(.Key { key: chord.key, mods: chord.mods })
+            if !k.win.app.wants.is_empty() || !(k.win.app.overlay is .Recorder) || !ks_recording_holds(k.win.app) { return "settings shortcut ran" }
+        } else if go {
+            let sub = if op == 'g' { "general" } else if op == 'a' { "appearance" } else { "clipboard" }
+            asked = if op == 'x' { ext.clone() } else { KsRoute { page: "settings", sub } }
+            k.win.send(.Go { route: asked.clone() })
+        } else if wheel {
+            let ev = ui.HostEvent { kind: ui.EV_SCROLL, a: 0, b: delta, mods: 0, t_ns: i }
+            let input = ui.HostEvent.input(ev, 445.0, 306.0) ?? return "lost wheel"
+            k.win.input(input)
+        } else if op == 'r' && !popup {
+            if k.win.app.vw > 800.0 { k.win.input(.Resize { width: KS_MIN_W, height: KS_MIN_H }) }
+            else { k.win.input(.Resize { width: 900.0, height: 640.0 }) }
+        } else if op == 't' {
+            k.win.app.th.mode = if k.win.app.th.mode == .Dark { .Light } else { .Dark }
+            k.win.win.invalidate()
+        } else if listen || op == 'p' && !popup && asked.sub == "appearance" && y == 0.0 {
+            let id = if listen { ks_set_row_id(.SummonHotkey) } else { ks_set_row_id(.Appearance) }
+            let node = k.win.win.slab.v.decl.find(id) ?? return "missing control"
+            let row = k.win.win.slab.shown.presented[node.to_u64()]
+            k.win.input(.Down { x: row.x + 12.0, y: row.y + row.h * 0.5 })
+            k.win.input(.Up { x: row.x + 12.0, y: row.y + row.h * 0.5 })
+        } else if op == 'm' && !popup {
+            k.win.input(.Move { x: 404.0, y: 170.0 })
+        } else if op == 'e' && popup {
+            k.win.input(.Key { key: .Escape, mods: ui.slab.Mods {} })
+        } else if op == 'd' || op == 'u' {
+            k.win.input(.Key { key: if op == 'd' { .Down } else { .Up }, mods: ui.slab.Mods {} })
+        }
+        ks_window_pump(mut k)
+        if k.sent != before {
+            let issue = ks_walk_check(k, asked, mut log)
+            if !issue.is_empty() { return issue }
+        }
+        if !k.win.app.wants.is_empty() {
+            let _ = ks_apply(mut k.win, mut st, mut vs, HostHandle { raw: 0 }, i + 1)
+            ks_window_pump(mut k)
+            if k.sent == before { return "reply not presented" }
+            let issue = ks_walk_check(k, asked, mut log)
+            if !issue.is_empty() { return issue }
+        }
+        if go && k.sent == before { return "lost request" }
+        if listen && !ks_recording_holds(k.win.app) { return "recorder did not take shortcut" }
+        if op == 'p' && !popup && asked.sub == "appearance" && y == 0.0 && !(k.win.app.overlay is .Actions { .. }) { return "menu did not open" }
+        if op == '.' && k.sent != before { return "idle present" }
+        if op == 'e' && popup && (!(k.win.app.overlay is .None) || ks_recording_holds(k.win.app)) { return "menu trapped" }
+        if wheel {
+            let after = k.win.app.scroll.y
+            log.push("wheel $delta $y $after\n")
+            if after != std.num.clamp(y - delta.to_f32() / 16.0, 0.0, most) { return "window wheel at $y (max $most), delta $delta: $after" }
+        } else if (op == '.' || op == 'm' || op == 't') && k.win.app.scroll.y != y { return "window jump" }
+    }
+    ""
+}

@@ -1,0 +1,125 @@
+/// Calendar answers are cached when rebuilding the agenda, not formatted while rendering.
+namespace switchblade
+
+pub struct ScheduleResponse {
+    pub headline: str = ""
+    pub lines: Vec<str> = []
+    pub copy_text: str = ""
+    pub page: u64 = 0
+    pub calendar_id: str = ""
+    pub choice: str = ""
+    pub opener: str = ""
+    pub minutes: i64 = 0
+    pub review: Option<MeetingArm> = .None
+    pub arm: Option<MeetingArm> = .None
+}
+
+/// Work in displayed civil minutes. Round busy time outwards, and count all-day events
+/// but not birthdays synthesized from Contacts. Union in local order across DST folds.
+priv fn free_intervals(sc: ScheduleState, start: i64, end: i64, zone: i64) -> Vec<(i64, i64)> {
+    let busy: Vec<(i64, i64)> = []
+    for ev in sc.events {
+        if ev.is_birthday || ev.end_s <= ev.start_s { continue }
+        let a = ev.start_s + ScheduleEvent.start_tz(ev, zone)
+        let b = ev.end_s + ScheduleEvent.end_tz(ev, zone)
+        let first = dt_floor_div(std.num.min(a, b), 60) * 60
+        let last = dt_floor_div(std.num.max(a, b) + 59, 60) * 60
+        if last > start && first < end { busy.push((first, last)) }
+    }
+    busy.sort_by(|a: (i64, i64), b: (i64, i64)| -> std.Ordering { std.Ord.cmp(a.0, b.0) })
+    let out: Vec<(i64, i64)> = []
+    let cursor = start
+    for span in busy {
+        if span.0 > cursor { out.push((cursor, span.0)) }
+        cursor = std.num.max(cursor, span.1)
+    }
+    if cursor < end { out.push((cursor, end)) }
+    out
+}
+
+priv fn free_day(query: str, today: i64) -> Option<i64> {
+    let words = cal_words(query)
+    if words.len() == 1 { return .Some(today) }
+    let lows = cal_lows(query, words)
+    let taken: Vec<bool> = []
+    for _ in words { taken.push(false) }
+    if cal_date_at(lows, taken, 1, today, today) is .Hit { z, n } {
+        if n + 1 == lows.len() { return .Some(z) }
+    }
+    .None
+}
+
+priv fn schedule_response(sc: ScheduleState, query: str, now_s: i64, zone: i64) -> ScheduleResponse {
+    if !(sc.status is .Ready) { return ScheduleResponse {} }
+    let q = std.text.trim(query)
+    let low = std.text.lower(q)
+    if meeting_answer(sc, q, low, now_s, zone) is .Some(answer) { return answer.clone() }
+    if agenda_scope_answer(sc, low) is .Some(answer) { return answer.clone() }
+    if low != "free" && !low.starts_with("free ") { return ScheduleResponse {} }
+    let now = now_s + zone
+    let today = dt_floor_div(now, DT_DAY_S)
+    let day = free_day(q, today) ?? return ScheduleResponse {}
+    if !sc.import_note.is_empty() {
+        return ScheduleResponse { headline: "Cannot confirm free time", lines: [sc.import_note.clone()] }
+    }
+    let base = day * DT_DAY_S
+    let end = base + DT_DAY_S
+    let start = std.num.max(base, dt_floor_div(now + 59, 60) * 60)
+    let fetched = if sc.fetched_s == 0 { today } else { sched_local_day(sc.fetched_s, zone) }
+    if day < today || day + 1 >= fetched + sc.horizon_days.to_i64() || sc.events.len() >= 800 {
+        return ScheduleResponse { headline: "Day outside the complete agenda", lines: ["Refresh or choose a closer date"] }
+    }
+    let lines: Vec<str> = []
+    let title = "Free · ${dt_long_date_in(day, sc.locale)} · local time"
+    let copy = title.clone()
+    for span in free_intervals(sc, start, end, zone) {
+        let until = if span.1 == end { "24:00" } else { dt_hm24(span.1 - base) }
+        let line = "${dt_hm24(span.0 - base)} to $until"
+        copy = "$copy\n$line"
+        lines.push(line)
+    }
+    if lines.len() == 0 { return ScheduleResponse { headline: title, lines: ["No free time"] } }
+    ScheduleResponse { headline: title, lines, copy_text: copy }
+}
+
+priv const AGENDA_PAGE: u64 = 9
+
+priv fn view_schedule_response(mut vs: LauncherViewState, answer: ScheduleResponse, toast: str, clip: ui.Rect) needs { TextMeasure } {
+    let area = clip.inset(SPINE_X)
+    let line = ui.Rect.new(area.x, LIST_TOP + 16.0, area.w, 24.0)
+    view_ink_text(mut vs, line, clip, answer.headline, TYPE_ROW, 1, 0, Ink.Title, State.Rest)
+    let start = answer.page * AGENDA_PAGE
+    for i: u64 in start..std.num.min(answer.lines.len(), start + AGENDA_PAGE) {
+        view_ink_text(mut vs, line.offset(0.0, 36.0 + (i - start).to_f32() * 28.0), clip, answer.lines[i], TYPE_BODY, 0, 0, Ink.Text, State.Rest)
+    }
+    let hints: Vec<FooterHint> = []
+    if answer.lines.len() > AGENDA_PAGE { hints.push(FooterHint { label: "Page", keys: ["↑", "↓"] }) }
+    if answer.choice == "apple" { hints.push(FooterHint { label: "Save", keys: ["⌘", "↵"], primary: true }) }
+    else if answer.choice == "tasks" { hints.push(FooterHint { label: "Refresh or Review", keys: ["↵"], primary: true }) }
+    else if answer.arm is .Some { hints.push(FooterHint { label: "Cancel", keys: ["Esc"], primary: true }) }
+    else if answer.choice == "auto" { hints.push(FooterHint { label: "Arm Join", keys: ["⌘", "↵"], primary: true }) }
+    else if answer.choice.len() > 0 { hints.push(FooterHint { label: "Apply", keys: ["↵"], primary: true }) }
+    if answer.copy_text.len() > 0 { hints.push(FooterHint { label: "Copy Free Times", keys: ["↵"], primary: true }) }
+    view_emit_footer(mut vs, FooterLeft { symbol: "calendar", label: if answer.choice == "apple" || answer.choice == "tasks" { "Reminders" } else { "Schedule" } }, toast, hints, clip)
+}
+
+priv fn schedule_response_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.live.schedule.response.headline.len() == 0 { return false }
+    let p = st.live.schedule.response.page
+    if key == KEY_DOWN && (p + 1) * AGENDA_PAGE < st.live.schedule.response.lines.len() { st.live.schedule.response.page = p + 1 }
+    if key == KEY_UP && p > 0 { st.live.schedule.response.page = p - 1 }
+    if key == KEY_DOWN || key == KEY_UP { st.dirty = true; return true }
+    if key != KEY_RETURN { return false }
+    if st.live.schedule.response.choice == "auto" && !mods.only_cmd() { return true }
+    if st.live.schedule.response.calendar_id.len() > 0 {
+        agenda_apply_scope(mut st, host, now_ns)
+        return true
+    }
+    if st.live.schedule.response.choice.len() > 0 {
+        meeting_apply(mut st, host, now_ns)
+        return true
+    }
+    let text = st.live.schedule.response.copy_text.clone()
+    if text.len() > 0 { app_copy_to_clipboard(mut st, host, text, "Copied free times", now_ns) }
+    true
+}

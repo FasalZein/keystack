@@ -1,0 +1,72 @@
+namespace switchblade
+
+/// Runs the folder frame once per 1 ms turn until the first row is no longer "Reading folder…" or `ms` passed.
+/// Returns the slowest single turn in ns: the loop never waits on the read.
+priv fn folder_mail_turns(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut reads: ReadMailboxes, ms: u64) -> u64
+    needs { AppServices, std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let slowest: u64 = 0
+    while std.sys.Clock.now() < until {
+        let t0 = std.sys.Clock.now()
+        folder_mail_frame(host, mut st, mut vs, mut reads, t0)
+        slowest = std.num.max<u64>(slowest, std.sys.Clock.now() - t0)
+        if st.rows.len() > 0 && !(st.rows[0].find is .Loading) { break () }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    slowest
+}
+
+test "a folder lists through its mailbox; a hung read keeps the reading line, typing goes on, and Quit does not wait" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "folder-mail")?
+        defer { let _ = (try std.os.remove_all(root)).is_ok() }
+        let dl = "$root/Downloads"
+        std.sys.Fs.make_dir_all("$dl/nested")?
+        for name in ["alpha", "zeta", "nested/child"] { std.sys.write_text("$dl/$name", "example")? }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.rt.user_home = root.clone()
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        app_set_query_plain(mut st, "~/Downloads/")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows[0].find is .Loading
+        assert folder_mail_turns(host, mut st, mut vs, mut reads, 2000) < 50_000_000
+        assert st.rows.len() == 3 && st.rows[0].title == "nested"
+        // A disk that answers after 600 ms holds the folder reader (a stand-in read on the same thread).
+        let began = std.sys.Clock.now()
+        let _ = read_mailbox_ask(mut reads.folder, .Wait { ms: 600, value: 0 }, began)
+        app_set_query_plain(mut st, "~/Downloads/nested/")
+        app_refresh_results(mut st, mut vs, host)
+        assert folder_mail_turns(host, mut st, mut vs, mut reads, 200) < 50_000_000
+        // Still the plain reading line, not an empty list that looks like an answer.
+        assert st.rows.len() == 1 && st.rows[0].find is .Loading && st.rows[0].title == "Reading folder…"
+        assert read_mailboxes_wait_ms(reads, began + READ_HUNG_NS) == READ_HUNG_POLL_MS
+        // Typing goes on meanwhile; the newest folder waits behind the hung read and lands after it.
+        app_set_query_plain(mut st, "~/Downloads/nested/ch")
+        app_refresh_results(mut st, mut vs, host)
+        let _ = folder_mail_turns(host, mut st, mut vs, mut reads, 2000)
+        assert std.sys.Clock.now() - began >= 600_000_000
+        assert st.rows.len() == 1 && st.rows[0].title == "child"
+        assert reads.folder.spawned == 1
+        // The panel hides while a folder is read: the late answer changes nothing, the next show reads again.
+        app_set_query_plain(mut st, "~/Downloads/")
+        folder_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+        st.visible = false
+        st.input.folder = .None
+        let _ = folder_mail_turns(host, mut st, mut vs, mut reads, 300)
+        assert st.input.folder is .None && reads.folder_req is .None
+        let _ = std.sys.write_text("$dl/later", "example") ?? ()
+        st.visible = true
+        app_refresh_results(mut st, mut vs, host)
+        let _ = folder_mail_turns(host, mut st, mut vs, mut reads, 2000)
+        assert st.rows.len() == 4 && st.rows.any(|r: DisplayRow| -> bool { r.title == "later" })
+        // Quit while a read hangs: the mailbox closes at once and the read is left behind.
+        let quit_at = std.sys.Clock.now()
+        let _ = read_mailbox_ask(mut reads.folder, .Wait { ms: 600, value: 0 }, quit_at)
+        assert quit_close_readers(mut st, move reads) == 1
+        assert st.rt.quit_left_ns - quit_at < 300_000_000
+    }
+}

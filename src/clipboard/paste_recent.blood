@@ -1,0 +1,72 @@
+/// A walk remembers IDs, not private payloads or mutable row numbers. A recorded copy
+/// (even a duplicate) clears the walk; acknowledgements never consume Paste Deck cards.
+namespace switchblade
+
+pub struct RecentWalk {
+    order: Vec<ClipId> = []
+    cursor: u64 = 0
+    pressed: Option<u64> = .None
+}
+
+priv fn recent_advance(mut walk: RecentWalk, id: ClipId) {
+    if walk.cursor < walk.order.len() && walk.order[walk.cursor] == id { walk.cursor += 1 }
+}
+
+priv fn recent_allowed(e: ClipEntry, ov: OverrideStore, now_s: i64) -> bool {
+    let secs = ov.clip_retention.secs()
+    if !e.pinned && secs > 0 && now_s - e.copied_at_s >= secs { return false }
+    if clip_should_skip_source(ov, e.src_bundle, e.src_name) { return false }
+    let text = if e.kind is .Image { e.ocr_text } else { e.text }
+    // Never bypass the secret check, even when capture's opt-out or scan cap applies.
+    !clip_should_ignore_text(text, ov.ignored_patterns) && !clip_secret_within(text, text.len())
+}
+
+priv fn recent_candidate(mut h: ClipboardHistory, ov: OverrideStore, now_ns: u64, now_s: i64) -> Option<u64> {
+    let resume = h.recent.pressed is .Some(t) && now_ns >= t && now_ns - t < 60_000_000_000
+    if !resume {
+        h.recent = RecentWalk { order: Vec.with_capacity(h.items.len()) }
+        for e in h.items { h.recent.order.push(e.id) }
+    }
+    h.recent.pressed = .Some(now_ns)
+    while h.recent.cursor < h.recent.order.len() {
+        let id = h.recent.order[h.recent.cursor]
+        let pos = h.recent.cursor
+        let found = if pos < h.items.len() && h.items[pos].id == id { Option<u64>.Some(pos) } else { clip_find_id(h.items, id) }
+        if found is .Some(i) && recent_allowed(h.items[i], ov, now_s) { return .Some(i) }
+        recent_advance(mut h.recent, id)
+    }
+    .None
+}
+
+priv fn recent_notice(mut st: LauncherState, host: HostHandle, message: str, now_ns: u64) needs { AppServices } {
+    if !st.visible { host_ai_toast(host, message, 2000) }
+    app_set_toast(mut st, message, now_ns)
+}
+
+priv fn app_paste_recent(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.clipboard.recording || !st.overrides.clip_enabled || !history_recording_allowed(st.overrides) || app_paste_busy(mut st, now_ns) { return }
+    if st.is_live() {
+        // A copy just before the shortcut may precede the normal polling tick.
+        provide { Arena } {
+            let buf = std.slice.new<u8>(CLIP_POLL_CAP, 0)
+            app_poll_clipboard(mut st, host, mut buf)
+        }
+        if st.platform.is_macos() && host_clipboard_read_rich(host, .AwaitingCheck) == "1" {
+            return recent_notice(mut st, host, "Checking the new copy · Try again", now_ns)
+        }
+    }
+    let idx = recent_candidate(mut st.clipboard, st.overrides, now_ns, now_epoch_s()) ?? return recent_notice(mut st, host, "No more recent clips", now_ns)
+    let entry = st.clipboard.items[idx]
+    let id = entry.id
+    if !st.is_live() { return recent_advance(mut st.clipboard.recent, id) }
+    // An encrypted picture is decrypted into memory first, like every other paste of a clip.
+    if entry.kind is .Image && !app_clip_ensure_image_staged(st, entry.image_path) {
+        return recent_notice(mut st, host, "Couldn’t open this picture · Try again", now_ns)
+    }
+    // Plain text avoids sending hidden rich content. Do not copy on failure or show a primer.
+    let ticket = if entry.kind is .Image { host_start_paste_image(host, entry.image_path) } else { host_start_paste(host, entry.text, 0) }
+    if ticket == 0 { return recent_notice(mut st, host, "Couldn’t paste · Try again", now_ns) }
+    st.rt.late_paste = PendingPaste {}
+    st.rt.pending_paste = PendingPaste { ticket: ticket.to_i32(), started_ns: now_ns, recent: .Some(id) }
+    if st.visible { app_hide(mut st, host) }
+}

@@ -1,0 +1,138 @@
+/// Root calendar answers: `next event` and `calendar <day>` from the events already loaded.
+namespace switchblade
+
+priv const NE_NOW: i64 = 1_767_168_000
+
+priv fn ne_event(title: str, start_s: i64, end_s: i64, all_day: bool, link: str) -> ScheduleEvent {
+    ScheduleEvent {
+        start_s, end_s, all_day, cal_name: "Work", title: title.clone(), location: "", url: "", notes: "",
+        video_provider: if link.len() > 0 { VideoProvider.Zoom } else { VideoProvider.None }, video_url: link.clone(),
+    }
+}
+
+priv fn ne_state(move events: Vec<ScheduleEvent>) -> ScheduleState {
+    ScheduleState { status: ScheduleStatus.Ready, events, fetched_s: NE_NOW }
+}
+
+test "the next-event phrases and calendar days are understood, other text is not" {
+    let today = NE_NOW / 86400
+    for q in ["next event", "Next Meeting", "  next appointment ", "upcoming meeting"] {
+        assert calendar_ask(q, today) == CalendarAsk.Next
+    }
+    assert calendar_ask("calendar today", today) == CalendarAsk.Day(0)
+    assert calendar_ask("Calendar Tomorrow", today) == CalendarAsk.Day(1)
+    // 2025-12-31 is a Wednesday.
+    assert calendar_ask("calendar wednesday", today) == CalendarAsk.Day(0)
+    assert calendar_ask("calendar thu", today) == CalendarAsk.Day(1)
+    assert calendar_ask("calendar monday", today) == CalendarAsk.Day(5)
+    for q in ["next", "event", "calendar", "calendar soon", "next events please", ""] {
+        assert calendar_ask(q, today) == CalendarAsk.None
+    }
+}
+
+test "next event: one row with title, start time and time left, link or not" {
+    let sc = ne_state([
+        ne_event("Holiday", NE_NOW - 3600, NE_NOW + 82800, true, ""),
+        ne_event("Standup", NE_NOW + 1500, NE_NOW + 2400, false, ""),
+        ne_event("Review", NE_NOW + 7200, NE_NOW + 9000, false, "https://zoom.us/j/1"),
+    ])
+    let rows = calendar_answer_rows(sc, .Next, NE_NOW, 0, Platform.MacOS, CmdId { raw: 7 })
+    assert rows.len() == 1
+    assert rows[0].title == "Standup"
+    assert rows[0].subtitle.ends_with("in 25 min")
+    assert rows[0].cmd_id.raw == 7 && rows[0].uri_key != "cmd:schedule"
+    assert rows[0].sf_symbol == "calendar"
+    let later = calendar_answer_rows(sc, .Next, NE_NOW + 1600, 0, Platform.MacOS, CmdId { raw: 7 })
+    assert later[0].title == "Standup" && later[0].subtitle.ends_with("now · 14 min left")
+    let linked = calendar_answer_rows(sc, .Next, NE_NOW + 2400, 0, Platform.MacOS, CmdId { raw: 7 })
+    assert linked[0].title == "Review" && linked[0].sf_symbol == "video.fill"
+    assert linked[0].subtitle.ends_with("in 1h 20m")
+}
+
+test "a block running for an hour gives way to the meeting that starts next" {
+    let sc = ne_state([
+        ne_event("Focus", NE_NOW - 3600, NE_NOW + 7200, false, ""),
+        ne_event("Call", NE_NOW + 600, NE_NOW + 1200, false, "https://zoom.us/j/2"),
+    ])
+    let none = ne_event("", 0, 0, false, "")
+    assert (ScheduleState.next_event(sc, NE_NOW) ?? none.clone()).title == "Call"
+    assert (ScheduleState.next_event(sc, NE_NOW + 1300) ?? none).title == "Focus"
+}
+
+test "all-day events are never next, and an empty calendar says so" {
+    let sc = ne_state([ne_event("Holiday", NE_NOW, NE_NOW + 86400, true, "")])
+    assert ScheduleState.next_event(sc, NE_NOW) is .None
+    let rows = calendar_answer_rows(sc, .Next, NE_NOW, 0, Platform.MacOS, CmdId { raw: 1 })
+    assert rows.len() == 1 && rows[0].title == "No upcoming events"
+}
+
+test "without calendar access the row asks for it instead of showing events" {
+    for status in [ScheduleStatus.NeedsPermission, ScheduleStatus.Denied] {
+        let sc = ScheduleState { status }
+        let rows = calendar_answer_rows(sc, .Next, NE_NOW, 0, Platform.MacOS, CmdId { raw: 3 })
+        assert rows.len() == 1 && rows[0].title == "Allow calendar access" && rows[0].cmd_id.raw == 3
+    }
+    let un = calendar_answer_rows(ScheduleState { status: ScheduleStatus.Unavailable }, .Next, NE_NOW, 0, Platform.Windows, CmdId { raw: 3 })
+    assert un[0].title == "Calendar unavailable"
+}
+
+test "the person sees the real title in a normal run, and other programs do not get it" {
+    let sc = ne_state([ne_event("Doctor", NE_NOW + 600, NE_NOW + 1200, false, "")])
+    for ask in [CalendarAsk.Next, CalendarAsk.Day(0)] {
+        let rows = calendar_answer_rows(sc, ask, NE_NOW, 0, Platform.MacOS, CmdId { raw: 1 })
+        assert rows[0].title == "Doctor" && ui_root_row_redacts(rows[0])
+    }
+    let free = calendar_answer_rows(sc, .Day(3), NE_NOW, 0, Platform.MacOS, CmdId { raw: 1 })
+    assert !ui_root_row_redacts(free[0])
+}
+
+test "calendar tomorrow lists tomorrow's events, all-day included, and says when the day is free" {
+    let sc = ne_state([
+        ne_event("Today", NE_NOW + 600, NE_NOW + 1200, false, ""),
+        ne_event("Trip", NE_NOW + 86400, NE_NOW + 2 * 86400, true, ""),
+        ne_event("Lunch", NE_NOW + 86400 + 43200, NE_NOW + 86400 + 46800, false, ""),
+    ])
+    let rows = calendar_answer_rows(sc, .Day(1), NE_NOW, 0, Platform.MacOS, CmdId { raw: 1 })
+    assert rows.len() == 2 && rows[0].title == "Trip" && rows[1].title == "Lunch"
+    assert rows[0].subtitle == "All Day"
+    let free = calendar_answer_rows(sc, .Day(3), NE_NOW, 0, Platform.MacOS, CmdId { raw: 1 })
+    assert free.len() == 1 && free[0].title.starts_with("No events")
+}
+
+test "the demo calendar answers next event on top of Root with the Schedule command" {
+    let sc = ScheduleState.demo(NE_NOW, 0)
+    let cmds = builtin_commands_for(Platform.MacOS)
+    let ov = OverrideStore.new()
+    let rows: Vec<DisplayRow> = [DisplayRow { kind: DisplayRowKind.Command, title: "Join Next Meeting", subtitle: "", kind_label: "Command", copy_text: "", uri_key: "cmd:join_next_meeting" }]
+    inject_root_calendar_rows(mut rows, sc, cmds, ov, "next event", NE_NOW, 0, Platform.MacOS)
+    assert rows.len() == 2 && rows[0].title == "Switchblade Ranking & Motion Review"
+    assert rows[0].subtitle.ends_with("in 15 min")
+    assert cmd_at(cmds, rows[0].cmd_id).slug == "cmd:schedule"
+    let plain: Vec<DisplayRow> = []
+    inject_root_calendar_rows(mut plain, sc, cmds, ov, "safari", NE_NOW, 0, Platform.MacOS)
+    assert plain.len() == 0
+    assert OverrideStore.hide(mut ov, "cmd:schedule")
+    inject_root_calendar_rows(mut plain, sc, cmds, ov, "next event", NE_NOW, 0, Platform.MacOS)
+    assert plain.len() == 0
+}
+
+test "typing next event in demo Root shows the event on top and Return opens Schedule" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.platform = Platform.MacOS
+            st.catalog.cmds = builtin_commands_for(Platform.MacOS)
+            st.live.schedule = ScheduleState.demo(now_epoch_s(), st.rt.tz_offset_s)
+            app_set_query_plain(mut st, "next event")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() > 0 && st.rows[0].title == "Switchblade Ranking & Motion Review"
+            assert st.rows[0].subtitle.ends_with("in 15 min")
+            st.selected = 0
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 100)
+            assert st.mode is ViewMode.Schedule
+        }
+    }
+}

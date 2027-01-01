@@ -1,0 +1,193 @@
+namespace switchblade
+
+priv fn v3_same(v3: str, v2: str) {
+    let a = parse_ext_manifest(v3, true)
+    let b = parse_ext_manifest(v2, true)
+    let why = ""
+    for d in a.diagnostics { why.push("v3: ${ext_format_diagnostic(d)}; ") }
+    for d in b.diagnostics { why.push("v2: ${ext_format_diagnostic(d)}; ") }
+    assert why == ""
+    assert a.ok && b.ok
+    assert ext_format_permissions(a.manifest) == ext_format_permissions(b.manifest)
+    assert ext_rights(a.manifest) == ext_rights(b.manifest)
+    assert a.manifest.wasm_grants == b.manifest.wasm_grants && a.manifest.adds == b.manifest.adds && a.manifest.replaces == b.manifest.replaces
+    assert a.manifest.wasm == b.manifest.wasm && a.manifest.script == b.manifest.script && a.manifest.slug == b.manifest.slug
+}
+
+test "schema 3 reads into the same description and rights as schema 2" {
+    let v2 = "schema = 2\nabi = 1\nslug = \"github\"\ntitle = \"GitHub\"\nversion = \"0.1.0\"\nwasm = \"plugin.wasm\"\n\n[capabilities]\nhttp = [\"api.github.com\"]\nsecrets = true\nclipboard = \"write\"\nnotify = true\nopen = [\"https://\"]\n\n[[commands]]\nname = \"prs\"\ntitle = \"Search Pull Requests\"\nmode = \"view\"\n"
+    let v3 = "schema = 3\nslug = \"github\"\ntitle = \"GitHub\"\nversion = \"0.1.0\"\nrun = \"plugin.wasm\"\n\n[needs]\ninternet = [\"api.github.com\"]\nsecrets = true\nclipboard = \"write\"\nnotices = true\nopen = [\"https://\"]\n\n[[commands]]\nname = \"prs\"\ntitle = \"Search Pull Requests\"\nmode = \"view\"\n"
+    v3_same(v3, v2)
+    // A level-one need sets the level by itself.
+    v3_same("schema = 3\nslug = 'demo'\ntitle = 'Demo'\nrun = 'main.ts'\n[needs]\nprograms = ['/usr/bin/printf']\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n",
+        "schema = 2\nabi = 1\nfeatures = 1\nslug = 'demo'\ntitle = 'Demo'\nscript = 'main.ts'\n[capabilities]\nprograms = ['/usr/bin/printf']\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n")
+    // Places: a screen is replaced (or wrapped), any other place is added to.
+    v3_same("schema=3\nslug='ledger'\ntitle='Ledger'\nrun='main.wasm'\n[[commands]]\nname='show'\ntitle='Show'\n[[places]]\nat='calculator.history'\ncommand='show'\n", screen_test_manifest())
+    v3_same("schema=3\nslug='ledger'\ntitle='Ledger'\nrun='main.wasm'\n[[commands]]\nname='show'\ntitle='Show'\n[[places]]\nat='calculator.history'\ncommand='show'\nmode='wrap'\n",
+        std.text.replace(screen_test_manifest(), "'replace'", "'wrap'"))
+    v3_same("schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[[commands]]\nname='copy'\ntitle='Copy as Markdown Link'\n[[places]]\nat='snippet.row.actions'\ncommand='copy'\n",
+        row_test_manifest("snippet.row.actions", "fixture"))
+    assert parse_ext_manifest("schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[[commands]]\nname='copy'\ntitle='Copy'\n[[places]]\nat='snippet.row.actions'\ncommand='copy'\n", true).manifest.adds.len() == 1
+}
+
+test "a placed command that gets your rows cannot contact a site, and the refusal says why" {
+    let raw = "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[needs]\ninternet=['a.org']\n[[commands]]\nname='copy'\ntitle='Copy'\n[[places]]\nat='clipboard.row.actions'\ncommand='copy'\n"
+    let parsed = parse_ext_manifest(raw, true)
+    assert !parsed.ok && parsed.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.places" && d.message.contains("cannot also contact a site") })
+    assert parse_ext_manifest(std.text.replace(raw, "[needs]\ninternet=['a.org']\n", ""), true).ok
+}
+
+test "schema 1 and 2 texts are read unchanged and schema 4 is still refused" {
+    assert ext_v3_text(screen_test_manifest()) is .None
+    assert ext_v3_text("schema = 1\nslug = 'a'\n") is .None
+    assert ext_v3_text("slug = 'a'\n[x]\nschema = 3\n") is .None
+    let four = parse_ext_manifest("schema = 4\nslug = 'a'\ntitle = 'A'\n[[commands]]\nname = 'o'\nurl = 'https://a.org'\n", true)
+    assert !four.ok && four.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.unsupported_schema" })
+}
+
+test "every sample in plugins/ upgrades to schema 3 that reads back the same description and rights" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for name in ["clip-cards", "coin-flip", "copy-field", "count-text", "desk-cards", "deutsch", "estuary", "focus-line", "github", "hackernews", "history-count", "history-ledger", "markdown-link-ts", "markdown-link", "marked-names", "measures", "one-button", "pace", "page-keys", "quiet-root", "quote-clip", "signature", "status-first", "ultraviolet", "uuid", "word-card"] {
+            let path = "plugins/$name/switchblade.toml"
+            let bytes = (try std.sys.Fs.read(path)).ok() ?? { assert false; return }
+            let src = bytes.to_str() ?? { assert false; return }
+            if !parse_ext_manifest(src, true).ok || parse_ext_manifest(src, true).manifest.schema != 2 { continue }
+            let up = ext_v3_upgrade(src)
+            let got = if up.is_some() { "" } else { path.clone() }
+            assert got == ""
+            n += 1
+        }
+        assert n > 10
+    }
+}
+
+test "ext upgrade writes schema 3 beside the old file and never overwrites" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-upgrade")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let old = screen_test_manifest()
+        std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(old))?
+        assert ext_cli_upgrade(["ext", "upgrade", tmp.clone()]) == 0
+        let text = std.sys.Fs.read("$tmp/switchblade.v3.toml")?.to_str() ?? ""
+        assert text.starts_with("schema = 3") && text.contains("[[places]]") && text.contains("at = 'calculator.history'")
+        assert (std.sys.Fs.read("$tmp/switchblade.toml")?.to_str() ?? "") == old
+        assert ext_cli_upgrade(["ext", "upgrade", tmp.clone()]) != 0
+    }
+}
+
+test "what the Raycast importer writes reads as its older schema 2 text did" {
+    let rest = "version = \"0.1.0\"\nslug = \"demo\"\ntitle = \"Demo\"\n"
+    let command = "[[commands]]\nname = \"find\"\ntitle = \"Find\"\nmode = \"view\"\n[[commands.arguments]]\nname = \"key\"\noptional = true\ntype = \"password\"\n"
+    v3_same("schema = 3\nrun = \"main.raycast\"\n$rest[needs]\nstore = true\nnotices = true\nclipboard = \"write\"\nopen = [\"https\"]\ninternet = [\"a.org\"]\n$command",
+        "schema = 2\nabi = 1\nfeatures = 1\nscript = \"main.raycast\"\n$rest[capabilities]\nstore = true\nnotify = true\nclipboard = \"write\"\nopen = [\"https\"]\nhttp = [\"a.org\"]\n$command")
+    v3_same("schema = 3\nrun = \"main.raycast\"\n$rest[needs]\n$command", "schema = 2\nabi = 1\nfeatures = 1\nscript = \"main.raycast\"\n$rest[capabilities]\n$command")
+}
+
+test "install rewrites the run file of a schema 3 description" {
+    let src = "schema = 3\nslug = 'demo'\ntitle = 'Demo'\nrun = 'plugin.wasm'\n[[commands]]\nname = 'run'\ntitle = 'Run'\n"
+    assert parse_ext_manifest(src, true).ok
+    let .Some(updated) = ext_installed_manifest(src, "module-1/plugin.wasm") else { assert false; return }
+    let again = parse_ext_manifest(updated, true)
+    assert again.ok && again.manifest.wasm == "module-1/plugin.wasm" && updated.starts_with("schema = 3")
+}
+
+test "the schema 3 example loads without a features line, and any schema but 1, 2 or 3 is refused naming the newest" {
+    let p = parse_ext_manifest("schema = 3\nslug = 'crates'\ntitle = 'Crates'\nversion = '1.0.0'\nrun = 'main.ts'\n[needs]\ninternet = ['crates.io']\nclipboard = 'write'\nsecrets = true\n[[settings]]\nname = 'token'\ntype = 'password'\nsites = ['crates.io']\n[[commands]]\nname = 'search'\ntitle = 'Search Crates'\nmode = 'view'\n", true)
+    let why = ""
+    for d in p.diagnostics { why.push("${ext_format_diagnostic(d)}; ") }
+    assert why == "" && p.ok && p.manifest.script == "main.ts"
+    assert parse_ext_manifest("schema = 3 # newest\nslug = 'a'\ntitle = 'A'\n[[commands]]\nname = 'o'\ntitle = 'O'\nurl = 'https://a.org'\n", true).ok
+    for v in ["39", "3.5", "0", "4", "30"] {
+        let q = parse_ext_manifest("schema = $v\nslug = 'a'\ntitle = 'A'\n[[commands]]\nname = 'o'\ntitle = 'O'\nurl = 'https://a.org'\n", true)
+        assert !q.ok
+        let all = ""
+        for d in q.diagnostics { all.push(ext_format_diagnostic(d)) }
+        assert v == "3.5" || all.contains("3 is the newest")
+    }
+}
+
+test "each place says what it gives, and a need it cannot have beside it is refused naming the place and why" {
+    let base = "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[needs]\nNEED\n[[commands]]\nname='copy'\ntitle='Copy'\n[[places]]\nat='clipboard.row.actions'\ncommand='copy'\n"
+    for (need, words) in [("internet=['a.org']", "contact a site"), ("store=true", "save data"), ("secrets=true", "keep passwords"), ("selection=true", "read the selected text"), ("programs=['/usr/bin/printf']", "use more than clipboard write and notices")] {
+        let parsed = parse_ext_manifest(std.text.replace(base, "NEED", need), true)
+        assert !parsed.ok
+        let all = ""
+        for d in parsed.diagnostics { all.push("${d.message}\n") }
+        // The place and what it gives are named; the schema 2 wording an author of schema 3 never wrote is not shown.
+        assert all.contains("the place clipboard.row.actions gives the command 'copy' this: Read the chosen clipboard item’s text") && all.contains("cannot also $words")
+        assert !all.contains("features") && !all.contains("schema 2")
+    }
+    let screen = parse_ext_manifest("schema=3\nslug='ledger'\ntitle='Ledger'\nrun='main.wasm'\n[needs]\nstore=true\n[[commands]]\nname='show'\ntitle='Show'\n[[places]]\nat='calculator.history'\ncommand='show'\n", true)
+    assert !screen.ok && screen.diagnostics.any(|d: ExtDiagnostic| -> bool { d.message.contains("the place calculator.history gives the command 'show' this:") && d.message.contains("cannot also save data") })
+    // Schema 2 keeps its own words.
+    let two = parse_ext_manifest(std.text.replace(row_test_manifest("snippet.row.actions", "fixture"), "[[commands]]", "[capabilities]\nstore = true\n[[commands]]"), true)
+    assert !two.ok && two.diagnostics.any(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.adds" && d.message.contains("features 2") })
+    assert parse_ext_manifest(std.text.replace(base, "NEED", "clipboard='write'"), true).ok
+}
+
+test "colours, interface words, keys and units stand in one schema 3 package, also beside a command" {
+    let looks = "[strings]\n\"Pinned\" = \"Angeheftet\"\n[theme]\nbackground = \"#1D1435\"\nforeground = \"#FAF2FF\"\naccent = \"#CDACFF\"\n[[units]]\nname = 'smoot'\nkind = 'length'\nfactor = '1.7018'\n"
+    let code = "schema = 3\nslug = 'team'\ntitle = 'Team'\nrun = 'main.wasm'\n[[commands]]\nname = 'show'\ntitle = 'Show'\nmode = 'view'\n"
+    let script = std.text.replace(code, "main.wasm", "main.ts")
+    for src in ["$code$looks", "schema = 3\nslug = 'team'\ntitle = 'Team'\n$looks", "${script}[keys]\nhalf-page-up = ['f7']\n[[units]]\nname = 'smoot'\nkind = 'length'\nfactor = '1.7018'\n"] {
+        let p = parse_ext_manifest(src, true)
+        let why = ""
+        for d in p.diagnostics { why.push("${ext_format_diagnostic(d)}; ") }
+        assert why == ""
+        assert p.ok && p.manifest.units.len() == 1 && p.manifest.units[0].scale == 1.7018
+    }
+    let both = parse_ext_manifest("$code$looks", true).manifest
+    assert both.commands.len() == 1 && both.wasm == "main.wasm" && both.texts.part == "strings" && both.texts.strings.pairs.len() == 1 && both.wasm_grants.palette.is_some()
+    // Each look is still checked on its own.
+    assert !parse_ext_manifest("${code}[[units]]\nname = 'smoot'\nkind = 'length'\nfactor = '-1'\n", true).ok
+    assert !parse_ext_manifest("${code}[strings]\n\"Not a label\" = \"x\"\n", true).ok
+    assert !parse_ext_manifest("${code}[theme]\nbackground = \"red\"\n", true).ok
+    // Looks without code ask for nothing.
+    assert !parse_ext_manifest("schema = 3\nslug = 'team'\ntitle = 'Team'\n[needs]\nstore = true\n$looks", true).ok
+    // Schema 2 keeps its rule: looks stand alone there.
+    assert !parse_ext_manifest("schema = 2\nabi = 1\nfeatures = 2\nslug = 'team'\ntitle = 'Team'\nwasm = 'main.wasm'\n[[commands]]\nname = 'show'\ntitle = 'Show'\nmode = 'view'\n[[units]]\nname = 'smoot'\nkind = 'length'\nfactor = '1.7018'\n", true).ok
+}
+
+priv fn v3_theme() -> str { "[theme]\nbackground = \"#1D1435\"\nforeground = \"#FAF2FF\"\naccent = \"#CDACFF\"\n" }
+
+priv fn v3_why(p: ExtParseResult) -> str {
+    let why = ""
+    for d in p.diagnostics { why.push("${ext_format_diagnostic(d)}; ") }
+    why
+}
+
+test "a package of looks with a command that runs a program is a normal package at its own level, not colours" {
+    let cmds = "schema = 3\nslug = 'team'\ntitle = 'Team'\n[[commands]]\nname = 'go'\ntitle = 'Go'\nargv = ['/usr/bin/open', '-a', 'Terminal']\n[[commands]]\nname = 'as'\ntitle = 'As'\napplescript = 'tell application \"Finder\" to activate'\n"
+    let p = parse_ext_manifest("$cmds${v3_theme()}", true)
+    assert v3_why(p) == ""
+    assert p.ok && p.manifest.wasm_grants.features == 0 && inventory_kind(p.manifest) != "Colours"
+    let open = parse_ext_manifest("schema = 3\nslug = 'team'\ntitle = 'Team'\n[[commands]]\nname = 'site'\ntitle = 'Site'\nurl = 'https://a.org'\n${v3_theme()}", true)
+    assert open.ok && open.manifest.wasm_grants.features == 2 && inventory_kind(open.manifest) == "Colours"
+}
+
+test "a look never changes the level: code by wasm=, script= or run keeps its level, and level 2 still needs places" {
+    let w = parse_ext_manifest("schema = 3\nslug = 'team'\ntitle = 'Team'\nwasm = 'main.wasm'\n[[commands]]\nname = 'show'\ntitle = 'Show'\nmode = 'view'\n${v3_theme()}", true)
+    assert v3_why(w) == "" && w.ok && w.manifest.wasm_grants.features == 0
+    let s = parse_ext_manifest("schema = 3\nslug = 'team'\ntitle = 'Team'\nscript = 'main.ts'\n[[commands]]\nname = 'show'\ntitle = 'Show'\nmode = 'view'\n[strings]\n\"Pinned\" = \"Angeheftet\"\n", true)
+    assert v3_why(s) == "" && s.ok && s.manifest.wasm_grants.features == 1
+    let code = "schema = 3\nabi = 1\nfeatures = 2\nslug = 'team'\ntitle = 'Team'\nrun = 'main.ts'\n[[commands]]\nname = 'show'\ntitle = 'Show'\nmode = 'view'\n"
+    assert !parse_ext_manifest(code, true).ok
+    assert !parse_ext_manifest("${code}[[units]]\nname = 'smoot'\nkind = 'length'\nfactor = '1.7018'\n", true).ok
+}
+
+test "a look beside a placed command is allowed, and every refused reason comes in one sentence naming the places" {
+    let base = "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[[commands]]\nname='copy'\ntitle='Copy'\n[[commands]]\nname='other'\ntitle='Other'\n[[places]]\nat='clipboard.row.actions'\ncommand='copy'\n[[places]]\nat='snippet.row.actions'\ncommand='other'\n"
+    let p = parse_ext_manifest("$base${v3_theme()}", true)
+    assert v3_why(p) == "" && p.ok && p.manifest.wasm_grants.palette.is_some()
+    let q = parse_ext_manifest(std.text.replace("$base${v3_theme()}", "run='main.wasm'\n", "run='main.wasm'\n[needs]\nstore=true\nselection=true\n"), true)
+    let why = v3_why(q)
+    assert !q.ok && !why.contains("schema 2") && !why.contains("features")
+    let places = q.diagnostics.filter(|d: ExtDiagnostic| -> bool { d.code == "ext.manifest.places" })
+    assert places.len() == 1 && places[0].message.contains("clipboard.row.actions") && places[0].message.contains("snippets.row.actions")
+        && places[0].message.contains("save data") && places[0].message.contains("read the selected text")
+    // A reason that is not a need is named in the same sentence.
+    let both = parse_ext_manifest(std.text.replace(base, "run='main.wasm'\n", "run='main.wasm'\nscript='main.ts'\n[needs]\nstore=true\n"), true)
+    let all = v3_why(both)
+    assert !both.ok && !all.contains("schema 2") && all.contains("save data") && all.contains("one run file")
+}

@@ -1,0 +1,241 @@
+/// Registering the summon hotkey in the running app: commit with rollback, host confirmations, the
+/// recorder, and the Settings row actions.
+namespace switchblade
+
+/// Check conflicts and register the very same chord, even if a launcher starts or stops in between.
+@derive(Copy)
+priv struct SummonPlan {
+    pref: SummonHotkey
+    target: SummonHotkey
+    spotlight: bool
+    /// Take over a Windows-owned chord, asked for in the recorder first.
+    force: bool = false
+}
+
+priv fn summon_plan(st: LauncherState, pref: SummonHotkey) -> SummonPlan needs { Input } {
+    let mac = st.platform.is_macos() && st.is_live()
+    let spotlight = if mac { host_spotlight_cmd_space_active() } else { st.panel.spotlight_owns_cmd_space }
+    let target = if mac && pref is .Auto { summon_free_target(spotlight, Input.other_launcher_keys()) }
+        else { summon_resolve_target(st.platform, pref, spotlight) }
+    SummonPlan { pref, target, spotlight }
+}
+
+@derive(Copy)
+priv enum SpotlightPolicy { OpenSettings, Silent, KeepSpotlight }
+
+/// Roll back on registration failure. Callers persist the preference, not the resolved chord.
+priv fn app_commit_summon(mut st: LauncherState, host: HostHandle, plan: SummonPlan, policy: SpotlightPolicy) -> Result<str, str> needs { AppServices } {
+    let next = plan.pref
+    let target = plan.target
+    let force_override = plan.force
+    if !st.is_live() {
+        if summon_unsupported_error(st.platform, target) is .Some(err) {
+            return .Err(err)
+        }
+        let (demo_kc, demo_mods) = summon_hotkey_chord(target)
+        if hotkey_os_reserved(st.platform, demo_kc, demo_mods) {
+            return .Err("${app_summon_hotkey_compact_label(st, target)} is reserved by ${hotkey_os_name(st.platform)}")
+        }
+        let disabled_sp = st.platform.is_macos() && target is SummonHotkey.CmdSpace && st.panel.spotlight_owns_cmd_space
+        if target is SummonHotkey.CmdSpace && st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = false }
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = true
+        st.panel.assigned_summon_trigger = ""
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = force_override && !(next is SummonHotkey.Auto) && hotkey_win_can_override(st.platform, demo_kc, demo_mods)
+        app_sync_hotkey_cmds(mut st)
+        let lbl = app_summon_hotkey_compact_label(st, target)
+        let msg = if next is SummonHotkey.Auto { "Summon hotkey reset to $lbl" } else if disabled_sp { "Summon set to ⌘Space (Spotlight ⌘Space disabled)" } else { "Summon hotkey set to $lbl" }
+        return .Ok(msg)
+    }
+    let sp_active = plan.spotlight
+    if st.platform.is_macos() { st.panel.spotlight_owns_cmd_space = sp_active }
+    let (next_kc, next_mods) = summon_hotkey_chord(target)
+    let prev = st.panel.active_summon_hotkey
+    let prev_reg = st.panel.active_hotkey_registered
+    let (prev_kc, prev_mods) = summon_hotkey_chord(prev)
+    let next_lbl = app_summon_hotkey_compact_label(st, target)
+    let prev_lbl = app_summon_hotkey_compact_label(st, prev)
+    if summon_unsupported_error(st.platform, target) is .Some(err) {
+        return .Err(err)
+    }
+    if hotkey_os_reserved(st.platform, next_kc, next_mods) {
+        return .Err("$next_lbl is reserved by ${hotkey_os_name(st.platform)}")
+    }
+    if !st.platform.is_macos() {
+        let want_ov = force_override && !(next is SummonHotkey.Auto) && hotkey_win_can_override(st.platform, next_kc, next_mods)
+        let next_wire = hotkey_register_mods(st.platform, next_kc, next_mods, want_ov)
+        let prev_ov = st.overrides.summon_hotkey_override && prev == st.overrides.summon_hotkey
+        let prev_wire = hotkey_register_mods(st.platform, prev_kc, prev_mods, prev_ov)
+        if !host_register_summon_hotkey(host, next_kc.to_u64(), next_wire) {
+            let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_wire)
+            st.panel.active_hotkey_registered = restored
+            if !restored { st.panel.assigned_summon_trigger = "" }
+            if st.platform.is_linux() {
+                return .Err(if restored {
+                    "$next_lbl is unavailable — staying on $prev_lbl"
+                } else {
+                    "Couldn’t bind $next_lbl — bind keystack --toggle in your compositor"
+                })
+            }
+            return .Err(if restored { "$next_lbl is already in use" } else { "No summon shortcut available" })
+        }
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = !st.panel.summon_hyprland
+        st.panel.assigned_summon_trigger = ""
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = want_ov
+        app_sync_hotkey_cmds(mut st)
+        if st.panel.summon_hyprland {
+            return .Ok("Saved $next_lbl — bind keystack --toggle in Hyprland")
+        }
+        return .Ok(if next is SummonHotkey.Auto { "Summon hotkey reset to $next_lbl" } else { "Summon hotkey set to $next_lbl" })
+    }
+    let want_cmd = target is SummonHotkey.CmdSpace
+    if want_cmd && sp_active && policy is .KeepSpotlight { return .Err("Spotlight uses ⌘Space") }
+    if want_cmd && sp_active && !host_set_spotlight_cmd_space(false) {
+        st.panel.spotlight_owns_cmd_space = host_spotlight_cmd_space_active()
+        if policy is .OpenSettings { host_open_keyboard_shortcuts() }
+        app_sync_hotkey_cmds(mut st)
+        return .Err("Turn off Spotlight’s ⌘Space shortcut in System Settings")
+    }
+    if want_cmd { st.panel.spotlight_owns_cmd_space = false }
+    host_unregister_summon_hotkey(host)
+    if host_register_summon_hotkey(host, next_kc.to_u64(), next_mods) {
+        st.panel.active_summon_hotkey = target
+        st.panel.active_hotkey_registered = true
+        st.overrides.summon_hotkey = next
+        st.overrides.summon_hotkey_override = false
+        app_sync_hotkey_cmds(mut st)
+        let msg = if next is SummonHotkey.Auto { "Summon hotkey reset to $next_lbl" } else if want_cmd && sp_active { "Summon set to ⌘Space (Spotlight ⌘Space disabled)" } else { "Summon hotkey set to $next_lbl" }
+        return .Ok(msg)
+    }
+    if want_cmd && sp_active {
+        let _ = host_set_spotlight_cmd_space(true)
+        st.panel.spotlight_owns_cmd_space = host_spotlight_cmd_space_active()
+    }
+    let restored = prev_reg && host_register_summon_hotkey(host, prev_kc.to_u64(), prev_mods)
+    st.panel.active_summon_hotkey = prev
+    st.panel.active_hotkey_registered = restored
+    app_sync_hotkey_cmds(mut st)
+    .Err(if restored { "$next_lbl is held by another app — staying on $prev_lbl" } else { "$next_lbl is unavailable — no summon shortcut active" })
+}
+
+/// Apply an async host confirmation, reassignment, or refusal for the summon hotkey
+/// (e.g. Wayland GlobalShortcuts portal `BindShortcuts` response or `ShortcutsChanged`).
+priv fn app_on_summon_hotkey_status(mut st: LauncherState, bound: bool, trigger: str) {
+    let next_trig = if bound { std.text.trim(trigger) } else { "" }
+    let eff_bound = bound && (!st.panel.summon_hyprland || next_trig.len() > 0)
+    let next_hk = if next_trig.len() > 0 {
+        match parse_summon_hotkey(next_trig, st.platform) {
+            .Some(hk) => if hk is SummonHotkey.Auto { st.panel.active_summon_hotkey } else { hk }
+            .None => st.panel.active_summon_hotkey
+        }
+    } else {
+        st.panel.active_summon_hotkey
+    }
+    if st.panel.active_hotkey_registered == eff_bound
+        && st.panel.assigned_summon_trigger == next_trig
+        && st.panel.active_summon_hotkey == next_hk {
+        return ()
+    }
+    st.panel.active_hotkey_registered = eff_bound
+    st.panel.assigned_summon_trigger = next_trig
+    st.panel.active_summon_hotkey = next_hk
+    app_sync_hotkey_cmds(mut st)
+    st.dirty = true
+}
+
+/// Restore the previously active summon chord after a failed `overrides.tsv` write.
+priv fn app_rollback_summon_hotkey(mut st: LauncherState, host: HostHandle, prev_pref: SummonHotkey, prev_active: SummonHotkey, prev_reg: bool, prev_sp: bool) needs { AppServices } {
+    st.overrides.summon_hotkey = prev_pref
+    st.panel.active_summon_hotkey = prev_active
+    st.panel.assigned_summon_trigger = ""
+    if st.is_live() && st.platform.is_macos() && st.panel.spotlight_owns_cmd_space != prev_sp {
+        let _ = host_set_spotlight_cmd_space(prev_sp)
+        st.panel.spotlight_owns_cmd_space = host_spotlight_cmd_space_active()
+    } else { st.panel.spotlight_owns_cmd_space = prev_sp }
+    if st.is_live() {
+        host_unregister_summon_hotkey(host)
+        if prev_reg {
+            let (kc, mods) = summon_hotkey_chord(prev_active)
+            let wire = hotkey_register_mods(st.platform, kc, mods, st.overrides.summon_hotkey_override && prev_active == prev_pref)
+            st.panel.active_hotkey_registered = host_register_summon_hotkey(host, kc.to_u64(), wire) && !st.panel.summon_hyprland
+        } else {
+            st.panel.active_hotkey_registered = false
+        }
+    } else {
+        st.panel.active_hotkey_registered = prev_reg
+    }
+    app_sync_hotkey_cmds(mut st)
+}
+
+/// Open the Summon Hotkey recorder on every platform, including Linux (X11 and GlobalShortcuts portal).
+priv fn app_open_summon_recorder(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    app_open_summon_hotkey_recorder(mut st, host)
+    if st.panel.active_hotkey_registered && !st.panel.assigned_summon_trigger.is_empty() {
+        st.overlay.actions.rec.existing = st.panel.assigned_summon_trigger.clone()
+    }
+}
+
+/// Apply a summon hotkey from a preset, toggle, onboarding, or `⌘⌫` reset, rejecting custom-hotkey collisions.
+priv fn app_set_summon_hotkey(mut st: LauncherState, host: HostHandle, next: SummonHotkey, now_ns: u64) needs { AppServices } {
+    let plan = summon_plan(st, next)
+    let target = plan.target
+    let (kc, mods) = summon_hotkey_chord(target)
+    if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, mods) is .Some(key) {
+        let (title, _, _) = hotkey_row_label(st, key)
+        let chord = app_summon_hotkey_compact_label(st, target)
+        app_set_toast(mut st, "$chord is already assigned to $title", now_ns)
+        return ()
+    }
+    let prev_pref = st.overrides.summon_hotkey
+    let prev_ov = st.overrides.summon_hotkey_override
+    let prev_active = st.panel.active_summon_hotkey
+    let prev_reg = st.panel.active_hotkey_registered
+    let prev_sp = st.panel.spotlight_owns_cmd_space
+    match app_commit_summon(mut st, host, plan, .OpenSettings) {
+        .Ok(msg) => {
+            if st.is_live() && !try_save_override_store(st.home, mut st.overrides) {
+                st.overrides.summon_hotkey_override = prev_ov
+                app_rollback_summon_hotkey(mut st, host, prev_pref, prev_active, prev_reg, prev_sp)
+                app_fail_toast(mut st, "Couldn’t save shortcuts", now_ns)
+                return ()
+            }
+            app_set_toast(mut st, msg, now_ns)
+        }
+        .Err(err) => app_set_toast(mut st, err, now_ns)
+    }
+}
+
+/// ⌘K actions for the Settings › Hotkeys › Summon Hotkey row.
+priv fn build_summon_hotkey_actions(st: LauncherState) -> Vec<RowAction> {
+    let out: Vec<RowAction> = [
+        act_make_kw(RowActionKind.SummonRecord, ActionSpec { title: "Record Hotkey", symbol: "keyboard", shortcut: "↵", keywords: "change record custom summon hotkey shortcut keybind" }),
+    ]
+    if st.platform.is_windows() {
+        out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
+        out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+        out.push(act_make_kw(RowActionKind.SummonCopilot, ActionSpec { title: "Use Copilot Key", symbol: "command.square", shortcut: "", keywords: "copilot key win shift f23 summon hotkey" }))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap Ctrl", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap Alt", symbol: "command.square", shortcut: "", keywords: "double tap alt option modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap Shift", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
+    } else if st.platform.is_linux() {
+        out.push(act_with_divider(act_make(RowActionKind.SummonOptSpace, "Use Alt+Space", "command.square", "")))
+        out.push(act_make(RowActionKind.SummonCmdSpace, "Use Ctrl+Space", "command.square", ""))
+        out.push(act_make(RowActionKind.SummonCtrlSpace, "Use Super+Space", "command.square", ""))
+    } else {
+        let cmd_title = if st.panel.spotlight_owns_cmd_space { "Use ⌘Space (Disable Spotlight)" } else { "Use ⌘Space" }
+        out.push(act_with_divider(act_make(RowActionKind.SummonCmdSpace, cmd_title, "command.square", "")))
+        out.push(act_make(RowActionKind.SummonOptSpace, "Use ⌥Space", "command.square", ""))
+        out.push(act_make(RowActionKind.SummonCtrlSpace, "Use ⌃Space", "command.square", ""))
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonDoubleCmd, ActionSpec { title: "Use Double-Tap ⌘", symbol: "command.square", shortcut: "", keywords: "double tap cmd command modifier summon hotkey" })))
+        out.push(act_make_kw(RowActionKind.SummonDoubleOpt, ActionSpec { title: "Use Double-Tap ⌥", symbol: "command.square", shortcut: "", keywords: "double tap opt option alt modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleCtrl, ActionSpec { title: "Use Double-Tap ⌃", symbol: "command.square", shortcut: "", keywords: "double tap ctrl control modifier summon hotkey" }))
+        out.push(act_make_kw(RowActionKind.SummonDoubleShift, ActionSpec { title: "Use Double-Tap ⇧", symbol: "command.square", shortcut: "", keywords: "double tap shift modifier summon hotkey" }))
+    }
+    if !(st.overrides.summon_hotkey is SummonHotkey.Auto) {
+        out.push(act_with_divider(act_make_kw(RowActionKind.SummonReset, ActionSpec { title: "Reset to Default", symbol: "arrow.counterclockwise", shortcut: "⌘⌫", keywords: "reset default auto clear restore summon hotkey" })))
+    }
+    out
+}

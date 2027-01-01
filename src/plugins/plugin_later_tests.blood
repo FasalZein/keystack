@@ -1,0 +1,269 @@
+/// Folder requests off the drawing thread (plugin_later.blood), with a made-up disk that never answers by itself.
+namespace switchblade
+
+priv struct SlowDisk { held: Vec<LaterJob> = [], open: bool = false, given: u64 = 0, stopped: u64 = 0 }
+
+/// Keeps every request it is given until `open`; then it does the work, as the worker would.
+priv layer SlowLater(disk: std.sync.Shared<std.sync.Mutex<SlowDisk>>): PluginLater needs { Extensions } {
+    fn give(_lane: u64, move job: LaterJob) -> Option<LaterJob> {
+        std.sync.Shared.with_mutex<SlowDisk, ()>(disk, { mut d: SlowDisk => d.held.push(LaterJob { router_id: job.router_id, place: job.place.clone(), request: job.request.clone(), app: job.app.clone() }); d.given += 1 })
+        .None
+    }
+    fn take(_lane: u64) -> Option<LaterDone> {
+        let job = std.sync.Shared.with_mutex<SlowDisk, Option<LaterJob>>(disk, { mut d: SlowDisk => if d.open { (try d.held.pop()).ok() } else { .None } }) ?? return .None
+        .Some(LaterDone { router_id: job.router_id, reply: Extensions.folder(job.place, job.request) })
+    }
+    fn lost(_lane: u64) -> bool { false }
+    fn stop(router_id: u64) { std.sync.Shared.with_mutex<SlowDisk, ()>(disk, { mut d: SlowDisk => d.stopped = router_id }) }
+}
+
+priv fn slow_given(disk: std.sync.Shared<std.sync.Mutex<SlowDisk>>) -> u64 { std.sync.Shared.with_mutex<SlowDisk, u64>(disk, { mut d: SlowDisk => d.given }) }
+priv fn slow_open(disk: std.sync.Shared<std.sync.Mutex<SlowDisk>>, open: bool) { std.sync.Shared.with_mutex<SlowDisk, ()>(disk, { mut d: SlowDisk => d.open = open }) }
+
+/// An approved open extension that logs each event and then asks for `request`.
+priv fn later_setup(mut st: LauncherState, mut vs: LauncherViewState, h: FolderHome, needs_line: str, request: plugin.Request)
+    needs { AppServices, std.sys.Clock, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    let data: Vec<u8> = [0, 0, 0, 0]
+    let update: Vec<u8> = []
+    ptt_push_call(mut update, mut data, .LogWrite { level: .Info, message: "event" })
+    ptt_push_call(mut update, mut data, .Extension(request.clone()))
+    ptt_push_i32(mut update, 0)
+    let view: Vec<u8> = []
+    let (p, l) = ptt_append_data(mut data, plugin.encode_view(.Detail(plugin.DetailView { markdown: "Demo" })))
+    ptt_push_write(mut view, p, l)
+    ptt_push_i32(mut view, 0)
+    let wasm = ptt_build_wasm([0x42, 0x01], update, view, data)
+    let raw = "schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'plugin.wasm'\n[needs]\n$needs_line\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n"
+    std.sys.Fs.write("${h.tmp}/switchblade.toml", std.bytes.of_str(raw))?
+    std.sys.Fs.write("${h.tmp}/plugin.wasm", wasm)?
+    st.home = resolve_store_home("/Users/demo", "${h.home}/own")
+    st.rt.user_home = h.home.clone()
+    st.rt.synthetic_catalog = true
+    st.visible = true
+    let parsed = parse_ext_manifest(raw, true)
+    assert parsed.ok
+    let seen: Map<str, bool> = Map.new()
+    st.catalog.exts = ExtRegistry.new()
+    st.catalog.exts.apps_open = true
+    assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, "${h.tmp}/switchblade.toml", "", "")
+    let pack = st.catalog.exts.packs[0].clone()
+    let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return }
+    assert ext_approval_approve(st.home, pack, shown)
+    app_launch_ext_cmd(mut st, mut vs, HostHandle { raw: 0 }, st.catalog.exts.items[0].clone(), "", LATER_T0)
+    assert st.live.plugin.inst is .Some && st.live.plugin.authority is .Some
+}
+
+priv fn later_notes(may: str) -> str { "folders = [{ path = '~/Notes', may = '$may' }]" }
+
+priv const LATER_T0: u64 = 100_000_000_000
+priv const LATER_S: u64 = 1_000_000_000
+
+priv fn later_go(mut st: LauncherState, now: u64) needs { AppServices, std.sys.Clock } {
+    app_plugin_send_event(mut st, HostHandle { raw: 0 }, .Action { id: "go", item_id: "" }, now)
+}
+priv fn later_events(st: LauncherState) -> u64 { ptt_log_count(st.live.plugin.inst) }
+
+/// Until the guest saw `events`. It asks anew on each answer, so only a closed one (`events` 0) comes to have no request out.
+priv fn later_wait(mut st: LauncherState, events: u64) needs { AppServices, std.sys.Clock } {
+    for _ in 0..5000 {
+        app_plugin_later_tick(mut st, HostHandle { raw: 0 }, std.sys.Clock.now())
+        if (events > 0 || st.live.plugin_root.later[0].out is .None) && later_events(st) >= events { return () }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "a disk that hangs holds nothing: the turn ends, the extension is told, and what waited behind it is not done" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+        defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+        provide { SlowLater(disk) } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            later_setup(mut st, mut vs, h, later_notes("change"), .FolderChange { folder: "~/Notes", path: "new.md", data: std.bytes.of_str("one") })?
+            let n = later_events(st)
+            later_go(mut st, LATER_T0)
+            later_go(mut st, LATER_T0 + LATER_S)
+            // Both are only written down.
+            assert slow_given(disk) == 0 && st.live.plugin.req_map.len() == 2 && later_events(st) == n + 2
+            assert app_plugin_next_wait_ms(st, LATER_T0 + LATER_S) == .Some(0)
+            app_plugin_tick(mut st, host, LATER_T0 + LATER_S)
+            assert slow_given(disk) == 1 && st.live.plugin_root.later[0].waiting.len() == 1
+            assert (app_plugin_next_wait_ms(st, LATER_T0 + LATER_S) ?? 999) <= PLUGIN_TURN_POLL_MS
+            assert (app_plugin_next_wait_ms(st, LATER_T0 + 4 * LATER_S) ?? 0) == 250
+            app_plugin_tick(mut st, host, LATER_T0 + 14 * LATER_S)
+            assert later_events(st) == n + 2
+            // The time of both is over: the extension hears of both, and the second write is never begun. An answer
+            // this late writes nothing new.
+            app_plugin_tick(mut st, host, LATER_T0 + 17 * LATER_S)
+            assert later_events(st) == n + 4 && st.live.plugin.req_map.is_empty()
+            assert slow_given(disk) == 1 && st.live.plugin_root.later[0].out is .Some && st.live.plugin_root.later[0].waiting.is_empty()
+            // The disk wakes: its answer goes nowhere, and the lane is free again.
+            slow_open(disk, true)
+            app_plugin_tick(mut st, host, LATER_T0 + 60 * LATER_S)
+            assert later_events(st) == n + 4 && st.live.plugin_root.later[0].out is .None
+            assert app_plugin_next_wait_ms(st, LATER_T0 + 60 * LATER_S) is .None
+            app_plugin_close(mut st, host)
+        }
+    } }
+}
+
+test "a request that waits is dropped with its extension, and refused after the approval is gone, also when it already ran" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        for case in 0..3 {
+            let h = folder_home()?
+            defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+            let host = HostHandle { raw: 0 }
+            let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+            defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+            provide { SlowLater(disk) } {
+                let st = test_launcher(.Root, false)
+                let vs = LauncherViewState.new()
+                later_setup(mut st, mut vs, h, later_notes("read"), .FolderRead { folder: "~/Notes", path: "a.md" })?
+                later_go(mut st, LATER_T0)
+                if case == 0 {
+                    app_plugin_close(mut st, host)
+                    app_plugin_later_tick(mut st, host, LATER_T0)
+                    assert slow_given(disk) == 0 && st.live.plugin_root.later[0].waiting.is_empty()
+                    continue
+                }
+                if case == 2 { app_plugin_later_tick(mut st, host, LATER_T0) }
+                assert ext_approval_revoke(st.home, "demo")
+                slow_open(disk, true)
+                app_plugin_later_tick(mut st, host, LATER_T0)
+                assert slow_given(disk) == (if case == 1 { 0u64 } else { 1 })
+                assert st.live.plugin_root.later[0].out is .None && st.live.plugin.req_map.is_empty()
+                assert st.live.plugin_root.used.entries.any(|e: PluginUsedEntry| -> bool { e.rec.lines.any(|l: PluginUsedLine| -> bool { l.what == "read folders" && l.refused }) })
+                app_plugin_close(mut st, host)
+            }
+        }
+    } }
+}
+
+test "the worker carries the request out beside the loop, and Quit ends it" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, std.sys.Threads.Live, LoopWake } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, false)
+        let vs = LauncherViewState.new()
+        later_setup(mut st, mut vs, h, later_notes("change"), .FolderChange { folder: "~/Notes", path: "new.md", data: std.bytes.of_str("one") })?
+        let n = later_events(st)
+        let desk = plugin_later_desk(true, 0)
+        provide { PluginLaterOn(desk) } {
+            later_go(mut st, std.sys.Clock.now())
+            app_plugin_tick(mut st, host, std.sys.Clock.now())
+            assert st.live.plugin_root.later[0].out is .Some
+            later_wait(mut st, n + 2)
+            assert later_events(st) >= n + 2
+            assert (std.sys.Fs.read_text("${h.home}/Notes/new.md") ?? "") == "one"
+            app_plugin_close(mut st, host)
+            later_wait(mut st, 0)
+            assert st.live.plugin_root.later[0].out is .None
+        }
+        let left = Vec.new_linear<std.sys.Thread<()>>()
+        plugin_later_desk_close(move desk, st, mut left)
+        assert left.len() == 0
+        for t in move left { std.sys.Thread.join(move t) }
+    } }
+}
+
+/// A lane whose job hangs: the thread holds its ends for `wake` ms (the field is free here) and takes nothing.
+priv fn later_hangs(move work: LaterWork) needs { std.sys.Clock } {
+    let LaterWork { asks, answers, wake } = move work
+    std.sys.Clock.sleep(std.time.millis(wake.to_i64()))
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn later_hung_lane(mut desk: LaterDesk, ms: u64) needs { std.sys.Threads, std.sys.Clock } {
+    let asks = std.sync.Channel.new<LaterJob>(1)
+    let answers = std.sync.Channel.new<LaterDone>(1)
+    let sender = asks.sink()
+    let back = answers.sink()
+    match std.sys.Thread.spawn(LaterWork { asks: move asks, answers: move back, wake: ms }, later_hangs) {
+        .Ok(thread) => desk.lanes.push_linear(LaterThread { thread: move thread, asks: move sender, answers: move answers })
+        .Err(e) => {
+            let LaterWork { asks: a, answers: s, .. } = move e.arg
+            std.sync.Channel.release(move a)
+            std.sync.Sink.release(move s)
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move answers)
+            assert false
+        }
+    }
+}
+
+test "Quit does not wait for a disk that hangs, in no lane: after a moment the job is left to the end of the process" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { ScriptImage, std.sys.Threads.Live } {
+        let st = test_launcher(.Root, false)
+        let desk = LaterDesk { lanes: Vec.new_linear<LaterThread>() }
+        for kind in [LaterKind.Read, .App] {
+            later_hung_lane(mut desk, 3_000)
+            st.live.plugin_root.later[if kind is .App { LATER_APPS } else { 0 }].out = .Some(LaterOut { router_id: 1, since_ns: 1, asked_ns: 1, kind, turn: 1 })
+        }
+        let left = Vec.new_linear<std.sys.Thread<()>>()
+        let asked = std.sys.Clock.now()
+        plugin_later_desk_close(move desk, st, mut left)
+        assert std.sys.Clock.now() - asked < 2_000_000_000
+        assert left.len() == 2
+        for t in move left { std.sys.Thread.join(move t) }
+        ScriptImage.app_stop(0)
+    } }
+}
+
+test "a file whose writing was handed over is whole when Quit has closed the workers" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { ScriptImage, std.sys.Threads.Live, LoopWake } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let st = test_launcher(.Root, false)
+        let data = plugin_bytes_to_vec(std.bytes.Bytes.zeroed(4_000_000))
+        let desk = plugin_later_desk(true, 0)
+        provide { PluginLaterOn(desk) } {
+            assert PluginLater.give(0, LaterJob { router_id: 1, place: h.place.clone(), request: .FolderChange { folder: "~/Notes", path: "a.md", data } }) is .None
+        }
+        st.live.plugin_root.later[0].out = .Some(LaterOut { router_id: 1, since_ns: 1, asked_ns: 1, kind: .Write, turn: 1 })
+        let left = Vec.new_linear<std.sys.Thread<()>>()
+        plugin_later_desk_close(move desk, st, mut left)
+        assert left.len() == 0
+        for t in move left { std.sys.Thread.join(move t) }
+        assert std.sys.Fs.lstat("${h.home}/Notes/a.md")?.len == 4_000_000
+        for entry in std.sys.Fs.list("${h.home}/Notes")? { assert !entry.name.ends_with(".tmp") }
+        ScriptImage.app_stop(0)
+    } }
+}
+
+test "one script run gets the limits of one turn for all its calls" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, false)
+        let vs = LauncherViewState.new()
+        let list = plugin.Request.FolderList { folder: "~/Notes", path: "" }
+        later_setup(mut st, mut vs, h, later_notes("read"), list)?
+        let .Some(auth) = st.live.plugin.authority.clone() else { assert false; return }
+        let grants = auth.pack.wasm_grants.clone()
+        let run = JsRun.new(JsScript { binary: "", file: "main.ts", source: "", query: "" }, .Back)
+        let broker = JsBroker.new(grants, grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+        let out = script_empty_outcome()
+        let spent = PluginMessages {}
+        assert js_step(run, .Start) is .Some
+        for first in [true, false] {
+            assert js_step(run, .Request(.Extension(list.clone()))) is .Some
+            assert script_dispatch(mut st, host, run, mut broker, auth, mut out, false, mut spent) is .Saved
+            if first {
+                let .Some(id) = js_pending_http(run) else { assert false; return }
+                assert js_answered(run, mut broker, id, .Entries([])) && js_take_reply(run) is .Some
+            } else {
+                let .Some(raw) = js_take_reply(run) else { assert false; return }
+                let .Ok(reply) = plugin.decode_host_reply(raw) else { assert false; return }
+                assert folder_kind(reply) == .Some(.RateLimited)
+            }
+        }
+        let _ = js_finish(move run, mut broker, mut out)
+        app_plugin_close(mut st, host)
+    } }
+}

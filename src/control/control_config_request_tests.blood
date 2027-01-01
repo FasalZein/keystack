@@ -1,0 +1,121 @@
+/// One reading of config requests, with and without a running launcher, and the locks of the offline writers.
+namespace switchblade
+
+test "config requests get the same refusal with and without a running launcher" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_cfg_req")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let unknown = "unknown config key: nope (run 'keystack config list' to see valid keys)"
+            let hidden = "opencode.password is not exposed via config; $CFG_PASSWORD_HINT"
+            let one_key = "specify a config 'key' or pass 'all: true'"
+            for (op, args, want) in [
+                ("get", "", "key is required"),
+                ("get", ",\"key\":7", "key is required"),
+                ("get", ",\"key\":\"  \"", "key is required"),
+                ("get", ",\"key\":\"nope\"", unknown.clone()),
+                ("get", ",\"key\":\"opencode.password\"", hidden.clone()),
+                ("set", "", "key is required"),
+                ("set", ",\"value\":true", "key is required"),
+                ("set", ",\"key\":\"nope\"", unknown.clone()),
+                ("set", ",\"key\":\"opencode_password\",\"value\":\"x\"", hidden.clone()),
+                ("set", ",\"key\":\"window_gaps\"", "value is required"),
+                ("set", ",\"key\":\"window_gaps\",\"value\":null", "value is required"),
+                ("reset", "", one_key.clone()),
+                ("reset", ",\"key\":null,\"all\":null", one_key.clone()),
+                ("reset", ",\"key\":\" \",\"all\":false", one_key.clone()),
+                ("reset", ",\"key\":\"nope\"", unknown.clone()),
+                ("reset", ",\"key\":7", "invalid 'key' field: expected string"),
+                ("reset", ",\"all\":\"true\"", "invalid 'all' field: expected boolean"),
+                ("reset", ",\"key\":\"window_gaps\",\"all\":true", "specify either 'key' or 'all: true', not both"),
+            ] {
+                let req = "{\"op\":\"config.$op\"$args}"
+                let refusal = ctl_err_json(want)
+                assert ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, req, 1) == refusal
+                assert ctl_dispatch_offline(home, req) == refusal
+            }
+            // A key with blanks around it is found by each request, on both sides.
+            for (req, want) in [
+                (cfg_test_set_req(" window_gaps ", "12"), "12"),
+                ("{\"op\":\"config.get\",\"key\":\" window_gaps \"}", "12"),
+                ("{\"op\":\"config.reset\",\"key\":\" window_gaps \"}", "0"),
+            ] {
+                for reply in [ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, req, 2), ctl_dispatch_offline(home, req)] {
+                    assert ctl_response_is_ok(reply)
+                    assert reply.contains("\"value\":$want,")
+                }
+            }
+        }
+    }
+}
+
+test "offline config writers hold the outer and the commit lock of a file while they write it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { LockProbeStore, Store.LockProbe } {
+            let tmp = std.os.temp_dir("/tmp", "ks_cfg_held")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            for (key, value) in [("window_gaps", "12"), ("glass.preset", "\"obsidian\""), ("gif.provider", "\"klipy\"")] {
+                let set = cfg_test_set_req(key, value)
+                for req in [set.clone(), ctl_req_json("config.reset", CtlConfigResetArgs { key: key.clone() }), set.clone()] {
+                    assert ctl_response_is_ok(ctl_dispatch_offline(home, req))
+                }
+            }
+            let (each, each_unlocked) = LockProbeControl.counts()
+            assert each == 9 && each_unlocked == 0
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, ctl_req_json("config.reset", CtlConfigResetArgs { all: true })))
+            let (all, all_unlocked) = LockProbeControl.counts()
+            assert all == 12 && all_unlocked == 0
+            for name in ["overrides.tsv", "glass.tsv", GIF_CONFIG_FILE] {
+                let lock = "${host_cache_dir(home, "locks")}/$name"
+                assert !lock_probe_is_held("$lock.lock") && !lock_probe_is_held("$lock.commit.lock")
+            }
+        }
+    }
+}
+
+test "offline config writers refuse a held or broken lock by name and leave each file alone" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for (key, value, other, file, label) in [
+                ("window_gaps", "12", "14", "overrides.tsv", "overrides"),
+                ("glass.preset", "\"obsidian\"", "\"mist\"", "glass.tsv", "glass config"),
+                ("gif.provider", "\"klipy\"", "\"giphy\"", GIF_CONFIG_FILE, "gif config"),
+            ] {
+                let tmp = std.os.temp_dir("/tmp", "ks_cfg_lock")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/Users/demo", tmp)
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req(key, value)))
+                let saved = host_read_config_text(home, file)
+                assert saved.len() > 0
+                let writes = [
+                    cfg_test_set_req(key, other),
+                    ctl_req_json("config.reset", CtlConfigResetArgs { key: key.clone() }),
+                    ctl_req_json("config.reset", CtlConfigResetArgs { all: true }),
+                ]
+                // Another writer is between its read and its rename.
+                let .Some(held) = host_try_commit_lock(home, file) else { assert false; return }
+                for req in writes {
+                    assert ctl_dispatch_offline(home, req) == ctl_err_json("failed to persist $label (file changed or unreadable)")
+                }
+                std.sys.Fs.close_quiet(move held)
+                assert host_read_config_text(home, file) == saved
+                // A directory where the lock file belongs: no writer gets in, reading needs no lock.
+                let lock_path = "${host_cache_dir(home, "locks")}/$file.lock"
+                std.sys.Fs.remove(lock_path)?
+                std.sys.Fs.make_dir_all(lock_path)?
+                for req in writes {
+                    assert ctl_dispatch_offline(home, req) == ctl_err_json("failed to lock $label")
+                }
+                assert host_read_config_text(home, file) == saved
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_get_req(key)))
+                assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.list\"}"))
+                assert ctl_dispatch_offline("", writes[0]) == ctl_err_json("no config home directory configured")
+            }
+        }
+    }
+}

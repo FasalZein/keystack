@@ -1,0 +1,278 @@
+/// Seeded property tests for the tool parsers and the run's step function: any split of the byte
+/// stream gives the same result, and damaged output never crashes.
+namespace switchblade
+
+priv fn tool_session_has_child(s: ToolSession) -> bool {
+    !s.child.slot.is_empty_linear()
+}
+
+@overflow(wrap)
+priv fn tp_mix(x: u64) -> u64 {
+    let z: u64 = x + 0x9e37_79b9_7f4a_7c15
+    let a: u64 = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b: u64 = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+/// Feeds `out` in random pieces (1..=17 bytes, sometimes whole), then exit `code`.
+priv fn tp_run(tool: ToolId, out: Vec<u8>, err: Vec<u8>, code: i64, seed: u64) -> ToolRun {
+    let run = ToolRun.new(tool)
+    let _ = tool_step(mut run, ToolInput.Start)
+    let r: u64 = seed
+    let i: u64 = 0
+    while i < out.len() {
+        r = tp_mix(r)
+        let n = if seed == 0 { out.len() } else { 1 + r % 17 }
+        let end = std.num.min(i + n, out.len())
+        let _ = tool_step(mut run, ToolInput.Stdout { bytes: out[i..end].to_vec() })
+        if err.len() > 0 && r % 5 == 0 { let _ = tool_step(mut run, ToolInput.Stderr { bytes: [] }) }
+        i = end
+    }
+    if err.len() > 0 { let _ = tool_step(mut run, ToolInput.Stderr { bytes: err.clone() }) }
+    let _ = tool_step(mut run, ToolInput.Exited { code })
+    run
+}
+
+priv fn tp_hits_text(run: ToolRun) -> str {
+    let s = ""
+    for h in run.hits {
+        match h {
+            ToolHit.Grep { m } => {
+                s.push(std.text.from_utf8_lossy(m.path[0..m.path.len()]))
+                let l = m.line
+                let c = m.column
+                let n = m.ranges.len()
+                s.push(":$l:$c:$n|")
+            }
+            ToolHit.File { path } => {
+                let n = path.len()
+                s.push(std.text.from_utf8_lossy(path[0..n]))
+                s.push("#$n|")
+            }
+        }
+    }
+    s
+}
+
+/// A bgrep stream with a non-UTF-8 path (base64), a tab and a newline in names, and a summary.
+priv fn tp_bgrep_stream() -> Vec<u8> {
+    let s = ""
+    s.push("{\"type\":\"begin\",\"data\":{\"path\":{\"bytes\":\"YS//ZS50eHQ=\"}}}\n")
+    s.push("{\"type\":\"match\",\"data\":{\"path\":{\"bytes\":\"YS//ZS50eHQ=\"},\"lines\":{\"text\":\"-x foo -x\\n\"},\"line_number\":2,\"absolute_offset\":12,\"submatches\":[{\"match\":{\"text\":\"-x\"},\"start\":0,\"end\":2},{\"match\":{\"text\":\"-x\"},\"start\":7,\"end\":9}]}}\n")
+    s.push("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a/we\\tird\\nname.txt\"},\"lines\":{\"bytes\":\"/y14\"},\"line_number\":7,\"absolute_offset\":0,\"submatches\":[{\"match\":{\"text\":\"x\"},\"start\":2,\"end\":3}]}}\r\n")
+    s.push("{\"type\":\"end\",\"data\":{}}\n")
+    s.push("{\"type\":\"summary\",\"data\":{\"stats\":{\"matches\":3,\"searches\":4}}}")
+    tool_str_bytes(s)
+}
+
+test "bgrep json: paths as bytes, 1-based line and column, ranges, summary" {
+    let run = tp_run(ToolId.Bgrep, tp_bgrep_stream(), [], 0, 0)
+    assert run.phase == ToolPhase.Done
+    assert run.summary_seen
+    assert run.hits.len() == 2
+    match run.hits[0] {
+        ToolHit.Grep { m } => {
+            assert m.path == [0x61, 0x2f, 0xff, 0x65, 0x2e, 0x74, 0x78, 0x74]
+            assert m.line == 2 && m.column == 1 && m.ranges.len() == 2 && m.ranges[1] == (7, 9)
+        }
+        _ => assert false
+    }
+    match run.hits[1] {
+        ToolHit.Grep { m } => {
+            assert m.path == tool_str_bytes("a/we\tird\nname.txt")
+            assert m.text == [0xff, 0x2d, 0x78] && m.column == 3
+        }
+        _ => assert false
+    }
+}
+
+/// Property: any split of the bgrep stream gives the same hits as one whole chunk.
+test "bgrep: any split of the stream gives the same result" (seed: u64) {
+    let whole = tp_run(ToolId.Bgrep, tp_bgrep_stream(), [], 0, 0)
+    let split = tp_run(ToolId.Bgrep, tp_bgrep_stream(), [], 0, seed | 1)
+    assert tp_hits_text(split) == tp_hits_text(whole)
+    assert split.phase == whole.phase && split.errors.len() == whole.errors.len()
+}
+
+/// Property: random byte damage to the stream never crashes, and the run always ends.
+test "bgrep and bdu: damaged output never crashes" (seed: u64) {
+    let r: u64 = tp_mix(seed)
+    let bad = tp_bgrep_stream()
+    let flips = 1 + r % 12
+    for _ in 0..flips {
+        r = tp_mix(r)
+        let at = r % bad.len()
+        bad[at] = ((r >> 17) % 256).to_u8()
+    }
+    let cut = tp_mix(r) % (bad.len() + 1)
+    let run = tp_run(ToolId.Bgrep, bad[0..cut].to_vec(), [], ((r >> 9) % 3).to_i64(), r)
+    assert tool_phase_is_over(run.phase)
+    let doc = tool_str_bytes("{\"root\":\".\",\"total_bytes\":10,\"error_count\":1,\"entries\":[{\"path\":\"./a\",\"name\":\"a\",\"kind\":\"dir\",\"bytes\":10,\"depth\":1}]}")
+    r = tp_mix(r)
+    doc[r % doc.len()] = ((r >> 11) % 256).to_u8()
+    let du = tp_run(ToolId.Bdu, doc, [], 0, r)
+    assert tool_phase_is_over(du.phase)
+}
+
+test "bfd -0: raw bytes, tabs and newlines survive; nothing printed is no match" {
+    let out: Vec<u8> = []
+    for p in ["./a/new\nline.txt", "./a/we\tird.txt"] {
+        for b in tool_str_bytes(p) { out.push(b) }
+        out.push(0)
+    }
+    out.push(0x2e)
+    out.push(0xfe)
+    let run = tp_run(ToolId.Bfd, out, [], 0, 0)
+    assert run.phase == ToolPhase.Done && run.hits.len() == 3
+    match run.hits[2] {
+        ToolHit.File { path } => assert path == [0x2e, 0xfe]
+        _ => assert false
+    }
+    assert tp_run(ToolId.Bfd, [], [], 0, 0).phase == ToolPhase.NoMatch
+    assert tp_run(ToolId.Bfd, [], tool_str_bytes("bfd: error: bad flag"), 2, 0).phase == ToolPhase.Failed
+}
+
+/// Property: any split of a NUL stream gives the same paths.
+test "bfd: any split of the stream gives the same result" (seed: u64) {
+    let r: u64 = tp_mix(seed)
+    let out: Vec<u8> = []
+    let n = r % 40
+    for _ in 0..n {
+        r = tp_mix(r)
+        let len = 1 + r % 9
+        for k in 0..len { out.push((1 + (tp_mix(r + k) % 255)).to_u8()) }
+        out.push(0)
+    }
+    let whole = tp_run(ToolId.Bfd, out, [], 0, 0)
+    let split = tp_run(ToolId.Bfd, out, [], 0, seed | 1)
+    assert tp_hits_text(split) == tp_hits_text(whole)
+    assert whole.hits.len() == n
+}
+
+test "exit codes: bgrep 0, 1 and 2 are match, no match and error" {
+    assert tp_run(ToolId.Bgrep, [], [], 1, 0).phase == ToolPhase.NoMatch
+    let bad = tp_run(ToolId.Bgrep, [], tool_str_bytes("bgrep: regex parse error\n"), 2, 0)
+    assert bad.phase == ToolPhase.Failed && bad.message == "bgrep: regex parse error"
+    // A folder without permission: matches, the summary, exit 2 and the error line.
+    let part = tp_run(ToolId.Bgrep, tp_bgrep_stream(), tool_str_bytes("bgrep: ./locked: Permission denied (os error 13)\n"), 2, 0)
+    assert part.phase == ToolPhase.Partial && part.hits.len() == 2 && part.errors.len() == 1
+}
+
+test "bdu json: typed tree with sizes, raw names and errors" {
+    let doc = "{\"root\":\".\",\"total_bytes\":12288,\"file_count\":2,\"dir_count\":3,\"error_count\":1,\"entries\":[{\"path\":\"./a\",\"name\":\"a\",\"kind\":\"dir\",\"bytes\":12288,\"items\":3,\"depth\":1},{\"path\":\"./a/b\",\"name\":\"b\",\"kind\":\"dir\",\"bytes\":4096,\"items\":1,\"depth\":2},{\"path\":\"./a/\\ufffd.txt\",\"path_raw_hex\":\"2e2f612fff2e747874\",\"name\":\"\\ufffd.txt\",\"kind\":\"file\",\"bytes\":4096,\"items\":1,\"depth\":2},{\"path\":\"./a/b/we\\tird.txt\",\"name\":\"we\\tird.txt\",\"kind\":\"file\",\"bytes\":4096,\"items\":1,\"depth\":3},{\"path\":\"./locked\",\"name\":\"locked\",\"kind\":\"dir\",\"bytes\":0,\"items\":0,\"depth\":1}],\"total_entries\":5}"
+    let run = tp_run(ToolId.Bdu, tool_str_bytes(doc), tool_str_bytes("bdu: cannot access './locked': Permission denied\n"), 1, 7)
+    assert run.phase == ToolPhase.Partial
+    assert run.errors == ["bdu: cannot access './locked': Permission denied"]
+    let rep = run.du ?? return assert false
+    assert rep.total_bytes == 12288 && rep.error_count == 1 && rep.entries.len() == 5
+    assert rep.entries[0].parent is .None && rep.entries[1].parent == .Some(0)
+    assert rep.entries[2].path == [0x2e, 0x2f, 0x61, 0x2f, 0xff, 0x2e, 0x74, 0x78, 0x74] && rep.entries[2].parent == .Some(0)
+    assert rep.entries[3].parent == .Some(1) && rep.entries[4].parent is .None
+    let gone = tp_run(ToolId.Bdu, tool_str_bytes("{\"root\":\"/nope\",\"error\":\"No such file or directory\",\"entries\":[]}"), [], 2, 0)
+    assert gone.phase == ToolPhase.Failed && gone.message == "No such file or directory"
+}
+
+test "a cancelled run ignores late output and a second cancel" {
+    let run = ToolRun.new(ToolId.Bfd)
+    let _ = tool_step(mut run, ToolInput.Start)
+    assert tool_step(mut run, ToolInput.Cancel) == [ToolEffect.Kill]
+    let _ = tool_step(mut run, ToolInput.Stdout { bytes: [0x61, 0] })
+    let _ = tool_step(mut run, ToolInput.Exited { code: 0 })
+    assert run.phase == ToolPhase.Cancelled && run.hits.len() == 0
+    assert tool_step(mut run, ToolInput.Cancel).len() == 0
+}
+
+test "arguments: separate words, a leading dash stays a query, no shell" {
+    let a = tool_args(ToolRequest { tool: ToolId.Bgrep, query: "-rf; rm *", root: "/tmp/x y" })
+    assert a == ["--json", "--no-config", "-e", "-rf; rm *", "--", "/tmp/x y"]
+    assert tool_args(ToolRequest { tool: ToolId.Bfd, query: "-x", root: "C:\\Users\\demo" }) == ["-0", "--", "-x", "C:\\Users\\demo"]
+    assert tool_args(ToolRequest { tool: ToolId.Bdu, query: "", root: "-dir" }) == ["--json", "--no-tui", "--top", "512", "--", "-dir"]
+}
+
+test "find: version line, install text and extra folders" {
+    assert tool_version_of("bfd 0.1.2\n") == "0.1.2"
+    assert std.text.contains(tool_install_text(ToolId.Bgrep), "brew install anomalyco/tap/bgrep")
+    assert tool_file_name(ToolId.Bdu, std.os.Os.Windows) == "bdu.exe"
+    assert tool_extra_dirs("/home/demo", std.os.Os.Linux, "")[0] == "/home/demo/.local/bin"
+    assert tool_extra_dirs("C:\\Users\\demo", std.os.Os.Windows, "C:\\Users\\demo\\AppData\\Local")[0] == "C:\\Users\\demo\\.local\\bin"
+}
+
+test "demo and test layers run invented data through the step function" {
+    provide { AppTest } {
+        assert Tools.find(ToolId.Bgrep) is ToolAvail.Missing { .. }
+        let s = Tools.start(ToolRequest { tool: ToolId.Bgrep, query: "launch", root: "demo" })
+        assert s.run.phase == ToolPhase.Done && s.run.hits.len() == 72
+        Tools.close(move s)
+        let d = Tools.start(ToolRequest { tool: ToolId.Bdu, query: "", root: "demo" })
+        assert d.run.phase == ToolPhase.Done
+        Tools.close(move d)
+        let n = Tools.start(ToolRequest { tool: ToolId.Bgrep, query: "nothing", root: "demo" })
+        assert n.run.phase == ToolPhase.NoMatch
+        Tools.close(move n)
+    }
+}
+
+/// Bound one JSON decode even if one very dense line spans many pipe reads.
+test "oversized bgrep records are reported and the next match survives" {
+    let bytes: Vec<u8> = []
+    for _ in 0..70000 { bytes.push(' ') }
+    for b in tp_bgrep_stream() { bytes.push(b) }
+    let run = tp_run(ToolId.Bgrep, bytes, [], 0, 0)
+    assert run.phase == ToolPhase.Partial && run.hits.len() == 2 && run.errors.len() == 1
+}
+
+test "demo scenarios and Test byte streams agree across all three tools" {
+    provide { std.sys.Host, Tools.Demo } {
+        for tool in [ToolId.Bgrep, ToolId.Bfd, ToolId.Bdu] {
+            for (suffix, expected) in [("full", ToolPhase.Done), ("missing", ToolPhase.Failed), ("denied", ToolPhase.Failed), ("partial", ToolPhase.Partial), ("damaged", ToolPhase.Failed), ("cancelled", ToolPhase.Cancelled), ("running", ToolPhase.Running)] {
+                let req = ToolRequest { tool, query: "launch", root: "demo/$suffix" }
+                let s = Tools.start(req)
+                let split = tool_session_scripted(req, 1)
+                assert !tool_session_has_child(s) && s.run.phase == expected && split.run.phase == expected
+                assert tp_hits_text(s.run) == tp_hits_text(split.run)
+                if expected == ToolPhase.Failed { assert s.run.message.len() > 0 }
+                if expected == ToolPhase.Partial { assert s.run.errors.len() > 0 }
+                if expected == ToolPhase.Done {
+                    if tool == ToolId.Bdu {
+                        let d = s.run.du ?? return assert false
+                        assert d.entries.len() == 39 && d.entries[5].depth == 6 && d.entries[5].parent == .Some(4)
+                    } else { assert s.run.hits.len() >= 72 }
+                }
+                if expected == ToolPhase.Running {
+                    Tools.cancel(mut s)
+                    assert s.run.phase == ToolPhase.Cancelled
+                }
+                Tools.close(move split)
+                Tools.close(move s)
+            }
+        }
+    }
+}
+
+test "bdu hex paths accept either case and preserve arbitrary bytes" {
+    let raw = tool_hex_bytes("00aAFf") ?? return assert false
+    assert raw == [0, 0xaa, 0xff]
+    let empty = tool_hex_bytes("") ?? return assert false
+    assert empty.len() == 0
+    for bad in ["0", "0x", "ffg0", "é"] { assert tool_hex_bytes(bad) is .None }
+}
+
+test "tool numbers: only a plain JSON number counts, anything else reads as zero" {
+    for (raw, want) in [("12", 12u64), ("0", 0), ("18446744073709551615", std.u64.MAX), ("18446744073709551616", 0), ("\"12\"", 0), ("-1", 0), ("1.5", 0), ("1e3", 0), ("null", 0), ("true", 0), ("[12]", 0), ("{\"text\":12}", 0)] {
+        let du = bdu_parse("{\"root\":\"/r\",\"total_bytes\":$raw,\"error\":$raw,\"entries\":[{\"name\":\"a\",\"path\":\"/r/a\",\"bytes\":$raw,\"items\":$raw,\"depth\":$raw}]}") ?? return assert false
+        assert du.total_bytes == want && du.file_count == 0 && du.entries.len() == 1
+        assert du.entries[0].bytes == want && du.entries[0].items == want && du.entries[0].depth == want
+        assert du.error == (if raw == "\"12\"" { "12" } else { "" })
+        assert bgrep_parse_line("{\"type\":\"summary\",\"data\":{\"stats\":{\"matches\":$raw,\"searches\":$raw}}}") is .Summary { matches, searched } && matches == want && searched == want
+        // A range needs both ends as numbers inside the line; a bad one is left out.
+        let line = bgrep_parse_line("{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a\"},\"lines\":{\"text\":\"0123456789abcdef\"},\"line_number\":$raw,\"submatches\":[{\"start\":$raw,\"end\":13},{\"start\":3,\"end\":4}]}}")
+        assert line is .Match { m } && m.line == want
+        if line is .Match { m } {
+            let taken = raw == "12" || raw == "0"
+            assert m.ranges.len() == (if taken { 2 } else { 1 }) && m.column == (if taken { want + 1 } else { 4 })
+        }
+    }
+    for raw in ["7", "[]", "null", "\"root\""] {
+        assert bdu_parse(raw) is .None && bgrep_parse_line(raw) is .Junk { .. }
+    }
+}

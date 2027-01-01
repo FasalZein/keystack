@@ -1,0 +1,274 @@
+/// Clipboard History actions: pin, delete, clear, move and paste the selected clip, and the one save that puts
+/// the history back when it is refused ([[app_commit_clipboard]]).
+namespace switchblade
+
+/// Index into `st.clipboard.items` for the currently selected Clipboard row, if any.
+@budget(max_heap_allocs: 0)
+priv fn clip_selected_item_idx(st: LauncherState) -> Option<u64> {
+    if st.selected >= st.input.clip_indices.len() { return .None }
+    // The history can be shorter than the list on screen until the list is built again.
+    let i = st.input.clip_indices[st.selected]
+    if i < st.clipboard.items.len() { .Some(i) } else { .None }
+}
+
+priv const CLIP_SAVE_FAILED_TOAST: str = "Could not save clipboard history"
+
+/// The Clipboard list on screen: its rows are places in the history, so the two go back together.
+pub struct ClipScreen {
+    rows: Vec<u64>
+    selected: u64
+    scroll_y: f32
+    deck: PasteDeckState
+}
+
+/// The list on screen now. Take it before a step that may join another copy's rows.
+pub fn clip_screen_of(st: LauncherState) -> ClipScreen {
+    ClipScreen { rows: st.input.clip_indices.clone(), selected: st.selected, scroll_y: st.scroll_y, deck: st.overlay.paste_deck.clone() }
+}
+
+/// A refused save: the whole history and the list on screen as they were before the step, what the save's join
+/// took from the file and recorded as known included (else the next save would write this copy's old rows over
+/// newer ones, and a selection left on the joined list would name another clip).
+pub fn app_clip_roll_back(mut st: LauncherState, move prev: ClipboardHistory, move screen: ClipScreen) {
+    st.clipboard = prev
+    st.input.clip_indices = screen.rows
+    st.selected = screen.selected
+    st.scroll_y = screen.scroll_y
+    st.overlay.paste_deck = screen.deck
+}
+
+/// Save a changed history; on a refused save go back to `prev`, the history before the change, and say so.
+/// False when the save was refused: the caller stops there.
+pub fn app_commit_clipboard(mut st: LauncherState, move prev: ClipboardHistory, now_ns: u64) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let screen = clip_screen_of(st)
+    if app_save_clipboard(mut st) { return true }
+    app_clip_roll_back(mut st, move prev, move screen)
+    app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+    false
+}
+
+priv fn app_after_clip_used(mut st: LauncherState, cid: ClipId, toast: str, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let _ = ClipboardHistory.promote(mut st.clipboard, cid, now_epoch_s())
+    let _ = app_save_clipboard(mut st)
+    app_refresh_clip_keep(mut st, .Some(cid))
+    if toast.len() > 0 { app_report(mut st, toast, now_ns) }
+}
+
+/// Keep the selection on a row of the Clipboard list and in view.
+priv fn app_clamp_clip_selection(mut st: LauncherState) {
+    let n = st.input.clip_indices.len()
+    if n == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        if st.selected >= n { st.selected = n - 1 }
+        app_reveal_clip_selection(mut st)
+    }
+}
+
+/// Toggle pin on the selected Clipboard row and glide the list to its new order.
+priv fn app_toggle_clip_pin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ci = clip_selected_item_idx(st) ?? return ()
+    app_toggle_clip_pin_id(mut st, mut vs, host, st.clipboard.items[ci].id, now_ns)
+}
+
+/// Pin or unpin the clip `cid`, the one the open menu named, whichever row is selected by now.
+priv fn app_toggle_clip_pin_id(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if row_actions_off(st) { return }
+    let ci = clip_find_id(st.clipboard.items, cid) ?? return ()
+    let was_pin = st.clipboard.items[ci].pinned
+    let animate = !st.panel.reduced_motion
+    let snap = if animate {
+        capture_clip_flip(clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, vs.row_flip, now_ns)
+    } else {
+        FlipSnapshot {}
+    }
+    app_exec_clip_pin(mut st, host, cid, now_ns)
+    if ClipboardHistory.is_pinned(st.clipboard, cid) == was_pin { return () }
+    if animate {
+        let hero = clip_flip_hero(st.clipboard, st.input.clip_indices, cid)
+        vs.row_flip = start_clip_flip(snap, clip_list_viewport(st.input.clip_indices.len()), st.clipboard, st.input.clip_indices, st.scroll_y, hero, now_ns)
+    } else {
+        vs.row_flip = RootRowFlip {}
+    }
+}
+
+/// An unpinned clip never pushes another out: what stands past the limits is asked about (clip_hold.blood).
+priv fn app_exec_clip_pin(mut st: LauncherState, host: HostHandle, cid: ClipId, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let prev = st.clipboard.clone()
+    if !ClipboardHistory.toggle_pin(mut st.clipboard, cid) { return () }
+    if !app_commit_clipboard(mut st, move prev, now_ns) { return () }
+    let now_pin = ClipboardHistory.is_pinned(st.clipboard, cid)
+    host_haptic(host, HapticKind.Alignment)
+    if !now_pin && st.input.clip_filter == ClipFilter.Pinned {
+        app_refresh_clip_keep(mut st, .None)
+        app_clamp_clip_selection(mut st)
+    } else {
+        app_refresh_clip_keep(mut st, .Some(cid))
+    }
+    app_report(mut st, if now_pin { "Pinned" } else { "Unpinned" }, now_ns)
+}
+
+/// The clip the menu was opened for went away meanwhile (its time ended, another copy deleted it). The row
+/// selected now is another clip, and no action of that menu may reach it.
+priv fn clip_menu_gone(st: LauncherState, kind: RowActionKind) -> bool {
+    if !(st.mode is .Clipboard) || !st.overlay.actions.open || st.overlay.paste_deck.open { return false }
+    if kind is .ClearClips | .ClearClipsSince { .. } | .ClipPause | .ClipCaptureMode { .. } | .ClipKeepMode { .. } | .ClipPlainDefault | .ClipUnlockRetry { return false }
+    let raw = actions_clip_payload(st)
+    raw > 0 && clip_find_id(st.clipboard.items, ClipId { raw: raw.to_u32() }) is .None
+}
+
+/// Put the selection on the clip an action of the menu names (`payload`), so that the action reaches this clip and
+/// no other. False when the list does not show it any more.
+priv fn app_clip_aim(mut st: LauncherState, payload: u64) -> bool {
+    for i: u64 in 0..st.input.clip_indices.len() {
+        let ci = st.input.clip_indices[i]
+        if ci >= st.clipboard.items.len() || st.clipboard.items[ci].id.raw.to_u64() != payload { continue }
+        if st.selected != i {
+            st.selected = i
+            app_reveal_clip_selection(mut st)
+        }
+        return true
+    }
+    false
+}
+
+/// Delete every unpinned clip of the history itself, whatever the launcher shows and with any part
+/// off; pinned clips stay. The number deleted, or none after a failed save, which the person is told.
+pub fn app_clear_unpinned_clips(mut st: LauncherState, now_ns: u64) -> Option<u64> needs { AppServices, std.sys.Clock } {
+    // Older clips that can be read again come in first: Clear and its Undo then hold for them too.
+    if !clip_beside_first(mut st, now_ns) { return .None }
+    let beside = st.clipboard.beside.len() > 0
+    let prev = st.clipboard.clone()
+    ClipboardHistory.clear_unpinned(mut st.clipboard)
+    let gone = prev.items.len() - st.clipboard.items.len()
+    if gone == 0 && !beside { return .Some(0) }
+    clip_gone_clear(mut st.clipboard, now_epoch_s())
+    let taken = clip_removal_of(prev, st.clipboard)
+    if !app_commit_clipboard(mut st, move prev, now_ns) { return .None }
+    app_clip_offer_removal(mut st, move taken, if beside { "Cleared ${clip_count(gone)} · Older unread ones go too" } else { "Cleared ${clip_count(gone)}" }, now_ns)
+    app_refresh_clip_keep(mut st, .None)
+    st.selected = 0
+    st.scroll_y = 0.0
+    .Some(gone)
+}
+
+priv fn app_exec_clip_action(mut st: LauncherState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if row_actions_off(st) && !row_action_kept(st, action) { return }
+    if part_off(st.overrides.parts, PART_TRANSFORMS) && part_clip_transform(action) { return }
+    let live_io = st.is_live()
+    match action {
+        RowActionKind.ClearClips => {
+            let _ = app_clear_unpinned_clips(mut st, now_ns)
+            return ()
+        }
+        .ClipAbout => return clip_about_show(mut st)
+        RowActionKind.ClearClipsSince { mins } => return app_clip_delete_since(mut st, mins, now_ns)
+        RowActionKind.StackPasteNext | RowActionKind.StackClear | RowActionKind.DeckOpen
+        | RowActionKind.DeckSinkTop | RowActionKind.DeckDropTop | RowActionKind.DeckQueueTop5
+        | RowActionKind.DeckClose | RowActionKind.DeckPasteTogetherLines
+        | RowActionKind.DeckPasteTogetherMarkdown | RowActionKind.DeckPasteTogetherConfirm
+        | RowActionKind.DeckPasteTogetherCancel => {
+            let _ = app_exec_deck_action(mut st, host, action, now_ns)
+            return ()
+        }
+        _ => ()
+    }
+    let ci = clip_selected_item_idx(st) ?? return ()
+    let cid = st.clipboard.items[ci].id
+    let ckind = st.clipboard.items[ci].kind
+    match action {
+        RowActionKind.PasteClip | RowActionKind.PastePlainClip => {
+            // "Paste Plain Text by Default" is about formatting: a file clip has none and still pastes its files.
+            let cfiles = st.clipboard.items[ci].files
+            let plain = action is RowActionKind.PastePlainClip || (st.overrides.clip_plain && !(ckind is .Image) && !cfiles && !part_off(st.overrides.parts, PART_TRANSFORMS))
+            if plain && (ckind is ClipKind.Image) { return () }
+            let style = if plain { ClipPasteStyle.Plain } else { ClipPasteStyle.Rich }
+            // A file paste plays its own haptic and toasts its own reason when it fails.
+            let file_paste = !plain && cfiles && clip_file_paths_valid(st.clipboard.items[ci].text)
+            if app_paste_clip(mut st, host, ci, style, if plain { "plain text" } else { "clip" }, now_ns) {
+                if !file_paste { host_haptic(host, HapticKind.Alignment) }
+                app_after_clip_used(mut st, cid, "", now_ns)
+            } else if !file_paste && ckind is .Image && !(st.overlay.card is .AxPrimer { .. }) {
+                app_set_toast(mut st, "Image file missing", now_ns)
+            }
+        }
+        RowActionKind.CopyResult => app_copy_clip(mut st, host, ci, false, now_ns)
+        RowActionKind.QuickLook => {
+            if clip_preview_file(st.clipboard.items[ci]) is .Some(path) {
+                let e = st.clipboard.items[ci]
+                if clip_should_skip_source(st.overrides, e.src_bundle, e.src_name) || clip_should_skip_text(st.overrides, e.text) {
+                    app_set_toast(mut st, "This clip is excluded by your history settings", now_ns)
+                } else if (try std.sys.Fs.lstat(path)).ok() is .None {
+                    app_set_toast(mut st, "File no longer there", now_ns)
+                } else if st.platform.is_linux() { peek_open(mut st, path)
+                } else if live_io && !app_quicklook_toggle(mut st, host, path) {
+                    app_set_toast(mut st, "Could not preview this file", now_ns)
+                }
+            } else if live_io && (ckind is ClipKind.Image) {
+                if clip_encrypt_active(st) {
+                    app_set_toast(mut st, "Quick Look is unavailable while clipboard encryption is on", now_ns)
+                } else if !app_quicklook_toggle(mut st, host, st.clipboard.items[ci].image_path) {
+                    app_set_toast(mut st, "Image file missing", now_ns)
+                }
+            }
+        }
+        RowActionKind.CopyOcrText => if ckind is ClipKind.Image {
+            let otxt = st.clipboard.items[ci].ocr_text.clone()
+            if otxt.len() > 0 {
+                app_copy_to_clipboard(mut st, host, otxt, "Copied image text", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            } else {
+                app_set_toast(mut st, "No text found in image", now_ns)
+            }
+        }
+        RowActionKind.OpenUrl => if ckind is ClipKind.Link {
+            if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this link", now_ns) }
+            let url = std.text.trim(st.clipboard.items[ci].text)
+            app_hide(mut st, host)
+            open_url(url)
+        }
+        RowActionKind.CopyMarkdownLink => if ckind is ClipKind.Link {
+            let clip = st.clipboard.items[ci]
+            let clean_u = clip_strip_tracking_url(clip.text) ?? std.text.trim(clip.text)
+            let md = link_format_markdown(clean_u, clip_link_meta_or(clip, CLIP_NO_LINK_META))
+            app_copy_to_clipboard(mut st, host, md, "Copied Markdown link", now_ns)
+            host_haptic(host, HapticKind.Alignment)
+        }
+        RowActionKind.CopyLinkBody => if ckind is ClipKind.Link {
+            let meta = clip_link_meta_or(st.clipboard.items[ci], CLIP_NO_LINK_META)
+            let txt = if meta.body.len() > 0 { meta.body.clone() } else { meta.title.clone() }
+            if txt.len() > 0 {
+                app_copy_to_clipboard(mut st, host, txt, "Copied preview text", now_ns)
+                host_haptic(host, HapticKind.Alignment)
+            }
+        }
+        RowActionKind.PinClip => app_exec_clip_pin(mut st, host, cid, now_ns)
+        RowActionKind.DeleteClip => {
+            let _ = app_clip_delete_kept(mut st, cid, now_ns)
+        }
+        .ClipCopyPaths | .ClipIndexFile => app_clip_file_action(mut st, host, ci, action, now_ns)
+        .ClipPasteStay => app_clip_paste_stay(mut st, host, ci, now_ns)
+        RowActionKind.EditClip => app_clip_edit_open(mut st, ci, now_ns)
+        RowActionKind.RenameClip => app_clip_rename_open(mut st, ci, now_ns)
+        RowActionKind.SaveClipSnippet => app_clip_save_snippet(mut st, ci, now_ns)
+        RowActionKind.StackEnqueue => {
+            let _ = clip_stack_push(mut st.clipboard, cid)
+            let pos = clip_stack_pos(st.clipboard, cid)
+            host_haptic(host, HapticKind.Alignment)
+            app_set_toast(mut st, "Paste Stack: #$pos (⇧↵ to paste next)", now_ns)
+        }
+        .ClipMovePin { up } => {
+            let prev = st.clipboard.clone()
+            if clip_move_pin(mut st.clipboard, cid, up) {
+                if !app_commit_clipboard(mut st, move prev, now_ns) { return () }
+                app_refresh_clip_keep(mut st, .Some(cid))
+            } else { app_set_toast(mut st, "No pin in that direction", now_ns) }
+        }
+        .PasteAs { .. } | .ClipStripUrl | .ClipPrettyJson | .ClipSingleLine | .ClipTrim | .ClipTitleCase | .ClipUpper | .ClipLower => {
+            let raw = st.clipboard.items[ci].text.clone()
+            app_paste_as(mut st, host, action, raw, now_ns)
+        }
+        _ => ()
+    }
+}

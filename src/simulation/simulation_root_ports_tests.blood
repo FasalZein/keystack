@@ -1,0 +1,99 @@
+/// Drive the same command by keyboard and through ctl; count both process readers.
+namespace switchblade
+
+priv fn rp_fixture(platform: Platform) -> LauncherState needs { std.sys.Clock } {
+    let st = test_launcher(.Root, true)
+    st.visible = true
+    st.platform = platform
+    st.catalog.cmds = builtin_commands_for(platform)
+    // A frequent Ports user: without that history the exact word in the snippet wins.
+    UsageStore.record_launch(mut st.catalog.usage, "cmd:port_manager", "port", now_epoch_s())
+    st.idx = SearchIndex.from_entries([res_entry("ports.yaml", "/demo/infra", "/demo", false, 2)])
+    let _ = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";pf", name: "Port forward", symbol: "terminal", content: "ssh -L 5432:localhost:5432 dev-box" })
+    st
+}
+
+priv fn rp_type(mut st: LauncherState, mut vs: LauncherViewState, text: str) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for ch in text.chars() { app_handle_text(mut st, mut vs, HostHandle { raw: 0 }, ch.to_i32(), 1000) }
+}
+
+priv const PORT_OTHER: str = "101\t1\t502\talex\t300\t0\t0\t0\t0\t/bin/bun\t?\tbun\t4|127.0.0.1|30001\n"
+
+test "summon and search defer all process reads until an exact Ports command opens" {
+    provide { std.sys.Host, Arena, ProcTableStore, AppTest } { provide { System.Sim } {
+        let host = HostHandle { raw: 0 }
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        for q in ["port 3000", "ports 3000", "kill port 3000", "kill 3000", "what is on port 3000", ":3000"] {
+            let st = test_launcher(.Root, false)
+            st.catalog.cmds = builtin_commands()
+            let vs = LauncherViewState.new()
+            ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$PT_NODE$PORT_OTHER") })
+            app_summon(mut st, mut vs, host, 10)
+            app_post_summon_refresh(mut st, mut vs, host, mut clip, 20)
+            let req = ctl_req_json("search", CtlSearchArgs { query: q.clone(), limit: 1 })
+            let reply = ctl_dispatch_live(mut st, mut vs, host, req, 30)
+            assert reply.contains("cmd:port_manager")
+            rp_type(mut st, mut vs, q)
+            assert st.rows.len() > 0 && st.rows[0].uri_key == "cmd:port_manager"
+            assert st.rows[0].title.contains("3000") && ProcTable.inspect().reads == 0
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+            assert st.live.inspector.page == .Ports && st.query == "3000"
+            assert ProcTable.inspect().reads == 1 && st.live.inspector.table.order.len() == 1
+            assert proc_anchor(st) is .Some(a) && a.port == 3000 && a.pid == 100
+            proc_cmd_key(mut st, mut vs, KEY_BACKSPACE, MOD_CMD)
+            assert proc_review_open(st) && st.live.review.port == 3000
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+            assert !proc_review_open(st) && ProcTable.inspect().attempts == 0
+            st.visible = false
+            proc_panel_tick(mut st, host, std.sys.Clock.now() + PROC_POLL_NS)
+            st.visible = true
+            app_enter_mode(mut st, mut vs, host, .Root)
+            proc_panel_tick(mut st, host, std.sys.Clock.now() + PROC_POLL_NS)
+            assert ProcTable.inspect().reads == 1 && st.live.inspector.scan.procs.len() == 0
+        }
+    } }
+}
+
+test "Ports finds listeners by owner and process, including the current user" {
+    provide { std.sys.Host, ProcTableStore, AppTest } { provide { System.Sim } {
+        ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$PT_NODE$PORT_OTHER") })
+        for q in ["Alex", "Bun", "30001", ":30001", "you", "demo"] {
+            let st = test_launcher(.Root, true)
+            let vs = LauncherViewState.new()
+            app_run_system_action(mut st, mut vs, HostHandle { raw: 0 }, .OpenPortManager, 1)
+            rp_type(mut st, mut vs, q)
+            assert st.live.inspector.table.order.len() == 1
+            let expected: u16 = if q == "you" || q == "demo" { 3000 } else { 30001 }
+            assert proc_anchor(st) is .Some(a) && a.port == expected
+        }
+    } }
+}
+
+test "hiding Ports removes the explicit command without falling through to a cached process" {
+    provide { std.sys.Host, AppTest } {
+        let st = rp_fixture(.Linux)
+        let vs = LauncherViewState.new()
+        st.live.procs = demo_processes()
+        assert OverrideStore.hide(mut st.overrides, "cmd:port_manager")
+        rp_type(mut st, mut vs, "kill port 3000")
+        assert !st.rows.any(|r: DisplayRow| -> bool { r.uri_key == "cmd:port_manager" || r.kind is .Process })
+    }
+}
+
+test "ordinary search keeps material groups and Cmd 1 opens Ports without a filter" {
+    provide { std.sys.Host, ProcTableStore, AppTest } { provide { System.Sim } {
+        let st = rp_fixture(.MacOS)
+        let vs = LauncherViewState.new()
+        rp_type(mut st, mut vs, "port")
+        let lv = root_viewport(st)
+        assert lv.sections.len() == 3 && lv.sections[0].title == "Best match"
+        assert lv.sections[1].title == "Snippets and files" && lv.sections[1].start_row == 1
+        assert lv.sections[2].title == "More matches"
+        proc_cmd_key(mut st, mut vs, KEY_DOWN, 0)
+        assert st.selected == 1 && root_material(st.rows[1])
+        assert ProcTable.inspect().reads == 0
+        proc_cmd_key(mut st, mut vs, '1', MOD_CMD)
+        assert st.live.inspector.page == .Ports && st.query.len() == 0
+        assert ProcTable.inspect().reads == 1
+    } }
+}

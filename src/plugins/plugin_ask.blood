@@ -1,0 +1,163 @@
+/// Questions before one action: the action names its fields, the launcher asks with its own form over the list
+/// and sends the answers with that action. The view below stays the extension's own: pages, failures and new lists
+/// go there. Escape goes back to it and sends nothing.
+namespace switchblade
+
+/// What was typed in a form, kept in memory while a question covers it. Hiding the panel forgets its passwords.
+priv struct PluginFormDraft {
+    focus: u64
+    first: u64
+    active: bool
+    title: str
+    seeds: Vec<(str, str, plugin.FieldValue)>
+    values: Vec<(str, plugin.FieldValue)>
+    secrets: Vec<(str, str)>
+    secret_sites: Vec<(str, Vec<str>)>
+    problems: Vec<(str, str)>
+}
+
+priv struct PluginAsk {
+    action: plugin.Action
+    item_id: str
+    /// The view under the question; what the extension draws meanwhile goes here.
+    below: plugin.View
+    draft: PluginFormDraft
+}
+
+priv const PLUGIN_ASK_GONE: str = "That item is gone, so nothing was sent"
+
+/// The view the extension drew last: under an open question, else the one on screen.
+priv fn plugin_own_view(ps: PluginState) -> plugin.View { match ps.asking { .Some(ask) => ask.below.clone(), .None => ps.view.clone() } }
+
+/// The action needs the confirming key: its own form says why and shows that key.
+priv fn plugin_ask_guarded(ps: PluginState) -> bool { ps.asking is .Some(a) && (a.action.destructive || !a.action.confirm.is_empty()) }
+
+priv fn plugin_form_draft(ps: PluginState) -> PluginFormDraft {
+    PluginFormDraft { focus: ps.form_focus, first: ps.form_first, active: ps.form_active, title: ps.form_title.clone(), seeds: ps.form_seeds.clone(),
+        values: ps.form_values.clone(), secrets: ps.form_secrets.clone(), secret_sites: ps.form_secret_sites.clone(), problems: ps.form_problems.clone() }
+}
+
+priv fn plugin_form_restore(mut ps: PluginState, draft: PluginFormDraft) {
+    ps.form_menu = .None
+    ps.form_focus = draft.focus
+    ps.form_first = draft.first
+    ps.form_active = draft.active
+    ps.form_title = draft.title.clone()
+    ps.form_seeds = draft.seeds.clone()
+    ps.form_values = draft.values.clone()
+    ps.form_secrets = draft.secrets.clone()
+    ps.form_secret_sites = draft.secret_sites.clone()
+    ps.form_problems = draft.problems.clone()
+}
+
+/// Every password typed on this screen, the ones under a question too.
+priv fn plugin_forget_secrets(mut ps: PluginState) {
+    ps.form_secrets.clear()
+    if ps.asking is .Some(ask) {
+        let kept = ask.clone()
+        kept.draft.secrets.clear()
+        ps.asking = .Some(move kept)
+    }
+}
+
+priv fn plugin_ask_open(mut st: LauncherState, act: plugin.Action, item_id: str) {
+    let below = std.mem.replace(mut st.live.plugin.view, plugin.View.None)
+    st.live.plugin.asking = .Some(PluginAsk { action: act.clone(), item_id: item_id.clone(), below: move below, draft: plugin_form_draft(st.live.plugin) })
+    st.live.plugin.pending_confirm = .None
+    plugin_clear_form(mut st.live.plugin)
+    let fields: Vec<plugin.FormField> = []
+    for f in act.ask {
+        // A field without a hint of its own says what belongs there.
+        fields.push(if f is .Choose { id, label, placeholder, value, error, kind } && placeholder.is_empty() {
+            plugin.FormField.Choose { id: id.clone(), label: label.clone(), placeholder: plugin_kind_hint(kind), value: value.clone(), error: error.clone(), kind }
+        } else { f.clone() })
+    }
+    st.live.plugin.view = .Form(plugin.FormView { title: act.title.clone(), submit_label: act.title.clone(), fields: move fields, can_go_back: true })
+    plugin_sync_form(mut st.live.plugin)
+    plugin_form_load_apps(mut st)
+    st.dirty = true
+}
+
+/// Take the question away and show the view under it: the same row chosen, or the form as it was typed.
+priv fn plugin_ask_close(mut st: LauncherState) -> Option<PluginAsk> {
+    let taken = std.mem.replace(mut st.live.plugin.asking, Option<PluginAsk>.None)
+    let .Some(ask) = taken else { return .None }
+    let selected = plugin_selected_row_id(st)
+    plugin_form_restore(mut st.live.plugin, ask.draft)
+    plugin_present_view(mut st, ask.below.clone(), selected)
+    .Some(move ask)
+}
+
+/// The rows are kept while a question covers them, so the chosen one is known by its place.
+priv fn plugin_selected_row_id(st: LauncherState) -> str {
+    let ps = st.live.plugin
+    if st.selected < ps.flat_items.len() { ps.flat_items[st.selected].id.clone() }
+    else if st.selected < ps.flat_grid.len() { ps.flat_grid[st.selected].id.clone() } else { "" }
+}
+
+/// Guest IDs are the ABI dispatch key. Refuse missing/ambiguous pairs instead
+/// of borrowing a different row's (possibly less restrictive) confirmation.
+priv fn plugin_action_count(actions: Vec<plugin.Action>, id: str) -> u64 {
+    let count: u64 = 0
+    for a in actions { if a.id == id { count += 1 } }
+    count
+}
+
+priv fn plugin_unique_action(ps: PluginState, id: str, item_id: str) -> bool {
+    let count: u64 = 0
+    match ps.view {
+        .List(lv) => {
+            if item_id.len() == 0 { count = plugin_action_count(lv.actions, id) }
+            for it in ps.flat_items { if it.id == item_id { count += plugin_action_count(it.actions, id) } }
+        }
+        .Grid(gv) => {
+            if item_id.len() == 0 { count = plugin_action_count(gv.actions, id) }
+            for it in ps.flat_grid { if it.id == item_id { count += plugin_action_count(it.actions, id) } }
+        }
+        .Detail(dv) => count = plugin_action_count(dv.actions, id)
+        .Form(fv) => count = plugin_action_count(fv.actions, id)
+        _ => ()
+    }
+    count == 1
+}
+
+/// The actions of a row in the view of now; of the view itself when no row is named.
+priv fn plugin_actions_of(view: plugin.View, item_id: str) -> Vec<plugin.Action> {
+    let out: Vec<plugin.Action> = []
+    match view {
+        .List(list) => {
+            if item_id.is_empty() { return list.actions.clone() }
+            for s in list.sections { for it in s.items { if it.id == item_id { for a in it.actions { out.push(a.clone()) } } } }
+        }
+        .Grid(grid) => {
+            if item_id.is_empty() { return grid.actions.clone() }
+            for it in grid.items { if it.id == item_id { for a in it.actions { out.push(a.clone()) } } }
+        }
+        .Detail(d) => return d.actions.clone()
+        .Form(f) => return f.actions.clone()
+        _ => ()
+    }
+    out
+}
+
+/// The view may have changed under the question. The answer belongs to the same row and action, with the same title,
+/// questions and warning; an id that stands there twice names neither.
+priv fn plugin_ask_stands(ask: PluginAsk) -> bool {
+    let now = plugin_actions_of(ask.below, ask.item_id)
+    now.retain(|a: plugin.Action| -> bool { a.id == ask.action.id })
+    now.len() == 1 && now[0].title == ask.action.title && now[0].ask == ask.action.ask && now[0].confirm == ask.action.confirm && now[0].destructive == ask.action.destructive
+}
+
+/// Before any answer is read: an answer nothing can take any more is dropped here, with its passwords. True when dropped.
+priv fn plugin_ask_gone(mut st: LauncherState, now_ns: u64) -> bool {
+    if !(st.live.plugin.asking is .Some(ask)) || plugin_ask_stands(ask) { return false }
+    let _ = plugin_ask_close(mut st)
+    app_set_toast(mut st, PLUGIN_ASK_GONE, now_ns)
+    true
+}
+
+priv fn plugin_ask_answer(mut st: LauncherState, host: HostHandle, fields: Vec<plugin.FieldEntry>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let .Some(ask) = plugin_ask_close(mut st) else { return () }
+    if !plugin_item_allowed(st, ask.action.id, ask.item_id) { return () }
+    app_plugin_send_event(mut st, host, .Answer { id: ask.action.id.clone(), item_id: ask.item_id.clone(), fields: fields.clone() }, now_ns)
+}

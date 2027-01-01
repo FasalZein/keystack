@@ -1,0 +1,126 @@
+/// The terminal and the saved command get the line as data, the secret rule
+/// looks at the name too, Run in Terminal asks before a secret goes to disk and cleans up after itself.
+namespace switchblade
+
+/// Runs `l` to its end with stdin closed and gives what it printed.
+priv fn s51_run(l: ShellLaunch) -> str needs { std.sys.Process, std.sys.Clock } {
+    let s = shell_session_start("p", l, [])
+    shell_test_pump(mut s)
+    let out = std.text.join(s.run.lines, "|")
+    shell_session_close(move s)
+    out
+}
+
+/// Lines that leave a shell waiting for more, or end it, or look like a script header.
+priv fn s51_lines(dir: str) -> Vec<str> {
+    ["echo shown \\", "cat <<EOF", "echo \"open", "echo kept # note", "echo one; exit 3; echo two", "# @raycast.title Safari", "echo 'a  b'   ", "ls -a '${dir}'", "echo KS_LINE_0 >KS_LINE_0x"]
+}
+
+test "Run in Terminal runs exactly what the window runs in zsh, bash and sh; the file is gone before the line runs" {
+    // Windows runs the line in PowerShell, not in these shells.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-shell-r51")?
+        let dir = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let home = std.sys.Env.var("HOME") ?? dir.clone()
+        let i: u64 = 0
+        for sh in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            for c in s51_lines(dir) {
+                let script = shell_terminal_script(.MacOS, sh, c) ?? "NONE"
+                let path = "${dir}/run-${i}.command"
+                i = i + 1
+                let _ = (try std.sys.Fs.write(path, std.bytes.of_str(script))).ok()
+                let term = s51_run(ShellLaunch { program: sh.clone(), argv: [path.clone()], cwd: dir.clone() })
+                let runner = s51_run(shell_launch(.MacOS, sh, home, c))
+                assert term == runner
+                if c.starts_with("echo kept") { assert runner.contains("kept") }
+                assert !(std.sys.Fs.exists(path) ?? true)
+            }
+        }
+    }
+}
+
+test "a saved command runs exactly what the window runs, and its line is never read as a header" {
+    // Windows runs the line in PowerShell, not in these shells.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-shell-r51s")?
+        let dir = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let home = std.sys.Env.var("HOME") ?? dir.clone()
+        let i: u64 = 0
+        for sh in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            for c in s51_lines(dir) {
+                let text = shell_save_text(false, sh, "Backup", c)
+                let path = "${dir}/saved-${i}.sh"
+                i = i + 1
+                let _ = (try std.sys.Fs.write(path, std.bytes.of_str(text))).ok()
+                let runner = s51_run(shell_launch(.MacOS, sh, home, c))
+                assert s51_run(ShellLaunch { program: sh.clone(), argv: [path.clone()], cwd: dir.clone() }) == runner
+                if c.starts_with("echo kept") { assert runner.contains("kept") }
+            }
+        }
+        for c in ["# @raycast.title Safari ; @raycast.mode silent", "# @raycast.argument1 { \"type\": \"text\", \"placeholder\": \"x\" }", "// @raycast.mode silent"] {
+            for win in [false, true] {
+                let m = parse_script_metadata(ScriptId { raw: 1 }, "/h/backup.sh", shell_save_text(win, "/bin/zsh", "Backup", c))
+                assert m.title == "Backup" && m.args.len() == 0 && (m.mode is .FullOutput)
+            }
+        }
+    }
+}
+
+test "the Windows files hand the line over as data, never as script text" {
+    let c = "Write-Host \"a\" `\\n'@ # x"
+    let w = shell_terminal_script(.Windows, "powershell.exe", c) ?? ""
+    assert w.starts_with("Remove-Item -LiteralPath $$PSCommandPath") && !std.text.contains(w, c)
+    assert std.text.contains(w, "-EncodedCommand") && std.text.contains(w, "FromBase64String('V3JpdGUtSG9zdCAiYSIgYFxuJ0AgIyB4')")
+    assert !std.text.contains(shell_save_text(true, "powershell.exe", "Backup", c), "\n${c}")
+}
+
+test "the secret rule looks at the name and the command, together and each alone" {
+    let tok = "ghp_Zx9Qw3Er5Ty7Ui1Op2As4Df6Gh8Jk0LmNbVc"
+    assert shell_save_plan("/h/scripts", false, "/bin/zsh", "deploy ${tok}", "echo hi", false) is .AskAgain
+    assert shell_save_plan("/h/scripts", false, "/bin/zsh", "deploy", "echo ${tok}", false) is .AskAgain
+    assert shell_save_plan("/h/scripts", false, "/bin/zsh", "deploy ${tok}", "echo hi", true) is .Write { .. }
+    assert shell_save_plan("/h/scripts", false, "/bin/zsh", "deploy", "echo hi", false) is .Write { .. }
+}
+
+test "Run in Terminal asks once more before a password-looking line goes to disk" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.shell_on = true
+        let host = HostHandle { raw: 0 }
+        let cmd = "curl -H \"Authorization: Bearer ghp_Zx9Qw3Er5Ty7Ui1Op2As4Df6Gh8Jk0LmNbVc\" https://api.example.com"
+        app_shell_terminal(mut st, true, host, cmd, 100)
+        assert std.text.contains(st.overlay.toast, "again") && st.shell.save_confirm == "\r\n${cmd}"
+        app_shell_terminal(mut st, true, host, cmd, 200)
+        assert st.overlay.toast == "Demo: would open this command in a terminal" && st.shell.save_confirm == ""
+        // Later than the confirm time: it asks again.
+        app_shell_terminal(mut st, true, host, cmd, 300)
+        app_shell_terminal(mut st, true, host, cmd, 300 + SHELL_SAVE_CONFIRM_NS + 1)
+        assert std.text.contains(st.overlay.toast, "again")
+        app_shell_terminal(mut st, true, host, "echo hi", 400)
+        assert st.overlay.toast == "Demo: would open this command in a terminal"
+    }
+}
+
+test "leftover terminal files older than ten minutes are swept" {
+    // Windows runs the line in PowerShell, not in these shells.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("sb-shell-r51t")?
+        let dir = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let old = "${dir}/run-1.command"
+        let fresh = "${dir}/run-2.command"
+        let other = "${dir}/keep.txt"
+        for p in [old.clone(), fresh.clone(), other.clone()] { let _ = (try std.sys.Fs.write(p, std.bytes.of_str("x"))).ok() }
+        let _ = s51_run(ShellLaunch { program: "/usr/bin/touch", argv: ["-t", "202001010000", old.clone(), other.clone()], cwd: "" })
+        let sw = shell_terminal_sweep_launch(.MacOS, dir)
+        let _ = s51_run(sw)
+        assert !(std.sys.Fs.exists(old) ?? true) && (std.sys.Fs.exists(fresh) ?? false) && (std.sys.Fs.exists(other) ?? false)
+        let win = shell_terminal_sweep_launch(.Windows, "C:/d")
+        assert win.program == "powershell.exe" && std.text.contains(win.argv[win.argv.len() - 1], "AddMinutes(-10)")
+    }
+}

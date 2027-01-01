@@ -1,0 +1,87 @@
+namespace switchblade
+
+/// Polls once per 1 ms turn, like the loop, until an answer lands or `ms` passed. Returns the answer and the turns.
+priv fn mailbox_poll_for(mut mb: ReadMailbox, ms: u64) -> (Option<u64>, u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let turns: u64 = 0
+    while std.sys.Clock.now() < until {
+        turns += 1
+        if read_mailbox_poll(mut mb, std.sys.Clock.now()) is .Answer(.Wait(v)) { return (.Some(v), turns) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    (.None, turns)
+}
+
+/// Starts the mailbox at first use (the folder entry), then asks.
+priv fn mailbox_ask(mut mb: ReadMailbox, move req: ReadQ, now: u64) -> u64 needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    assert read_start_folder(mut mb)
+    read_mailbox_ask(mut mb, move req, now)
+}
+
+/// Reaps `left` once per 1 ms turn until it is empty or `ms` passed.
+priv fn mailbox_left_reaped(mut left: Vec<std.sys.Thread<()>>, ms: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        read_left_reap(mut left)
+        if left.len() == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a hung reader holds neither another reader nor the loop, and closing it does not wait" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let left = Vec.new_linear<std.sys.Thread<()>>()
+        let hung = read_mailbox_new()
+        let quick = read_mailbox_new()
+        let began = std.sys.Clock.now()
+        let _ = mailbox_ask(mut hung, .Wait { ms: 600, value: 1 }, began)
+        // 100 ms, not 20: a 1 ms sleep took over 2 ms a turn in a loaded whole run (9 turns in 20 ms). A poll that
+        // blocked on either read would give one turn (quick) or pass 300 ms (hung), so ten turns still prove it.
+        let _ = mailbox_ask(mut quick, .Wait { ms: 100, value: 2 }, began)
+        let (got, turns) = mailbox_poll_for(mut quick, 300)
+        assert got == .Some(2)
+        // The loop turned all the while: the asks returned at once and nothing waited on the hung read.
+        assert turns >= 10
+        assert std.sys.Clock.now() - began < 300_000_000
+        assert read_mailbox_waiting(hung)
+        assert read_mailbox_poll(mut hung, std.sys.Clock.now()) is .Nothing
+        // Owed: polled often, then every 250 ms once it is owed for a second.
+        assert read_mailbox_wait_ms(hung, began + 100_000_000) == READ_POLL_MS
+        assert read_mailbox_wait_ms(hung, began + READ_HUNG_NS) == READ_HUNG_POLL_MS
+        assert read_mailbox_wait_ms(quick, began) > 1_000_000
+        // Quit: the hung reader is left behind, not joined.
+        let closing = std.sys.Clock.now()
+        read_mailbox_close(move hung, mut left)
+        read_mailbox_close(move quick, mut left)
+        assert std.sys.Clock.now() - closing < 100_000_000
+        assert left.len() == 1
+        // The left read ends on its own; it is joined then.
+        assert mailbox_left_reaped(mut left, 2000)
+        for t in move left { std.sys.Thread.join(move t) }
+    }
+}
+
+test "only the newest ask lands: a stale answer and an older waiting ask are dropped, on one thread" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let left = Vec.new_linear<std.sys.Thread<()>>()
+        let mb = read_mailbox_new()
+        let now = std.sys.Clock.now()
+        assert mailbox_ask(mut mb, .Wait { ms: 200, value: 1 }, now) == 1
+        // Typed on while the first read is stuck: the newest waits, the older waiting one is dropped.
+        let _ = mailbox_ask(mut mb, .Wait { ms: 1, value: 2 }, now)
+        assert mailbox_ask(mut mb, .Wait { ms: 1, value: 3 }, now) == 3
+        let (got, _) = mailbox_poll_for(mut mb, 1000)
+        assert got == .Some(3)
+        assert !read_mailbox_waiting(mb)
+        // Twenty more asks, one at a time: still the one thread.
+        for i in 0..20 {
+            let t = mailbox_ask(mut mb, .Wait { ms: 0, value: 10 + i }, std.sys.Clock.now())
+            let (v, _) = mailbox_poll_for(mut mb, 1000)
+            assert v == .Some(10 + i) && t == 4 + i
+        }
+        assert mb.spawned == 1
+        read_mailbox_close(move mb, mut left)
+        for t in move left { std.sys.Thread.join(move t) }
+    }
+}

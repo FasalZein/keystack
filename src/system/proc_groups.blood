@@ -1,0 +1,157 @@
+/// Helper processes rolled into their app: one group per outermost `.app` bundle and user, with
+/// summed CPU and memory. A group exists only while the app's main executable runs for that user;
+/// every other process stays alone under its own name. Pure, so the panel can keep a group's place
+/// across refreshes: members are ordered by pid and the lead is the app's main executable.
+namespace switchblade
+
+pub struct ProcGroup {
+    /// The bundle path.
+    pub bundle: str
+    /// The user every member runs as.
+    pub uid: Option<u32> = .None
+    /// Source index of the row that stands for the group.
+    pub lead: u64
+    /// Source indexes of every member, by pid.
+    pub members: Vec<u64>
+    pub cpu_x10: u64 = 0
+    pub rss_bytes: u64 = 0
+    /// Members with a CPU or memory reading; the rest add nothing to the sums.
+    pub cpu_known: u64 = 0
+    pub rss_known: u64 = 0
+}
+
+priv fn proc_group_add(mut g: ProcGroup, procs: [ProcFacts], i: u64) {
+    let f = procs[i]
+    if f.cpu_x10 is .Some(n) { g.cpu_x10 += n.to_u64(); g.cpu_known += 1 }
+    if f.rss_bytes is .Some(n) { g.rss_bytes += n; g.rss_known += 1 }
+    let at = for k in 0..g.members.len() { if procs[g.members[k]].pid > f.pid { break k } } else { g.members.len() }
+    let _ = (try g.members.insert(at, i)).ok()
+}
+
+/// Groups `procs` by bundle and user, in the order their first member appears. Only bundles whose
+/// main executable runs for that user form a group; a toolchain or nested app inside the bundle of an
+/// app that is not running (sourcekit-lsp, Simulator in Xcode.app) stays on its own.
+priv fn proc_app_groups(procs: [ProcFacts]) -> Vec<ProcGroup> {
+    let groups: Vec<ProcGroup> = []
+    for i in 0..procs.len() {
+        let bundle = proc_app_bundle_path(procs[i].exe ?? "")
+        if bundle.len() == 0 { continue }
+        let uid = procs[i].uid
+        let slot = for k in 0..groups.len() { if groups[k].uid == uid && groups[k].bundle == bundle { break k } } else { groups.len() }
+        if slot == groups.len() { groups.push(ProcGroup { bundle: bundle.clone(), uid, lead: i, members: [] }) }
+        proc_group_add(mut groups[slot], procs, i)
+    }
+    groups.retain(|g: ProcGroup| -> bool { g.members.any(|m: u64| -> bool { proc_is_main_app(procs[m].exe ?? "") }) })
+    for g in mut groups {
+        // The main executable with the lowest pid leads.
+        for m in g.members { if proc_is_main_app(procs[m].exe ?? "") { g.lead = m; break } }
+    }
+    groups
+}
+
+/// For each source index, the group it belongs to, or `groups.len()` when it stands alone.
+priv fn proc_group_index(groups: [ProcGroup], count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..count { out.push(groups.len()) }
+    for k in 0..groups.len() { for m in groups[k].members { out[m] = k } }
+    out
+}
+
+/// What `open_groups` remembers: the user and the bundle.
+priv fn proc_group_key(uid: Option<u32>, bundle: str) -> str {
+    match uid { .Some(u) => "$u:$bundle", .None => "?:$bundle" }
+}
+
+/// Every distinct port the members listen on, lowest first.
+priv fn proc_group_ports(g: ProcGroup, procs: [ProcFacts]) -> Vec<u16> {
+    let ports: Vec<u16> = []
+    for m in g.members { for port in proc_distinct_ports(procs[m]) { if !ports.contains(port) { ports.push(port) } } }
+    ports.sort_by(|a: u16, b: u16| -> std.Ordering { std.Ord.cmp(a, b) })
+    ports
+}
+
+/// "Visual Studio Code" for `/Applications/Visual Studio Code.app`, else the lead's name.
+priv fn proc_group_name(g: ProcGroup, procs: [ProcFacts]) -> str {
+    let base = proc_base_name(g.bundle)
+    if base.ends_with(".app") { base[0..base.len() - 4].clone() } else { base }
+}
+
+/// "1 process" or "N processes", in the language the rows were last built for.
+priv fn proc_group_count(p: ProcPanel, g: ProcGroup) -> str {
+    if g.members.len() == 1 { p.count_one.clone() } else { std.text.replace(p.count_many, "$$n", "${g.members.len()}") }
+}
+
+/// Return on a closed group row opens it, and on the app's own row of an open group closes it again.
+/// True when it did: the rows are rebuilt and the same process stays selected.
+priv fn proc_group_toggle(mut st: LauncherState) -> bool {
+    if st.live.inspector.page != .Activity { return false }
+    let t = proc_target(st.live.inspector, st.selected) ?? return false
+    let f = st.live.inspector.scan.procs[t.source]
+    let bundle = proc_app_bundle_path(f.exe ?? "")
+    if bundle.len() == 0 { return false }
+    let key = proc_group_key(f.uid, bundle)
+    let open = st.live.inspector.open_groups
+    let at = for k in 0..open.len() { if open[k] == key { break k } } else { open.len() }
+    if t.group > 1 && at == open.len() { st.live.inspector.open_groups.push(key.clone()) }
+    else if t.closes && at < open.len() { let _ = (try st.live.inspector.open_groups.remove(at)).ok() }
+    else { return false }
+    proc_panel_rebuild(mut st)
+    st.dirty = true
+    true
+}
+
+/// Escape after the details: closes the selected row's open group, or every open group when the
+/// selected row is in none. The app row takes the selection. False when no group is open.
+priv fn proc_group_close(mut st: LauncherState) -> bool {
+    if st.live.inspector.page != .Activity || st.live.inspector.open_groups.len() == 0 { return false }
+    let procs = st.live.inspector.scan.procs
+    let groups = proc_app_groups(procs)
+    let t = proc_target(st.live.inspector, st.selected)
+    let mine: Option<ProcGroup> = if t is .Some(x) { for g in groups { if g.members.contains(x.source) { break .Some(g.clone()) } } else { .None } } else { .None }
+    let key = if mine is .Some(g) { proc_group_key(g.uid, g.bundle) } else { "" }
+    let anchor: Option<ProcAnchor> = if mine is .Some(g) && st.live.inspector.open_groups.contains(key) {
+        st.live.inspector.open_groups.retain(|k: str| -> bool { k != key })
+        let lead = procs[g.lead]
+        .Some(ProcAnchor { pid: lead.pid, start: lead.start_us, port: 0 })
+    } else {
+        st.live.inspector.open_groups = []
+        proc_anchor(st)
+    }
+    proc_panel_rows(mut st.live.inspector)
+    proc_panel_filter(mut st.live.inspector, st.query)
+    proc_reselect(mut st, anchor)
+    st.dirty = true
+    true
+}
+
+/// A stop or Force Quit on a closed group row reviews the app itself, the lead: the one-process
+/// question with its pid and start re-check. Helpers that outlive it show as their own rows.
+priv fn proc_group_review_note(mut st: LauncherState, t: ProcTarget) {
+    if t.group < 2 || !proc_review_open(st) { return }
+    let lead = st.live.inspector.scan.procs[t.source]
+    if !(st.live.review.flow.snapshot is .Some(p) && p.pid == lead.pid && p.start_us == lead.start_us) { return }
+    let bundle = proc_app_bundle_path(lead.exe ?? "")
+    st.live.review.app = proc_group_name(ProcGroup { bundle, lead: t.source, members: [] }, st.live.inspector.scan.procs)
+    st.live.review.helpers = t.group - 1
+}
+
+/// The app's name in the title, and one plain line about its helpers.
+priv fn proc_group_review_copy(mut c: DialogContent, p: ProcFacts, app: str, helpers: u64, force: bool) {
+    let verb = if force { "Force Quit" } else { "Stop" }
+    c.title = "$verb $app (${p.name})?"
+    let line = if helpers == 1 { "Its 1 helper process normally ends with it." } else { "Its ${format_u64_commas(helpers)} helper processes normally end with it." }
+    c.summary = "${c.summary} $line"
+}
+
+/// Show in Ports from a closed group row selects the member that listens on the row's port.
+priv fn proc_group_port_anchor(st: LauncherState, t: ProcTarget) -> Option<ProcAnchor> {
+    if t.group < 2 || t.port == 0 { return proc_anchor(st) }
+    let procs = st.live.inspector.scan.procs
+    for g in proc_app_groups(procs) {
+        if !g.members.contains(t.source) { continue }
+        for m in g.members {
+            if proc_distinct_ports(procs[m]).contains(t.port) { return .Some(ProcAnchor { pid: procs[m].pid, start: procs[m].start_us, port: t.port }) }
+        }
+    }
+    proc_anchor(st)
+}

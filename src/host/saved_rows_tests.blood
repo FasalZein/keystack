@@ -1,0 +1,112 @@
+namespace switchblade
+
+/// Optional headless proof: render the actual refusal on a demo Switch Window
+/// frame. Never give a renderer the live-mode fixture used for filesystem I/O.
+priv fn saved_notice_proof(msg: str, name: str, dir: str) needs { Panel, TextMeasure, ui.WindowHost, switchblade_host.DesktopHost, std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() { return }
+    let .Some(host) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+    defer { host_close(host) }
+    let st = wl_launcher()
+    assert st.headless && st.demo
+    let vs = LauncherViewState.new()
+    vs.ember_ready = ember_install(host.raw, PANEL_W)
+    app_set_toast(mut st, msg, SNAP_T0_NS)
+    app_sync_query_metrics(mut st, host)
+    LauncherViewState.settle_motion(mut vs)
+    app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+    assert bytes_into_str(vs.text).contains(msg)
+    appearance_capture(host, mut vs, "$dir/$name")
+}
+
+test "own windows keep opaque rows and never replace reopen-v2" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-own-prefs")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, tmp)
+        let row = "workspace\tblue"
+        assert host_write_config_text(home, OWN_PREFS, "reopen-v1\n$row")
+        assert save_preferences(home, OWN_PREFS, "") is .None
+        assert host_read_config_text(home, OWN_PREFS) == row
+        assert host_write_config_text(home, OWN_PREFS, "reopen-v2\n$row")
+        assert save_preferences(home, OWN_PREFS, "") == .Some(SAVED_NEWER)
+        assert host_read_config_text(home, OWN_PREFS) == "reopen-v2\n$row"
+    }
+}
+
+// Existing files have three header forms: SWITCHBLADE_*, reopen-v1, or no
+// version. Unknown data rows must survive the normal writers byte for byte.
+test "window journals preserve opaque lines across repeated saves" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-window-rows")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, tmp)
+        let row = "PROJECT_V2\tWork\tparked\t123:456:7\r\n"
+        assert host_write_config_text(home, WIN_LAYOUTS_FILE, "$WIN_LAYOUTS_TSV_HEADER\n$row")
+        assert host_write_config_text(home, WIN_PROJECTS_FILE, "$WIN_PROJECTS_HEADER\n$row")
+        let s = load_win_layouts_store(home)
+        for repeat in [true, false] {
+            s.repeat_display = repeat
+            assert save_win_layouts_store(home, mut s)
+            assert host_read_config_text(home, WIN_LAYOUTS_FILE).ends_with(row)
+            assert host_read_config_text(home, WIN_PROJECTS_FILE).ends_with(row)
+        }
+    }
+}
+
+test "a newer window file refuses edits and tells the person why" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Store.Live, Panel.Live, TextMeasure.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-new-layouts")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Windows, false)
+            st.home = resolve_store_home(tmp, tmp)
+            for file in [WIN_LAYOUTS_FILE, WIN_PROJECTS_FILE] {
+                let raw = if file == WIN_LAYOUTS_FILE { "SWITCHBLADE_WIN_LAYOUTS_V2\n" } else { "SWITCHBLADE_WIN_PROJECTS_V2\n" }
+                assert host_write_config_text(st.home, file, raw)
+                st.live.win_layout.saved = load_win_layouts_store(st.home)
+                app_exec_window_layout_action(mut st, HostHandle { raw: 0 }, .WinRepeatDisplay, 0, 1)
+                assert st.overlay.toast.contains("newer Keystack")
+                if file == WIN_PROJECTS_FILE { saved_notice_proof(st.overlay.toast, "newer", std.os.env("KS_SAVED_PROOF_DIR") ?? "") }
+                assert host_read_config_text(st.home, file) == raw
+                assert host_write_config_text(st.home, file, "")
+            }
+        }
+    }
+}
+
+test "calendar, meeting and pin actions retain unknown rows and refuse a future header" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-new-prefs")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(.Schedule, false)
+            st.home = resolve_store_home(tmp, tmp)
+            for name in ["calendar-scope.tsv", "meeting-choices.tsv", "note-pins.tsv"] {
+                let path = if name == "note-pins.tsv" { host_config_path(st.home, name) } else { host_data_path(st.home, name) }
+                for line in ["more\tfield\r\n", "5\tBrowser\textra", "KEYSTACK_PREFS_V9\n"] {
+                    assert Store.write_private(path, line)
+                    app_clear_toast(mut st)
+                    if name == "note-pins.tsv" {
+                        st.catalog.notes.book.pins = []
+                        note_pin(mut st, host, quick_note("Garden.md", "Garden"), 1)
+                    }
+                    else if name == "meeting-choices.tsv" {
+                        st.live.schedule.response = ScheduleResponse { choice: "lead", minutes: 7 }
+                        meeting_apply(mut st, host, 1)
+                    } else {
+                        st.live.schedule.response = ScheduleResponse { calendar_id: "work", choice: "busy" }
+                        agenda_apply_scope(mut st, host, 1)
+                    }
+                    let saved = Store.read_private(path)
+                    if line.starts_with("KEYSTACK") {
+                        assert saved == line && st.overlay.toast.contains("newer Keystack")
+                    } else {
+                        assert saved.len() > line.len() && saved.ends_with(line)
+                        if name == "meeting-choices.tsv" { assert meeting_choices(saved).lead_min == 7 }
+                    }
+                }
+            }
+        }
+    }
+}

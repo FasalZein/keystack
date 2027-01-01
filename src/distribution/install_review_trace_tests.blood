@@ -1,0 +1,170 @@
+/// Records what two real sessions do with one package, step by step, for the model of
+/// the model check install-review-verify: one JSON line per step, in .build/install-review-trace/ of the checkout.
+/// `trace.sh` of that skill then checks the lines against the model.
+///
+/// Read from the real state: the phase of both sessions, both windows, the installed version from the file on disk, and
+/// whether its approval stands. An approval that does not fit the installed version keeps the version it was given to.
+/// Counted by the test: the edits of the folder, the requests, the installs from a terminal. Not recorded: where the loop is, what is drawn, and the time.
+namespace switchblade
+
+/// Every installed text seen, in order: its place is the model's generation number.
+priv struct IrTrace { lines: str = "", seen: Vec<str> = [], src: u64 = 1, asks: u64 = 0, clis: u64 = 0, allowed: str = IRT_NONE }
+
+priv const IRT_NONE: str = "{\"b\": 0, \"g\": 0}"
+
+priv fn irt_phase(st: LauncherState, home: DevelopHome) -> str {
+    let slot = if home == .Settings { st.rt.develop_settings } else { st.overlay.develop }
+    let .Some(box) = slot else { return "none" }
+    match box.view_of()[0].phase {
+        .Browse => "browse"
+        .Inspect(_) => "inspect"
+        .Queued(_) => "queued"
+        .Running => "running"
+        .Consent(_) => "consent"
+        .Commit(_) => "commit"
+        _ => "other"
+    }
+}
+
+/// `act`: the action of the model and its parameters; empty for a turn of the loop.
+priv fn irt_step(mut t: IrTrace, act: str, st: LauncherState, path: str) needs { Store, Extensions, std.sys.Fs } {
+    let text = Store.read_private(path)
+    let live = IRT_NONE
+    if !text.is_empty() {
+        let g: u64 = for i: u64 in 0..t.seen.len() { if t.seen[i] == text { break i + 1 } } else { t.seen.push(text.clone()); t.seen.len() }
+        let b: u64 = if text.contains("# newer") { 2 } else { 1 }
+        live = "{\"b\": $b, \"g\": $g}"
+    }
+    let reg = ExtRegistry.load(st.home, CatalogIndex.new())
+    if Store.read_private_checked(ext_approval_path(st.home, "local")) is .Missing { t.allowed = IRT_NONE }
+    else if reg.packs.any(|p: ExtPackSummary| -> bool { p.slug == "local" && ext_approval_review(st.home, p) is .Some(now) && now.approved }) { t.allowed = live.clone() }
+    let open = "{\"L\": ${jbool(st.visible)}, \"S\": ${jbool(st.rt.settings_open)}}"
+    let phase = "{\"L\": \"${irt_phase(st, .Launcher)}\", \"S\": \"${irt_phase(st, .Settings)}\"}"
+    t.lines.push("{$act\"state\": {\"phase\": $phase, \"open\": $open, \"live\": $live, \"appr\": ${t.allowed}, \"src\": ${t.src}, \"nAsk\": ${t.asks}, \"nCli\": ${t.clis}, \"quit\": false}}\n")
+    // Saved at each step: a run that stops in the middle leaves the line the model should refuse.
+    let dir = ".build/install-review-trace"
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    assert (try std.sys.write_text("$dir/sessions.jsonl", t.lines)).is_ok()
+}
+
+priv fn irt_act(name: str, params: str) -> str {
+    if params.is_empty() { "\"action\": \"$name\", " } else { "\"action\": \"$name\", \"params\": [$params], " }
+}
+priv fn irt_who(home: DevelopHome) -> str { if home == .Settings { "\"S\"" } else { "\"L\"" } }
+
+priv fn irt_enter(mut t: IrTrace, mut st: LauncherState, home: DevelopHome, path: str) needs { Store, Extensions, std.sys.Fs } {
+    // delivery_pump reads the folder of extensions again after a write; the tests' catalog stands still without this.
+    st.catalog.exts = ExtRegistry.load(st.home, CatalogIndex.new())
+    develop_home_find(mut st, home)
+    irt_step(mut t, irt_act("Enter", irt_who(home)), st, path)
+}
+
+/// Ask for a review, and give the session its turn.
+priv fn irt_ask(mut t: IrTrace, mut st: LauncherState, home: DevelopHome, kind: str, folder: str, path: str)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if kind == "pub" {
+        develop_home_search(mut st, home, folder)
+        develop_home_act(mut st, home, DELIVERY_REVIEW, "")
+    } else {
+        develop_home_choose(mut st, home, "local")
+        develop_home_act(mut st, home, if kind == "rm" { DELIVERY_REMOVE } else { DELIVERY_BACK }, "local")
+    }
+    t.asks += 1
+    irt_step(mut t, irt_act("Act", "${irt_who(home)}, \"$kind\""), st, path)
+    irt_turn(mut t, mut st, home, path)
+    assert irt_phase(st, home) == "consent"
+}
+
+priv fn irt_turn(mut t: IrTrace, mut st: LauncherState, home: DevelopHome, path: str)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let _ = develop_begin(HostHandle { raw: 0 }, mut st, home)
+    irt_step(mut t, "", st, path)
+}
+
+priv fn irt_confirm(mut t: IrTrace, mut st: LauncherState, home: DevelopHome, path: str) needs { Store, Extensions, std.sys.Clock, std.sys.Fs } {
+    assert !develop_home_confirm(mut st, home, std.sys.Clock.now())
+    assert develop_home_confirm(mut st, home, ses_later())
+    irt_step(mut t, irt_act("Confirm", irt_who(home)), st, path)
+}
+
+test "trace two sessions: installed twice at once, updated, set back, changed by a terminal, kept and removed" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ir-trace")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", "$tmp/home")
+            std.sys.Fs.make_dir_all("$tmp/home/share")?
+            st.visible = true
+            let dest = "${host_extensions_dir(st.home)}/local"
+            let path = "$dest/switchblade.toml"
+            let text = ia_text("1.0.0", "clipboard = 'write'")
+            ia_folder(tmp, "1.0.0", "clipboard = 'write'")?
+            let t = IrTrace {}
+            irt_step(mut t, "", st, path)
+            // The window opens and hides the launcher (ks_slot_on), which is then summoned again.
+            st.visible = false
+            develop_window(mut st, true)
+            irt_step(mut t, irt_act("Show", "\"S\""), st, path)
+            st.visible = true
+            irt_step(mut t, irt_act("Show", "\"L\""), st, path)
+            for home in [DevelopHome.Settings, .Launcher] { irt_enter(mut t, mut st, home, path) }
+            irt_ask(mut t, mut st, .Settings, "pub", tmp, path)
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str("$text# newer\n"))?
+            t.src = 2
+            irt_step(mut t, irt_act("Edit", ""), st, path)
+            irt_ask(mut t, mut st, .Launcher, "pub", tmp, path)
+            // Both confirm while the loop waits for the inventory; the window's turn follows it (app_loop_frame), so the
+            // launcher has to ask again.
+            irt_confirm(mut t, mut st, .Launcher, path)
+            irt_confirm(mut t, mut st, .Settings, path)
+            irt_turn(mut t, mut st, .Settings, path)
+            irt_turn(mut t, mut st, .Launcher, path)
+            assert t.seen.len() == 1 && ses_notice(st, .Launcher) == "Extension changed. Review again."
+            irt_enter(mut t, mut st, .Settings, path)
+            irt_ask(mut t, mut st, .Settings, "pub", tmp, path)
+            irt_confirm(mut t, mut st, .Settings, path)
+            irt_turn(mut t, mut st, .Settings, path)
+            // Each answer allowed what it installed.
+            assert t.seen.len() == 2 && t.allowed.contains("\"g\": 2")
+            irt_enter(mut t, mut st, .Settings, path)
+            irt_ask(mut t, mut st, .Settings, "back", tmp, path)
+            irt_confirm(mut t, mut st, .Settings, path)
+            irt_turn(mut t, mut st, .Settings, path)
+            assert Store.read_private(path) == t.seen[0] && t.allowed.contains("\"g\": 1")
+            // A terminal installs while the question of a removal stands.
+            irt_enter(mut t, mut st, .Settings, path)
+            irt_ask(mut t, mut st, .Settings, "rm", tmp, path)
+            assert ext_publish_install(dest, "$text# newer\n", std.bytes.of_str(ext_typescript_starter("local")), tmp)
+            t.clis = 1
+            irt_step(mut t, irt_act("Cli", ""), st, path)
+            assert t.allowed.contains("\"g\": 1")
+            irt_confirm(mut t, mut st, .Settings, path)
+            irt_turn(mut t, mut st, .Settings, path)
+            assert t.seen.len() == 3 && Store.read_private(path) == t.seen[2]
+            // Kept by Back, then confirmed while the window closes, then removed.
+            for end: u64 in 0..3 {
+                irt_enter(mut t, mut st, .Settings, path)
+                irt_ask(mut t, mut st, .Settings, "rm", tmp, path)
+                if end == 0 {
+                    let _ = develop_home_decline(mut st, .Settings)
+                    irt_step(mut t, irt_act("Back", "\"S\""), st, path)
+                    continue
+                }
+                irt_confirm(mut t, mut st, .Settings, path)
+                if end == 1 {
+                    develop_window(mut st, false)
+                    irt_step(mut t, irt_act("Close", "\"S\""), st, path)
+                }
+                irt_turn(mut t, mut st, .Settings, path)
+                if end == 1 {
+                    st.overlay.develop = .None
+                    st.visible = false
+                    develop_window(mut st, true)
+                    irt_step(mut t, irt_act("Show", "\"S\""), st, path)
+                }
+            }
+            assert Store.read_private_checked(path) is .Missing
+        }
+    }
+}

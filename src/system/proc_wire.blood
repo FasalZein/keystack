@@ -1,0 +1,123 @@
+/// Reads the process facts every backend writes (`libs/switchblade_host/proc_facts_wire.h`):
+/// a header `facts\t<self_pid>\t<self_uid>` and 13 tab-separated fields per process, `?` for
+/// unknown. A missing header or a malformed row fails the whole scan: never an empty list.
+namespace switchblade
+
+/// One reading: who asked and every process the backend could see.
+pub struct ProcScan {
+    pub me: ProcSelf,
+    pub procs: Vec<ProcFacts>,
+}
+
+priv fn pw_num(f: str) -> Option<Option<u64>> {
+    if f == "?" { return .Some(.None) }
+    match parse_u64(f) { .Some(n) => .Some(.Some(n)), .None => .None }
+}
+
+priv fn pw_text(f: str) -> Option<str> {
+    if f == "?" { return .None }
+    if f == "_" { return .Some("") }
+    .Some(f.clone())
+}
+
+priv fn pw_proto(k: str) -> Option<ProcProto> {
+    if k == "4" { return .Some(.Tcp4) }
+    if k == "6" { return .Some(.Tcp6) }
+    if k == "u" { return .Some(.Udp4) }
+    if k == "v" { return .Some(.Udp6) }
+    if k == "t" { return .Some(.Tcp) }
+    .None
+}
+
+/// `?` unknown, empty none, else `kind|addr|port` items; `.None` when malformed.
+priv fn proc_wire_listeners(f: str) -> Option<Option<Vec<ProcListener>>> {
+    if f == "?" { return .Some(.None) }
+    let out: Vec<ProcListener> = []
+    if f.len() == 0 { return .Some(.Some(out)) }
+    for item in std.text.split(f, ",") {
+        let parts: Vec<str> = std.text.split(item, "|")
+        if parts.len() != 3 { return .None }
+        let proto: ProcProto = pw_proto(parts[0]) ?? return .None
+        let port: u64 = parse_u64(parts[2]) ?? return .None
+        if port > 65535 { return .None }
+        out.push(ProcListener { proto, addr: parts[1].clone(), port: port.to_u16() })
+    }
+    .Some(.Some(out))
+}
+
+priv fn pw_u32(v: Option<u64>) -> Option<Option<u32>> {
+    match v {
+        .None => .Some(.None),
+        .Some(n) => if n <= std.u32.MAX.to_u64() { .Some(.Some(n.to_u32())) } else { .None },
+    }
+}
+
+/// One row, or `.None` when malformed.
+priv fn proc_wire_row(line: str) -> Option<ProcFacts> {
+    let f: Vec<str> = std.text.split(strip_cr(line), "\t")
+    if f.len() != 13 { return .None }
+    let pid: u64 = (pw_num(f[0]) ?? return .None) ?? return .None
+    if pid > std.u32.MAX.to_u64() { return .None }
+    let ppid = pw_u32(pw_num(f[1]) ?? return .None) ?? return .None
+    let uid = pw_u32(pw_num(f[2]) ?? return .None) ?? return .None
+    let start: Option<u64> = pw_num(f[4]) ?? return .None
+    let cpu = pw_u32(pw_num(f[5]) ?? return .None) ?? return .None
+    let rss: Option<u64> = pw_num(f[6]) ?? return .None
+    let conns = pw_u32(pw_num(f[7]) ?? return .None) ?? return .None
+    let sys: Option<u64> = pw_num(f[8]) ?? return .None
+    let listeners = proc_wire_listeners(f[12]) ?? return .None
+    .Some(ProcFacts {
+        pid: pid.to_u32(), parent: ppid, uid, owner: pw_text(f[3]),
+        name: pw_text(f[11]) ?? "",
+        exe: pw_text(f[9]),
+        start_us: match start { .Some(s) => if s <= std.i64.MAX.to_u64() { .Some(s.to_i64()) } else { return .None }, .None => .None },
+        cpu_x10: cpu, rss_bytes: rss, cwd: pw_text(f[10]), listeners, connections: conns,
+        system: match sys { .Some(0) => .Some(false), .Some(1) => .Some(true), .Some(_) => return .None, .None => .None },
+    })
+}
+
+/// The whole reading, or `.None` (a failed scan).
+priv fn proc_wire_parse(text: str) -> Option<ProcScan> {
+    let lines: Vec<str> = std.text.split(text, "\n")
+    if lines.len() == 0 { return .None }
+    let head: Vec<str> = std.text.split(strip_cr(lines[0]), "\t")
+    if head.len() != 3 || head[0] != "facts" { return .None }
+    let spid: u64 = parse_u64(head[1]) ?? return .None
+    let suid: u64 = parse_u64(head[2]) ?? return .None
+    if spid > std.u32.MAX.to_u64() || suid > std.u32.MAX.to_u64() { return .None }
+    let procs: Vec<ProcFacts> = []
+    let parent: Option<u32> = .None
+    for k in 1..lines.len() {
+        if lines[k].len() == 0 { continue }
+        let p = proc_wire_row(lines[k]) ?? return .None
+        if p.pid == spid.to_u32() {
+            parent = p.parent
+            // macOS supplies only its own parent link, not a listed process.
+            if p.name.len() == 0 && p.uid is .None { continue }
+        }
+        procs.push(p)
+    }
+    .Some(ProcScan { me: ProcSelf { pid: spid.to_u32(), uid: suid.to_u32(), parent }, procs })
+}
+
+/// The process with `pid` in a fresh scan, for `StopEvent.Fresh`.
+priv fn proc_scan_find(s: ProcScan, pid: u32) -> Option<ProcFacts> {
+    for p in s.procs { if p.pid == pid { return .Some(p.clone()) } }
+    .None
+}
+
+/// The backend's stop code (`PF_STOP_*` in proc_facts_wire.h) as a flow event result.
+pub fn proc_stop_code(code: u64) -> StopSendResult {
+    match code {
+        1 => .Sent,
+        2 => .AlreadyGone,
+        3 => .Reused,
+        4 => .NotOwner,
+        5 => .NoGracefulWay,
+        8 => .Changed(.ExeChanged),
+        9 => .Changed(.ListenersChanged),
+        10 => .Changed(.ConnectionsChanged),
+        11 => .Changed(.NetworkUnknown),
+        _ => .Denied,
+    }
+}

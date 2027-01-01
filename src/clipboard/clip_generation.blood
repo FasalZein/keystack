@@ -1,0 +1,75 @@
+/// Generation counter of the encrypted clipboard history.
+/// Every encrypted write of `clipboard.tsv` puts `#keystack-generation\t<n>\n` as the first line of the
+/// sealed text (so it is authenticated), then writes the same n to `clipboard-generation` (0600) in the
+/// config folder. On load, a file whose n is LOWER than the stored one is older than the last saved
+/// history (a replayed backup) and is offered to the person instead of being taken silently.
+namespace switchblade
+
+priv const CLIP_GEN_TAG: str = "#keystack-generation\t"
+priv const CLIP_GEN_FILE: str = "clipboard-generation"
+priv const CLIP_GEN_MAX_DIGITS: u64 = 19
+
+priv fn clip_gen_path(home: str) -> str {
+    host_config_path(home, CLIP_GEN_FILE)
+}
+
+priv fn clip_gen_parse(r: ConfigRead) -> Option<u64> {
+    match r {
+        ConfigRead.Text { text } => (try std.num.parse_u64(std.text.trim(text))).ok()
+        _ => .None
+    }
+}
+
+/// The last generation written beside the key; .None when the file is missing or unreadable (raises nothing).
+priv fn clip_gen_stored(home: str) -> Option<u64> needs { std.sys.Fs } {
+    if home.len() == 0 { return .None }
+    clip_gen_parse(store_read_private_checked(clip_gen_path(home)))
+}
+
+priv fn clip_gen_stored_store(home: str) -> Option<u64> needs { Store } {
+    if home.len() == 0 { return .None }
+    clip_gen_parse(Store.read_private_checked(clip_gen_path(home)))
+}
+
+/// Written only after clipboard.tsv, so a failed write here never puts the counter ahead of the file.
+priv fn clip_gen_store(home: str, generation: u64) -> bool needs { Store } {
+    if home.len() == 0 { return false }
+    Store.write_private(clip_gen_path(home), "$generation\n")
+}
+
+/// Splits the generation line off decrypted history text: (generation, offset of the TSV).
+/// A file written before the counter existed has no such line: offset 0, and the loader takes it
+/// (it is not called older); the next save puts the line in.
+priv fn clip_gen_split(plain: [u8]) -> (u64, u64) {
+    let tag = std.bytes.of_str(CLIP_GEN_TAG)
+    let n = tag.len()
+    if plain.len() <= n || plain[0..n] != tag.view_of() { return (0, 0) }
+    let end = n
+    while end < plain.len() && end < n + CLIP_GEN_MAX_DIGITS && plain[end] >= '0' && plain[end] <= '9' { end += 1 }
+    if end == n || end >= plain.len() || plain[end] != '\n' { return (0, 0) }
+    let digits = match try std.text.from_utf8_slice(plain[n..end]) {
+        .Ok(s) => s
+        .Err(_) => return (0, 0)
+    }
+    let g = (try std.num.parse_u64(digits)).ok() ?? return (0, 0)
+    (g, end + 1)
+}
+
+/// `plain` with the generation line in front, ready to be sealed.
+priv fn clip_gen_frame(generation: u64, plain: [u8]) -> Vec<u8> {
+    let line: str = "$CLIP_GEN_TAG$generation\n"
+    let out: Vec<u8> = Vec.with_capacity(line.len() + plain.len())
+    std.Vec.push_bytes(mut out, line)
+    std.Vec.push_bytes(mut out, plain)
+    out
+}
+
+/// Opens a sealed history and returns only its TSV bytes (the generation line removed).
+priv fn clip_enc_open_history(key: [u8], raw: [u8]) -> Result<Vec<u8>, ClipEncError> needs { crypto.Crypto } {
+    let plain = clip_enc_open(key, CLIP_ENC_KIND_HISTORY, "clipboard.tsv", raw)?
+    let (_, off) = clip_gen_split(plain.view_of())
+    if off == 0 { return .Ok(plain) }
+    let rest = plain[off..plain.len()].to_vec()
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    .Ok(rest)
+}

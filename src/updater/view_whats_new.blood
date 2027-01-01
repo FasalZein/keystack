@@ -1,0 +1,426 @@
+/// Scrollable in-app What's New overlay reusing the shared Markdown typesetter (`plugin_doc.blood`)
+/// and document renderer (`view_plugin_detail.blood`). Keystack's own notes stand first, Switchblade's second.
+/// `Esc` closes it, `Return` and `Tab` go to the next part, typing finds a change in place and `⌘P`
+/// (`Ctrl+P`) goes to an older version of Switchblade, whose page opens only from `⌘K`. Nothing is fetched.
+namespace switchblade
+
+priv const WHATS_NEW_TOP: f32 = LIST_TOP + 6.0
+priv const WHATS_NEW_BOT: f32 = LIST_BOTTOM
+priv const WHATS_NEW_PAD_BOT: f32 = 12.0
+priv const WHATS_NEW_STEP: f32 = 38.0
+priv const WHATS_NEW_HEAD_W: f32 = 400.0
+/// Reading measure of the notes, about 75 characters of body text.
+priv const WHATS_NEW_MEASURE: f32 = 460.0
+/// Payload of the `⌘K` item that plays the first-run setup again.
+priv const WHATS_NEW_REPLAY: u64 = 1_000_000
+/// Payload of the `⌘K` item that opens Switchblade's releases.
+priv const WHATS_NEW_SITE: u64 = 1_000_001
+
+/// The end of `text` that fits `max_w` in the header type, led by an ellipsis when cut.
+priv fn whats_new_fit_tail(text: str, max_w: f32) -> str needs { TextMeasure } {
+    if view_text_w(text, TYPE_HEADLINE, 0) <= max_w { return text.clone() }
+    let at: u64 = 0
+    while at < text.len() {
+        at += 1
+        while at < text.len() && !std.text.is_char_boundary(text, at) { at += 1 }
+        let tail = text[at..text.len()].clone()
+        if view_text_w("…$tail", TYPE_HEADLINE, 0) <= max_w { return "…$tail" }
+    }
+    ""
+}
+
+/// Transient overlay state for the open What's New reader.
+pub struct WhatsNewOverlay {
+    pub open: bool = false
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub url: str = ""
+    pub doc: PluginDoc = PluginDoc {}
+    pub scroll_y: f32 = 0.0
+    /// What the person typed to find a change; empty shows every line.
+    pub query: str = ""
+    /// One picked version; empty shows the recent notes.
+    pub version: str = ""
+    /// The version this upgrade came from, kept so the notes can be set again.
+    pub from: str = ""
+    /// Document y of each part heading, for `Tab`.
+    pub parts: Vec<f32> = []
+    /// The headline of the no-match state; empty while something matches.
+    pub nothing: str = ""
+}
+
+/// True while the What's New overlay replaces the active view and owns input.
+@budget(max_heap_allocs: 0)
+priv fn whats_new_open(st: LauncherState) -> bool {
+    st.overlay.whats_new.open
+}
+
+@budget(max_heap_allocs: 0)
+priv fn whats_new_pane_rect() -> ui.Rect {
+    ui.Rect.new(SPINE_X, WHATS_NEW_TOP, PANEL_W - SPINE_X * 2.0, WHATS_NEW_BOT - WHATS_NEW_TOP)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn whats_new_content_h(wn: WhatsNewOverlay) -> f32 {
+    if wn.doc.body_h <= 0.0 { 0.0 } else { wn.doc.body_h + WHATS_NEW_PAD_BOT }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn whats_new_max_scroll(wn: WhatsNewOverlay) -> f32 {
+    std.num.max(0.0, whats_new_content_h(wn) - whats_new_pane_rect().h)
+}
+
+/// Drop an open What's New overlay when switching modes or hiding the panel.
+priv fn app_whats_new_reset(mut st: LauncherState) {
+    if st.overlay.whats_new.open { st.overlay.whats_new = WhatsNewOverlay {} }
+}
+
+priv fn app_whats_new_close(mut st: LauncherState) {
+    st.overlay.whats_new = WhatsNewOverlay {}
+    st.dirty = true
+}
+
+/// Dismiss the pending empty-Root upgrade notice and record the current version as seen.
+priv fn app_whats_new_dismiss(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    if st.rt.whats_new_from.len() == 0 { return () }
+    st.rt.whats_new_from = ""
+    whats_new_mark_seen(st.home, st.rt.updater.version, st.is_live())
+    if st.mode is ViewMode.Root {
+        app_rebuild_root_keeping_selection(mut st, host)
+    }
+    st.dirty = true
+}
+
+/// Open the What's New overlay for the pending upgrade (if any) or recent releases, clearing and
+/// recording any pending upgrade notice so it only surfaces once per version.
+priv fn app_whats_new_open(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let from_ver = st.rt.whats_new_from.clone()
+    let cur = st.rt.updater.version.clone()
+    if from_ver.len() > 0 {
+        st.rt.whats_new_from = ""
+        whats_new_mark_seen(st.home, cur, st.is_live())
+        if st.mode is ViewMode.Root {
+            app_rebuild_root_keeping_selection(mut st, host)
+        }
+    }
+    app_template_form_reset(mut st)
+    app_script_output_reset(mut st)
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.overlay.whats_new = WhatsNewOverlay { open: true, from: from_ver }
+    app_whats_new_typeset(mut st)
+}
+
+/// Set the notes for the picked version and the typed search, and find the parts `Tab` stops at.
+priv fn app_whats_new_typeset(mut st: LauncherState) needs { AppServices } {
+    let entries = embedded_changelog_entries()
+    let cur = st.rt.updater.version.clone()
+    let from_ver = st.overlay.whats_new.from.clone()
+    let ver = st.overlay.whats_new.version.clone()
+    let own = keystack_release_entry()
+    let has_own = own.version == cur && !own.body.is_empty()
+    let picked_date = for e in entries { if e.version == ver { break e.date.clone() } } else { "" }
+    let title = if ver.len() > 0 {
+        "Switchblade $ver"
+    } else if from_ver.len() > 0 || has_own {
+        "What’s New in v$cur"
+    } else {
+        "What’s New"
+    }
+    let subtitle = if ver.len() > 0 {
+        picked_date
+    } else if from_ver.len() > 0 {
+        "Updated from $from_ver"
+    } else if has_own && own.date.len() > 0 {
+        own.date.clone()
+    } else if cur.len() > 0 {
+        "Installed v$cur"
+    } else {
+        ""
+    }
+    let md_raw = if ver.len() > 0 {
+        whats_new_version_markdown(entries, ver, st.platform)
+    } else {
+        whats_new_page(own, entries, cur, st.platform, st.rt.updater.enabled)
+    }
+    let md = whats_new_unchip_keys(md_raw)
+    let q = std.text.trim(st.overlay.whats_new.query)
+    let found = whats_new_filter_markdown(md, q)
+    let q_shown = if q.len() > 24 {
+        // Cut at the last word end before 24 bytes, so a word is never split.
+        let cut = std.text.floor_char_boundary(q, 24)
+        let head = q[0..cut].clone()
+        let parts = std.text.split(head, " ")
+        let whole = if parts.len() > 1 { std.text.trim(head[0..(head.len() - parts[parts.len() - 1].len())].clone()) } else { head.clone() }
+        "$whole…"
+    } else {
+        q.clone()
+    }
+    let nothing = if found.len() > 0 { "" } else { "Nothing in these notes mentions “$q_shown”" }
+    let shown = found
+    let vp = whats_new_pane_rect()
+    let cx = DocCx { w: std.num.min(vp.w - 8.0, WHATS_NEW_MEASURE), open: ["https"] }
+    doc_put_markdown(mut cx, shown, title)
+    let parts: Vec<f32> = []
+    for it in cx.out {
+        if it is DocItem.Text { rect, style, .. } && style.weight == 2 && style.size > TYPE_BODY {
+            // A part stops below the fade at the top, or its own heading would be blurred.
+            let y = std.num.max(0.0, rect.y - SCROLL_FADE_TOP)
+            if parts.len() == 0 || y - parts[parts.len() - 1] > WHATS_NEW_STEP { parts.push(y) }
+        }
+    }
+    let t = st.catalog.exts.strings
+    st.overlay.whats_new.title = version_said(t, title, ["What’s New in v$$name"])
+    st.overlay.whats_new.subtitle = version_said(t, subtitle, ["Updated from $$name", "Installed v$$name"])
+    st.overlay.whats_new.url = whats_new_release_url(ver)
+    st.overlay.whats_new.doc = PluginDoc { body: cx.out, body_h: cx.y }
+    st.overlay.whats_new.parts = parts
+    st.overlay.whats_new.nothing = nothing
+    st.overlay.whats_new.scroll_y = 0.0
+    st.dirty = true
+}
+
+/// `Tab` scrolls to the next part (wrapping to the top), `Shift+Tab` to the one before.
+priv fn app_whats_new_step_part(mut st: LauncherState, back: bool, now_ns: u64) {
+    let cur = st.overlay.whats_new.scroll_y
+    let max_s = whats_new_max_scroll(st.overlay.whats_new)
+    let target = if back {
+        let best: f32 = 0.0
+        for y in st.overlay.whats_new.parts { if y < cur - 1.0 && y > best { best = y } }
+        best
+    } else if cur >= max_s - 0.1 {
+        0.0
+    } else {
+        for y in st.overlay.whats_new.parts { if y > cur + 1.0 { break y } } else { 0.0 }
+    }
+    app_whats_new_set_scroll(mut st, target, now_ns)
+}
+
+/// The `⌘K` list of versions: the recent notes first, then every embedded version, the shown one ticked.
+priv fn app_whats_new_open_versions(mut st: LauncherState) {
+    let cur = st.overlay.whats_new.version.clone()
+    let t = st.catalog.exts.strings
+    let items: Vec<RowAction> = [
+        RowAction { payload_idx: 0, ..act_make(.RunCommand, "Keystack ${st.rt.updater.version}", if cur.len() == 0 { "checkmark" } else { WHATS_NEW_SYMBOL }, "") },
+        RowAction { payload_idx: WHATS_NEW_REPLAY, keywords: "welcome tour setup onboarding first run again", ..act_make(.RunCommand, text_for(t, "Play Setup Again"), "hand.wave.fill", "") },
+    ]
+    let entries = embedded_changelog_entries()
+    for i: u64 in 0..entries.len() {
+        let e = entries[i]
+        let title = if e.date.len() > 0 { "Switchblade ${e.version} · ${e.date}" } else { "Switchblade ${e.version}" }
+        items.push(RowAction { payload_idx: i + 1, keywords: e.version.clone(), ..act_make(.RunCommand, title, if e.version == cur { "checkmark" } else { WHATS_NEW_SYMBOL }, "") })
+    }
+    items.push(RowAction { payload_idx: WHATS_NEW_SITE, keywords: "github releases website page", ..act_make(.RunCommand, text_for(t, "Switchblade Changes"), "globe", "") })
+    ActionsMenuState.open_with(mut st.overlay.actions, items)
+    st.dirty = true
+}
+
+/// A pick from the `⌘K` version list while What's New is open: a version, or the first-run setup
+/// played again from its first page. Returns true when consumed.
+priv fn app_whats_new_pick_version(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kind: RowActionKind, payload_idx: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !whats_new_open(st) || !(kind is .RunCommand) { return false }
+    if payload_idx == WHATS_NEW_REPLAY {
+        app_whats_new_close(mut st)
+        app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding)
+        app_onboarding_go(mut st, 0)
+        return true
+    }
+    if payload_idx == WHATS_NEW_SITE {
+        app_whats_new_open_url(mut st, host, std.sys.Clock.now())
+        return true
+    }
+    let entries = embedded_changelog_entries()
+    st.overlay.whats_new.version = if payload_idx > 0 && payload_idx <= entries.len() { entries[payload_idx - 1].version.clone() } else { "" }
+    app_whats_new_typeset(mut st)
+    true
+}
+
+/// Change the typed search and set the notes again from the top.
+priv fn app_whats_new_set_query(mut st: LauncherState, q: str) needs { AppServices } {
+    st.overlay.whats_new.query = q.clone()
+    app_whats_new_typeset(mut st)
+}
+
+/// Step to the next older version (or newer with `back`), through the recent notes at each end.
+priv fn app_whats_new_next_version(mut st: LauncherState, back: bool) needs { AppServices } {
+    let entries = embedded_changelog_entries()
+    st.overlay.whats_new.version = if back { whats_new_prev_version(entries, st.overlay.whats_new.version) } else { whats_new_next_version(entries, st.overlay.whats_new.version) }
+    app_whats_new_typeset(mut st)
+}
+
+priv fn app_whats_new_open_url(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.is_live() {
+        app_set_toast(mut st, "Switchblade changes are off in the demo", now_ns)
+        return ()
+    }
+    let url = if st.overlay.whats_new.url.len() > 0 { st.overlay.whats_new.url.clone() } else { WHATS_NEW_RELEASES_URL }
+    if open_url_opened(url) {
+        app_hide(mut st, host)
+    } else {
+        app_fail_toast(mut st, "Couldn’t open the Switchblade changes. Check that a default browser is set.", now_ns)
+    }
+}
+
+priv fn app_whats_new_set_scroll(mut st: LauncherState, target: f32, now_ns: u64) {
+    let max_s = whats_new_max_scroll(st.overlay.whats_new)
+    let next = std.num.clamp(target, 0.0, max_s)
+    if (next - st.overlay.whats_new.scroll_y).abs() > 0.05 {
+        st.overlay.whats_new.scroll_y = next
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    } else if max_s > 0.0 {
+        st.input.scroll_last_ns = now_ns
+        st.dirty = true
+    }
+}
+
+/// Wheel/trackpad scroll while What's New is open. Returns true when consumed.
+priv fn app_whats_new_scroll(mut st: LauncherState, dy: f32, now_ns: u64) -> bool {
+    if !whats_new_open(st) { return false }
+    let cur = st.overlay.whats_new.scroll_y
+    app_whats_new_set_scroll(mut st, cur - dy, now_ns)
+    true
+}
+
+/// Key handling while What's New is open (`⌘Q` and macOS `⌘W` pass through).
+priv fn app_whats_new_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices } {
+    if !whats_new_open(st) { return false }
+    if m.only_cmd() && (key == 'q' || (st.platform.is_macos() && key == 'w')) { return false }
+    let cur = st.overlay.whats_new.scroll_y
+    let max_s = whats_new_max_scroll(st.overlay.whats_new)
+    let page = std.num.max(WHATS_NEW_STEP, whats_new_pane_rect().h - WHATS_NEW_STEP)
+    let primary = if st.platform.is_macos() { m.cmd && !m.ctrl && !m.alt } else { m.ctrl && !m.cmd && !m.alt }
+    let plain = !m.cmd && !m.alt && !m.ctrl
+    let q = st.overlay.whats_new.query.clone()
+    if key == KEY_ESCAPE && q.len() > 0 {
+        app_whats_new_set_query(mut st, "")
+    } else if key == KEY_ESCAPE {
+        app_whats_new_close(mut st)
+    } else if key == KEY_BACKSPACE && plain && q.len() > 0 {
+        let cut = q.len() - 1
+        let at = std.text.floor_char_boundary(q, cut)
+        app_whats_new_set_query(mut st, q[0..at].clone())
+    } else if key == KEY_TAB && plain {
+        app_whats_new_step_part(mut st, m.shift, now_ns)
+    } else if key == KEY_RETURN && plain {
+        app_whats_new_step_part(mut st, m.shift, now_ns)
+    } else if key == 'k' && primary && !m.shift {
+        app_whats_new_open_versions(mut st)
+    } else if key == 'p' && primary {
+        app_whats_new_next_version(mut st, m.shift)
+    } else if key == KEY_UP {
+        app_whats_new_set_scroll(mut st, if m.cmd { 0.0 } else { cur - WHATS_NEW_STEP }, now_ns)
+    } else if key == KEY_DOWN {
+        app_whats_new_set_scroll(mut st, if m.cmd { max_s } else { cur + WHATS_NEW_STEP }, now_ns)
+    } else if key == KEY_PAGEUP {
+        app_whats_new_set_scroll(mut st, cur - page, now_ns)
+    } else if key == KEY_PAGEDOWN {
+        app_whats_new_set_scroll(mut st, cur + page, now_ns)
+    } else if key == KEY_HOME {
+        app_whats_new_set_scroll(mut st, 0.0, now_ns)
+    } else if key == KEY_END {
+        app_whats_new_set_scroll(mut st, max_s, now_ns)
+    }
+    true
+}
+
+/// Typing finds a change in place; `Space` pages down until a search has started.
+priv fn app_whats_new_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ch: i32, now_ns: u64) -> bool needs { AppServices } {
+    if !whats_new_open(st) { return false }
+    let q = st.overlay.whats_new.query.clone()
+    if ch == ' ' && q.len() == 0 {
+        let cur = st.overlay.whats_new.scroll_y
+        let page = std.num.max(WHATS_NEW_STEP, whats_new_pane_rect().h - WHATS_NEW_STEP)
+        app_whats_new_set_scroll(mut st, cur + page, now_ns)
+        return true
+    }
+    if ch < 32 || ch == 127 || q.len() >= 160 { return true }
+    app_whats_new_set_query(mut st, "$q${std.text.from_scalar(ch.to_u32())}")
+    true
+}
+
+/// Pointer clicks while What's New is open. Returns true when consumed.
+priv fn app_whats_new_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices } {
+    if !whats_new_open(st) { return false }
+    let hint = hit_test_footer_hint(vs, px, py) ?? ""
+    if hint == "Clear" {
+        app_whats_new_set_query(mut st, "")
+    } else if hint == "Next Part" {
+        app_whats_new_step_part(mut st, false, now_ns)
+    } else if hint == "Versions" {
+        app_whats_new_open_versions(mut st)
+    } else if hit_test_mode_back(px, py) || hint == "Close" {
+        app_whats_new_close(mut st)
+    } else {
+        let _ = app_scrollbar_drag_down(mut st, mut vs, px, py, now_ns)
+    }
+    true
+}
+
+/// Render the scrollable Markdown What's New overlay in place of the underlying view.
+priv fn render_whats_new_view(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let wn = st.overlay.whats_new
+    view_emit_back_btn(mut vs, clip)
+    if wn.query.len() > 0 {
+        // The search reads like the other search fields: the end of what was typed and a caret.
+        let shown = whats_new_fit_tail(wn.query, WHATS_NEW_HEAD_W)
+        view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: WHATS_NEW_HEAD_W, h: 22.0 }, clip, shown, size: TYPE_HEADLINE, ink: Ink.Title, state: State.Selected)
+        let tw = view_text_w(shown, TYPE_HEADLINE, 0)
+        view_layer_box(mut vs, ui.Rect { x: MODE_SEARCH_X + tw + 1.5, y: 17.0, w: 1.5, h: 22.0 }, clip, LAYER_OV_ROUND, 0.75, 0.0, launcher_caret(vs), ui.Color.clear())
+    } else {
+        let title = view_fit_text(wn.title, WHATS_NEW_HEAD_W, TYPE_HEADLINE, 1)
+        view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: WHATS_NEW_HEAD_W, h: 22.0 }, clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    }
+    // The corner keeps the date or installed version; while searching, the footer says what is searched.
+    let corner = wn.subtitle.clone()
+    if corner.len() > 0 {
+        let sub_w: f32 = 240.0
+        view_text(mut vs, ui.Rect { x: PANEL_W - SPINE_X - sub_w, y: 19.0, w: sub_w, h: 18.0 }, clip, view_fit_text(corner, sub_w, TYPE_CHIP, 0), size: TYPE_CHIP, align: 2, ink: Ink.Faint)
+    }
+    if wn.nothing.len() > 0 {
+        let keys = if st.platform.is_macos() { "⌘P" } else { "Ctrl+P" }
+        view_emit_empty_state(mut vs, EmptyState { symbol: "magnifyingglass", headline: wn.nothing.clone(), message: "$keys looks in an older version." }, clip)
+    }
+
+    let vp = whats_new_pane_rect()
+    let content_h = whats_new_content_h(wn)
+    let lv = plugin_pane_viewport(vp, content_h)
+    let max_s = lv.max_scroll()
+    let sy = snap_half_pt(std.num.clamp(wn.scroll_y, 0.0, max_s))
+    let column = lv.ink_clip(vs, sy, PANEL_W)
+    let body_clip = ui.Rect.new(vp.x - 4.0, column.y, vp.w + 8.0, column.h)
+    let links: Vec<PluginLinkHit> = []
+    plugin_emit_doc(mut vs, wn.doc.body, vp, sy, body_clip, mut links)
+    let track_x = PANEL_W - SCROLLBAR_X_INSET
+    let alpha = std.num.max(vs.sb_alpha, 0.45)
+    let frac = if content_h > 0.0 { vp.h / (vp.h + max_s) } else { 1.0 }
+    view_emit_edge_blur(mut vs, lv, max_s, track_x, sy, clip)
+    view_emit_overlay_scrollbar(mut vs, track_x, vp.y + 4.0, vp.h - 8.0, sy, max_s, frac, alpha, clip)
+
+    let hints: Vec<FooterHint> = [
+        FooterHint { label: if wn.query.len() > 0 { "Clear" } else { "Close" }, keys: ["⎋"] },
+        FooterHint { label: "Versions", keys: if st.platform.is_macos() { ["⌘", "K"] } else { ["Ctrl", "K"] } },
+        FooterHint { label: "Next Part", keys: ["↵"], primary: true },
+    ]
+    let left = if wn.query.len() == 0 { texts_page(vs, "Type to search") } else if wn.version.len() > 0 { text_fill(vs.texts, "Searching v$$name", "$$name", wn.version) } else { texts_page(vs, "Searching notes") }
+    view_emit_footer(mut vs, FooterLeft { symbol: WHATS_NEW_SYMBOL, label: left }, st.overlay.toast, hints, clip)
+}
+
+/// The whole chord of a footer hint for the UI tree: the hit map keeps only its first key cap.
+priv fn whats_new_hint_chord(first: str) -> str {
+    if first == "⌘" { "⌘K" } else if first == "Ctrl" { "Ctrl+K" } else if first == "⎋" { "Escape" } else if first == "⇥" { "Tab" } else if first == "↵" { "Return" } else { first.clone() }
+}
+
+/// Emit semantic UI snapshot controls for the open What's New overlay.
+priv fn ui_emit_whats_new(vs: LauncherViewState, mut els: Vec<UiElement>) {
+    for h in vs.footer_hits {
+        let slug = std.text.replace(std.text.lower(h.label), " ", "_")
+        els.push(UiElement {
+            ref_id: "whats_new:$slug",
+            role: UiRole.Button,
+            label: h.label.clone(),
+            shortcut: whats_new_hint_chord(h.key),
+            rect: h.rect,
+            hovered: view_hovered(vs, h.rect),
+        })
+    }
+}

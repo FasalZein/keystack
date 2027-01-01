@@ -1,0 +1,370 @@
+/// Swappable system-command, environment, process, storage, and uninstaller service and its live `DesktopHost` implementation.
+/// Callers depend on `System` so tests and demo runs can substitute deterministic layers without FFI.
+namespace switchblade
+
+/// Offline listings and launcher worker only. Never scan on the frame loop.
+pub service CleanDisk {
+    fn run(home: str, request: str) -> Option<str>
+}
+
+/// A caller-owned buffer, descriptor-relative reads, and a locked journal.
+/// Do not send DesktopHost or a panel handle into the worker.
+priv shareable extern service CleanIo {
+    fn rules(home: [u8], request: [u8], mut buf: [u8]) -> u64 = "switchblade_mac_storage_rules"
+}
+
+/// The process table walk, the only host call `proc_read_frame` sends into its worker.
+priv shareable extern service ProcFactsIo {
+    fn proc_facts(mut buf: [u8]) -> u64 = "switchblade_mac_proc_facts"
+}
+
+priv const PROC_FACTS_CAP: u64 = 4 * 1024 * 1024
+
+/// One reading in the text form of `proc_facts_wire.h`; `.None` when the scan failed.
+priv fn proc_facts_read() -> Option<str> needs { ProcFactsIo } {
+    // One zeroed allocation, not four million pushes.
+    let buf = Vec.zeroed_u8(PROC_FACTS_CAP)
+    let n: u64 = ProcFactsIo.proc_facts(mut buf)
+    proc_facts_text(buf, n)
+}
+
+priv fn proc_facts_text(buf: [u8], n: u64) -> Option<str> {
+    if n == 0 || n > buf.len() { return .None }
+    .Some(std.text.from_utf8_lossy(buf[0..n]))
+}
+
+pub layer CleanDiskLive: CleanDisk needs { switchblade_host.DesktopHost } {
+    fn run(home: str, request: str) -> Option<str> {
+        if request.starts_with("panel:") { return .None }
+        let dir = std.bytes.of_str(home)
+        let input = std.bytes.of_str(request)
+        provide { Arena } {
+            let out: [u8] = std.slice.new<u8>(16_777_216, 0)
+            let n = switchblade_host.DesktopHost.storage_rules(dir.view_of(), input.view_of(), mut out)
+            if n == 0 || n > out.len() { .None } else { .Some(host_bytes_to_str(out, n, false)) }
+        }
+    }
+}
+
+priv layer CleanDiskWorker: CleanDisk needs { CleanIo } {
+    fn run(home: str, request: str) -> Option<str> {
+        let dir = std.bytes.of_str(home)
+        let input = std.bytes.of_str(request)
+        provide { Arena } {
+            let out: [u8] = std.slice.new<u8>(16_777_216, 0)
+            let n = CleanIo.rules(dir.view_of(), input.view_of(), mut out)
+            if n == 0 || n > out.len() { .None } else { .Some(host_bytes_to_str(out, n, false)) }
+        }
+    }
+}
+
+/// What the system reports for the default input device after a read or a set.
+@derive(Copy)
+pub enum MicAnswer { Muted, Live, Unknown, Late, Unsupported }
+
+/// The native return code of a microphone operation: 2 muted, 1 live, 3 no set call, 4 still in flight, else unknown.
+priv fn mic_answer_from_rc(rc: u64) -> MicAnswer {
+    match rc { 2 => .Muted, 1 => .Live, 3 => .Unsupported, 4 => .Late, _ => .Unknown }
+}
+
+/// System toggles, login item, appearance/locale, app icon, system monitor, process control, storage, and uninstaller operations.
+pub service System {
+    fn continuous_ms() -> u64
+    fn wifi_can_set() -> bool
+    fn wifi_set(on: bool) -> u64
+    fn linux_wifi_settings() -> bool
+    fn keep_awake_status() -> bool
+    fn toggle_keep_awake() -> Option<bool>
+    /// A near timer's own hold (idle system sleep only), apart from Keep Awake; true when it took.
+    fn timer_hold(on: bool) -> bool
+    /// True only when the computer reports running on battery.
+    fn on_battery() -> bool
+    /// Low Power Mode on macOS, Battery Saver on Windows, the low-power profile on Linux.
+    fn battery_saver() -> bool
+    fn hidden_files_status() -> Option<bool>
+    fn toggle_hidden_files() -> Option<bool>
+    /// `.None` reads the default input's mute; `.Some(muted)` sets exactly that state and reads it back.
+    fn mic_mute(want: Option<bool>) -> MicAnswer
+    fn eject_all_disks() -> Option<u64>
+    fn dismiss_notifications() -> DismissNotifOutcome
+    fn login_item_status() -> LoginItemStatus
+    fn login_item_set(enable: bool) -> LoginItemStatus
+    fn windows_session_action(action: SystemAction) -> bool
+    fn is_dark() -> bool
+    fn tz_offset_s() -> i64
+    fn weather_locale() -> str
+    fn should_reduce_motion() -> bool
+    fn set_app_icon(slug: str) -> bool
+    fn set_dock_icon_visible(host: HostHandle, visible: bool)
+    fn studio(host: HostHandle, dir: str, page: str, pid: u32) -> bool
+    fn menu_bar_status(host: HostHandle) -> IconAnswer
+    fn set_menu_bar_visible(host: HostHandle, visible: bool)
+    fn set_screen_share_private(host: HostHandle, hidden: bool)
+    fn sysmon_read(host: HostHandle) -> str
+    fn list_processes_raw(host: HostHandle) -> str
+    /// One reading for the shared process model; `.None` when the scan failed.
+    fn proc_facts_raw() -> Option<str>
+    /// Checked signal: the backend re-reads identity and owner first; a `PF_STOP_*` code.
+    fn proc_stop_reviewed(p: ProcFacts) -> u64
+    fn proc_signal_checked(pid: u32, start_us: i64, force: bool) -> u64
+    fn proc_start_us(pid: u32) -> Option<i64>
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64
+    fn storage_read(host: HostHandle) -> str
+    fn storage_watch(host: HostHandle, watched: bool)
+    fn storage_trash(host: HostHandle, records: str) -> u64
+    fn uninstall_scan(host: HostHandle, app_path: str) -> u64
+    fn uninstall_read(host: HostHandle) -> str
+    fn uninstall_exec(host: HostHandle, selection: str) -> u64
+}
+
+/// `System` on the native `ui.WindowHost` and `DesktopHost` bridges.
+pub layer System.Live: System needs { ui.WindowHost, switchblade_host.DesktopHost } {
+    fn continuous_ms() -> u64 {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_CONTINUOUS_MS)
+    }
+    fn wifi_can_set() -> bool {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_WIFI_CAN_SET) == 1
+    }
+    fn wifi_set(on: bool) -> u64 {
+        switchblade_host.DesktopHost.system_command(if on { switchblade_host.SYS_OP_WIFI_ON } else { switchblade_host.SYS_OP_WIFI_OFF })
+    }
+    fn linux_wifi_settings() -> bool {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_WIFI_SETTINGS) == 1
+    }
+    fn keep_awake_status() -> bool {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_KEEP_AWAKE_STATUS) == 1
+    }
+
+    fn toggle_keep_awake() -> Option<bool> {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_KEEP_AWAKE_TOGGLE)
+        if rc == 2 { return .Some(true) }
+        if rc == 1 { return .Some(false) }
+        .None
+    }
+
+    fn timer_hold(on: bool) -> bool {
+        let op = if on { switchblade_host.SYS_OP_TIMER_HOLD_ON } else { switchblade_host.SYS_OP_TIMER_HOLD_OFF }
+        switchblade_host.DesktopHost.system_command(op) == (if on { 2 } else { 1 })
+    }
+    fn on_battery() -> bool {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_POWER_SOURCE) == 2
+    }
+    fn battery_saver() -> bool {
+        switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_BATTERY_SAVER) == 2
+    }
+
+    fn hidden_files_status() -> Option<bool> {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_HIDDEN_FILES_STATUS)
+        if rc == 2 { return .Some(true) }
+        if rc == 1 { return .Some(false) }
+        .None
+    }
+
+    fn toggle_hidden_files() -> Option<bool> {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_HIDDEN_FILES_TOGGLE)
+        if rc == 2 { return .Some(true) }
+        if rc == 1 { return .Some(false) }
+        .None
+    }
+
+    fn mic_mute(want: Option<bool>) -> MicAnswer {
+        let op = match want {
+            .None => switchblade_host.SYS_OP_MIC_STATUS
+            .Some(muted) => if muted { switchblade_host.SYS_OP_MIC_SET_MUTED } else { switchblade_host.SYS_OP_MIC_SET_UNMUTED }
+        }
+        mic_answer_from_rc(switchblade_host.DesktopHost.system_command(op))
+    }
+
+    fn eject_all_disks() -> Option<u64> {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_EJECT_ALL_DISKS)
+        if rc == 0 { return .None }
+        .Some(rc - 1)
+    }
+
+    fn dismiss_notifications() -> DismissNotifOutcome {
+        let rc = switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_DISMISS_NOTIFICATIONS)
+        if rc == 1 { return DismissNotifOutcome.NeedsAx }
+        if rc >= 2 { return DismissNotifOutcome.Dismissed { count: rc - 2 } }
+        DismissNotifOutcome.Unsupported
+    }
+
+    fn login_item_status() -> LoginItemStatus {
+        login_item_from_rc(switchblade_host.DesktopHost.system_command(switchblade_host.SYS_OP_LOGIN_ITEM_STATUS))
+    }
+
+    fn login_item_set(enable: bool) -> LoginItemStatus {
+        let op = if enable { switchblade_host.SYS_OP_LOGIN_ITEM_ENABLE } else { switchblade_host.SYS_OP_LOGIN_ITEM_DISABLE }
+        login_item_from_rc(switchblade_host.DesktopHost.system_command(op))
+    }
+
+    fn windows_session_action(action: SystemAction) -> bool {
+        let op = windows_session_op(action) ?? return false
+        switchblade_host.DesktopHost.system_command(op) == 1
+    }
+
+    fn is_dark() -> bool {
+        switchblade_host.DesktopHost.system_is_dark() != 0
+    }
+
+    fn tz_offset_s() -> i64 {
+        switchblade_host.DesktopHost.tz_offset_s()
+    }
+
+    fn weather_locale() -> str {
+        HostReadOp.WeatherLocale.read(0)
+    }
+
+    fn should_reduce_motion() -> bool {
+        switchblade_host.DesktopHost.should_reduce_motion() != 0
+    }
+
+    fn set_app_icon(slug: str) -> bool {
+        let b = std.bytes.of_str(slug)
+        switchblade_host.DesktopHost.set_app_icon(b.view_of()) != 0
+    }
+
+    fn set_dock_icon_visible(host: HostHandle, visible: bool) {
+        let _ = ui.WindowHost.set_dock_icon_visible(host.raw, if visible { 1 } else { 0 })
+    }
+
+    fn studio(host: HostHandle, dir: str, page: str, pid: u32) -> bool {
+        let root = std.bytes.of_str(dir)
+        let view = std.bytes.of_str(page)
+        switchblade_host.DesktopHost.studio(host.raw, root.view_of(), view.view_of(), pid.to_u64()) != 0
+    }
+
+    fn menu_bar_status(host: HostHandle) -> IconAnswer {
+        match switchblade_host.DesktopHost.menu_bar_status(host.raw) {
+            1 => .Off, 2 => .On, 3 => .Waiting, _ => .Unavailable
+        }
+    }
+
+    fn set_menu_bar_visible(host: HostHandle, visible: bool) {
+        let _ = switchblade_host.DesktopHost.set_menu_bar_visible(host.raw, if visible { 1 } else { 0 })
+    }
+
+    fn set_screen_share_private(host: HostHandle, hidden: bool) {
+        let _ = ui.WindowHost.set_screen_share_private(host.raw, if hidden { 1 } else { 0 })
+    }
+
+    fn sysmon_read(host: HostHandle) -> str {
+        HostReadOp.SysmonRead.read(host.raw)
+    }
+
+    fn list_processes_raw(host: HostHandle) -> str {
+        HostReadOp.ListProcesses.read(host.raw)
+    }
+
+
+    fn proc_facts_raw() -> Option<str> {
+        let buf = Vec.zeroed_u8(PROC_FACTS_CAP)
+        let n: u64 = switchblade_host.DesktopHost.proc_facts(mut buf)
+        proc_facts_text(buf, n)
+    }
+
+    fn proc_stop_reviewed(p: ProcFacts) -> u64 {
+        let start = p.start_us ?? return 7
+        let owner = p.uid ?? return 7
+        let count = p.connections ?? return 7
+        let path = p.exe ?? return 7
+        let sockets = p.listeners ?? return 7
+        let names: str = ""
+        for l in sockets {
+            if names.len() > 0 { names.push(",") }
+            let k = match l.proto { .Tcp4 => "4", .Tcp6 => "6", .Udp4 => "u", .Udp6 => "v", .Tcp => "t" }
+            names.push("$k|${l.addr}|${l.port}")
+        }
+        let exe = std.bytes.of_str(path)
+        let listeners = std.bytes.of_str(names)
+        switchblade_host.DesktopHost.proc_stop_reviewed(p.pid.to_u64(), start, owner.to_u64(), count.to_u64(), exe.view_of(), listeners.view_of())
+    }
+
+    fn proc_signal_checked(pid: u32, start_us: i64, force: bool) -> u64 {
+        switchblade_host.DesktopHost.proc_signal_checked(pid.to_u64(), start_us, if force { 1 } else { 0 })
+    }
+
+    fn proc_start_us(pid: u32) -> Option<i64> {
+        let s: i64 = switchblade_host.DesktopHost.proc_start_us(pid.to_u64())
+        if s < 0 { .None } else { .Some(s) }
+    }
+
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64 {
+        let bytes = std.bytes.of_str(path)
+        switchblade_host.DesktopHost.storage_scan(host.raw, bytes.view_of(), if refresh { 1 } else { 0 })
+    }
+
+    fn storage_read(host: HostHandle) -> str {
+        HostReadOp.StorageRead.read(host.raw)
+    }
+
+    fn storage_watch(host: HostHandle, watched: bool) {
+        let _ = switchblade_host.DesktopHost.storage_watch(host.raw, if watched { 1 } else { 0 })
+    }
+
+    fn storage_trash(host: HostHandle, records: str) -> u64 {
+        let bytes = std.bytes.of_str(records)
+        switchblade_host.DesktopHost.storage_trash(host.raw, bytes.view_of())
+    }
+
+    fn uninstall_scan(host: HostHandle, app_path: str) -> u64 {
+        if app_path.len() == 0 || app_path.len() > 2048 { return 0 }
+        let b = std.bytes.of_str(app_path)
+        switchblade_host.DesktopHost.uninstall_scan(host.raw, b.view_of())
+    }
+
+    fn uninstall_read(host: HostHandle) -> str {
+        HostReadOp.UninstallRead.read(host.raw)
+    }
+
+    fn uninstall_exec(host: HostHandle, selection: str) -> u64 {
+        if selection.len() == 0 || selection.len() > UNINSTALL_READ_BUF_CAP { return 0 }
+        let b = std.bytes.of_str(selection)
+        switchblade_host.DesktopHost.uninstall_exec(host.raw, b.view_of())
+    }
+}
+
+/// Demo `System` layer that returns deterministic defaults and accepts actions without touching the OS.
+pub layer System.Demo: System {
+    fn continuous_ms() -> u64 { 0 }
+    fn wifi_can_set() -> bool { false }
+    fn wifi_set(on: bool) -> u64 { 0 }
+    fn linux_wifi_settings() -> bool { false }
+    fn keep_awake_status() -> bool { false }
+    fn toggle_keep_awake() -> Option<bool> { .Some(true) }
+    fn timer_hold(on: bool) -> bool { true }
+    fn on_battery() -> bool { false }
+    fn battery_saver() -> bool { false }
+    fn hidden_files_status() -> Option<bool> { .Some(false) }
+    fn toggle_hidden_files() -> Option<bool> { .Some(true) }
+    // A stand-in device that reads live and takes every set: no real microphone is touched.
+    fn mic_mute(want: Option<bool>) -> MicAnswer { if want ?? false { .Muted } else { .Live } }
+    fn eject_all_disks() -> Option<u64> { .Some(0) }
+    fn dismiss_notifications() -> DismissNotifOutcome { DismissNotifOutcome.Dismissed { count: 0 } }
+    fn login_item_status() -> LoginItemStatus { LoginItemStatus.Off }
+    fn login_item_set(enable: bool) -> LoginItemStatus { if enable { LoginItemStatus.On } else { LoginItemStatus.Off } }
+    fn windows_session_action(action: SystemAction) -> bool { windows_session_op(action) is .Some }
+    fn is_dark() -> bool { true }
+    fn tz_offset_s() -> i64 { 0 }
+    fn weather_locale() -> str { "" }
+    fn should_reduce_motion() -> bool { false }
+    fn set_app_icon(slug: str) -> bool { let _ = slug; true }
+    fn set_dock_icon_visible(host: HostHandle, visible: bool) { let _ = host; let _ = visible }
+    fn studio(host: HostHandle, dir: str, page: str, pid: u32) -> bool { let _ = host; let _ = dir; let _ = page; let _ = pid; false }
+    fn menu_bar_status(host: HostHandle) -> IconAnswer { let _ = host; .Unavailable }
+    fn set_menu_bar_visible(host: HostHandle, visible: bool) { let _ = host; let _ = visible }
+    fn set_screen_share_private(host: HostHandle, hidden: bool) { let _ = host; let _ = hidden }
+    fn sysmon_read(host: HostHandle) -> str { let _ = host; "" }
+    fn list_processes_raw(host: HostHandle) -> str { let _ = host; "" }
+    fn proc_facts_raw() -> Option<str> { .Some(PROC_DEMO_FACTS) }
+    // Demo sends nothing and reports the request as delivered.
+    fn proc_stop_reviewed(p: ProcFacts) -> u64 { let _ = p; 1 }
+    fn proc_signal_checked(pid: u32, start_us: i64, force: bool) -> u64 { let _ = pid; let _ = start_us; let _ = force; 1 }
+    fn proc_start_us(pid: u32) -> Option<i64> { let _ = pid; .None }
+    fn storage_scan(host: HostHandle, path: str, refresh: bool) -> u64 { let _ = host; let _ = path; let _ = refresh; 0 }
+    fn storage_read(host: HostHandle) -> str { let _ = host; "" }
+    fn storage_watch(host: HostHandle, watched: bool) { let _ = host; let _ = watched }
+    fn storage_trash(host: HostHandle, records: str) -> u64 { let _ = host; let _ = records; 0 }
+    fn uninstall_scan(host: HostHandle, app_path: str) -> u64 { let _ = host; let _ = app_path; 0 }
+    fn uninstall_read(host: HostHandle) -> str { let _ = host; "" }
+    fn uninstall_exec(host: HostHandle, selection: str) -> u64 { let _ = host; let _ = selection; 0 }
+}

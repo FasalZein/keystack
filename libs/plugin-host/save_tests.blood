@@ -1,0 +1,83 @@
+namespace plugin.host
+
+priv layer FakeDisk: Persistence {
+    fn save(secret: bool, previous: u64, next: PluginKv) -> SaveResult {
+        if secret { return .Failed }
+        if previous != 0 { return .Conflict }
+        assert next.rev() > previous
+        .Saved
+    }
+}
+
+priv fn save_outcome() -> TurnOutcome { TurnOutcome { dirty: false, effects: [], pending_events: [] } }
+
+test "save now compares durable revisions, rolls back failed candidates and shares one sync across stores" {
+    provide { Entropy.Deterministic, FakeDisk, Broker.Offline } {
+        let grants = plugin.Grants { features: 1, store: true, secrets: true }
+        let inst = ScriptHost.new(grants, PluginKv.new(), PluginKv.new())
+        let out = save_outcome()
+        let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: "k", value: .Some([1u8]) }]
+        let turn = sample_turn()
+        let regular = plugin.HostCall.StoreCommit { ops: ops.clone(), expect_rev: .None }
+        assert dispatch_script(mut inst, regular, turn, .User, 0, mut out) == .Rev(1)
+        assert save_now(mut inst, false, ops, .Some(1), mut out) == .Rev(2)
+        assert out.effects.is_empty()
+        assert save_now(mut inst, true, ops, .None, mut out) is .Err(e) && e.kind is .RateLimited
+        assert inst.secrets.rev() == 1 && out.effects.len() == 1 && out.effects[0] is .SecretsDirty
+        let later = save_outcome()
+        assert save_now(mut inst, false, ops, .None, mut later) is .Err(c) && c.kind is .Conflict
+        assert inst.kv.rev() == 2 && later.effects.is_empty()
+        let again = save_outcome()
+        assert save_now(mut inst, true, ops, .None, mut again) is .Err(f) && f.kind is .Io
+        assert inst.secrets.rev() == 1 && again.effects.is_empty()
+        let denied = ScriptHost.new(plugin.Grants { features: 1 }, PluginKv.new(), PluginKv.new())
+        for secret in [false, true] {
+            assert save_now(mut denied, secret, ops, .None, mut again) is .Err(d) && d.kind is .Denied
+        }
+    }
+}
+
+test "a Wasm turn asking for a thousand immediate saves syncs only once" {
+    provide { Entropy.Deterministic, FakeDisk, Broker.Offline } {
+        let payload = plugin.encode_host_call(.SaveNow { secret: false, ops: [], expect_rev: .None })
+        let body: Vec<u8> = []
+        for _i in 0..1000 {
+            body.push(0x41)
+            push_sleb_i32(mut body, plugin.OP_SAVE_NOW.to_i32())
+            body.push(0x41)
+            body.push(0)
+            body.push(0x41)
+            push_sleb_i32(mut body, payload.len().to_i32())
+            body.push(0x10)
+            body.push(0x02)
+            body.push(0x1a)
+        }
+        body.push(0x41)
+        body.push(0)
+        let wasm = build_plugin_wasm(1, true, i32_const_body(1), i64_const_body(1), body, i32_const_body(0), 0, payload)
+        let grants = plugin.Grants { features: 1, store: true }
+        let .Ok((inst, _)) = PluginInstance.spawn_with(wasm, grants, Config {}, PluginKv.new(), PluginKv.new(), sample_init_context(), sample_turn()) else { assert false; return }
+        let .Ok(out) = inst.send_event_with(.Continue, sample_turn()) else { assert false; return }
+        assert out.synchronous_saves == 1 && inst.kv_snapshot().rev() == 1000
+        inst.close()
+    }
+}
+
+priv layer LockedDisk: Persistence {
+    fn save(_secret: bool, _previous: u64, _next: PluginKv) -> SaveResult { .Busy }
+}
+
+test "save now that finds the lock taken never answers saved, and keeps the change for the save after the turn" {
+    provide { Entropy.Deterministic, LockedDisk, Broker.Offline } {
+        let inst = ScriptHost.new(plugin.Grants { features: 1, store: true, secrets: true }, PluginKv.new(), PluginKv.new())
+        for secret in [false, true] {
+            let out = save_outcome()
+            assert save_now(mut inst, secret, [plugin.StoreOp { key: "k", value: .Some([1u8]) }], .None, mut out) is .Err(e) && e.kind is .RateLimited
+            let store = if secret { inst.secrets.clone() } else { inst.kv.clone() }
+            assert store.get("k") == .Some([1u8]) && (if secret { out.secret_base } else { out.store_base }) == .Some(0)
+            assert out.effects.len() == 1 && (if secret { out.effects[0] is .SecretsDirty } else { out.effects[0] is .StoreDirty })
+            // Later in the turn nothing takes the first revision for the durable one.
+            assert save_now(mut inst, secret, [plugin.StoreOp { key: "l", value: .Some([2u8]) }], .None, mut out) is .Err(_) && out.effects.len() == 1
+        }
+    }
+}

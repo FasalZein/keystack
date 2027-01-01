@@ -1,0 +1,220 @@
+/// The review owns an immutable reading, never an index into a refreshing list.
+/// Only the explicit confirmation chord can advance this reading to a fresh check.
+namespace switchblade
+
+pub struct ProcReview {
+    pub flow: StopFlow = StopFlow {}
+    pub me: ProcSelf = ProcSelf { pid: 0, uid: 0 }
+    pub port: u16 = 0
+    /// When the graceful request went out, and whether the person was told it is still running.
+    pub asked_ns: u64 = 0
+    pub told_still_running: bool = false
+    /// A review from a closed app group row: the app's name and how many helpers usually end with it.
+    pub app: str = ""
+    pub helpers: u64 = 0
+}
+
+/// How long a process may take to exit after the request before Keystack points to Force Quit.
+priv const PROC_STOP_PATIENCE_NS: u64 = 5_000_000_000
+
+@budget(max_heap_allocs: 0)
+priv fn proc_review_open(st: LauncherState) -> bool { st.live.review.flow.phase == .Reviewed }
+
+priv fn proc_panel_blocks_event(mut st: LauncherState, kind: HostEventKind) -> bool needs { System } {
+    if proc_panel_active(st) && (st.live.inspector.editing > 0 || st.live.inspector.choice.preview is .Some) && kind is HostEventKind.Scroll { return true }
+    if proc_review_open(st) {
+        if kind is HostEventKind.Scroll | HostEventKind.Move | HostEventKind.Up { return true }
+        if kind is HostEventKind.Blur | HostEventKind.Hotkey | HostEventKind.Menu { proc_review_cancel(mut st) }
+    }
+    false
+}
+
+priv fn proc_distinct_ports(p: ProcFacts) -> Vec<u16> {
+    let ports: Vec<u16> = []
+    if p.listeners is .Some(ls) {
+        for l in ls {
+            if l.port != 0 && !(for n in ports { if n == l.port { break true } } else { false }) { ports.push(l.port) }
+        }
+    }
+    ports.sort_by(|a: u16, b: u16| -> std.Ordering { std.Ord.cmp(a, b) })
+    ports
+}
+
+priv fn proc_ports_label(ports: Vec<u16>, omit: u16) -> str {
+    let out = ""
+    for port in ports {
+        if port == omit { continue }
+        if out.len() > 0 { out.push(", ") }
+        out.push("$port")
+    }
+    out
+}
+
+priv fn proc_start_clock(start: i64, offset: i64) -> str {
+    let seconds = std.num.max(0, start / 1_000_000 + offset).to_u64() % 86_400
+    "${fmt_pad2(seconds / 3600)}:${fmt_pad2((seconds / 60) % 60)}"
+}
+
+priv fn proc_review_content(st: LauncherState, p: ProcFacts) -> DialogContent {
+    let c = proc_review_copy(p, st.live.review.port, force: st.live.review.flow.force)
+    if st.live.review.helpers > 0 { proc_group_review_copy(mut c, p, st.live.review.app, st.live.review.helpers, st.live.review.flow.force) }
+    c
+}
+
+@derive(Copy)
+pub struct ProcCopyOptions {
+    pub force: bool = false
+}
+
+/// One sentence with what is lost, and one more when connections are open: that is all a person decides on.
+/// The process itself is checked again after the answer.
+priv fn proc_review_copy(p: ProcFacts, port: u16, opts: ProcCopyOptions = ProcCopyOptions {}) -> DialogContent {
+    let verb = if opts.force { "Force Quit" } else { "Stop" }
+    let title = if port > 0 { "$verb ${p.name} on port $port?" } else { "$verb ${p.name}?" }
+    let may = if opts.force { "is" } else { "may be" }
+    let ports = proc_distinct_ports(p)
+    let served = if ports.is_empty() { "" } else if ports.len() == 1 { ", and port ${ports[0]} stops answering" }
+        else if ports.len() > 6 { ", and ${format_u64_commas(ports.len())} ports stop answering" } else { ", and ports ${proc_ports_label(ports, 0)} stop answering" }
+    let open = if p.connections is .Some(n) && n > 0 { if n == 1 { " 1 open connection will close." } else { " ${format_u64_commas(n.to_u64())} open connections will close." } } else { "" }
+    DialogContent { title, summary: "Unsaved work in ${p.name} $may lost$served.$open", action: if opts.force { "Force Quit" } else { "Stop Process" }, danger: true,
+        symbol: if opts.force { "bolt.slash.fill" } else { "ember.stop" } }
+}
+
+@derive(Copy)
+pub struct ProcBeginOptions {
+    pub force: bool = false
+}
+
+/// The question for a made-up server, for a picture.
+priv fn proc_question_proof(mut st: LauncherState) needs { System } {
+    let scan = proc_wire_parse(PROC_DEMO_FACTS) ?? return
+    for p in scan.procs { if p.name == "node" { return proc_review_begin(mut st, p, scan.me, 3000, 1) } }
+}
+
+priv fn proc_review_begin(mut st: LauncherState, p: ProcFacts, me: ProcSelf, port: u16, now: u64, opts: ProcBeginOptions = ProcBeginOptions {}) needs { System } {
+    if proc_review_open(st) { return }
+    let ports = proc_distinct_ports(p)
+    if std.text.lower(p.name).starts_with("opencode") || pg_prog(p).starts_with("opencode") {
+        for n in ports {
+            if n == PROC_OPENCODE_PORT || n == PROC_OPENCODE_V2_PORT {
+                app_set_toast(mut st, "Keystack doesn’t stop the OpenCode server it uses.", now)
+                return
+            }
+        }
+    }
+    if port > 0 && !(for n in ports { if n == port { break true } } else { false }) {
+        app_set_toast(mut st, "The listening ports changed. Check the list again.", now)
+        return
+    }
+    let flow = if opts.force {
+        // After an ignored or failed stop of this process, the forced review continues that flow,
+        // which refuses a process that is no longer the one asked (pid plus start time).
+        let old = st.live.review.flow
+        let same_pid = match old.snapshot { .Some(o) => o.pid == p.pid, .None => false }
+        let from = if same_pid && old.phase is .AskedToStop | .Failed { old } else { stop_flow_new() }
+        proc_stop_drive(from, StopEvent.ReviewForce(p.clone()), me)
+    } else {
+        proc_stop_drive(stop_flow_new(), StopEvent.Review(p.clone()), me)
+    }
+    app_set_toast(mut st, flow.message, now)
+    // A confirmation already queued with the opening chord did not see this review.
+    if flow.phase == .Reviewed { st.rt.stale_actions_in_batch = true }
+    st.live.review = ProcReview { flow, me, port }
+}
+
+/// Root rows carry their own identity. A refresh of the Processes page or a
+/// control-socket search must not substitute a different start for a stale row.
+@derive(Copy)
+pub struct ProcListing {
+    pub root: bool = false
+    pub start_us: Option<i64> = .None
+    /// Open the Force Quit question instead of the stop question.
+    pub force: bool = false
+}
+
+/// Verify the identity from the listing again before opening a review.
+priv fn proc_review_listed(mut st: LauncherState, pid: u32, port: u16, now: u64, listed: ProcListing) needs { System } {
+    if pid <= 1 { app_set_toast(mut st, "Keystack doesn’t stop system processes.", now); return }
+    let start = listed.start_us
+    if !listed.root {
+        for p in st.live.procs {
+            if p.pid != pid { continue }
+            if proc_is_protected(p) { app_set_toast(mut st, proc_protected_toast(p), now); return }
+            start = p.start_us
+        }
+    }
+    if start is .None { app_set_toast(mut st, proc_refusal_text(.IdentityUnknown), now); return }
+    if proc_scan() is .Some(scan) {
+        if proc_scan_find(scan, pid) is .Some(p) {
+            if p.start_us != start { app_set_toast(mut st, proc_refusal_text(.Reused), now); return }
+            proc_review_begin(mut st, p, scan.me, port, now, force: listed.force)
+        } else { app_set_toast(mut st, proc_refusal_text(.Gone), now) }
+    } else { app_fail_toast(mut st, "Couldn’t read the process list. Nothing was stopped.", now) }
+}
+
+priv fn proc_review_cancel(mut st: LauncherState) needs { System } {
+    if proc_review_open(st) {
+        st.live.review.flow = proc_stop_drive(st.live.review.flow, StopEvent.Cancel, st.live.review.me)
+        st.dirty = true
+    }
+}
+
+priv fn proc_review_key(mut st: LauncherState, key: u32, mods: u32, now: u64) -> bool needs { System } {
+    if !proc_review_open(st) { return false }
+    let dialog = ControlDialog.CancelFocused
+    match ControlDialog.key(mut dialog, key, mods) {
+        .Pending => ()
+        .Cancel => proc_review_cancel(mut st)
+        .Confirm => {
+            let flow = proc_stop_drive(st.live.review.flow, StopEvent.Confirm, st.live.review.me)
+            let msg = match flow.phase {
+                .AskedToStop => if flow.force { if st.is_live() { "Forced the process to quit. Waiting for it to exit." } else { "Demo: Force Quit requested" } }
+                    else if st.is_live() { "Asked the process to stop. Waiting for it to exit." } else { "Demo: stop requested" }
+                .Exited => "The process has exited"
+                _ => flow.message.clone()
+            }
+            app_set_toast(mut st, msg, now)
+            let me = st.live.review.me
+            let port = st.live.review.port
+            let app = st.live.review.app.clone()
+            let helpers = st.live.review.helpers
+            st.live.review = ProcReview { flow, me, port, asked_ns: now, app, helpers }
+        }
+    }
+    true
+}
+
+priv fn proc_review_draw(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    if st.live.review.flow.snapshot is .Some(p) {
+        let contrast = vs.more_contrast
+        let _ = control_dialog_draw(mut vs, .CancelFocused, proc_review_content(st, p), clip, contrast)
+    }
+}
+
+priv fn proc_review_click(mut st: LauncherState, pc: bool, x: f32, y: f32, now: u64) needs { TextMeasure, System } {
+    if st.live.review.flow.snapshot is .Some(p) {
+        let layout = control_dialog_layout(proc_review_content(st, p), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+        if dialog_press_mods(layout, x, y) is .Some(mods) { let _ = proc_review_key(mut st, KEY_RETURN, mods, now) }
+    }
+}
+
+priv fn proc_review_elements(st: LauncherState, pc: bool, mut els: Vec<UiElement>) needs { TextMeasure } {
+    if st.live.review.flow.snapshot is .Some(p) {
+        let content = proc_review_content(st, p)
+        let layout = control_dialog_layout(content, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+        let label = if st.redacts_private() { "Review process" } else { content.title.clone() }
+        els.push(UiElement { ref_id: "stop", label, role: .ModalCard, rect: layout.rect, layer: 2 })
+        els.push(UiElement { ref_id: "stop:cancel", label: "Cancel", role: .Button, rect: layout.cancel, shortcut: "Esc", selected: true, layer: 3 })
+        let verb = content.action.clone()
+        els.push(UiElement { ref_id: "stop:confirm", label: if pc { "$verb, Ctrl+Enter" } else { "$verb, Cmd+Return" }, role: .Button, rect: layout.action, shortcut: if pc { "Ctrl+Enter" } else { "Cmd+Return" }, layer: 3 })
+    }
+}
+
+/// A requested stop that is still running after a while: say so once and point to Force Quit.
+priv fn proc_review_still_running(mut st: LauncherState, now: u64) {
+    let r = st.live.review
+    if r.flow.phase != .AskedToStop || r.flow.force || r.told_still_running || r.asked_ns == 0 || now < r.asked_ns + PROC_STOP_PATIENCE_NS { return }
+    let name = match r.flow.snapshot { .Some(p) => p.name.clone(), .None => return }
+    st.live.review.told_still_running = true
+    app_set_toast(mut st, "$name is still running. Force Quit is in the actions menu (${if st.platform.is_macos() { "⌘K" } else { "Ctrl+K" }}).", now)
+}

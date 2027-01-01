@@ -1,0 +1,83 @@
+namespace switchblade
+
+test "an extension updates ranking now but leaves durable usage to the frame worker" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-usage")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let vs = LauncherViewState.new()
+            let cmd = ext_t_cmd(.Url { template: "invalid" }, "arg")
+            cmd.sensitive = true
+            app_launch_ext_cmd(mut st, mut vs, HostHandle { raw: 0 }, cmd, "", 1)
+            assert st.catalog.usage.write is .Idle && !UsageStore.has_item(st.catalog.usage, cmd.uri_key)
+            cmd.sensitive = false
+            app_launch_ext_cmd(mut st, mut vs, HostHandle { raw: 0 }, cmd, "", 1)
+            assert UsageStore.has_item(st.catalog.usage, cmd.uri_key)
+            let path = host_data_path(st.home, "usage.tsv")
+            assert Store.read_private_checked(path) is .Missing
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let host = HostHandle { raw: 0 }
+            // Multiple launches before dispatch and a reset during a write
+            // should leave the same state as the serial ranking updates.
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 2)
+            let .Some(first) = usage_step(mut st, .Start) else { assert false; return }
+            assert first.text == UsageStore.encode_tsv(st.catalog.usage)
+            UsageStore.reset_all(mut st.catalog.usage)
+            save_usage_store(st.home, st.catalog.usage)
+            assert Store.read_private_checked(path) is .Missing
+            assert usage_commit(first)
+            let _ = usage_step(mut st, .Finished { job: move first, saved: true, background: true })
+            assert st.catalog.usage.write is .Queued(_)
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 3)
+            st.should_quit = true
+            provide { std.os.Libc, std.tasks.PoolTasks } {
+                app_usage_drain(host, mut st, mut vs, mut events, mut clip)
+            }
+            assert st.catalog.usage.write is .Idle
+            assert Store.read_private(path) == UsageStore.encode_tsv(st.catalog.usage)
+            assert UsageStore.has_item(load_usage_store(st.home), cmd.uri_key)
+            if !std.os.windows() { assert store_fault_mode(path) == 384u16 }
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 4)
+            usage_flush(mut st)
+            assert Store.read_private(path) == UsageStore.encode_tsv(st.catalog.usage)
+            let .Some(held) = host_try_commit_lock(st.home, "usage.tsv") else { assert false; return }
+            let previous = Store.read_private(path)
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 5)
+            let .Some(blocked) = usage_step(mut st, .Start) else { assert false; return }
+            UsageStore.record_launch(mut st.catalog.usage, "app:joined", "joined", 55)
+            save_usage_store(st.home, st.catalog.usage)
+            assert !usage_commit(blocked)
+            let _ = usage_step(mut st, .Finished { job: move blocked, saved: false, background: true })
+            std.sys.Fs.close_quiet(move held)
+            assert Store.read_private(path) == previous
+            usage_flush(mut st)
+            assert Store.read_private(path) == UsageStore.encode_tsv(st.catalog.usage)
+            assert UsageStore.has_item(load_usage_store(st.home), "app:joined")
+            assert st.catalog.usage.write is .Idle
+            // A regular save can also own the retry. Once its bytes are durable,
+            // a subsequent flush must not begin a second publication.
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 6)
+            let .Some(failed) = usage_step(mut st, .Start) else { assert false; return }
+            UsageStore.reset_all(mut st.catalog.usage)
+            save_usage_store(st.home, st.catalog.usage)
+            let _ = usage_step(mut st, .Finished { job: move failed, saved: false, background: true })
+            UsageStore.record_launch(mut st.catalog.usage, "app:ordinary", "again", 60)
+            save_usage_store(st.home, st.catalog.usage)
+            assert Store.read_private(path) == UsageStore.encode_tsv(st.catalog.usage)
+            assert usage_step(mut st, .Start) is .None
+            assert !UsageStore.has_item(load_usage_store(st.home), "app:joined")
+            let before = st.logs.total
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 4)
+            assert Store.write_private(path, "changed elsewhere")
+            provide { std.os.Libc, std.tasks.PoolTasks } {
+                app_usage_drain(host, mut st, mut vs, mut events, mut clip)
+            }
+            assert Store.read_private(path) == "changed elsewhere" && st.logs.total == before + 1
+            usage_flush(mut st)
+            assert Store.read_private(path) == "changed elsewhere"
+        }
+    }
+}

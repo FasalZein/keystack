@@ -1,0 +1,135 @@
+namespace switchblade
+
+test "Root previews installed searches, local and web addresses, and stages Translate only on Return" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, true)
+        st.visible = true
+        st.catalog.cmds = builtin_commands()
+        st.catalog.quicklinks = builtin_quicklinks()
+        let vs = LauncherViewState.new()
+        for q in ["youtube cats", "maps coffee", "github.com", "localhost:3000", "https://example.org/path?a=1&b=%20", "port 3000", "translate hello"] {
+            app_commit_query_edit(mut st, mut vs, host, (q.clone(), q.len(), q.len()))
+            assert st.mode is .Root && st.rows.len() > 0
+            let row = st.rows[0]
+            if q == "youtube cats" { assert row.url == "https://www.youtube.com/results?search_query=cats" && row.subtitle == row.url }
+            if q == "maps coffee" { assert row.quicklink_key == "ql:map" && row.subtitle == row.url && row.url.ends_with("coffee") }
+            if q == "github.com" { assert row.url == "https://github.com" }
+            if q == "localhost:3000" { assert row.url == "http://localhost:3000" }
+            if q.starts_with("https:") { assert row.url == q }
+            if q == "port 3000" { assert row.uri_key == "cmd:port_manager" }
+            if q == "translate hello" { assert row.uri_key == "cmd:translate" }
+        }
+        app_exec_root_action(mut st, mut vs, host, 0, .RunCommand, 1000)
+        assert st.mode is .Translate && st.query == "hello" && !st.live.translator.awaiting_context
+    }
+}
+
+test "provider words encode once for each pair of literal signs and preserve a custom keyword" {
+    let links = builtin_quicklinks()
+    let base = "https://www.youtube.com/results?search_query="
+    for a in [" ", "%20", "+", "&", "?", "🚀"] {
+        for b in ["/", "#", "=", "%", "é", " "] {
+            let term = "x${a}${b}z"
+            if match_quicklink_prefix(links, "YouTube $term") is .Some(m) {
+                assert m.url.starts_with(base)
+                let encoded = m.url[base.len()..m.url.len()].clone()
+                assert !encoded.contains(" ") && !encoded.contains("&") && !encoded.contains("#")
+                assert percent_decode_forgiving(encoded, true) == term
+            } else { assert false }
+        }
+    }
+    links.push(quicklink_make(10, QuicklinkInput { keyword: "youtube", name: "Custom", url: "https://example.org/?q={query}" }))
+    assert match_quicklink_prefix(links, "youtube cats") is .Some(QuicklinkMatch { url: "https://example.org/?q=cats", .. })
+}
+
+test "Root does not resurrect removed or hidden providers, even from the fallback list" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.quicklinks = builtin_quicklinks()
+        OverrideStore.set_fallback_keys(mut st.overrides, ["ql:yt"])
+        let _ = OverrideStore.hide(mut st.overrides, "ql:yt")
+        for q in ["youtube cats", "yt cats", "yt"] {
+            let rows = ctl_live_root_rows(st, q, 10, false)
+            for row in rows { assert row.quicklink_key != "ql:yt" && row.uri_key != "ql:yt" }
+        }
+        st.query = "yt"
+        assert !(app_root_tab_target(st) is .QuicklinkEnterArg)
+        assert match_quicklink_prefix([], "youtube cats") is .None
+    }
+}
+
+test "direct destinations reject non-web schemes, userinfo, malformed ports, mail and network notation" {
+    for q in ["javascript:alert(1)", "file:///tmp/x.org", "mailto:a@b.com", "http://", "bad..org", "https://a.com@b.com/", "localhost:0", "localhost:65536", "a.com:abc", "a.com\\b", "a.com/\n", "10.0.0.0/24", "1.25"] {
+        assert parse_destination(q, q) is .None
+    }
+    // A half-typed file name is no site; with a scheme it is what the person asked for.
+    for q in ["package.json", "next.js", "report.pdf"] { assert parse_destination(q, q) is .None }
+    assert parse_destination("https://next.js/", "https://next.js/") is .Some
+}
+
+test "a plain mail address offers one new message and nothing else can ride along" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let rows = ctl_live_root_rows(st, "Ada.L+list@example.com", 10, false)
+        assert rows.len() > 0 && rows[0].title == "Ada.L+list@example.com" && rows[0].url == "mailto:Ada.L+list@example.com" && open_url_allowed(rows[0].url)
+        let vs = LauncherViewState.new()
+        st.visible = true
+        st.rows = rows
+        app_exec_root_action(mut st, mut vs, HostHandle { raw: 0 }, 0, .RunCommand, 1000)
+        assert !st.visible
+        for q in ["@example.com", "ada@", "ada@example", "ada@@example.com", "ada@example.com?bcc=eve@example.org", "ada@example.com,eve@example.org", "ada%0a@example.com", "ada l@example.com", "ada@example.com/x", "mailto:ada@example.com", "ada@notes.txt"] {
+            assert !destination_mail(q)
+        }
+    }
+}
+
+test "exact app titles and aliases take precedence over direct destinations and random phrases at limit one" {
+    for q in ["youtube cats", "translate hello", "github.com", "pin 6", "2d6"] {
+        let cat = CatalogIndex.parse_tsv("/Applications/Test.app\t/Applications/Test.app\t/Applications\tlocal.test\t$q\t\t\t3\t1\t0\t1795500000", "/demo")
+        let ov = OverrideStore.new()
+        let links = builtin_quicklinks()
+        for alias in [false, true] {
+            if alias { OverrideStore.set_alias(mut ov, q, "cmd:emoji") }
+            let rows = build_root_rows(cat, SearchIndex.from_entries([]), builtin_commands(), [], links, [], [], [], UsageStore.new(), ov, q, .Root, RootQueryContext { limit: 1 })
+            assert rows.len() == 1
+            if alias { assert rows[0].uri_key == "cmd:emoji" } else { assert rows[0].kind is .App }
+        }
+    }
+}
+
+
+/// Their typed-URL lists (Switchblade 7cce14d0, src/search/typed_url_tests.blood) against our one address parser.
+test "addresses Switchblade opens open here, and addresses it refuses stay refused" {
+    for (q, want) in [
+        ("https://anoma.ly", "https://anoma.ly"), ("http://localhost:3000/docs", "http://localhost:3000/docs"),
+        ("https://example.org/path?a=1#b", "https://example.org/path?a=1#b"), ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+        ("https://example.com/@team", "https://example.com/@team"), ("https://bun.sh", "https://bun.sh"),
+        ("github.com", "https://github.com"), ("example.net/docs", "https://example.net/docs"),
+        ("sub.domain.co.uk:8443/x", "https://sub.domain.co.uk:8443/x"), ("example.org?a=1#b", "https://example.org?a=1#b"),
+        ("github.com/@user", "https://github.com/@user"), ("example.app", "https://example.app"), ("dev.to", "https://dev.to"),
+        ("bun.sh/docs", "https://bun.sh/docs"), ("localhost:3000", "http://localhost:3000"), ("localhost/docs", "http://localhost/docs"),
+    ] {
+        assert (parse_destination(q, std.text.lower(q)) ?? "") == want
+    }
+    // Unicode names and underscores need the written scheme (Switchblade #1729); the address stays as typed.
+    for q in ["https://bücher.example/liste", "https://BÜCHER.example/liste", "https://bu\u{308}cher.example/liste", "https://例え.jp/docs",
+        "https://my_app.example.com/login", "https://_dmarc.example.com", "http://dev_box:8080/health"] {
+        assert (parse_destination(q, std.text.lower(q)) ?? "") == q
+    }
+    for q in [
+        "https://_", "https://_.example.com", "https://example._", "https://-bücher.example", "https://bücher-.example", "https://bücher..example",
+        "https://foo\u{200b}bar.com", "https://foo\u{202e}bar.com", "https://foo\u{a0}bar.com", "https://foo＠bar.com", "https://foo!bar.com",
+        "ftp://bücher.example", "javascript://my_app.example.com", "my_app.com", "bücher.com",
+        "", "normal search query", "github .com", "https://example.com/a b", "github.com\tfoo",
+        "javascript:alert(1)", "file:///etc/passwd", "ftp://example.com", "mailto:user@example.com", "http:example.com",
+        "http://", "https://", "/foo/bar.com", "//foo.com", "./foo.com", "~/foo.com", "C:\\foo.com", "https://example.com\\evil",
+        "user@example.com", "https://user@example.com", "https://user:pass@example.com", "http://google.com@evil.com",
+        ".example.com", "example..com", "-example.com", "example-.com", "https://.com", "https://a..b", "https://-bad",
+        "localhost:0", "localhost:65536", "localhost:abc", "example.com:0", "https://example.com:65536",
+        "1.2.3", "256.1.1.1", "999.999.999.999", "http://256.0.0.1", "http://1.2.3",
+        "package.json", "Cargo.toml", "config.yaml", "readme.txt", "doc.pdf", "img.png", "style.css", "main.blood",
+    ] {
+        if parse_destination(q, std.text.lower(q)) is .Some(u) { assert "$q -> $u" == "" }
+    }
+}

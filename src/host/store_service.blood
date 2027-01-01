@@ -1,0 +1,346 @@
+/// Swappable config and private-state write service and its live `Fs` / `DesktopHost` implementation.
+/// Callers depend on `Store` so demo/headless runs and tests never mutate files on disk.
+namespace switchblade
+
+priv const STORE_PRIVATE_MAX_BYTES: u64 = 16_777_216
+/// Extra headroom for the 36-byte `SBCE1\0` envelope so a 16 MiB file still fits when encrypted.
+priv const STORE_PRIVATE_ENC_MAX_BYTES: u64 = 16_777_280
+/// The most clipboard.tsv may hold, read and written alike: text up to the largest storage limit that has a
+/// number (5 GB), doubled by the escapes of the file, and its other columns. So what the settings allow is read.
+priv const STORE_HISTORY_MAX_BYTES: u64 = 11_811_160_064
+/// The same with the `SBCE1\0` envelope and the counter line inside it.
+priv const STORE_HISTORY_ENC_MAX_BYTES: u64 = 11_811_160_192
+
+@derive(Eq)
+pub enum BytesRead {
+    Data { bytes: Vec<u8> },
+    Missing,
+    Failed,
+}
+
+priv fn store_read_private_bytes_checked(path: str) -> BytesRead needs { std.sys.Fs } {
+    store_read_bytes_up_to(path, STORE_PRIVATE_ENC_MAX_BYTES)
+}
+
+/// The saved clipboard history, which may be far larger than any other private file.
+priv fn store_read_history_checked(path: str) -> BytesRead needs { std.sys.Fs } {
+    store_read_bytes_up_to(path, STORE_HISTORY_ENC_MAX_BYTES)
+}
+
+priv fn store_read_bytes_up_to(path: str, most: u64) -> BytesRead needs { std.sys.Fs } {
+    if path.len() == 0 { return BytesRead.Missing }
+    if path.len() >= 4096 { return BytesRead.Failed }
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is std.sys.IoKind.NotFound { BytesRead.Missing } else { BytesRead.Failed }
+    }
+    if !(meta.kind is std.sys.FileKind.File) || meta.len > most {
+        return BytesRead.Failed
+    }
+    try {
+        BytesRead.Data { bytes: std.sys.Fs.read(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { BytesRead.Missing } else { BytesRead.Failed }
+    }
+}
+
+priv fn store_read_private_checked(path: str) -> ConfigRead needs { std.sys.Fs } {
+    if path.len() == 0 { return ConfigRead.Missing }
+    if path.len() >= 4096 { return ConfigRead.Failed }
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is std.sys.IoKind.NotFound { ConfigRead.Missing } else { ConfigRead.Failed }
+    }
+    if !(meta.kind is std.sys.FileKind.File) || meta.len > STORE_PRIVATE_MAX_BYTES {
+        return ConfigRead.Failed
+    }
+    try {
+        ConfigRead.Text { text: std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { ConfigRead.Missing } else { ConfigRead.Failed }
+        std.Malformed { .. } => ConfigRead.Failed
+    }
+}
+
+/// Config writes, atomic 0600 private-file writes, and file unlinks backing persistence helpers.
+pub service Store {
+    fn write_config(home: str, name: str, text: str) -> bool
+    /// Save `overrides.tsv` under its lock: rows changed in the file since `base` (this copy's last
+    /// read or save) are merged per row with `text`, unread rows stay, a newer file is refused.
+    fn commit_overrides(home: str, base: str, text: str) -> bool
+    fn read_private(path: str) -> str
+    /// Read a private regular file up to 16 MiB, distinguishing missing files from read/UTF-8/size errors.
+    fn read_private_checked(path: str) -> ConfigRead
+    fn create_private(path: str, text: str) -> bool
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool
+    /// The same check with one rename, so `path` is never absent. Only for files with a single writer.
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool
+    fn write_private(path: str, text: str) -> bool
+    /// The installation at the package with this description (ext_installation).
+    fn installed(manifest: str) -> str { if Store.read_private_checked(manifest) is .Missing { "" } else { EXT_INSTALL_UNKNOWN } }
+    /// Ask `plugin_may_write` and write one file of an extension, both under the lock of installs and removals.
+    /// A layer without its own version asks and writes without a lock.
+    fn save_extension(home: str, change: PluginPublication) -> PluginSaved {
+        let path = host_data_path(home, change.name)
+        let checked = plugin_save_check(change, Store.installed(plugin_change_manifest(change)), Store.read_private_checked(path))
+        if checked is .Saved && !Store.write_private(path, change.text) { .Failed } else { checked }
+    }
+    /// Reset Data: empties one file of an extension (plugin_emptied_text) under the locks of a save. `change.text` is not read.
+    fn empty_extension(home: str, change: PluginPublication, now_ms: i64) -> PluginSaved {
+        let read = Store.read_private_checked(host_data_path(home, change.name))
+        let text = plugin_emptied_text(read, now_ms) ?? return .Saved
+        Store.save_extension(home, PluginPublication { name: change.name.clone(), expected: move read, text: move text, package: change.package.clone() })
+    }
+    /// Private atomic replacement without sync barriers. Only for regenerable data.
+    fn write_cache(path: str, text: str) -> bool
+    /// `write_cache` for raw bytes. A layer without its own version makes the synced write.
+    fn write_cache_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    /// Read a private regular file as raw bytes (up to 16 MiB + envelope overhead).
+    fn read_private_bytes(path: str) -> BytesRead
+    /// Read the saved clipboard history (up to STORE_HISTORY_MAX_BYTES). A layer without its own version reads it as any private file.
+    fn read_history_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    /// Atomically write raw bytes to a 0600 private file.
+    fn write_private_bytes(path: str, data: [u8]) -> bool
+    /// A stamp of the file the last private write of this thread left at its path. Empty: none, so a reader reads the file.
+    fn wrote_stamp() -> Vec<u8> { [] }
+    /// Whether the file at `path` is still the one with this stamp, and can be read.
+    fn unchanged(_path: str, _stamp: [u8]) -> bool { false }
+    fn unlink(path: str)
+    /// Site icons asked for until now are dropped: none of them writes its file after this. A layer without its own version fetches none.
+    fn drop_site_icons() {}
+    /// The names in the private folder `dir` that start with `prefix`, the one written first in front. A layer without its own version sees none.
+    fn list_private(_dir: str, _prefix: str) -> Vec<str> { [] }
+    /// The pictures (*.png) in `dir`, none without the folder (clip_list_pngs_checked).
+    fn list_pictures(_dir: str) -> Result<Vec<str>, str> { .Ok([]) }
+    /// Renames the file `path` to `<to><n>.tsv`, a name nothing had, and returns it; "" when refused.
+    fn take_private(_path: str, _to: str) -> str { "" }
+    /// Whether nothing says that the clipboard history is encrypted (clip_history_plain).
+    fn history_plain(_home: str) -> bool { false }
+}
+
+priv fn store_list_private(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    for e in (std.sys.Fs.list(dir) ?? []) {
+        if !e.name.starts_with(prefix) || !e.name.ends_with(".tsv") { continue }
+        let at = if (try std.sys.Fs.lstat("$dir/${e.name}")) is .Ok(meta) { meta.modified.ns } else { 0 }
+        found.push((at, e.name.clone()))
+    }
+    found.sort_by(|a, b| { if a.0 != b.0 { std.Ord.cmp(a.0, b.0) } else { std.Ord.cmp(a.1, b.1) } })
+    let names: Vec<str> = []
+    for f in found { names.push(f.1.clone()) }
+    names
+}
+
+priv fn store_write_private_bytes_live(path: str, data: [u8]) -> bool needs { switchblade_host.DesktopHost } {
+    if path.len() == 0 { return false }
+    let pb = std.bytes.of_str(path)
+    switchblade_host.DesktopHost.write_private_file(pb.view_of(), data) != 0
+}
+
+priv fn store_write_private_live(path: str, text: str) -> bool needs { switchblade_host.DesktopHost } {
+    let db: [u8] = text
+    store_write_private_bytes_live(path, db)
+}
+
+priv fn store_write_cache_bytes_live(path: str, data: [u8]) -> bool needs { switchblade_host.DesktopHost } {
+    if path.len() == 0 { return false }
+    let pb = std.bytes.of_str(path)
+    switchblade_host.DesktopHost.write_cache_file(pb.view_of(), data) != 0
+}
+
+/// `Store` backed by `std.sys.Fs` for reads and `DesktopHost` for atomic 0600 writes and unlinks.
+pub layer Store.Live: Store needs { std.sys.Fs, switchblade_host.DesktopHost } {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        if home.len() == 0 { return false }
+        let lock = host_try_commit_lock(home, name) ?? return false
+        defer std.sys.Fs.close_quiet(move lock)
+        let old = match host_read_config(home, name) {
+            ConfigRead.Text { text: on_disk } => on_disk
+            ConfigRead.Missing => ""
+            ConfigRead.Failed => return false
+        }
+        try {
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let target = host_resolve_config_target(home, name) ?? return false
+            // Settings are private like snippets: the C writer leaves a 0600 file (a private DACL
+            // on Windows) even when an editor left it 0644; `Fs.write` keeps the old mode.
+            if name == OVERRIDES_FILE {
+                if ov_newer(old) { return false }
+                return store_write_private_live(target, ov_keep_unread(old, text))
+            }
+            store_write_private_live(target, text)
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn commit_overrides(home: str, base: str, text: str) -> bool {
+        if home.len() == 0 { return false }
+        let lock = host_try_commit_lock(home, OVERRIDES_FILE) ?? return false
+        defer std.sys.Fs.close_quiet(move lock)
+        let old = match host_read_config(home, OVERRIDES_FILE) {
+            ConfigRead.Text { text: on_disk } => on_disk
+            ConfigRead.Missing => ""
+            ConfigRead.Failed => return false
+        }
+        if ov_newer(old) { return false }
+        try {
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let target = host_resolve_config_target(home, OVERRIDES_FILE) ?? return false
+            // The file is what this copy last read or wrote: nothing to merge.
+            let next = if old == base { text.clone() } else { ov_merge3(base, text, old) }
+            store_write_private_live(target, ov_keep_unread(old, next))
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn read_private(path: str) -> str {
+        match store_read_private_checked(path) {
+            ConfigRead.Text { text } => text
+            ConfigRead.Missing | ConfigRead.Failed => ""
+        }
+    }
+
+    fn read_private_checked(path: str) -> ConfigRead {
+        store_read_private_checked(path)
+    }
+
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool {
+        let pb = std.bytes.of_str(path)
+        let db = std.bytes.of_str(text)
+        let eb = std.bytes.of_str(expected)
+        switchblade_host.DesktopHost.replace_private_if_equal(pb.view_of(), db.view_of(), eb.view_of()) != 0
+    }
+
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool {
+        let meta = (try std.sys.Fs.lstat(path)).ok() ?? return false
+        if !(meta.kind is .File) || meta.len != expected.len() { return false }
+        let now = std.sys.Fs.read_text(path) ?? return false
+        if now != expected { return false }
+        let pb = std.bytes.of_str(path)
+        let db = std.bytes.of_str(text)
+        switchblade_host.DesktopHost.write_private_file(pb.view_of(), db.view_of()) != 0
+    }
+
+    fn create_private(path: str, text: str) -> bool {
+        if path.len() == 0 { return false }
+        let pb = std.bytes.of_str(path)
+        let db = std.bytes.of_str(text)
+        switchblade_host.DesktopHost.create_private_file(pb.view_of(), db.view_of()) != 0
+    }
+    fn read_private_bytes(path: str) -> BytesRead {
+        store_read_private_bytes_checked(path)
+    }
+    fn read_history_bytes(path: str) -> BytesRead { store_read_history_checked(path) }
+
+    fn write_private(path: str, text: str) -> bool {
+        store_write_private_live(path, text)
+    }
+
+    fn installed(manifest: str) -> str { ext_installation(manifest) }
+    fn save_extension(home: str, change: PluginPublication) -> PluginSaved {
+        let removal = match plugin_take_lock(home, "extensions", .SharedNonBlocking) { .Ok(fd) => move fd, .Err(why) => return why }
+        defer std.sys.Fs.close_quiet(move removal)
+        let lock = match plugin_take_lock(home, change.name, .ExclusiveNonBlocking) { .Ok(fd) => move fd, .Err(why) => return why }
+        defer std.sys.Fs.close_quiet(move lock)
+        let path = host_data_path(home, change.name)
+        let checked = plugin_save_check(change, ext_installation(plugin_change_manifest(change)), store_read_private_checked(path))
+        if checked is .Saved && !store_write_private_live(path, change.text) { .Failed } else { checked }
+    }
+
+    fn write_cache(path: str, text: str) -> bool {
+        let db = std.bytes.of_str(text)
+        store_write_cache_bytes_live(path, db.view_of())
+    }
+    fn write_cache_bytes(path: str, data: [u8]) -> bool {
+        store_write_cache_bytes_live(path, data)
+    }
+    fn write_private_bytes(path: str, data: [u8]) -> bool {
+        store_write_private_bytes_live(path, data)
+    }
+
+    fn wrote_stamp() -> Vec<u8> {
+        let out: Vec<u8> = Vec.filled(64, 0)
+        let n = switchblade_host.DesktopHost.private_wrote(mut out)
+        out[0..n].to_vec()
+    }
+    fn unchanged(path: str, stamp: [u8]) -> bool {
+        let pb: [u8] = path
+        switchblade_host.DesktopHost.private_unchanged(pb, stamp) != 0
+    }
+
+    fn unlink(path: str) {
+        if path.len() > 0 {
+            let pb = std.bytes.of_str(path)
+            let _ = switchblade_host.DesktopHost.unlink_file(pb.view_of())
+        }
+    }
+
+    fn drop_site_icons() {
+        let empty_p: [u8; 0] = []
+        let empty_d: [u8; 0] = []
+        let empty_o: [u8; 0] = []
+        let _ = switchblade_host.DesktopHost.clip_blob_op(switchblade_host.BLOB_OP_DROP_ICONS, empty_p, empty_d, mut empty_o)
+    }
+    fn list_private(dir: str, prefix: str) -> Vec<str> { store_list_private(dir, prefix) }
+    fn list_pictures(dir: str) -> Result<Vec<str>, str> { clip_list_pngs_checked(dir) }
+    fn take_private(path: str, to: str) -> str {
+        for n: u64 in 1..1000 {
+            let name = "$to$n.tsv"
+            if !((try std.sys.Fs.lstat(name)) is .Err(_)) { continue }
+            // Made only when nothing has the name, so the rename never lands on a file another copy has not read.
+            let pb = std.bytes.of_str(name)
+            if switchblade_host.DesktopHost.create_private_file(pb.view_of(), []) == 0 { continue }
+            if (try std.sys.Fs.rename(path, name)).is_ok() { return name }
+            let _ = switchblade_host.DesktopHost.unlink_file(pb.view_of())
+            return ""
+        }
+        ""
+    }
+    fn history_plain(home: str) -> bool { clip_history_plain(home) }
+}
+
+/// No-op `Store` layer that reports writes as succeeding without touching disk.
+pub layer Store.None: Store {
+    fn write_config(home: str, name: str, text: str) -> bool {
+        let _ = home
+        let _ = name
+        let _ = text
+        true
+    }
+
+    fn commit_overrides(_home: str, _base: str, _text: str) -> bool { true }
+
+    fn read_private(path: str) -> str {
+        let _ = path
+        ""
+    }
+
+    fn read_private_checked(path: str) -> ConfigRead {
+        let _ = path
+        ConfigRead.Missing
+    }
+
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn create_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn read_private_bytes(_path: str) -> BytesRead {
+        BytesRead.Missing
+    }
+
+    fn write_private(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        true
+    }
+
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn write_cache(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        true
+    }
+
+    fn unlink(path: str) {
+        let _ = path
+    }
+}

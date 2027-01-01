@@ -1,0 +1,75 @@
+/// Saving a guest's stored values: one write to the disk at once in a turn, the rest after it.
+namespace plugin.host
+
+// A synced save costs ~5 ms median on macOS; two exceed a 120 Hz frame (8.3 ms).
+priv const SYNC_SAVES_PER_TURN: u32 = 1
+
+priv fn mark_dirty(mut out: TurnOutcome, secret: bool, previous: u64) {
+    if secret {
+        if out.secret_base is .None { out.secret_base = .Some(previous) }
+        out.effects.push(.SecretsDirty)
+    } else {
+        if out.store_base is .None { out.store_base = .Some(previous) }
+        out.effects.push(.StoreDirty)
+    }
+}
+
+priv fn durable_commit(
+    mut store: PluginKv, secret: bool, ops: Vec<plugin.StoreOp>, expect_rev: Option<u64>, mut out: TurnOutcome,
+) -> plugin.HostReply needs { Persistence } {
+    if out.synchronous_saves >= SYNC_SAVES_PER_TURN {
+        let previous = store.rev()
+        match store.commit(ops, expect_rev) {
+            .Err(err) => return .Err(move err),
+            .Ok(_) => {
+                let pending = if secret { out.secret_base } else { out.store_base }
+                if pending is .None { mark_dirty(mut out, secret, previous) }
+            },
+        }
+        return err_reply(.RateLimited, "one immediate save per turn; committed in memory for deferred save")
+    }
+    let base = if secret { out.secret_base } else { out.store_base }
+    let candidate = store.clone()
+    let revision = match candidate.commit(ops, expect_rev) {
+        .Err(err) => return .Err(move err),
+        .Ok(rev) => rev,
+    }
+    out.synchronous_saves += 1
+    match Persistence.save(secret, base ?? store.rev(), candidate) {
+        // Never "saved" before it is on disk: the change stays in this copy and is saved after the turn.
+        .Busy => {
+            let previous = store.rev()
+            store = move candidate
+            if base is .None { mark_dirty(mut out, secret, previous) }
+            return err_reply(.RateLimited, "the store is in use; committed in memory for deferred save")
+        },
+        .Conflict => return err_reply(.Conflict, "durable store revision changed"),
+        .Failed => return err_reply(.Io, "immediate save failed"),
+        .Saved => {},
+    }
+    store = candidate.saved()
+    if secret {
+        out.effects.retain(|effect: Effect| -> bool { !(effect is .SecretsDirty) })
+        out.secret_base = .None
+    } else {
+        out.effects.retain(|effect: Effect| -> bool { !(effect is .StoreDirty) })
+        out.store_base = .None
+    }
+    .Rev(revision)
+}
+
+priv fn save_now(
+    mut inst: ScriptHost, secret: bool, ops: Vec<plugin.StoreOp>, expect_rev: Option<u64>, mut out: TurnOutcome,
+) -> plugin.HostReply needs { Persistence } {
+    if inst.grants.features != plugin.FEATURE_LEVEL { return err_reply(.Denied, "save now requires features = 1") }
+    if secret {
+        if !inst.grants.secrets { return err_reply(.Denied, "secrets capability not granted") }
+    } else if !inst.grants.store { return err_reply(.Denied, "store capability not granted") }
+    let reply = if secret { durable_commit(mut inst.secrets, true, ops, expect_rev, mut out) }
+        else { durable_commit(mut inst.kv, false, ops, expect_rev, mut out) }
+    if inst.trace_saves && reply is .Rev(_) {
+        let snapshot = if secret { inst.secrets.clone() } else { inst.kv.clone() }
+        out.saved_snapshot = .Some((secret, move snapshot))
+    }
+    reply
+}

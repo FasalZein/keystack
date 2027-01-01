@@ -1,0 +1,122 @@
+/// Rows the loader cannot read are kept raw: saves write them back, new copies reach the disk, and
+/// Clear drops only the unpinned ones after its question names them.
+namespace switchblade
+
+priv fn kr_live_state(home: str, move h: ClipboardHistory) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.home = home.clone()
+    st.clipboard = h
+    ClipboardHistory.set_recording(mut st.clipboard, true)
+    st
+}
+
+test "skipped clipboard rows are written back and new copies are saved" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-kept")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        let bad_unpinned = "0\tnot-a-time\t0\t0\t0\t\tdamaged row"
+        let bad_pinned = "1\t5\t9\t0\t0\t\tfuture kind"
+        let raw = "SWITCHBLADE_CLIP_V2\n0\t20\t0\t0\t0\t\tkept text\n$bad_unpinned\n$bad_pinned\n"
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, raw)
+            let loaded = load_clipboard_history(home)
+            assert loaded.items.len() == 1 && loaded.skipped_rows == 2 && loaded.kept_rows.len() == 2
+            let st = kr_live_state(home, move loaded)
+            assert ClipboardHistory.record(mut st.clipboard, "fresh copy", 30)
+            assert app_save_clipboard(mut st)
+            let on_disk = std.sys.Fs.read_text(tsv_path)?
+            assert on_disk.contains("fresh copy") && on_disk.contains("kept text")
+            assert on_disk.contains("$bad_unpinned\n") && on_disk.contains("$bad_pinned\n")
+            let again = load_clipboard_history(home)
+            assert again.items.len() == 2 && again.kept_rows.len() == 2
+
+            assert clip_clear_question(st.clipboard).contains("1 saved row this version cannot show")
+            ClipboardHistory.clear_unpinned(mut st.clipboard)
+            assert app_save_clipboard(mut st)
+            let cleared = std.sys.Fs.read_text(tsv_path)?
+            assert !cleared.contains(bad_unpinned) && cleared.contains(bad_pinned) && !cleared.contains("fresh copy")
+            assert clip_clear_question(st.clipboard) == "Clear unpinned clipboard history?"
+        }
+    }
+}
+
+test "more than 20,000 rows all load with Unlimited and stay on disk after a save" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-kept-cap")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        let raw = "SWITCHBLADE_CLIP_V2\n"
+        for i: u64 in 0..(CLIP_DECODE_MAX_ROWS + 2) {
+            raw.push("0\t${100_000 - i}\t0\t0\t0\t\trow-$i\n")
+        }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, raw)
+            let st = kr_live_state(home, load_clipboard_history(home))
+            assert st.clipboard.kept_rows.is_empty() && st.clipboard.items.len() == CLIP_DECODE_MAX_ROWS + 2
+            st.clipboard.max_items = ClipMaxItems.Unlimited
+            assert ClipboardHistory.record(mut st.clipboard, "newest copy", 200_000)
+            assert app_save_clipboard(mut st)
+            let on_disk = std.sys.Fs.read_text(tsv_path)?
+            assert on_disk.contains("newest copy")
+            assert on_disk.contains("\trow-${CLIP_DECODE_MAX_ROWS}\n") && on_disk.contains("\trow-${CLIP_DECODE_MAX_ROWS + 1}\n")
+        }
+    }
+}
+
+test "old unpinned kept rows leave at the time limit, duplicates are written once, edits work" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-kept-limit")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        // Kind 9 is unknown to this version, so all four rows below are kept raw.
+        let old_unpinned = "0\t10\t9\t0\t0\t\told future row"
+        let old_pinned = "1\t10\t9\t0\t0\t\tpinned future row"
+        let no_time = "0\tnot-a-time\t0\t0\t0\t\tdamaged row"
+        let fresh = "0\t9000000\t9\t0\t0\t\tfresh future row"
+        let raw = "SWITCHBLADE_CLIP_V2\n0\t9000000\t0\t0\t0\t\tshown text\n$old_unpinned\n$old_pinned\n$no_time\n$fresh\n"
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, raw)
+            let st = kr_live_state(home, load_clipboard_history(home))
+            assert st.clipboard.kept_rows.len() == 4
+            st.clipboard.retention = ClipRetention.Week
+            let _ = ClipboardHistory.prune_expired(mut st.clipboard, 9_000_100)
+            assert st.clipboard.kept_rows.len() == 3 && st.clipboard.skipped_rows == 3
+            assert app_save_clipboard(mut st)
+            let on_disk = std.sys.Fs.read_text(tsv_path)?
+            assert !on_disk.contains(old_unpinned)
+            assert on_disk.contains(old_pinned) && on_disk.contains(no_time) && on_disk.contains(fresh)
+
+            // A kept row (past the decode cap) whose text the history shows is not written a second time.
+            st.clipboard.kept_rows.push("0\t9000000\t0\t0\t0\t\tshown text")
+            assert app_save_clipboard(mut st)
+            let once = std.sys.Fs.read_text(tsv_path)?
+            assert std.text.split(once, "shown text").len() == 2
+
+            // Editing a clip works while kept rows exist, and they stay on disk.
+            assert clip_edit_store(mut st, st.clipboard.items[0].id, "edited text") == ""
+            let edited = std.sys.Fs.read_text(tsv_path)?
+            assert edited.contains("edited text") && edited.contains(old_pinned) && edited.contains(no_time)
+        }
+    }
+}
+
+test "a history that holds only kept rows also follows the time limit" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-kept-only")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let old_unpinned = "0\t10\t9\t0\t0\t\told future row"
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, "SWITCHBLADE_CLIP_V2\n$old_unpinned\n")
+            let st = kr_live_state(home, load_clipboard_history(home))
+            assert st.clipboard.items.len() == 0 && st.clipboard.kept_rows.len() == 1
+            st.clipboard.retention = ClipRetention.Week
+            assert app_clip_prune_expired(mut st, 9_000_100)
+            assert st.clipboard.kept_rows.len() == 0
+        }
+    }
+}

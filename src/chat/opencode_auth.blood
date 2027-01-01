@@ -1,0 +1,668 @@
+/// OpenCode endpoint/auth resolution, URL validation, forbidden-path guard, same-origin redirect
+/// check, and private (`0700`/`0600`) password-file helpers. Never logs URL userinfo, Authorization
+/// headers, tokens, or passwords.
+namespace switchblade
+
+priv const OC_DEFAULT_PORT: u64 = 49374
+priv const OC_LEGACY_PORT: u64 = 4096
+priv const OC_PW_FILE_MAX_BYTES: u64 = 512
+priv const OC_URL_MAX_BYTES: u64 = 511
+priv const OC_AUTH_HDR_MAX_BYTES: u64 = 511
+
+/// Environment inputs for OpenCode endpoint and credential resolution (injected for pure tests).
+@derive(Eq)
+pub struct OcEnv {
+    pub switchblade_home: str = ""
+    pub home: str = ""
+    pub xdg_state_home: str = ""
+    pub opencode_config_dir: str = ""
+    pub xdg_config_home: str = ""
+    pub opencode_url: str = ""
+    pub opencode_password: str = ""
+    pub server_password: str = ""
+    pub server_username: str = ""
+    pub path_env: str = ""
+    pub pathext: str = ""
+    pub appdata: str = ""
+    pub system_root: str = ""
+}
+
+/// Resolved OpenCode server base URL, optional Basic Authorization header, and loopback trust flag.
+@derive(Eq)
+pub struct OcEndpoint {
+    pub base_url: str = ""
+    pub auth_header: str = ""
+    pub trust_local: bool = false
+}
+
+/// Cached credentials and custom endpoint settings; reloads when `force_reload` is set or the
+/// active password file path changes.
+pub struct OcAuthCache {
+    pub custom_url: str = ""
+    pub custom_url_auth: str = ""
+    pub custom_trust_local: bool = false
+    pub user_pw_auth: str = ""
+    pub env_auth: str = ""
+    pub service_auth: str = ""
+    pub service_base: str = ""
+    pub service_port: u64 = 49374
+    pub service_found: bool = false
+    pub use_legacy_port: bool = false
+    pub loaded_pw_path: str = ""
+    pub loaded: bool = false
+}
+
+priv struct OcaParsedUrl {
+    scheme: str = ""
+    has_at: bool = false
+    user: str = ""
+    pass: str = ""
+    host: str = ""
+    has_port: bool = false
+    port: u64 = 0
+    path: str = ""
+    has_qf: bool = false
+}
+
+priv fn oca_token_valid(s: str, prefix: str, max_excl: u64) -> bool {
+    if s.len() <= prefix.len() || s.len() >= max_excl || !std.text.starts_with(s, prefix) { return false }
+    for i in prefix.len()..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+/// True when `sid` is a safe OpenCode session identifier (`ses_[A-Za-z0-9_-]+`, `< 128` bytes).
+priv fn oc_sid_is_valid(sid: str) -> bool {
+    oca_token_valid(sid, "ses_", 128)
+}
+
+/// True when `pid` matches strict wire permission request IDs (`per_...` or `perm_...`, `< 128` B).
+priv fn oc_strict_perm_id_is_valid(pid: str) -> bool {
+    oca_token_valid(pid, "per_", 128) || oca_token_valid(pid, "perm_", 128)
+}
+
+/// Sanitize `s` as a single TSV field: floor to `max_bytes` on a UTF-8 boundary and replace control
+/// bytes (`< ' '` or `0x7f`) with spaces.
+priv fn oc_tsv_sanitize(s: str, max_bytes: u64) -> str {
+    if s.len() == 0 || max_bytes == 0 { return "" }
+    let n = utf8_floor(s, max_bytes)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if b < ' ' || b == 0x7f { ' ' } else { b })
+    }
+    bytes_into_str(out)
+}
+
+/// Final non-empty path component of `dir`, or `""` for empty/`"/"`/`"\\"`.
+priv fn oc_path_basename(dir: str) -> str {
+    let end = dir.len()
+    while end > 0 && (dir.byte(end - 1) == '/' || dir.byte(end - 1) == '\\') { end = end - 1 }
+    if end == 0 { return "" }
+    let start = end
+    while start > 0 && dir.byte(start - 1) != '/' && dir.byte(start - 1) != '\\' { start = start - 1 }
+    dir[start..end].clone()
+}
+
+priv fn oca_join_path(root: str, rel: str) -> str {
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end = end - 1 }
+    let base = root[0..end]
+    if base == "/" { "/$rel" } else { "$base/$rel" }
+}
+
+priv fn oca_strip_trailing_crlf(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\r' || s.byte(end - 1) == '\n') { end = end - 1 }
+    s[0..end].clone()
+}
+
+priv fn oca_trim_ascii_ctrl(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) <= ' ' { start = start + 1 }
+    let end = s.len()
+    while end > start && s.byte(end - 1) <= ' ' { end = end - 1 }
+    s[start..end].clone()
+}
+
+priv fn oca_strip_qf(s: str) -> str {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' { return s[0..i].clone() }
+    }
+    s.clone()
+}
+
+priv fn oca_has_nul(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) == 0 { return true } }
+    false
+}
+
+priv fn oca_path_raw_forbidden(p: str) -> bool {
+    if p.len() == 0 || p.byte(0) != '/' { return true }
+    let low = std.text.lower(p)
+    low.contains("/api/experimental/session/stats")
+        || low.contains("/api/debug/")
+        || low == "/api/debug"
+        || low.ends_with("/api/debug")
+        || low.contains("/api/location/reload")
+}
+
+priv fn oca_normalize_path(p: str) -> str {
+    let segs: Vec<str> = []
+    for seg in std.text.split(p, "/") {
+        if seg.len() == 0 || seg == "." { continue }
+        if seg == ".." {
+            if segs.len() > 0 { let _ = (try segs.remove(segs.len() - 1)).ok() }
+        } else {
+            segs.push(seg.clone())
+        }
+    }
+    if segs.len() == 0 { return "/" }
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    for i in 0..segs.len() { out.push_byte('/'); out.push_str(segs[i]) }
+    bytes_into_str(out)
+}
+
+priv fn oca_percent_decode_strict(s: str) -> Option<str> {
+    let decoded: str = ""
+    if (try std.enc.push_percent_decode(mut decoded, s)).is_ok() { .Some(decoded) } else { .None }
+}
+
+/// True when `path` lacks a leading `'/'` or resolves (raw, query/fragment-stripped,
+/// dot-segment-normalized, or across up to 3 strict percent-decoding passes) to a forbidden
+/// endpoint (`/api/experimental/session/stats`, `/api/debug`, `/api/debug/`, `/api/location/reload`).
+priv fn oc_path_is_forbidden(path: str) -> bool {
+    if path.len() == 0 || path.byte(0) != '/' || oca_has_nul(path) { return true }
+    if oca_path_raw_forbidden(path) { return true }
+    let cur = oca_strip_qf(path)
+    for pass in 0..4 {
+        if oca_has_nul(cur) || oca_path_raw_forbidden(cur) { return true }
+        let stripped = oca_strip_qf(cur)
+        if oca_path_raw_forbidden(stripped) || oca_path_raw_forbidden(oca_normalize_path(stripped)) {
+            return true
+        }
+        if pass == 3 { break () }
+        let decoded = oca_percent_decode_strict(cur) ?? return true
+        if decoded == cur { break () }
+        cur = decoded
+    }
+    false
+}
+
+/// True strictly for loopback literals (`127.0.0.1`, `localhost`, `::1`, `[::1]`).
+priv fn oc_host_is_loopback(host: str) -> bool {
+    let low = std.text.lower(host)
+    low == "127.0.0.1" || low == "localhost" || low == "::1" || low == "[::1]"
+}
+
+priv fn oca_parse_port(pstr: str) -> Option<u64> {
+    let pv = parse_u64(pstr) ?? return .None
+    if pv < 1 || pv > 65535 { .None } else { .Some(pv) }
+}
+
+priv fn oca_parse_hostport(hp: str) -> Option<(str, bool, u64)> {
+    if hp.len() == 0 { return .None }
+    if hp.byte(0) == '[' {
+        let rb = find_byte_at(hp, ']', 1) ?? return .None
+        if rb <= 1 { return .None }
+        for i in 1..rb {
+            let b = hp.byte(i)
+            if !(std.text.is_ascii_hexdigit(b) || b == ':' || b == '.') { return .None }
+        }
+        let host = hp[0..(rb + 1)].clone()
+        if rb + 1 == hp.len() { return .Some((host, false, 0)) }
+        if hp.byte(rb + 1) != ':' { return .None }
+        let port = oca_parse_port(hp[(rb + 2)..hp.len()]) ?? return .None
+        return .Some((host, true, port))
+    }
+    if hp.contains("[") || hp.contains("]") { return .None }
+    if find_byte_at(hp, ':', 0) is .Some(col) {
+        if col == 0 { return .None }
+        let port = oca_parse_port(hp[(col + 1)..hp.len()]) ?? return .None
+        .Some((hp[0..col].clone(), true, port))
+    } else {
+        .Some((hp.clone(), false, 0))
+    }
+}
+
+priv fn oca_parse_url(raw: str) -> Option<OcaParsedUrl> {
+    if raw.len() == 0 { return .None }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= ' ' || b == 0x7f { return .None }
+    }
+    let (scheme, auth_start): (str, u64) = if raw.len() >= 7 && raw.byte(6) == '/' && std.text.eq_ignore_ascii_case(raw[0..7], "http://") {
+        ("http", 7)
+    } else if raw.len() >= 8 && raw.byte(7) == '/' && std.text.eq_ignore_ascii_case(raw[0..8], "https://") {
+        ("https", 8)
+    } else {
+        return .None
+    }
+    let auth_end = raw.len()
+    for i in auth_start..raw.len() {
+        let b = raw.byte(i)
+        if b == '/' || b == '?' || b == '#' { auth_end = i; break () }
+        if b == '\\' { return .None }
+    }
+    if auth_end <= auth_start { return .None }
+    let authority = raw[auth_start..auth_end]
+    let qf_at = raw.len()
+    for i in auth_end..raw.len() {
+        let b = raw.byte(i)
+        if b == '?' || b == '#' { qf_at = i; break () }
+    }
+    let has_at = false
+    let user = ""
+    let pass = ""
+    let hp = authority.clone()
+    if find_byte_at(authority, '@', 0) is .Some(at) {
+        let rest = authority[(at + 1)..authority.len()]
+        if rest.contains("@") || rest.len() == 0 { return .None }
+        has_at = true
+        let uinfo = authority[0..at]
+        if find_byte_at(uinfo, ':', 0) is .Some(col) {
+            user = oca_percent_decode_strict(uinfo[0..col]) ?? return .None
+            pass = oca_percent_decode_strict(uinfo[(col + 1)..uinfo.len()]) ?? return .None
+        } else {
+            user = oca_percent_decode_strict(uinfo) ?? return .None
+        }
+        hp = rest.clone()
+    }
+    let (host, has_port, port) = oca_parse_hostport(hp) ?? return .None
+    .Some(OcaParsedUrl {
+            scheme, has_at, user, pass, host, has_port, port,
+            path: raw[auth_end..qf_at].clone(), has_qf: qf_at < raw.len(),
+        })
+}
+
+priv fn oca_origin(p: OcaParsedUrl) -> str {
+    if p.has_port { "${p.scheme}://${p.host}:${p.port}" } else { "${p.scheme}://${p.host}" }
+}
+
+priv fn oca_effective_port(p: OcaParsedUrl) -> u64 {
+    if p.has_port { p.port } else if p.scheme == "https" { 443 } else { 80 }
+}
+
+/// True when `dest_url` is an `http`/`https` redirect staying strictly on the same scheme, host,
+/// and effective port as `orig_url`, with no userinfo and a non-forbidden destination path.
+priv fn oc_redirect_is_safe(orig_url: str, dest_url: str) -> bool {
+    let o = oca_parse_url(orig_url) ?? return false
+    let d = oca_parse_url(dest_url) ?? return false
+    let ok_scheme = (o.scheme == "http" || o.scheme == "https") && o.scheme == d.scheme
+    let h0 = std.text.lower(o.host)
+    let h1 = std.text.lower(d.host)
+    let same_origin = ok_scheme && h0.len() > 0 && h0 == h1 && oca_effective_port(o) == oca_effective_port(d)
+    let no_creds = !d.has_at && d.user.len() == 0 && d.pass.len() == 0
+    let dpath = if d.path.len() > 0 { d.path.clone() } else { "/" }
+    same_origin && no_creds && !oc_path_is_forbidden(dpath)
+}
+
+priv fn oca_has_explicit_scheme(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return false }
+        if b == ':' { return i > 0 }
+    }
+    false
+}
+
+/// Resolve an absolute, protocol-relative, or path-relative `location` against `orig_url` and
+/// return it only when `oc_redirect_is_safe` accepts it.
+priv fn oc_resolve_redirect_url(orig_url: str, location: str) -> Option<str> {
+    if location.len() == 0 { return .None }
+    let o = oca_parse_url(orig_url) ?? return .None
+    let origin = oca_origin(o)
+    let low = std.text.lower(location)
+    let cand = if low.starts_with("http://") || low.starts_with("https://") {
+        location.clone()
+    } else if oca_has_explicit_scheme(location) {
+        return .None
+    } else if location.starts_with("//") {
+        "${o.scheme}:$location"
+    } else if location.byte(0) == '/' {
+        "$origin$location"
+    } else if location.byte(0) == '?' {
+        let bp = if o.path.len() > 0 { o.path.clone() } else { "/" }
+        "$origin$bp$location"
+    } else {
+        let cut = o.path.len()
+        while cut > 0 && o.path.byte(cut - 1) != '/' { cut = cut - 1 }
+        let base_dir = if cut == 0 { "/" } else { o.path[0..cut].clone() }
+        "$origin$base_dir$location"
+    }
+    if oc_redirect_is_safe(orig_url, cand) { .Some(cand) } else { .None }
+}
+
+priv fn oca_encode_user_pass(user: str, pass: str) -> str {
+    let u = if user.len() > 0 { user } else { "opencode" }
+    let b64 = base64_encode_str("$u:$pass")
+    if b64.len() == 0 { return "" }
+    let hdr = "Basic $b64"
+    if hdr.len() > OC_AUTH_HDR_MAX_BYTES { "" } else { hdr }
+}
+
+/// Encode a raw OpenCode password into an HTTP Basic Authorization header with username
+/// `"opencode"` (preserving any `':'` inside the password), or `""` when empty, too long, or malformed.
+priv fn oc_encode_basic_auth(spec: str) -> str {
+    let clean = oca_strip_trailing_crlf(spec)
+    if clean.len() == 0 || clean.len() > OC_PASSWORD_MAX { return "" }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == 0 || b == '\r' || b == '\n' { return "" }
+    }
+    oca_encode_user_pass("opencode", clean)
+}
+
+/// Validate a custom OpenCode base URL, returning `(base_without_trailing_slash, basic_auth,
+/// is_loopback)`. An empty string succeeds with `("", "", false)` to clear the custom URL.
+priv fn oc_validate_custom_url(url: str) -> Option<(str, str, bool)> {
+    if url.len() == 0 { return .Some(("", "", false)) }
+    if url.len() > OC_URL_MAX_BYTES { return .None }
+    let p = oca_parse_url(url) ?? return .None
+    if p.has_qf { return .None }
+    let auth = if p.user.len() > 0 || p.pass.len() > 0 {
+        let hdr = oca_encode_user_pass(p.user, p.pass)
+        if hdr.len() == 0 { return .None }
+        hdr
+    } else {
+        ""
+    }
+    let end = p.path.len()
+    while end > 0 && p.path.byte(end - 1) == '/' { end = end - 1 }
+    let clean_path = p.path[0..end]
+    if clean_path.len() > 0 && (clean_path.byte(0) != '/' || clean_path.contains("..") || oc_path_is_forbidden(clean_path)) {
+        return .None
+    }
+    let base = "${oca_origin(p)}$clean_path"
+    if base.len() == 0 || base.len() > OC_URL_MAX_BYTES { return .None }
+    let trust_local = oc_host_is_loopback(p.host)
+    .Some((base, auth, trust_local))
+}
+
+priv fn oca_password_dir_path(switchblade_home: str, home: str) -> str {
+    if switchblade_home.len() > 0 { oca_join_path(switchblade_home, "config") }
+    else if home.len() > 0 { oca_join_path(home, ".config/switchblade") }
+    else { "" }
+}
+
+priv fn oca_ensure_dir_0700(dir: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let meta = std.sys.Fs.lstat(dir)?
+        if !(meta.kind is std.sys.FileKind.Dir) {
+            false
+        } else {
+            let fd = std.sys.Fs.open(dir, std.sys.OpenHow.ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let fmeta = std.sys.Fs.stat_fd(fd)?
+            if !(fmeta.kind is std.sys.FileKind.Dir) {
+                false
+            } else {
+                std.sys.set_file_mode(fd, 448)?
+                true
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Split a store-home token (`SWITCHBLADE_HOME=<root>` or plain `$HOME`) into `(sb_home, home)`.
+priv fn oc_split_store_home(home: str) -> (str, str) {
+    match store_custom_root(home) {
+        .Some(root) => (root, "")
+        .None => ("", home.clone())
+    }
+}
+
+/// Path to Switchblade's persisted OpenCode password file (`$SWITCHBLADE_HOME/config/opencode.password`
+/// when `switchblade_home` is non-empty, else `$HOME/.config/switchblade/opencode.password`).
+priv fn oc_password_file_path(switchblade_home: str, home: str) -> str {
+    let dir = oca_password_dir_path(switchblade_home, home)
+    if dir.len() > 0 { oca_join_path(dir, "opencode.password") } else { "" }
+}
+
+priv fn oca_read_password_file(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd)?
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > OC_PW_FILE_MAX_BYTES {
+        return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(OC_PW_FILE_MAX_BYTES + 1)
+    let n = std.sys.Fs.read_at(fd, 0, OC_PW_FILE_MAX_BYTES + 1, mut buf)?
+    let hdr = if n > 0 && n <= OC_PW_FILE_MAX_BYTES && buf.len() <= OC_PW_FILE_MAX_BYTES {
+        oc_encode_basic_auth(bytes_into_str(buf))
+    } else {
+        ""
+    }
+    buf.zeroize()
+    if hdr.len() > 0 { .Some(hdr) } else { .None }
+}
+
+priv fn oca_read_password_file_hdr(path: str) -> str needs { std.sys.Fs } {
+    if path.len() == 0 { return "" }
+    match (try oca_read_password_file(path)).ok() {
+        .Some(inner) => inner ?? ""
+        .None => ""
+    }
+}
+
+/// True when a regular non-symlink password file (`1..=512` bytes) encodes valid Basic credentials.
+priv fn oc_has_password_at(switchblade_home: str, home: str) -> bool needs { std.sys.Fs } {
+    oca_read_password_file_hdr(oc_password_file_path(switchblade_home, home)).len() > 0
+}
+
+/// Persist or clear (`pw == ""`) the OpenCode password file (`0700` dir / `0600` file via
+/// `host_write_private_path`). Rejects control chars, NUL, oversized specs, empty secrets, and
+/// existing symlink/directory targets.
+priv fn oc_set_password_at(
+    switchblade_home: str,
+    home: str,
+    pw: str,
+) -> bool needs { Store, std.sys.Fs } {
+    let path = oc_password_file_path(switchblade_home, home)
+    if path.len() == 0 { return false }
+    let clean = oca_strip_trailing_crlf(pw)
+    if clean.len() == 0 {
+        return try {
+            let meta = std.sys.Fs.lstat(path)?
+            if meta.kind is std.sys.FileKind.Dir { false } else { host_unlink_file(path); true }
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound
+        }
+    }
+    if clean.len() > OC_PASSWORD_MAX { return false }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b < ' ' || b == 0x7f { return false }
+    }
+    if oc_encode_basic_auth(clean).len() == 0 { return false }
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(meta) {
+        if meta.kind is std.sys.FileKind.Symlink || meta.kind is std.sys.FileKind.Dir { return false }
+    }
+    if !std.os.windows() {
+        let dir = oca_password_dir_path(switchblade_home, home)
+        if dir.len() == 0 || !oca_ensure_dir_0700(dir) { return false }
+    }
+    host_write_private_path(path, clean)
+}
+
+/// Normalize a `service.json` loopback host to `127.0.0.1` or `[::1]`, rejecting non-loopback hosts.
+priv fn oca_normalize_service_host(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(std.text.trim(raw)) {
+        "" | "0.0.0.0" | "localhost" | "127.0.0.1" => .Some("127.0.0.1")
+        "::" | "[::]" | "::1" | "[::1]" => .Some("[::1]")
+        _ => .None
+    }
+}
+
+/// Parse an OpenCode V2 `service.json` (registration or config) into `(base_url, port, password)`.
+/// Prefers `url` (`http://host:port`), falling back to `hostname` + `port`.
+priv fn oc_parse_service_json(raw: str) -> Option<(str, u64, str)> {
+    if raw.len() == 0 { return .None }
+    let obj = json_parse(raw) ?? return .None
+    if !(obj is std.json.Value.Object { .. }) { return .None }
+    let raw_url = std.text.trim(json_str(obj, "url"))
+    let (raw_host, port): (str, u64) = if raw_url.len() > 0 {
+        let low = std.text.ascii_lower_str(raw_url)
+        if !low.starts_with("http://") { return .None }
+        let after = raw_url[7..raw_url.len()]
+        let end: u64 = after.len()
+        for i in 0..after.len() {
+            let b = after.byte(i)
+            if b == '/' || b == '?' || b == '#' { end = i; break () }
+        }
+        let auth = after[0..end]
+        let last_col: Option<u64> = .None
+        for i in 0..auth.len() {
+            if auth.byte(i) == ':' { last_col = .Some(i) }
+        }
+        let col = last_col ?? return .None
+        if col + 1 >= auth.len() { return .None }
+        let pv = parse_u64(auth[(col + 1)..auth.len()]) ?? return .None
+        (auth[0..col].clone(), pv)
+    } else {
+        let hn = json_str(obj, "hostname")
+        let pv = json_u64(obj, "port", 0)
+        (if hn.len() > 0 { hn } else { "127.0.0.1" }, pv)
+    }
+    if port < 1 || port > 65535 { return .None }
+    let host = oca_normalize_service_host(raw_host) ?? return .None
+    let p1 = json_str(obj, "password")
+    let pw = if p1.len() > 0 { p1 } else { json_str(obj, "serverPassword") }
+    .Some(("http://$host:$port", port, pw))
+}
+
+/// Candidate `service.json` paths in OpenCode V2's lookup order:
+/// 1. `$XDG_STATE_HOME/opencode/service.json` (or `~/.local/state/opencode/service.json`)
+/// 2. `$OPENCODE_CONFIG_DIR/service.json` (if set)
+/// 3. `$XDG_CONFIG_HOME/opencode/service.json` (or `~/.config/opencode/service.json`)
+priv fn oc_service_json_paths(env: OcEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    let state_dir = std.text.trim(env.xdg_state_home)
+    if state_dir.len() > 0 {
+        out.push(oca_join_path(state_dir, "opencode/service.json"))
+    } else if env.home.len() > 0 {
+        out.push(oca_join_path(env.home, ".local/state/opencode/service.json"))
+    }
+    let oc_cfg = std.text.trim(env.opencode_config_dir)
+    if oc_cfg.len() > 0 {
+        out.push(oca_join_path(oc_cfg, "service.json"))
+    }
+    let cfg_dir = std.text.trim(env.xdg_config_home)
+    if cfg_dir.len() > 0 {
+        out.push(oca_join_path(cfg_dir, "opencode/service.json"))
+    } else if env.home.len() > 0 {
+        out.push(oca_join_path(env.home, ".config/opencode/service.json"))
+    }
+    out
+}
+
+/// Load OpenCode credentials and `service.json` into `cache` when unloaded, forced, or when the
+/// password-file path changes.
+priv fn oc_load_auth(mut cache: OcAuthCache, env: OcEnv, force_reload: bool) needs { std.sys.Fs } {
+    let pw_path = oc_password_file_path(env.switchblade_home, env.home)
+    if cache.loaded && !force_reload && cache.loaded_pw_path == pw_path { return () }
+    cache.user_pw_auth = ""
+    cache.env_auth = ""
+    cache.service_auth = ""
+    cache.service_base = ""
+    cache.service_port = OC_DEFAULT_PORT
+    cache.service_found = false
+    cache.loaded_pw_path = pw_path.clone()
+    cache.loaded = true
+    cache.user_pw_auth = oca_read_password_file_hdr(pw_path)
+    if env.opencode_password.len() > 0 {
+        cache.env_auth = oca_encode_user_pass("opencode", env.opencode_password)
+    } else if env.server_password.len() > 0 {
+        cache.env_auth = oca_encode_user_pass(env.server_username, env.server_password)
+    }
+    for path in oc_service_json_paths(env) {
+        let svc_raw = std.sys.Fs.read_text(path) ?? ""
+        if oc_parse_service_json(svc_raw) is .Some((base, port, pw)) {
+            cache.service_base = base
+            cache.service_port = port
+            cache.service_found = true
+            cache.use_legacy_port = false
+            if pw.len() > 0 { cache.service_auth = oca_encode_user_pass("opencode", pw) }
+            break ()
+        }
+    }
+}
+
+priv fn oca_has_env_url(env: OcEnv) -> bool {
+    let env_t = oca_trim_ascii_ctrl(env.opencode_url)
+    env_t.len() > 0 && (oc_validate_custom_url(env_t) is .Some)
+}
+
+/// True when neither a custom URL, env URL, nor `service.json` pinned the endpoint, allowing a
+/// graceful fallback probe from `49374` to legacy `4096`.
+priv fn oc_can_fallback_legacy(cache: OcAuthCache, env: OcEnv) -> bool {
+    !cache.service_found && cache.custom_url.len() == 0 && !oca_has_env_url(env)
+}
+
+priv fn oca_pick_auth(url_auth: str, trust_local: bool, cache: OcAuthCache) -> str {
+    if url_auth.len() > 0 { url_auth.clone() }
+    else if cache.user_pw_auth.len() > 0 { cache.user_pw_auth.clone() }
+    else if trust_local && cache.env_auth.len() > 0 { cache.env_auth.clone() }
+    else if trust_local && cache.service_auth.len() > 0 { cache.service_auth.clone() }
+    else { "" }
+}
+
+/// Resolve the active OpenCode endpoint and Authorization header using already-cached credentials.
+priv fn oc_resolve_endpoint_cached(cache: OcAuthCache, env: OcEnv) -> OcEndpoint {
+    if cache.custom_url.len() > 0 {
+        let trust_local = cache.custom_trust_local
+        return OcEndpoint {
+            base_url: cache.custom_url.clone(),
+            auth_header: oca_pick_auth(cache.custom_url_auth, trust_local, cache),
+            trust_local,
+        }
+    }
+    let trimmed = oca_trim_ascii_ctrl(env.opencode_url)
+    if trimmed.len() > 0 {
+        if oc_validate_custom_url(trimmed) is .Some((ebase, eauth, etrust)) {
+            return OcEndpoint {
+                base_url: ebase,
+                auth_header: oca_pick_auth(eauth, etrust, cache),
+                trust_local: etrust,
+            }
+        }
+    }
+    let base_url = if cache.service_found && cache.service_base.len() > 0 {
+        cache.service_base.clone()
+    } else if cache.use_legacy_port {
+        "http://127.0.0.1:$OC_LEGACY_PORT"
+    } else {
+        "http://127.0.0.1:${cache.service_port}"
+    }
+    OcEndpoint {
+        base_url,
+        auth_header: oca_pick_auth("", true, cache),
+        trust_local: true,
+    }
+}
+
+/// Resolve the active OpenCode endpoint and Authorization header, loading cached credentials first.
+/// Endpoint precedence: `custom_url` > `OPENCODE_URL`/`OPENCODE_SERVER_URL` > `service.json` > `127.0.0.1:49374` (fallback `4096`).
+/// Auth precedence: URL userinfo > password file > env (if loopback) > `service.json` (if loopback).
+priv fn oc_resolve_endpoint(mut cache: OcAuthCache, env: OcEnv, force_reload: bool) -> OcEndpoint needs { std.sys.Fs } {
+    oc_load_auth(mut cache, env, force_reload)
+    oc_resolve_endpoint_cached(cache, env)
+}
+
+/// Display label for error messages (`":<port>"` for default loopback, else `host[:port]`).
+priv fn oc_endpoint_display(cache: OcAuthCache, env: OcEnv, ep: OcEndpoint) -> str {
+    if cache.custom_url.len() == 0 && !oca_has_env_url(env) {
+        let port = if !cache.service_found && cache.use_legacy_port { OC_LEGACY_PORT } else { cache.service_port }
+        ":$port"
+    } else if oca_parse_url(ep.base_url) is .Some(p) {
+        oc_tsv_sanitize(if p.has_port { "${p.host}:${p.port}" } else { p.host }, 191)
+    } else {
+        oc_tsv_sanitize(ep.base_url, 191)
+    }
+}

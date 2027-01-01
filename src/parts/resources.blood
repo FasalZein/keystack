@@ -1,0 +1,271 @@
+/// The settings overlay never writes feature data when retiring a part. Throw
+/// away private projections and reload them from their owner on reactivation.
+namespace switchblade
+
+priv fn part_links(home: str, demo: bool, parts: PartStates) -> Vec<Quicklink> needs { std.sys.Fs } {
+    if screen_off(parts, .Quicklinks) { return [] }
+    if demo { demo_quicklinks() } else { merge_quicklinks_tsv(load_quicklinks_tsv_raw(home)) }
+}
+
+priv fn part_calc_history(raw: str, demo: bool) -> CalcHistory needs { std.sys.Clock } {
+    if demo { return CalcHistory.demo(now_epoch_s()) }
+    if raw.is_empty() { return CalcHistory.new() }
+    let h = CalcHistory.decode_tsv(raw)
+    h.disk = .Some(raw.clone())
+    // A newer version's file is read as far as it goes but never written over.
+    h.read_failed = saved_newer("calc-history.tsv", raw)
+    h
+}
+
+priv fn part_start_clipboard(mut st: LauncherState, host: HostHandle, restoring: bool) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // Baseline the system clipboard before enabling collection. Never backfill
+    // a copy made during the time the history was turned off.
+    if st.is_live() {
+        let enc = clip_encrypt_active(st)
+        st.live.http.lp.skip_media = enc
+        KeyStore.blob_set_capture(enc)
+        if restoring { clip_set_limits(mut st.clipboard, st.overrides) }
+        else { app_clip_apply_limits(mut st, host, now_epoch_s()) }
+        // The clips saved beside an unreadable file are in the list again: write them where they belong.
+        if st.clipboard.beside_joined.len() > 0 { let _ = app_clip_save_or_tell(mut st) }
+        // Recognition starts only on the selected clip, never on restart or part enable.
+    }
+    app_set_clip_recording(mut st, host, st.overrides.clip_enabled)
+}
+
+priv fn part_changed(before: PartStates, after: PartStates, mode: ViewMode) -> bool {
+    screen_off(before, mode) != screen_off(after, mode)
+}
+
+/// The one live switch. Stored data is back in memory before any other setting of the same
+/// file runs: a shorter retention must never see an empty list and sweep its saved images.
+priv fn parts_switch(mut st: LauncherState, host: HostHandle, next: PartStates, stores: PartStores) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let before = st.overrides.parts
+    if before == next { return }
+    apply_parts(mut st.overrides, next)
+    // The open view and the hotkeys follow in the next frame, whoever read the file.
+    st.settings_file.next_ns = 0
+    parts_reconcile(mut st, host, before, stores)
+}
+
+/// The clipboard history went off or came back: forget it with its key, or read it again.
+priv fn part_clipboard_switch(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if screen_off(st.overrides.parts, .Clipboard) {
+        app_clip_crypto_clear(mut st)
+        KeyStore.blob_set_capture(false)
+        // The numbers go on from here: an Undo offer may still name a clip by its own.
+        st.clipboard = ClipboardHistory { next_id: st.clipboard.next_id, ..ClipboardHistory.new() }
+        app_set_clip_recording(mut st, host, false)
+        st.input.clip_indices = []
+        app_cancel_link_previews(mut st, host)
+    } else {
+        if st.is_live() {
+            let note = clip_part_reload(mut st)
+            if !note.is_empty() { host_log(mut st.logs, note) }
+            if !st.clipboard.locked_reason.is_empty() { app_set_toast(mut st, st.clipboard.locked_reason.clone(), std.sys.Clock.now()) }
+        } else { st.clipboard = ClipboardHistory.demo(now_epoch_s()) }
+        part_start_clipboard(mut st, host, true)
+    }
+}
+
+priv fn part_emoji_switch(mut st: LauncherState, stores: PartStores) {
+    if screen_off(st.overrides.parts, .Emoji) {
+        st.catalog.emojis = []
+        st.catalog.emoji_hits = []
+        st.catalog.emoji_combos = EmojiComboStore {}
+        st.catalog.emoji_favorites = EmojiFavoriteStore {}
+    } else {
+        st.catalog.emoji_combos = if st.is_live() { stores.combos.clone() } else { EmojiComboStore.starter() }
+        if st.is_live() { st.catalog.emoji_favorites = stores.favorites.clone() }
+        st.catalog.emojis = emoji_catalog_toned(emoji_catalog_with_combos(st.catalog.emoji_combos), st.catalog.emoji_favorites)
+    }
+}
+
+priv fn parts_reconcile(mut st: LauncherState, host: HostHandle, before: PartStates, stores: PartStores) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let after = st.overrides.parts
+    if part_off(after, PART_SELECTION) != part_off(before, PART_SELECTION) { selection_sync(mut st, host) }
+    if part_off(after, PART_SOUND) != part_off(before, PART_SOUND) { feedback_sync(st, host) }
+    if part_off(after, PART_FILE_ACTIONS) && !part_off(before, PART_FILE_ACTIONS) {
+        if st.overlay.card is .OpenWith { .. } { app_open_with_close(mut st) }
+        if st.mode is .Root && st.panel.win_quicklook_open { let _ = app_quicklook_close(mut st, host) }
+    }
+    if part_off(after, PART_PLUGIN_ACTIONS) && !part_off(before, PART_PLUGIN_ACTIONS) {
+        st.live.plugin.menu_actions.clear()
+        st.live.plugin.pending_confirm = .None
+        st.live.plugin_root.inline_menu_actions.clear()
+        st.live.plugin_root.inline_confirm = .None
+    }
+    if part_off(after, PART_AI_TOOLS) && st.chat.source_call is .Some { source_step(mut st, .None) }
+    if part_off(after, PART_ALIASES) != part_off(before, PART_ALIASES) {
+        if st.panel.settings.page is .Aliases { .. } { app_close_settings_page(mut st) }
+        if st.panel.settings.page is .Applications { query, sel, .. } {
+            let q = query.clone()
+            let index = sel
+            app_apps_page_show(mut st, q, index, "")
+        }
+    }
+    if part_changed(before, after, .Chat) { part_chat_switch(mut st, host, stores.generation) }
+    if part_changed(before, after, .Plugin) && screen_off(after, .Plugin) {
+        app_plugin_close(mut st, host)
+        st.live.plugin = PluginState {}
+    }
+    if part_changed(before, after, .Clipboard) {
+        part_clipboard_switch(mut st, host)
+    } else if !screen_off(after, .Clipboard) && part_off(before, PART_CLIP_CHANGES) != part_off(after, PART_CLIP_CHANGES) {
+        app_set_clip_recording(mut st, host, st.overrides.clip_enabled)
+    }
+    if part_changed(before, after, .Quicklinks) {
+        st.catalog.quicklinks = if screen_off(after, .Quicklinks) { [] } else if st.is_live() { merge_quicklinks_tsv(stores.links) } else { demo_quicklinks() }
+        st.catalog.quicklink_indices = []
+    }
+    if part_changed(before, after, .Emoji) {
+        part_emoji_switch(mut st, stores)
+    }
+    if part_changed(before, after, .CalcHistory) {
+        st.calc_history = if screen_off(after, .CalcHistory) { CalcHistory.new() } else { part_calc_history(stores.calculator, !st.is_live()) }
+    }
+    if screen_off(after, .Bookmarks) {
+        st.live.bookmarks = BookmarksState {}
+        st.live.firefox_bookmarks = FirefoxBookmarksState {}
+    }
+    if screen_off(after, .Dictionary) { st.dict = DictState.new() }
+    if part_changed(before, after, .Gif) && screen_off(after, .Gif) {
+        app_gif_leave(mut st, host)
+        st.live.gif = GifState { gen: st.live.gif.gen }
+    }
+    if screen_off(after, .Scratchpad) && !st.live.scratchpad.dirty { st.live.scratchpad = ScratchpadState {} }
+    if screen_off(after, .Translate) { st.live.translator.pending_open_seq = 0 }
+    if st.is_live() && part_changed(before, after, .Translate) && !screen_off(after, .Translate) { app_tr_load_prefs(mut st) }
+    if part_off(before, PART_LAUNCHER_GUIDES) != part_off(after, PART_LAUNCHER_GUIDES) { Panel.drag_guides(host, !part_off(after, PART_LAUNCHER_GUIDES)) }
+    if st.is_live() && part_changed(before, after, .Windows) && st.overrides.cmd_tab_switcher {
+        let _ = host_set_cmd_tab_switcher(host, !screen_off(after, .Windows), st.overrides.cmd_grave_switcher)
+    }
+    if part_changed(before, after, .Schedule) {
+        if screen_off(after, .Schedule) {
+            app_sync_meeting_notices(mut st, host, now_epoch_s())
+            // What the person chose to hide or show as busy outlives the switch: it is read once, at start.
+            let kept = ScheduleState { rules: st.live.schedule.rules.clone(), join: st.live.schedule.join.clone() }
+            st.live.schedule = move kept
+            app_sync_menu_bar_meeting(mut st, host, now_epoch_s())
+        } else { app_refresh_widget_data(mut st, host, now_epoch_s(), true) }
+    }
+    if part_off(before, PART_PLACEHOLDERS) != part_off(after, PART_PLACEHOLDERS) {
+        if part_off(after, PART_PLACEHOLDERS) {
+            fill_cancel(mut st.overlay.actions)
+            st.catalog.snippet_clip = ""
+            st.catalog.snippet_clip_truncated = false
+        } else if st.mode is .Snippets && !screen_off(after, .Snippets) { app_snippets_refresh_clip(mut st, host) }
+        snip_editor_mode(mut st)
+    }
+    if part_changed(before, after, .Snippets) {
+        st.catalog.snippets = part_snippet_store(after, !st.is_live(), stores)
+        st.catalog.snippet_indices = []
+        st.catalog.snippet_clip = ""
+        st.catalog.snippet_clip_truncated = false
+        snip_feedback_clear(mut st)
+        st.overlay.snip_panel = SnippetPanel {}
+        app_sync_snippet_expander(st, host)
+    } else if part_off(before, PART_EXPANSION) != part_off(after, PART_EXPANSION) {
+        app_sync_snippet_expander(st, host)
+    }
+    if (st.panel.settings.page is .Fallbacks { .. } && !part_setting_visible(after, .FallbackCommands)) || (st.panel.settings.page is .Currency { .. } && !part_rates_on(after)) { app_close_settings_page(mut st) }
+    if !root_files_on(after) && (st.panel.settings.page is .FileIncludeFolders { .. } | .FileIgnorePatterns { .. }) {
+        app_close_settings_page(mut st)
+    }
+    parts_sources(mut st, host, before, stores.rates)
+    parts_devices(mut st, host, before)
+    app_sync_live_widgets(mut st, now_epoch_s())
+}
+
+/// Keep recovery and scheduled work available until the user can finish it.
+priv fn parts_validate(st: LauncherState, mut requested: PartStates) -> str {
+    // Only newly requested retirements can be refused. A busy dependency of
+    // an already-off part must never enable it on an unrelated file edit.
+    let retained = parts_common(requested, st.overrides.parts)
+    requested = parts_except(requested, retained)
+    let reason = parts_validate_retirements(st, mut requested)
+    requested = parts_union(requested, retained)
+    reason
+}
+
+priv fn part_snippet_store(parts: PartStates, demo: bool, stores: PartStores) -> SnippetStore {
+    if screen_off(parts, .Snippets) { SnippetStore.new() } else if demo { SnippetStore.demo() } else { stores.snippets.clone() }
+}
+
+priv fn part_snippet_busy(st: LauncherState) -> bool {
+    let panel = st.overlay.snip_panel
+    st.overlay.snip_ed.open || panel.parked is .Some || panel.suspended is .Some || panel.review is .Some
+        || (panel.removed is .Some && panel.ticket is .Some(t) && t.current(st))
+        || (template_form_open(st) && st.overlay.tpl_form.target is .Snippet { .. })
+        || st.overlay.actions.row_run is .Filling
+}
+
+/// Boot has no previous live settings. Check saved alarms before accepting Off.
+priv fn parts_validate_retirements(st: LauncherState, mut requested: PartStates) -> str {
+    let reason = parts_sources_validate(st, mut requested)
+    if part_off(requested, PART_PROC_ACTIONS) && st.live.inspector.page == .Activity && (st.live.inspector.editing != 0 || proc_review_open(st)) {
+        part_set(mut requested, PART_PROC_ACTIONS, false)
+        reason = "Finish naming the port or reviewing the process before turning Process actions off."
+    }
+    if part_off(requested, PART_PORT_ACTIONS) && st.live.inspector.page == .Ports && (st.live.inspector.editing != 0 || proc_review_open(st)) {
+        part_set(mut requested, PART_PORT_ACTIONS, false)
+        reason = "Finish naming the port or reviewing the process before turning Port actions off."
+    }
+    if part_off(requested, PART_ALIASES) && alias_editor_open(st) {
+        part_set(mut requested, PART_ALIASES, false)
+        reason = "Finish editing the alias before turning Aliases off."
+    }
+    if part_off(requested, PART_SELECTION) && (part_prompt_busy(st) || st.live.translator.pending_open_seq != 0 || st.live.translator.ai_live || part_plugin_busy(st)) {
+        part_set(mut requested, PART_SELECTION, false)
+        reason = "Finish using the current selection before turning selected text off."
+    }
+    if part_off(requested, PART_PROMPTS) && part_prompt_busy(st) {
+        part_set(mut requested, PART_PROMPTS, false)
+        reason = "Finish the extension prompt before turning Extension prompts off."
+    }
+    if part_off(requested, PART_PLACEHOLDERS) && (st.overlay.actions.row_run is .Filling || (template_form_open(st) && st.overlay.tpl_form.target is .Snippet { .. })) {
+        part_set(mut requested, PART_PLACEHOLDERS, false)
+        reason = "Finish filling the snippet before turning placeholders off."
+    }
+    if screen_off(requested, .Snippets) && part_snippet_busy(st) {
+        part_set(mut requested, screen_part(.Snippets).slot, false)
+        reason = "Finish editing, reviewing or using snippets before turning Snippets off."
+    }
+    if screen_off(requested, .Chat) && part_chat_busy(st) {
+        part_set(mut requested, screen_part(.Chat).slot, false)
+        reason = "Finish the answer, prompt or translation and close the assistant thread before turning Chat off."
+    }
+    if screen_off(requested, .Plugin) && part_plugin_busy(st) {
+        part_set(mut requested, screen_part(.Plugin).slot, false)
+        reason = "Finish the extension job or close its form before turning Extension view off."
+    }
+    if screen_off(requested, .Quicklinks) && (st.overlay.ql_editor.editing || root_has_staged_ql(st) || (template_form_open(st) && st.overlay.tpl_form.target is .Quicklink { .. })) {
+        part_set(mut requested, screen_part(.Quicklinks).slot, false)
+        reason = "Finish editing or using your quicklink before turning Quicklinks off."
+    }
+    if screen_off(requested, .Timers) && (TimersState.has_live(st.live.timers) || !(st.live.watch.phase is .Idle)) {
+        part_set(mut requested, screen_part(.Timers).slot, false)
+        reason = "Finish or clear the active timer, alarm or stopwatch before turning Timers off."
+    }
+    if screen_off(requested, .Schedule) && (st.live.creating_event || root_has_staged_create_event(st)) {
+        part_set(mut requested, screen_part(.Schedule).slot, false)
+        reason = "Finish editing the event before turning Schedule off."
+    }
+    if screen_off(requested, .Speedtest) && st.live.speed.phase is .Running {
+        part_set(mut requested, screen_part(.Speedtest).slot, false)
+        reason = "Wait for the speed test to finish before turning it off."
+    }
+    if screen_off(requested, .Scratchpad) && st.live.scratchpad.dirty {
+        part_set(mut requested, screen_part(.Scratchpad).slot, false)
+        reason = "Save your changes before turning Scratchpad off."
+    }
+    if screen_off(requested, .Notes) && st.catalog.notes.editor is .Some {
+        part_set(mut requested, screen_part(.Notes).slot, false)
+        reason = "Finish editing your note before turning Notes off."
+    }
+    if screen_off(requested, .Uninstall) && st.live.uninstall.status is .Working {
+        part_set(mut requested, screen_part(.Uninstall).slot, false)
+        reason = "Wait for the uninstall to finish before turning Uninstall off."
+    }
+    reason
+}

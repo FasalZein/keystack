@@ -1,0 +1,213 @@
+/// [[filters]]: a menu beside the search field of an extension's command, as in Snippets. The choice comes to the
+/// extension with its settings and is kept in memory until Keystack quits; nothing is saved.
+namespace switchblade
+
+priv const PLUGIN_FILTER_W: f32 = 176.0
+
+priv fn ext_apply_filter(mut filters: Vec<plugin.InputSpec>, key: str, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let i = filters.len() - 1
+    if key == "name" || key == "command" || key == "title" || key == "options" || key == "default" { return ext_apply_input(mut filters[i], key, val, line, mut diags) }
+    ext_push_unknown_key(mut diags, true, line, "[[filters]]", key)
+}
+
+priv fn ext_validate_filters(mut m: ExtManifest, commands: Map<str, bool>, mut diags: Vec<ExtDiagnostic>) {
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..m.wasm_grants.filters.len() {
+        if m.wasm_grants.filters[i].initial.is_empty() && !m.wasm_grants.filters[i].options.is_empty() { m.wasm_grants.filters[i].initial = m.wasm_grants.filters[i].options[0].clone() }
+        let f = m.wasm_grants.filters[i]
+        let named = m.wasm_grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == f.name })
+        if !ext_slug_valid(f.name) || named || !commands.contains(f.command) || seen.contains(f.command) || f.options.len() < 2 || f.options.len() > 24
+            || !f.valid_options() || !f.accepts(f.initial) || f.options.any(|o: str| -> bool { o.len() > 64 || plugin.sanitize_text(o, false) != o }) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "a filter needs a name no setting has, the command it belongs to (one filter each) and 2 to 24 different options")
+        }
+        seen.insert(f.command.clone(), true)
+    }
+}
+
+/// The filter of the open command. No heap work: it is asked in every frame.
+@budget(max_heap_allocs: 0)
+priv fn plugin_filter_at(ps: PluginState) -> Option<u64> {
+    if !(ps.view is .List(_) | .Grid(_)) || ps.last_trap is .Some || !ps.error_msg.is_empty() || ps.pending_confirm is .Some { return .None }
+    for i: u64 in 0..ps.grants.filters.len() { if ps.grants.filters[i].command == ps.command { return .Some(i) } }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_filter_rect() -> ui.Rect { control_choice_rect(.Dropdown, PANEL_W - ROOT_SPINE_X, ROOT_HEADER_H * 0.5, PLUGIN_FILTER_W) }
+
+/// What the header keeps free of the search field.
+@budget(max_heap_allocs: 0)
+priv fn plugin_filter_room(ps: PluginState) -> f32 { if plugin_filter_at(ps) is .Some(_) { PLUGIN_FILTER_W + 44.0 } else { 0.0 } }
+
+priv fn plugin_filter_chosen(root: PluginRootState, slug: str, spec: plugin.InputSpec) -> str {
+    let key = "$slug/${plugin.host.filter_key(spec)}"
+    for f in root.filters { if f.0 == key && spec.accepts(f.1) { return f.1.clone() } }
+    spec.initial.clone()
+}
+
+/// The saved settings with this command's choice beside them, for one start or one event.
+priv fn plugin_filter_prefs(root: PluginRootState, slug: str, grants: plugin.Grants, prefs: plugin.host.PluginKv) -> plugin.host.PluginKv {
+    if grants.filters.is_empty() || prefs.is_corrupt() { return prefs.clone() }
+    let out = prefs.clone()
+    for spec in grants.filters {
+        let put: Vec<plugin.StoreOp> = [plugin.StoreOp { key: plugin.host.filter_key(spec), value: .Some(std.bytes.of_str(plugin_filter_chosen(root, slug, spec))) }]
+        let _ = out.commit(put, .None)
+    }
+    out
+}
+
+priv fn plugin_filter_open(mut st: LauncherState) {
+    let i = plugin_filter_at(st.live.plugin) ?? return ()
+    let spec = st.live.plugin.grants.filters[i]
+    let chosen = plugin_filter_chosen(st.live.plugin_root, st.live.plugin.slug, spec)
+    for k: u64 in 0..spec.options.len() { if spec.options[k] == chosen { st.live.plugin.filter.value = k } }
+    st.live.plugin.filter.preview = .Some(st.live.plugin.filter.value)
+    st.dirty = true
+}
+
+priv fn plugin_filter_pick(mut st: LauncherState, host: HostHandle, at: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    st.live.plugin.filter.preview = .None
+    st.dirty = true
+    let i = plugin_filter_at(st.live.plugin) ?? return ()
+    let spec = st.live.plugin.grants.filters[i].clone()
+    if at >= spec.options.len() || plugin_filter_chosen(st.live.plugin_root, st.live.plugin.slug, spec) == spec.options[at] { return () }
+    st.live.plugin.filter.value = at
+    let key = "${st.live.plugin.slug}/${plugin.host.filter_key(spec)}"
+    st.live.plugin_root.filters.retain(|f: (str, str)| -> bool { f.0 != key })
+    st.live.plugin_root.filters.push((move key, spec.options[at].clone()))
+    // Another choice is another list: it starts at the top.
+    st.selected = 0
+    st.scroll_y = 0.0
+    if script_active(st.live.plugin) { return app_plugin_send_event(mut st, host, .Query { text: st.query.clone(), composing: false }, now_ns) }
+    if st.live.plugin.inst is .None { return () }
+    let slug = st.live.plugin.slug.clone()
+    let grants = st.live.plugin.grants.clone()
+    let prefs = plugin_filter_prefs(st.live.plugin_root, slug, grants, plugin_load_kv(plugin_preferences_path(st.home, slug)))
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
+    let trigger = plugin.Trigger.Command { name: st.live.plugin.command.clone(), arg: "" }
+    if plugin.host.settings_event(grants, trigger, prefs, secrets) is .Ok(event) { app_plugin_send_event(mut st, host, event, now_ns) }
+}
+
+/// Cmd T (Ctrl T) opens the menu; while it is open it has the keys. True when it took the key.
+priv fn plugin_filter_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let i = plugin_filter_at(st.live.plugin) ?? return false
+    if mods.only_cmd() && key == 't' {
+        if st.live.plugin.filter.preview is .Some(_) { st.live.plugin.filter.preview = .None; st.dirty = true } else { plugin_filter_open(mut st) }
+        return true
+    }
+    let .Some(at) = st.live.plugin.filter.preview else { return false }
+    let n = st.live.plugin.grants.filters[i].options.len()
+    if key == KEY_RETURN { plugin_filter_pick(mut st, host, at, now_ns); return true }
+    let next = if key == KEY_DOWN { (at + 1) % n } else if key == KEY_UP { if at == 0 { n - 1 } else { at - 1 } } else { at }
+    st.live.plugin.filter.preview = if key == KEY_TAB { .None } else { .Some(next) }
+    st.dirty = true
+    true
+}
+
+/// True when the press was for the menu: opening it, choosing a row, or closing it.
+priv fn plugin_filter_press(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let i = plugin_filter_at(st.live.plugin) ?? return false
+    let r = plugin_filter_rect()
+    let .Some(at) = st.live.plugin.filter.preview else {
+        if !r.contains(px, py) { return false }
+        plugin_filter_open(mut st)
+        return true
+    }
+    let n = std.num.min(FORM_MENU_ROWS, st.live.plugin.grants.filters[i].options.len())
+    let first = if at >= n { at - n + 1 } else { 0 }
+    for k: u64 in 0..n {
+        // The rows as view_control_choice draws them.
+        let row = ui.Rect.new(r.x + FORM_MENU_INSET, r.bottom() + 6.0 + FORM_MENU_INSET + k.to_f32() * EMBER_MENU_ITEM_H, r.w - 2.0 * FORM_MENU_INSET, EMBER_MENU_ITEM_H)
+        if row.contains(px, py) { plugin_filter_pick(mut st, host, first + k, now_ns); return true }
+    }
+    st.live.plugin.filter.preview = .None
+    st.dirty = true
+    true
+}
+
+priv fn plugin_filter_draw(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let ps = st.live.plugin
+    let i = plugin_filter_at(ps) ?? return ()
+    let chosen = plugin_filter_chosen(st.live.plugin_root, ps.slug, ps.grants.filters[i])
+    let r = plugin_filter_rect()
+    let open = ps.filter.preview is .Some(_)
+    let _ = view_emit_root_keys(mut vs, r.x - 8.0, r.y + 4.0, if vs.linux_keys { "Ctrl+T" } else { "⌘T" }, clip, LAYER_OV)
+    let state = if open { State.Focus } else if view_track_hover(mut vs, r) { State.Hover } else { State.Rest }
+    let labels: Vec<str> = if open { ps.grants.filters[i].options.clone() } else { [chosen] }
+    view_control_choice(mut vs, r, clip, if open { ps.filter } else { ControlChoice { kind: .Dropdown } }, labels, state)
+}
+
+/// The values a script or recipe may read: this command's filter and, for the kinds it can use, the settings.
+/// A password is never among them.
+priv fn plugin_source_values(grants: plugin.Grants, command: str, entries: Vec<plugin.SettingEntry>) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for e in entries {
+        if grants.filters.any(|f: plugin.InputSpec| -> bool { f.command == command && f.name == e.id }) { out.push(("filter", e.id.clone(), e.value.clone())); continue }
+        for s in grants.settings { if s.name == e.id && !(s.kind is .Password) { out.push(("setting", e.id.clone(), e.value.clone())) } }
+    }
+    out
+}
+
+/// `{filter:NAME}` and `{setting:NAME}` in a recipe. What a person typed cannot start a new line or a new word in
+/// braces, and it is written for the place it lands in (recipe.way_of). Only a site at the start of an address stays
+/// as it is: there it is the address.
+priv fn plugin_fill_recipe(source: str, values: Vec<(str, str, str)>) -> str {
+    if !source.contains("{filter:") && !source.contains("{setting:") { return source.clone() }
+    let lines: Vec<str> = []
+    for line in std.text.split(source, "\n") {
+        let next = line.clone()
+        let read = recipe.lines_of(line)
+        let said = if read.is_empty() { "" } else { read[0].said.clone() }
+        let way: recipe.Way = if read.is_empty() { .Text } else { recipe.way_of(read[0].word, said) }
+        for (kind, name, value) in values {
+            let mark = "{$kind:$name}"
+            let plain = std.text.replace(std.text.replace(std.text.replace(std.text.replace(value, "\r", " "), "\n", " "), "{", ""), "}", "")
+            if way is .Address && said.starts_with(mark) && !plain.is_empty() && plugin.site_origin(plain) == plain {
+                let at = std.text.find(next, mark) ?? 0
+                next = "${next[0..at]}$plain${next[at + mark.len()..next.len()]}"
+            }
+            next = std.text.replace(next, mark, recipe.written(plain, way))
+        }
+        lines.push(next)
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The same values for JavaScript, before its first line: `filters.NAME` and `settings.NAME`.
+priv fn plugin_fill_script(source: str, grants: plugin.Grants, values: Vec<(str, str, str)>) -> str {
+    let out = ""
+    if !grants.filters.is_empty() { out.push("const filters = ${plugin_values_json(values, "filter")};") }
+    // Only packages with a kind that is new here: an older script may have a name of its own for this.
+    if grants.settings.any(|s: plugin.InputSpec| -> bool { s.kind is .App | .Browser | .Site | .LongText }) { out.push("const settings = ${plugin_values_json(values, "setting")};") }
+    out.push(source)
+    out
+}
+
+priv fn plugin_values_json(values: Vec<(str, str, str)>, want: str) -> str {
+    let parts: Vec<str> = []
+    for (kind, name, value) in values { if kind == want { parts.push("${jstr(name)}:${jstr(value)}") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// A script or recipe with this command's values, as the helper gets it.
+priv fn plugin_fill_source(st: LauncherState, slug: str, command: str, grants: plugin.Grants, path: str, source: str) -> str needs { Store } {
+    // As in settings_for: a command beside a place reads the settings of its package too.
+    if (grants.features != plugin.FEATURE_LEVEL && grants.places.is_empty()) || (grants.filters.is_empty() && grants.settings.is_empty()) || ext_raycast(path) { return source.clone() }
+    let open = grants.clone()
+    open.settings.retain(|s: plugin.InputSpec| -> bool { !(s.kind is .Password) })
+    let prefs = plugin_filter_prefs(st.live.plugin_root, slug, grants, plugin_load_kv(plugin_preferences_path(st.home, slug)))
+    let .Ok(entries) = plugin.host.settings_for(open, .Command { name: command.clone(), arg: "" }, prefs, plugin.host.PluginKv.new()) else { return source.clone() }
+    let values = plugin_source_values(open, command, entries)
+    if ext_recipe(path) { plugin_fill_recipe(source, values) } else { plugin_fill_script(source, open, values) }
+}
+
+/// For `ext test`: a recipe is read with the first choice of its filter and the defaults of its settings.
+priv fn plugin_fill_defaults(source: str, m: ExtManifest) -> str {
+    let values: Vec<(str, str, str)> = []
+    for f in m.wasm_grants.filters { values.push(("filter", f.name.clone(), f.initial.clone())) }
+    for s in m.wasm_grants.settings {
+        if s.kind is .Password { continue }
+        values.push(("setting", s.name.clone(), if s.kind is .Site && s.initial.is_empty() { "https://example.org" } else { s.initial.clone() }))
+    }
+    plugin_fill_recipe(source, values)
+}

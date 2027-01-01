@@ -1,0 +1,172 @@
+/// Inside Files on Linux through bgrep when it is installed. bgrep reads the typed words from a 0600
+/// file (`-f`, never argv, which other users can read in /proc) and searches every index root in one
+/// run; it matches lines, so a file is kept only when its matched lines hold every word. A missing
+/// bgrep shows one row that says how to get it. The child is a linear `ToolSession` in the main loop's slot.
+namespace switchblade
+
+priv const INSIDE_FILES_BGREP_MISSING: str = "Install bgrep to search inside files"
+/// The 0600 words file in the private data folder (0700), one per running copy (`-<pid>`);
+/// removed when the run ends, when the app quits, and at the next start after a crash.
+priv const INSIDE_FILES_WORDS_FILE: str = "inside-files-words"
+/// Most distinct files one run weighs for the every-word check.
+priv const INSIDE_FILES_BGREP_FILES_MAX: u64 = 2000
+
+/// One bgrep run for the query with this sequence, and its words file.
+priv struct InsideJob {
+    seq: u64
+    session: ToolSession
+    words_file: str
+}
+
+/// A file bgrep matched, and which typed words its matched lines hold (one bit per word).
+priv struct InsideGrepFile {
+    path: str
+    mask: u64
+}
+
+/// The bgrep request: the words come from `words_file`, literal, case ignored, hidden files skipped,
+/// over every root. Empty `query`: nothing typed reaches argv.
+priv fn inside_files_bgrep_request(roots: Vec<str>, words_file: str) -> ToolRequest {
+    let more: Vec<str> = []
+    for i: u64 in 1..roots.len() { more.push(roots[i].clone()) }
+    ToolRequest { tool: ToolId.Bgrep, query: "", root: roots[0].clone(), more_roots: more, pattern_file: words_file.clone(), literal: true, ignore_case: true }
+}
+
+/// The words file of the running copy `pid`, in the data folder of `home` (SWITCHBLADE_HOME included).
+priv fn inside_files_words_path(home: str, pid: str) -> str {
+    host_data_path(home, "$INSIDE_FILES_WORDS_FILE-$pid")
+}
+
+/// The pid a words file belongs to: "" for the old shared name, None for any other file.
+priv fn inside_files_words_pid(name: str) -> Option<str> {
+    if name == INSIDE_FILES_WORDS_FILE { return .Some("") }
+    let pre = "$INSIDE_FILES_WORDS_FILE-"
+    if !std.text.starts_with(name, pre) || name.len() == pre.len() { return .None }
+    let pid = name[pre.len()..name.len()].clone()
+    for i: u64 in 0..pid.len() {
+        if !std.text.is_ascii_digit(pid.byte(i)) { return .None }
+    }
+    .Some(pid)
+}
+
+/// At start on Linux: remove words files whose copy is gone (a crash left them), never `own_pid`'s
+/// and never one whose copy still runs (`/proc/<pid>` is there).
+priv fn inside_files_words_sweep(home: str, own_pid: str) needs { std.sys.Fs } {
+    let dir = host_data_dir(home)
+    let entries = std.sys.Fs.list(dir) ?? return ()
+    for e in entries {
+        let pid = inside_files_words_pid(e.name) ?? continue
+        if pid == own_pid || (pid.len() > 0 && (std.sys.Fs.exists("/proc/$pid") ?? true)) { continue }
+        let _ = std.sys.Fs.remove("$dir/${e.name}") ?? ()
+    }
+}
+
+/// The words file's text: one lowercase word per line.
+priv fn inside_files_bgrep_words(q: str) -> str {
+    let out = ""
+    for w in inside_files_words(q) { out = "$out${std.text.lower(w)}\n" }
+    out
+}
+
+/// Allowed files of a finished run whose matched lines hold every typed word, in bgrep's order,
+/// at most the row limit.
+priv fn inside_files_bgrep_hits(run: ToolRun, q: str, roots: Vec<str>, filter: FileIgnoreFilter, rules: IndexRules) -> Vec<InsideFileHit> {
+    let words: Vec<str> = [std.text.lower(w) for w in inside_files_words(q)]
+    let out: Vec<InsideFileHit> = []
+    if words.len() == 0 { return out }
+    let one: u64 = 1
+    let full: u64 = (one << words.len()) - 1
+    let files: Vec<InsideGrepFile> = []
+    for h in run.hits {
+        match h {
+            ToolHit.Grep { m } => {
+                let text = std.text.lower(std.text.from_utf8_lossy(m.text[0..m.text.len()]))
+                let mask: u64 = 0
+                for i: u64 in 0..words.len() {
+                    if text.contains(words[i]) { mask = mask | (one << i) }
+                }
+                let path = std.text.from_utf8_lossy(m.path[0..m.path.len()])
+                let seen = false
+                for f in mut files {
+                    if f.path == path {
+                        f.mask = f.mask | mask
+                        seen = true
+                    }
+                }
+                if !seen && files.len() < INSIDE_FILES_BGREP_FILES_MAX { files.push(InsideGrepFile { path: path.clone(), mask }) }
+            }
+            _ => ()
+        }
+    }
+    for f in files {
+        if out.len() >= INSIDE_FILES_MAX_ROWS { break }
+        if f.mask == full && inside_files_hit_allowed(f.path, roots, filter, rules) {
+            out.push(InsideFileHit { path: f.path.clone(), name: ss_basename(f.path) })
+        }
+    }
+    out
+}
+
+/// Take a finished bgrep run into the state and the rows.
+priv fn inside_files_linux_done(mut st: LauncherState, run: ToolRun) {
+    let roots = inside_files_roots(st)
+    let filter = FileIgnoreFilter.from_overrides(st.overrides, st.platform)
+    st.live.inside_files.in_flight = false
+    st.live.inside_files.missing_tool = run.message == tool_install_text(ToolId.Bgrep)
+    st.live.inside_files.unavailable = st.live.inside_files.missing_tool
+    st.live.inside_files.hits = inside_files_bgrep_hits(run, st.live.inside_files.shown_query, roots, filter, st.idx.rules)
+    inside_files_publish(mut st)
+}
+
+/// A bgrep run past the time limit: it is ended, and one row says so until the next key.
+priv fn inside_files_linux_gave_up(mut st: LauncherState) {
+    st.live.inside_files.in_flight = false
+    st.live.inside_files.gave_up = true
+    st.live.inside_files.hits = []
+    inside_files_publish(mut st)
+}
+
+/// Per frame on Linux: start bgrep for a due query, pump the run, and end a run whose query moved on.
+priv fn inside_files_linux_frame(mut st: LauncherState, mut slot: Vec<InsideJob>, now_ns: u64) needs { Tools, Store, std.sys.Process } {
+    if slot.is_empty_linear() {
+        if !st.platform.is_linux() || !st.live.inside_files.linux_on { return () }
+        match st.live.inside_files.on_tick(now_ns) {
+            InsideFilesStep.Start { seq, .. } => {
+                let roots = inside_files_roots(st)
+                let words_file = if st.home.len() > 0 { inside_files_words_path(st.home, "${std.sys.Process.pid()}") } else { "" }
+                // No words file, no run: the words never go on the command line instead.
+                if roots.len() == 0 || words_file.len() == 0 || !Store.write_private(words_file, inside_files_bgrep_words(st.live.inside_files.shown_query)) {
+                    st.live.inside_files.in_flight = false
+                    st.live.inside_files.unavailable = true
+                    return ()
+                }
+                let session = Tools.start(inside_files_bgrep_request(roots, words_file))
+                slot.push_linear(move InsideJob { seq, session, words_file })
+            }
+            _ => return ()
+        }
+    }
+    let _ = try {
+        let job = slot.pop_linear()?
+        let current = st.live.inside_files.in_flight && job.seq == st.live.inside_files.req_seq
+        let late = current && now_ns >= st.live.inside_files.started_ns + INSIDE_FILES_GIVE_UP_NS
+        if current && !late { let _ = Tools.pump(mut job.session) }
+        if current && !late && !tool_phase_is_over(job.session.run.phase) {
+            slot.push_linear(move job)
+        } else {
+            if late { inside_files_linux_gave_up(mut st) }
+            if current && !late { inside_files_linux_done(mut st, job.session.run) } else { Tools.cancel(mut job.session) }
+            Tools.close(move job.session)
+            Store.unlink(job.words_file)
+        }
+        true
+    } catch { NotFound {} => false }
+}
+
+/// The row a Linux person sees when bgrep is missing.
+priv fn inside_files_missing_row() -> DisplayRow {
+    DisplayRow {
+        kind: .Command, title: INSIDE_FILES_BGREP_MISSING, subtitle: "How to get it: ${tool_page(ToolId.Bgrep)}", kind_label: INSIDE_FILES_TITLE,
+        copy_text: "", find: .Status, command_words: .ScopedHit, sf_symbol: "doc.text.magnifyingglass",
+    }
+}

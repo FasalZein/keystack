@@ -1,0 +1,460 @@
+/// The full window's model and its update function: routing with history, the filter and search
+/// fields, the action menu, dialogs and the unsaved-changes check. Drawing is in `ks_frame.blood`,
+/// focus in `ks_focus.blood`.
+namespace switchblade
+
+pub enum KsMsg {
+    Go { route: KsRoute }
+    /// One of the frame's own commands, from its shortcut, a button or the action menu.
+    Run { cmd: KsCmd }
+    FilterEdit { change: ui.FieldChange }
+    FindEdit { change: ui.FieldChange }
+    MenuEdit { change: ui.FieldChange }
+    MenuMove { down: bool }
+    Choose { picker: KsPicker, anchor: ui.Id }
+    MenuRun
+    MenuPick { ix: u64 }
+    /// One segment of a control (ks_segments): focus goes to it, and its message runs unless it is chosen already.
+    Segment { id: ui.Id, msg: Option<KsMsg> }
+    /// Esc: close what is open, else clear the search, else go to the sidebar.
+    Escape
+    Ask { ask: KsAsk }
+    Agree
+    ClearFind
+    ClearFilter
+    Page { msg: KsPageMsg }
+    /// The app wants to quit: the page's unsaved changes are asked about first, like leaving it.
+    QuitApp
+}
+
+@derive(Eq, Copy)
+pub enum KsPicker { Actions, Currency, Commands, Assistant, ExcludedApp, Value { row: SettingRow }, Preference { index: u64 }, Package, Language, Layout, Preset, Delay, ExtShow }
+
+pub enum KsOverlay {
+    Recorder
+    Edit { field: KsEditor, error: str }
+    Alias { item: AppListItem, error: str }
+    None
+    Actions { sel: u64 }
+    Ask { ask: KsAsk }
+}
+
+@derive(Eq, Copy)
+pub enum KsZone { Sidebar, Page, Overlay, Frame }
+
+/// Where focus goes after the next frame.
+@derive(Eq, Copy)
+pub enum KsFocusAt { Stay, Arrive, Id { id: ui.Id }, First { zone: KsZone } }
+
+@derive(Eq, Copy)
+pub struct KsScroll { pub moving: bool = false, pub y: f32 = 0.0, pub most: f32 = 0.0, pub height: f32 = 0.0 }
+
+pub struct KsModel {
+    pub ember_ready: bool = false
+    priv ember_manifest: EmberManifest = EmberManifest {}
+    priv glyphs: GlyphStrip = GlyphStrip.Empty
+    priv app_icon: u64 = 0
+    priv moving: KsMoving = KsMoving {}
+    /// Ordered by text ([[ks_fits_order]]).
+    pub fits: Vec<KsFit> = []
+    pub more_contrast: bool = false
+    /// True only after this window’s own successful glass submission, or in a drawn proof.
+    /// A launcher result named a setting: show which one, also when a press led here.
+    point_out: bool = false
+    priv glass_backed: bool = false
+    pub platform: Platform = Platform.MacOS
+    pub th: Palette = Palette { mode: Theme.Dark }
+    pub demo: bool = false
+    pub vw: f32 = KS_OPEN_W
+    pub vh: f32 = KS_OPEN_H
+    /// Where the Shortcuts table's first row stands in the page scroll (last frame).
+    pub shortcut_top: f32 = 0.0
+    pub pages: KsPageStates = KsPageStates {}
+    pub route: KsRoute = KsRoute {}
+    priv sidebar: KsSidebar = KsSidebar {}
+    pub back: Vec<KsRoute> = []
+    pub ahead: Vec<KsRoute> = []
+    pub filtering: bool = false
+    pub filter: ui.TextField = ui.TextField {}
+    pub find: ui.TextField = ui.TextField {}
+    priv choices: Vec<KsAction> = []
+    priv worst_currency: str = ""
+    priv drag: Option<KsGlassDrag> = .None
+    priv anchor: ui.Rect = ui.Rect.zero()
+    pub menu_scroll: f32 = 0.0
+    pub picker: KsPicker = KsPicker.Actions
+    pub menu: ui.TextField = ui.TextField {}
+    pub secret: ui.TextField = ui.TextField {}
+    pub overlay: KsOverlay = KsOverlay.None
+    /// The focused and the hovered control, and whether typing goes to a text field. The driver
+    /// copies them from the engine after each frame.
+    pub focus: ui.Id = ui.NO_KEY
+    pub hover: ui.Id = ui.NO_KEY
+    priv press: ui.Id = ui.NO_KEY
+    pub editing: bool = false
+    /// Whether focus was last moved by key, so its ring shows.
+    pub ring: bool = true
+    /// The page list's scroll, for its scrollbar.
+    pub scroll: KsScroll = KsScroll {}
+    pub focus_next: KsFocusAt = KsFocusAt.Stay
+    /// Focus to restore when the overlay closes.
+    pub focus_back: ui.Id = ui.NO_KEY
+    pub wants: Vec<KsWant> = []
+    /// The launcher's last short message, such as "Clipboard History off".
+    pub note: str = ""
+    pub closed: bool = false
+    /// The user let the app quit from the window, after its unsaved-changes question.
+    pub quit: bool = false
+}
+
+pub fn KsModel.colors(m: KsModel) -> KsColors {
+    let p = ks_preview_palette(m)
+    let c = ks_ember_colors(p, m.more_contrast)
+    if !m.glass_backed || m.more_contrast { return c }
+    let value = if m.drag is .Some(d) { d.value } else { m.pages.settings.sheet.value }
+    ks_sheet_colors(c, p.mode == .Light, glass_opacity(value))
+}
+
+/// The control the user is working on: the focused one, or while something is open over the window
+/// the one that gets focus back. A page's actions are about this control.
+pub fn KsModel.subject(m: KsModel) -> ui.Id { if m.overlay is .None { m.focus } else { m.focus_back } }
+
+/// A page arrival and a mouse click keep real accessibility focus. Neither
+/// should look like a keyboard selection or advertise a hidden row action.
+priv fn ks_quiet(m: KsModel) -> bool {
+    !m.ring && !m.editing && m.overlay is .None && m.pages.settings.keys.recording is .Off
+}
+
+pub fn KsModel.ringed(m: KsModel, id: ui.Id) -> bool {
+    m.focus == id && (m.ring || m.more_contrast && !ks_quiet(m))
+}
+
+pub fn KsModel.narrow(m: KsModel) -> bool { m.vw < KS_NARROW }
+
+pub fn KsModel.page(m: KsModel) -> Option<KsPageDef> { ks_page(m.route.page, m.platform) }
+
+/// The page interface's hook for leaving: whether the current page holds unsaved changes.
+pub fn ks_unsaved(m: KsModel) -> bool { ks_page_unsaved(m, m.page()) }
+
+priv fn ks_page_unsaved(m: KsModel, page: Option<KsPageDef>) -> bool {
+    if m.overlay is .Edit { field, .. } && (field.value != m.menu.value || m.secret.value.len() > 0) { return true }
+    if m.overlay is .Alias { item, .. } && item.alias != m.menu.value { return true }
+    if m.overlay is .Ask { ask } && ask.leaving { return true }
+    let d = page ?? return false
+    let f = d.unsaved
+    f(m)
+}
+
+/// The routes the sidebar lists, in order: each page, then its sections. While filtering, only those
+/// whose title or keywords hold the filter.
+pub fn ks_nav(m: KsModel) -> Vec<KsNavItem> {
+    let q = std.text.lower(std.text.trim(m.filter.value))
+    let out: Vec<KsNavItem> = []
+    for d in ks_pages() {
+        if !d.support.supports(m.platform) { continue }
+        let f = d.subs
+        let subs = f(m)
+        let hit = q.len() == 0 || std.text.lower("${d.title} ${d.keywords}").contains(q)
+        let route = KsRoute { page: d.id.clone(), sub: if subs.len() > 0 { subs[0].id.clone() } else { "" } }
+        if subs.len() == 0 {
+            if hit { out.push(KsNavItem { route, group: d.group.clone(), title: d.title.clone(), symbol: d.symbol.clone(), tint: d.tint }) }
+            continue
+        }
+        for s in subs {
+            if q.len() > 0 && !hit && !std.text.lower("${s.title} ${s.keywords}").contains(q) { continue }
+            out.push(KsNavItem { route: KsRoute { page: d.id.clone(), sub: s.id.clone() }, group: if d.id == "settings" { ks_section_group(s.id) } else { d.title.clone() }, title: s.title.clone(), symbol: s.symbol.clone(), tint: d.tint })
+        }
+    }
+    out
+}
+
+pub struct KsNavItem {
+    pub route: KsRoute
+    pub group: str
+    pub title: str
+    pub symbol: str
+    pub tint: u32
+}
+
+/// Everything the action menu can run: the page's actions, then the frame's.
+pub fn ks_actions(m: KsModel) -> Vec<KsAction> {
+    let out: Vec<KsAction> = Vec.with_capacity(32)
+    // What destroys something goes last, away from the first action under the finger.
+    let last: Vec<KsAction> = []
+    if m.page() is .Some(d) {
+        let f = d.actions
+        for a in f(m) { if a.danger { last.push(a.clone()) } else { out.push(a.clone()) } }
+    }
+    if ks_note_shown(m) != m.note {
+        let ask = KsAsk { title: "Message", body: m.note.clone(), yes: "", msg: .Escape }
+        out.push(KsAction { title: "Show full message", symbol: "message", msg: .Ask { ask } })
+    }
+    for c in KS_CMDS {
+        if c is .Actions { continue }
+        let enabled = match c {
+            .Back => ks_apps_active(m) || ks_ext_inside(m) || m.back.len() > 0
+            .Forward => m.ahead.len() > 0
+            .Find => if m.page() is .Some(d) { d.search.len() > 0 } else { false }
+            _ => true
+        }
+        out.push(KsAction { title: c.title(), symbol: c.symbol(), msg: .Run { cmd: c }, chord: .Some(c.chord()), enabled })
+    }
+    out.append_move(move last)
+    out
+}
+
+/// The menu's entries that hold every word of the search.
+pub fn ks_menu_items(m: KsModel) -> Vec<KsAction> {
+    let q = std.text.lower(std.text.trim(m.menu.value))
+    let words = split_query_terms(q)
+    let out: Vec<KsAction> = []
+    if m.picker is .Assistant { return ks_ai_choices(m, words) }
+    if m.picker is .ExcludedApp { return ks_expansion_choices(m, words) }
+    if m.picker is .Commands { return ks_command_choices(m, words) }
+    if m.picker is .Currency {
+        let saved = m.pages.settings.currency
+        let extra = m.pages.settings.currency_extra
+        for i in currency_matches(q, extra) {
+            let code = currency_entry_code(i, extra)
+            let name = currency_entry_name(i)
+            let msg = ks_set_msg(.Currency { index: i })
+            let a = if !m.worst_currency.is_empty() && code == saved { ks_choice_action(m.worst_currency, true, move msg) }
+                else { ks_choice_action(if name.is_empty() { code.clone() } else { name }, code == saved, move msg) }
+            a.hint = code
+            out.push(a)
+        }
+        return out
+    }
+    if ks_dropdown(m.picker) {
+        for a in m.choices {
+            if q.is_empty() || std.text.lower(a.title).contains(q) { out.push(a.clone()) }
+        }
+        return out
+    }
+    for a in ks_actions(m) {
+        if !a.enabled { continue }
+        let hay = std.text.lower(a.title)
+        if !m.pages.settings.language.strings.pairs.is_empty() && !words.is_empty() { hay.push(" ${std.text.lower(ks_action_said(m, a))}") }
+        if words.all(|w: str| -> bool { hay.contains(w) }) { out.push(a.clone()) }
+    }
+    out
+}
+
+priv fn ks_show(mut m: KsModel, route: KsRoute) {
+    if m.find.value.len() > 0 { m.find.set("") }
+    ks_record_step(mut m, .Cancel)
+    m.pages.settings.apps.table = .None
+    m.pages.settings.ext.page = .List
+    m.sidebar.origin = ui.NO_KEY
+    m.pages.settings.ext.first = 0
+    m.pages.settings.ext.inventory = .Pending
+    m.route = route.clone()
+    if !m.demo { m.pages.settings.ai_notice = .None }
+    m.filtering = false
+    m.filter.set("")
+    m.focus_next = .Arrive
+}
+
+/// Go to `route` and remember where we were. A page or section this system lacks is refused.
+pub fn ks_go(mut m: KsModel, route: KsRoute) -> bool {
+    let d = ks_page(route.page, m.platform) ?? return false
+    let f = d.subs
+    let subs = f(m)
+    let to = KsRoute { page: route.page.clone(), sub: if route.sub.len() == 0 && subs.len() > 0 { subs[0].id.clone() } else { route.sub.clone() } }
+    // Keep proof links and saved routes for the two groups that moved.
+    if route.page == "settings" {
+        if route.sub == "updates" { to.sub = "general" }
+        if route.sub == "permissions" && SettingRow.GroupPermissions.support().supports(m.platform) { to.sub = "labs" }
+    }
+    if subs.len() > 0 && !subs.any(|s: KsSub| -> bool { s.id == to.sub }) { return false }
+    if to != m.route {
+        if m.route.page.len() > 0 { m.back.push(m.route.clone()) }
+        m.ahead.clear()
+    }
+    ks_show(mut m, to)
+    if !route.extension.is_empty() { m.pages.settings.ext.tab = .Installed; ks_side_open(mut m, route) }
+    for tab in KS_EXT_TABS { if tab.slug() == route.tab { m.pages.settings.ext.tab = tab } }
+    // Asked for the tab that is open already, the window keeps what stands there, a half-filled form as well.
+    if route.tab.is_empty() || !ks_ext_work_stays(mut m) { ks_ext_work_moved(mut m) }
+    if route.setting is .Some(row) { ks_focus_setting(mut m, row); m.point_out = true }
+    if route.about { m.focus_next = .Id { id: ks_credits_id("credits") } }
+    true
+}
+
+priv fn ks_history(mut m: KsModel, forward: bool) {
+    let next = try { if forward { m.ahead.pop()? } else { m.back.pop()? } } catch { std.NotFound { .. } => return () }
+    let here = m.route.clone()
+    if forward { m.back.push(here) } else { m.ahead.push(here) }
+    ks_show(mut m, next)
+    ks_ext_work_moved(mut m)
+}
+
+priv fn ks_step_nav(mut m: KsModel, down: bool) {
+    let nav = ks_nav(m)
+    let n = nav.len()
+    if n == 0 { return () }
+    let at = for i: u64 in 0..n { if nav[i].route == m.route { break Option<u64>.Some(i) } } else { Option<u64>.None }
+    let to = match at {
+        .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n }
+        .None => 0
+    }
+    let _ = ks_go(mut m, nav[to].route)
+}
+
+priv fn ks_open_overlay(mut m: KsModel, move o: KsOverlay) {
+    // Opened from the menu, a dialog gives focus back to what opened the menu.
+    if m.overlay is .None { m.focus_back = if m.focus_next is .Id { id } { id } else { m.focus } }
+    m.overlay = move o
+    m.focus_next = .First { zone: .Overlay }
+}
+
+priv fn ks_close_overlay(mut m: KsModel) {
+    if m.overlay is .Edit { .. } { m.menu = ui.TextField {}; m.secret = ui.TextField {} }
+    m.overlay = .None
+    m.picker = .Actions
+    m.choices = []
+    m.anchor = ui.Rect.zero()
+    m.menu_scroll = 0.0
+    m.focus_next = .Id { id: m.focus_back }
+}
+
+/// Whether `msg` leaves the page's unsaved changes behind.
+priv fn ks_leaves(msg: KsMsg) -> bool {
+    match msg {
+        .Go { .. } => true
+        .Run { cmd } => cmd is .Back | .Forward | .NextItem | .PrevItem | .Close
+        .QuitApp => true
+        _ => false
+    }
+}
+
+pub fn ks_on(mut m: KsModel, msg: KsMsg) {
+    if m.pages.settings.keys.undo is .Some && !(msg is .Page { msg: .Settings { msg: .UndoRecording } }) { m.pages.settings.keys.undo = .None }
+    // Resolve hooks only for messages that need the current page. The definition
+    // stays on the stack, not in the movable window model.
+    let page: Option<KsPageDef> = if ks_leaves(msg) || msg is .Agree | .Page { .. } { m.page() } else { .None }
+    ks_on_page(mut m, msg, page)
+}
+
+priv fn ks_on_page(mut m: KsModel, msg: KsMsg, page: Option<KsPageDef>) {
+    if ks_leaves(msg) && m.overlay is .Ask { ask } && ask.leaving { return }
+    if ks_leaves(msg) && ks_page_unsaved(m, page) {
+        let ask = KsAsk {
+            title: "Discard your changes?"
+            body: "You haven’t saved them."
+            yes: if msg is .QuitApp { "Discard and Quit" } else { "Discard" }
+            msg: msg.clone()
+            danger: true
+            symbol: "exclamationmark.triangle"
+            leaving: true
+            return_edit: if m.overlay is .Edit { field, .. } { .Some(field.clone()) } else { .None }
+            return_alias: if m.overlay is .Alias { item, .. } { .Some(item.clone()) } else { .None }
+        }
+        ks_open_overlay(mut m, .Ask { ask })
+        return ()
+    }
+    match msg {
+        .Go { route } => { let _ = ks_go(mut m, route) }
+        .Run { cmd } => ks_run(mut m, cmd)
+        .FilterEdit { change } => { let _ = m.filter.apply_change(change) }
+        .FindEdit { change } => {
+            let _ = m.find.apply_change(change)
+            if ks_apps_active(m) { ks_apps_filter(mut m) }
+            if ks_ext_active(m) { m.sidebar.origin = ui.NO_KEY; m.pages.settings.ext.page = .List; m.pages.settings.ext.first = 0; m.pages.settings.ext.folded_results = []
+                // Create has nothing to filter: typing there looks through what is installed. The form waits with its text.
+                if m.pages.settings.ext.tab == .Create && !m.find.value.is_empty() { m.pages.settings.ext.tab = .Installed }
+                if m.pages.settings.ext.tab == .Find { m.wants.push(.Settings { want: .Ext { action: .Work { act: .Search } } }) }
+            }
+        }
+        .MenuEdit { change } => {
+            if ks_secret_active(m) { ks_secret_edit(mut m, change) }
+            else { let _ = m.menu.apply_change(change) }
+            if m.overlay is .Alias { item, .. } { m.overlay = .Alias { item: item.clone(), error: "" } }
+            else if m.overlay is .Edit { field, .. } { m.overlay = .Edit { field: field.clone(), error: "" } }
+            else { m.overlay = .Actions { sel: 0 } }
+        }
+        .MenuMove { down } => if m.overlay is .Actions { sel } {
+            let n = ks_menu_items(m).len()
+            if n > 0 { m.overlay = .Actions { sel: if down { (sel + 1) % n } else { (sel + n - 1) % n } } }
+        }
+        .Choose { picker, anchor } => ks_choose(mut m, picker, anchor)
+        .MenuRun => if m.overlay is .Actions { sel } { ks_pick(mut m, sel) }
+        .MenuPick { ix } => ks_pick(mut m, ix)
+        .Segment { id, msg: chosen } => {
+            if chosen is .Some(next) { ks_on(mut m, next) }
+            m.focus_next = .Id { id }
+        }
+        .Escape => {
+            if !(m.pages.settings.keys.recording is .Off) { ks_record_step(mut m, .Cancel) }
+            else if m.overlay is .Ask { ask } && ask.return_alias is .Some(item) {
+                ks_open_overlay(mut m, .Alias { item: item.clone(), error: "" })
+            }
+            else if m.overlay is .Ask { ask } && ask.return_edit is .Some(field) {
+                ks_open_overlay(mut m, .Edit { field: field.clone(), error: "" })
+            }
+            else if !(m.overlay is .None) {
+                // The question of a removal is a step of its session, which hears the no as well.
+                if m.overlay is .Ask { ask } && ask.msg is .Page { msg: .Settings { msg: .Ext { action: .Work { act: .Confirm } } } } { m.wants.push(.Settings { want: .Ext { action: .Work { act: .Decline } } }) }
+                ks_close_overlay(mut m)
+            }
+            else if ks_ext_work_waits(m) { m.wants.push(.Settings { want: .Ext { action: .Work { act: .Decline } } }) }
+            else if m.find.value.len() > 0 { m.find.set(""); if ks_apps_active(m) { ks_apps_filter(mut m) }; ks_ext_work_cleared(mut m) }
+            else if ks_apps_active(m) { ks_apps_leave(mut m) }
+            else if ks_ext_inside(m) { ks_ext_back(mut m) }
+            else if m.filtering { m.filter.set(""); m.filtering = false; m.focus_next = .Id { id: ks_nav_id(m.route) } }
+            else { m.focus_next = .First { zone: .Sidebar } }
+        }
+        .Ask { ask } => ks_open_overlay(mut m, .Ask { ask: ask.clone() })
+        .ClearFind => { m.find.set(""); if ks_apps_active(m) { ks_apps_filter(mut m) }; ks_ext_work_cleared(mut m); m.focus_next = .Id { id: ks_find_id() } }
+        .ClearFilter => { m.filter.set(""); m.focus_next = .Id { id: ks_filter_id() } }
+        .Agree => if m.overlay is .Ask { ask } {
+            let agreed = ask.clone()
+            ks_close_overlay(mut m)
+            if agreed.leaving { m.secret = ui.TextField {}; m.menu = ui.TextField {} }
+            if agreed.leaving && page is .Some(d) {
+                let f = d.discard
+                f(mut m)
+            }
+            ks_on(mut m, agreed.msg)
+        }
+        .Page { msg: inner } => if page is .Some(d) {
+            let f = d.update
+            f(mut m, inner)
+        }
+        .QuitApp => { m.quit = true }
+    }
+}
+
+priv fn ks_pick(mut m: KsModel, ix: u64) {
+    let items = ks_menu_items(m)
+    if ix >= items.len() { return () }
+    let msg = items[ix].msg.clone()
+    ks_close_overlay(mut m)
+    ks_on(mut m, msg)
+}
+
+priv fn ks_run(mut m: KsModel, cmd: KsCmd) {
+    match cmd {
+        .Actions => if m.overlay is .Actions { .. } { ks_close_overlay(mut m) } else {
+            m.menu.set("")
+            ks_open_overlay(mut m, .Actions { sel: 0 })
+        }
+        .Find => { m.focus_next = .Id { id: ks_find_id() } }
+        .Filter => { m.filtering = true; m.focus_next = .Id { id: ks_filter_id() } }
+        .Sidebar => { m.focus_next = .Id { id: ks_side_current(m) } }
+        .Page => { m.focus_next = .First { zone: .Page } }
+        .Back => if ks_apps_active(m) { ks_apps_leave(mut m) } else if ks_ext_inside(m) { ks_ext_back(mut m) } else { ks_history(mut m, false) }
+        .Forward => ks_history(mut m, true)
+        .NextItem => ks_step_nav(mut m, true)
+        .PrevItem => ks_step_nav(mut m, false)
+        .Close => { m.closed = true }
+    }
+}
+
+impl ui.slab.App<KsMsg> for KsModel {
+    fn draw(m: KsModel, mut v: ui.slab.View<KsMsg>) { ks_draw(m, mut v) }
+    fn on(mut m: KsModel, msg: KsMsg) -> ui.Cmd<KsMsg> {
+        ks_on(mut m, msg)
+        ui.Cmd.none<KsMsg>()
+    }
+}

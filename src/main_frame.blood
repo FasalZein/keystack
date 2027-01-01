@@ -1,0 +1,74 @@
+namespace switchblade
+
+/// Resident dev reload cannot carry live pipe handles across a dylib swap. Only this
+/// adapter services the panel until its tool closes; app_run holds its own slots.
+pub fn app_step_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, wait_ms: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { DarwinIoPolicy, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let files = Vec.new_linear<FileJob>()
+    let wait = wait_ms
+    loop {
+        app_pump_frame(host, mut st, mut vs, file_wait(st, wait), mut ev_buf, mut clip_buf)
+        file_frame(mut st, mut files)
+        if !st.is_live() || !file_current(st, st.files.generation) { break () }
+        wait = 8
+    }
+    for job in move files { Tools.close(move job.session) }
+    app_frame_jobs(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+    usage_flush(mut st)
+    app_quit_request(host, mut st, mut vs)
+}
+
+priv fn app_frame_jobs(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { DarwinIoPolicy, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if !screen_off(st.overrides.parts, .Clipboard) && st.is_live() { app_clip_stage_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if folder_active(st) && !st.rt.reads_polled {
+        folder_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    }
+    if st.rt.develop_goto is .Queued { develop_goto_run(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if st.overlay.develop is .Some { develop_pump(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if st.chat.source_call.is_some() { source_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if st.overlay.actions.row_run is .Queued(_) { row_run(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    recipe_end_reached(mut st)
+    if st.live.plugin.script is .Queued(_) { app_run_script_turn(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if st.live.plugin.start_job is .Queued(_) { app_plugin_run_start(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if !st.live.plugin_root.pw_queue.is_empty() && !st.rt.reads_polled { app_plugin_run_pw_search(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    if !st.live.http.accounts.is_empty() || !st.live.http.account_locks.is_empty() { app_accounts_step(mut st, host, account_now_ms()) }
+    if app_file_scan_due(st) {
+        app_run_file_scan(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    }
+}
+
+priv fn app_quit_request(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState) needs { AppServices, std.sys.Clock } {
+    if panel_quit_hold(mut st) { return () }
+    // A shutdown never waits for an answer, the same as for notes and the settings window.
+    if st.should_quit && st.rt.quit_forced && !st.headless && snip_pending(st) { host_announce(host, "Snippet draft lost at shutdown") }
+    if st.should_quit && !st.rt.quit_forced && snip_pending(st) {
+        st.should_quit = false
+        app_enter_mode(mut st, mut vs, host, .Snippets)
+        st.overlay.snip_ed.question = .Quit
+        if !st.visible { st.visible = true; st.panel.pending_show = true }
+        return ()
+    }
+    if st.should_quit && st.catalog.notes.editor is .Some && !note_leave(mut st, host, .Quit, std.sys.Clock.now()) {
+        if st.rt.quit_forced { host_announce(host, "Couldn’t save the note before shutdown") }
+        else {
+            st.should_quit = false
+            app_enter_mode(mut st, mut vs, host, .Notes)
+            if !st.visible { st.visible = true; st.panel.pending_show = true }
+            return ()
+        }
+    }
+    if st.should_quit && !app_clip_edit_leave(mut st, host, std.sys.Clock.now()) {
+        if st.rt.quit_forced { host_announce(host, "Couldn’t save the clip before shutdown") }
+        else {
+            st.should_quit = false
+            if !(st.mode is .Clipboard) { app_enter_mode(mut st, mut vs, host, .Clipboard) }
+            if !st.visible { st.visible = true; st.panel.pending_show = true }
+            return ()
+        }
+    }
+    if st.should_quit && !st.rt.quit_forced && st.platform.is_macos() && st.is_live() {
+        st.should_quit = System.studio(host, host_config_dir(st.home), "request-quit", 0)
+    }
+    // An Undo offer stays: the window may still hold this quit back. It ends in app_release.
+}

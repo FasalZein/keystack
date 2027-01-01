@@ -1,0 +1,175 @@
+namespace switchblade
+
+priv fn imp_lock_t_page() -> ImportPage {
+    let raw = (try std.enc.hex_decode_vec(RC_TEST_V3_IV16_HEX)).ok() ?? []
+    let lock = import_lock_open("${IMPORT_LOCK_TAG}Work backup.rayconfig\0${std.enc.hex_str(raw.view_of())}") ?? ImportLock {}
+    ImportPage { lock: .Some(lock) }
+}
+
+priv fn imp_lock_t_type(mut st: LauncherState, s: str) {
+    for i in 0..s.len() { assert import_page_text(mut st, s.byte(i).to_i32()) }
+}
+
+priv fn imp_lock_t_zero(lock: ImportLock) -> bool {
+    let all = lock.pw.view_of()
+    if all.len() != IMPORT_PW_CAP { return false }
+    for i in 0..all.len() { if all[i] != 0 { return false } }
+    lock.pw_len == 0 && lock.pw_chars == 0
+}
+
+test "the password line types, takes back a character, wipes after a wrong try and stops after five" {
+    let page = imp_lock_t_page()
+    assert page.lock is .Some
+    let lock = std.mem.replace(mut page.lock, .None) ?? { assert false; return }
+    assert lock.payload.len() > 0
+    assert import_lock_type(mut lock, 'a') && import_lock_type(mut lock, 0xe9) && import_lock_type(mut lock, 0x1f600)
+    assert lock.pw_len == 1 + 2 + 4 && lock.pw_chars == 3 && import_lock_dots(lock) == "•••"
+    assert import_lock_back(mut lock) && lock.pw_len == 3 && lock.pw[3] == 0
+    assert !import_lock_type(mut lock, 0x1b)
+    assert import_lock_try(mut lock) is ImportLockTry.Wrong && imp_lock_t_zero(lock)
+    assert import_lock_note(lock) == "That password didn’t open this file. 4 tries left."
+    for _i: u64 in 0..3 {
+        assert import_lock_type(mut lock, 'x')
+        assert import_lock_try(mut lock) is ImportLockTry.Wrong
+    }
+    assert import_lock_note(lock).ends_with(" 1 try left.")
+    assert import_lock_type(mut lock, 'x')
+    assert import_lock_try(mut lock) is ImportLockTry.Stop && imp_lock_t_zero(lock)
+    import_lock_wipe(mut lock)
+    // A host answer that is not a locked export opens no password line.
+    assert import_lock_open("[]") is .None && import_lock_open(IMPORT_LOCK_TAG) is .None
+    assert import_lock_open("${IMPORT_LOCK_TAG}zz") is .None && import_lock_open("${IMPORT_LOCK_TAG}a.rayconfig\0zz") is .None
+    assert import_lock_open("${IMPORT_LOCK_TAG}a.rayconfig\0") is .None
+}
+
+test "the password never reaches the drawn page, the UI tree or a toast, and the right one opens the rows" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-import-lock-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.platform = Platform.MacOS
+            st.home = resolve_store_home("/fixture", tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            st.overlay.import_page = .Some(imp_lock_t_page())
+            // Typed text stays on the page: the query behind it does not change.
+            imp_lock_t_type(mut st, "wrong-passphrase")
+            assert st.query.len() == 0
+            assert import_page_key(mut st, mut vs, host, KEY_RETURN, 0, 1)
+            assert st.overlay.import_page is .Some(p) && p.lock is .Some(l) && l.tries == 1 && imp_lock_t_zero(l)
+            imp_lock_t_type(mut st, "correct-horse-99")
+            LauncherViewState.settle_motion(mut vs)
+            let json = provide { TextMeasure.Proportional } {
+                render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true }, 1764590400, 1_000_000_000)
+                ui_snapshot_json(build_ui_snapshot(st, vs))
+            }
+            let drawn = bytes_into_str(vs.text)
+            assert drawn.contains("That password didn’t open this file.") && drawn.contains("••••")
+            assert !drawn.contains("correct-horse") && !drawn.contains("wrong-pass")
+            assert !json.contains("correct-horse") && !json.contains("wrong-pass")
+            assert !st.overlay.toast.contains("correct-horse")
+            assert import_page_key(mut st, mut vs, host, KEY_RETURN, 0, 1)
+            assert st.overlay.import_page is .Some(open) && open.lock is .None && open.plan.rows.len() > 0
+            // Nothing is written before the rows' own Return.
+            assert host_read_config_text(st.home, "snippets.tsv").len() == 0
+        }
+    }
+}
+
+test "Esc and leaving the mode wipe the typed password" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Snippets, false)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        st.overlay.import_page = .Some(imp_lock_t_page())
+        imp_lock_t_type(mut st, "abc")
+        let page = std.mem.replace(mut st.overlay.import_page, .None) ?? { assert false; return }
+        let lock = std.mem.replace(mut page.lock, .None) ?? { assert false; return }
+        assert import_lock_keys(mut lock, KEY_ESCAPE) is ImportPageKey.Close && imp_lock_t_zero(lock)
+        st.overlay.import_page = .Some(imp_lock_t_page())
+        imp_lock_t_type(mut st, "abc")
+        assert import_page_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1) && st.overlay.import_page is .None
+        st.overlay.import_page = .Some(imp_lock_t_page())
+        imp_lock_t_type(mut st, "abc")
+        app_import_page_reset(mut st)
+        assert st.overlay.import_page is .None
+    }
+}
+
+test "the screen reader hears the password field as a password, never its text or length, and each row with its choice" {
+    let page = imp_lock_t_page()
+    let lock = std.mem.replace(mut page.lock, .None) ?? { assert false; return }
+    for i in 0.."hunter22".len() { assert import_lock_type(mut lock, "hunter22".byte(i).to_u32()) }
+    page.lock = .Some(lock)
+    let vs = LauncherViewState.new()
+    lit_collect_import_page(mut vs, page)
+    assert vs.lit_nodes.len() == 2 && vs.lit_nodes[1].role is .TextField && vs.lit_nodes[1].label == "Password"
+    for n in vs.lit_nodes {
+        assert !n.label.contains("hunter") && !n.guidance.contains("hunter") && !n.label.contains("•") && n.detail is .None
+    }
+    let before = "SWITCHBLADE_SNIPPETS_V1\n;sig\tSignature\t\tBest, Ana\n"
+    let rows = import_page_open([
+        MigrationItem { kind: MigrationKind.Snippet, name: "Signature", keyword: ";sig", value: "Cheers" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "New one", keyword: ";n", value: "x" },
+    ], true, before)
+    lit_collect_import_page(mut vs, rows)
+    assert vs.lit_nodes.any(|n: LitElement| -> bool { n.role is .List })
+    assert vs.lit_nodes.any(|n: LitElement| -> bool { n.label == "Signature" && n.guidance == "You have one with this name, Keep Mine" && n.selected && n.count == 2 })
+    assert vs.lit_nodes.any(|n: LitElement| -> bool { n.label == "New one" && n.guidance == "New, Add" && !n.selected })
+}
+
+test "Cmd V puts a password, also a hidden one, only into the password line; it opens the file the page names" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } { provide { Clipboard.Sim } {
+        let st = test_launcher(ViewMode.Snippets, false)
+        st.platform = Platform.MacOS
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        // The generator of a password manager: marked hidden, a line end copied along.
+        assert Clipboard.write_text(host, "correct-horse-99\n", ClipboardWriteKind.ConcealedSecret)
+        let writes = ClipboardSimControl.writes().len()
+        st.overlay.import_page = .Some(imp_lock_t_page())
+        assert import_page_key(mut st, mut vs, host, 'v', MOD_CMD, 1)
+        assert st.overlay.import_page is .Some(p) && p.lock is .Some(l) && l.pw_len == 16 && l.pw_chars == 16 && l.pw[16] == 0
+        LauncherViewState.settle_motion(mut vs)
+        let json = provide { TextMeasure.Proportional } {
+            render_launcher(mut vs, st, FrameOptions { mode: st.mode, headless: true }, 1764590400, 1_000_000_000)
+            ui_snapshot_json(build_ui_snapshot(st, vs))
+        }
+        let drawn = bytes_into_str(vs.text)
+        assert drawn.contains("“Work backup.rayconfig” has a password.") && !drawn.contains("correct-horse") && !json.contains("correct-horse")
+        for n in vs.lit_nodes { assert !n.label.contains("correct-horse") && !n.guidance.contains("correct-horse") }
+        // Nothing else holds it: no clip, no query, no message, no write back.
+        assert st.clipboard.items.is_empty() && st.query.is_empty() && !st.overlay.toast.contains("correct") && st.catalog.snippet_clip.is_empty()
+        assert ClipboardSimControl.writes().len() == writes
+        assert import_page_key(mut st, mut vs, host, KEY_RETURN, 0, 2)
+        assert st.overlay.import_page is .Some(open) && open.lock is .None && open.plan.rows.len() > 0
+        // One that does not fit whole is not cut: nothing is taken, and the page says so.
+        let long = "x"
+        while long.len() <= IMPORT_PW_CAP { long = "$long$long" }
+        assert Clipboard.write_text(host, long, ClipboardWriteKind.ConcealedSecret)
+        st.overlay.import_page = .Some(imp_lock_t_page())
+        assert import_page_key(mut st, mut vs, host, 'v', MOD_CMD, 3)
+        assert st.overlay.import_page is .Some(q) && q.lock is .Some(l) && imp_lock_t_zero(l)
+        assert st.overlay.toast == "No password to paste"
+        // Text of several lines is not a password: nothing is taken, so no try is lost on it.
+        for text in ["hunter2\nsecond line", "hunter2\r\nsecond\r\n"] {
+            assert Clipboard.write_text(host, text, ClipboardWriteKind.ConcealedSecret)
+            assert import_page_key(mut st, mut vs, host, 'v', MOD_CMD, 4)
+            assert st.overlay.import_page is .Some(m) && m.lock is .Some(l) && imp_lock_t_zero(l)
+        }
+        // The demo reads no clipboard.
+        st.demo = true
+        assert Clipboard.write_text(host, "abc", ClipboardWriteKind.ConcealedSecret)
+        assert import_page_key(mut st, mut vs, host, 'v', MOD_CMD, 4)
+        assert st.overlay.import_page is .Some(d) && d.lock is .Some(l) && imp_lock_t_zero(l)
+    } }
+}
+
+/// The simulated password read: whole or not at all, as the live one.
+priv fn clip_sim_fill(text: str, mut buf: [u8]) -> u64 {
+    if text.len() > buf.len() { return 0 }
+    for i in 0..text.len() { buf[i] = text.byte(i) }
+    text.len()
+}

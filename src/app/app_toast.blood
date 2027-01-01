@@ -1,0 +1,284 @@
+/// A single footer slot. A replacement or dismissal revokes any outstanding writer,
+/// even if the next command starts in the same event batch or shows identical text.
+namespace switchblade
+
+/// The usual life of a message; a person may choose a longer one ([[message_ns]], [[failure_ns]]).
+priv const TOAST_TTL_NS: u64 = 3_000_000_000
+priv const FAIL_TOAST_TTL_NS: u64 = 6_000_000_000
+/// A missed failure counts as read once it stayed on screen this long; a quicker hide shows it again.
+priv const MISSED_SEEN_NS: u64 = 1_500_000_000
+/// A missed failure older than ten minutes is no longer news on the next summon.
+priv const MISSED_STALE_NS: u64 = 600_000_000_000
+
+@derive(Copy)
+pub enum ToastPhase { Plain, Pending, Success, Failure }
+
+/// What a message is. One nobody has sorted counts as a question: only the built-in footer shows it.
+@derive(Copy)
+pub enum MessageKind { Unsorted, Report, Question }
+
+pub struct ToastFeedback {
+    pub generation: u64 = 0
+    pub kind: MessageKind = .Unsorted
+    pub phase: ToastPhase = .Plain
+    pub announce: bool = false
+    /// The newest failure toast set while the panel was hidden, shown again on the next summon.
+    /// It holds only the footer text the panel would have shown.
+    pub missed: str = ""
+    /// When the missed failure happened (caller's clock) and when a summon first showed it (std.sys.Clock).
+    pub missed_at_ns: u64 = 0
+    pub missed_shown_ns: u64 = 0
+    /// Who says the message: a program or an extension, or nothing for Keystack itself.
+    pub from: str = ""
+    /// Words of others that came while a question of an assistant waited on the page, with their sender ([[app_words_wait]]).
+    pub waiting: str = ""
+    pub waiting_from: str = ""
+    /// The failure open in the "Show Whole Message" window; it outlives the footer toast.
+    pub whole: str = ""
+}
+
+priv fn app_clear_toast(mut st: LauncherState) {
+    st.chat.defer_stop_toast = false
+    let fb = st.overlay.feedback
+    st.overlay.feedback = ToastFeedback {
+        generation: fb.generation + 1, missed: fb.missed.clone(), missed_at_ns: fb.missed_at_ns, missed_shown_ns: fb.missed_shown_ns,
+        whole: fb.whole.clone(), waiting: fb.waiting.clone(), waiting_from: fb.waiting_from.clone(),
+    }
+    st.overlay.confirm_slug = .None
+    st.overlay.confirm_script = .None
+    st.overlay.script_review = .Closed
+    st.overlay.confirm_until_ns = 0
+    st.overlay.toast = ""
+    st.overlay.toast_until_ns = 0
+    undo_offer_toast_ended(mut st)
+}
+
+/// A window or a daemon accepts actions. One-shot renders have no interactive session.
+priv fn interactive_demo(st: LauncherState) -> bool {
+    st.demo && (!st.headless || st.rt.headless_daemon)
+}
+
+/// Never include the copied value, a selection preview or a secret in a receipt.
+priv fn demo_receipt(msg: str) -> str {
+    if msg.is_empty() || msg.starts_with("Demo:") { return msg.clone() }
+    if msg == "Copied" || msg.starts_with("Copied ") { return "Demo: would copy to the clipboard" }
+    if msg.starts_with("Pasted ") { return "Demo: would paste into the previous app" }
+    if msg.starts_with("Opened ") { return "Demo: would open ${msg[7..msg.len()]}" }
+    if msg.starts_with("Ran ") { return "Demo: would run ${msg[4..msg.len()]}" }
+    if msg.starts_with("Window: ") { return "Demo: would change the window · ${msg[8..msg.len()]}" }
+    if msg.starts_with("Saved ") || msg == "Saved" { return "Demo: changes stay in this session" }
+    if msg.starts_with("Closed ") { return "Demo: would close ${msg[7..msg.len()]}" }
+    if msg.starts_with("Moved ") && msg != "Moved to the back" { return "Demo: would move ${msg[6..msg.len()]}" }
+    if msg.starts_with("Pressed ") { return "Demo: would choose this menu item" }
+    if msg.starts_with("Paired ") { return "Demo: would pair the windows" }
+    if msg.starts_with("Connected ") { return "Demo: would connect this device" }
+    if msg.starts_with("Disconnected ") { return "Demo: would disconnect this device" }
+    if msg.starts_with("Quit ") { return "Demo: would quit the app" }
+    if msg == "Restored window" { return "Demo: would restore the window" }
+    if msg == "Minimized window" { return "Demo: would minimize the window" }
+    if msg == "Muted" || msg == "Unmuted" || msg.starts_with("Volume ") { return "Demo: would change the volume" }
+    if msg == "Screen OCR ready" { return "Demo: would capture screen text" }
+    "Demo: $msg"
+}
+
+/// Show a message of Keystack. It is given in English and looked up here, so a call needs nothing for the language
+/// ([[message_said]]). Words that are not Keystack's own go through [[app_show_words]].
+pub fn app_set_toast(mut st: LauncherState, msg: str, now_ns: u64) {
+    if st.chat.defer_stop_toast {
+        st.chat.defer_stop_toast = false
+        if msg == "Stopped" { return () }
+    }
+    app_show_words(mut st, app_message_said(st, msg), now_ns)
+}
+
+/// Show words as they are: those of an extension or another program, a name, a question, a failure, or a message that is in
+/// the language already.
+pub fn app_show_words(mut st: LauncherState, msg: str, now_ns: u64) {
+    app_clear_toast(mut st)
+    st.overlay.toast = if interactive_demo(st) { demo_receipt(msg) } else { msg.clone() }
+    st.overlay.toast_until_ns = if msg.len() > 0 { now_ns + message_ns(st.overrides.values) } else { 0 }
+    // A later result while hidden replaces a missed failure, so a fixed problem is not reported again.
+    if !st.visible && msg.len() > 0 { app_forget_missed_failure(mut st) }
+    st.dirty = true
+}
+
+priv const CTL_SENDER: str = "Another program"
+
+/// Show the words of an extension or another program. Beside a question of an assistant they could pass for ours, so there
+/// they wait until it is answered.
+pub fn app_show_from(mut st: LauncherState, from: str, words: str, now_ns: u64) {
+    if app_question_waits(st) { return app_words_hold(mut st, from, words) }
+    app_show_words(mut st, words, now_ns)
+    st.overlay.feedback.from = from.clone()
+}
+
+/// The message that stands now was made by `from`.
+priv fn app_words_from(mut st: LauncherState, from: str) {
+    if !st.overlay.toast.is_empty() { st.overlay.feedback.from = from.clone() }
+}
+
+priv fn app_question_waits(st: LauncherState) -> bool { st.mode is .Chat && ChatState.needs_permission(st.chat) }
+
+/// Only the newest waits, and it names its sender when it comes.
+priv fn app_words_hold(mut st: LauncherState, from: str, words: str) {
+    if words.is_empty() { return () }
+    st.overlay.feedback.waiting = if words.starts_with("$from:") { words.clone() } else { "$from: $words" }
+    st.overlay.feedback.waiting_from = from.clone()
+}
+
+/// Each turn of the loop: what others say steps aside for a question, and comes back once no message and no question stands.
+priv fn app_words_wait(mut st: LauncherState, now_ns: u64) {
+    if app_question_waits(st) {
+        if st.overlay.feedback.from.is_empty() || st.overlay.toast.is_empty() { return () }
+        let (from, words) = (st.overlay.feedback.from.clone(), st.overlay.toast.clone())
+        app_clear_toast(mut st)
+        app_words_hold(mut st, from, words)
+        st.dirty = true
+    } else if !st.overlay.feedback.waiting.is_empty() && (!st.visible || st.overlay.toast.is_empty()) {
+        let (from, words) = (st.overlay.feedback.waiting_from.clone(), st.overlay.feedback.waiting.clone())
+        st.overlay.feedback.waiting = ""
+        st.overlay.feedback.waiting_from = ""
+        if st.visible { app_show_from(mut st, from, words, now_ns) }
+    }
+}
+
+/// A plain report of what was done or why not. A designed footer may show it in its own place.
+pub fn app_report(mut st: LauncherState, msg: str, now_ns: u64) {
+    app_set_toast(mut st, msg, now_ns)
+    st.overlay.feedback.kind = .Report
+}
+
+/// The same for words that are not looked up.
+priv fn app_report_words(mut st: LauncherState, msg: str, now_ns: u64) {
+    app_show_words(mut st, msg, now_ns)
+    st.overlay.feedback.kind = .Report
+}
+
+/// A question that the next press answers, in English. The built-in footer shows it, and hints give way to it.
+pub fn app_ask(mut st: LauncherState, msg: str, now_ns: u64) {
+    app_show_words(mut st, msg, now_ns)
+    st.overlay.feedback.kind = .Question
+}
+
+priv fn app_forget_missed_failure(mut st: LauncherState) {
+    st.overlay.feedback.missed = ""
+    st.overlay.feedback.missed_at_ns = 0
+    st.overlay.feedback.missed_shown_ns = 0
+}
+
+/// A failed action: the footer shows it in the failure style, VoiceOver hears it, it stays
+/// six seconds, and one that happened while the panel was hidden comes back on the next summon.
+pub fn app_fail_toast(mut st: LauncherState, msg: str, now_ns: u64) {
+    if msg.len() == 0 { return () }
+    app_report_words(mut st, msg, now_ns)
+    st.overlay.toast_until_ns = now_ns + failure_ns(st.overrides.values)
+    st.overlay.feedback.phase = ToastPhase.Failure
+    st.overlay.feedback.announce = true
+    if !st.visible {
+        st.overlay.feedback.missed = st.overlay.toast.clone()
+        st.overlay.feedback.missed_at_ns = now_ns
+    }
+}
+
+/// A failure still on screen. A failed save told on the side waits rather than cover the failed
+/// action he asked for; it stays untold, so the next failed save tells it.
+priv fn app_failure_on_screen(st: LauncherState, now_ns: u64) -> bool {
+    !st.overlay.toast.is_empty() && (st.overlay.feedback.phase is ToastPhase.Failure) && now_ns < st.overlay.toast_until_ns
+}
+
+/// A success that ends while the panel is hidden (a quit) clears a failure kept from before it began.
+priv fn app_hidden_success(mut st: LauncherState, generation: u64) {
+    if !st.visible && generation == st.overlay.feedback.generation { app_forget_missed_failure(mut st) }
+}
+
+/// Escape first closes a shown failure; true when it did, so the key does nothing else.
+priv fn app_dismiss_failure(mut st: LauncherState) -> bool {
+    if !st.visible || st.overlay.toast.is_empty() || !(st.overlay.feedback.phase is ToastPhase.Failure) { return false }
+    app_clear_toast(mut st)
+    st.dirty = true
+    true
+}
+
+/// On summon: show the failure the person missed while the panel was hidden, until it stayed on
+/// screen long enough to read (MISSED_SEEN_NS), and never once it is stale.
+priv fn app_show_missed_failure(mut st: LauncherState, now_ns: u64) needs { std.sys.Clock } {
+    let fb = st.overlay.feedback
+    if fb.missed.len() == 0 { return () }
+    let seen = fb.missed_shown_ns > 0 && st.panel.last_hidden_ns >= fb.missed_shown_ns + MISSED_SEEN_NS
+    let stale = now_ns > fb.missed_at_ns + MISSED_STALE_NS
+    if seen || stale { return app_forget_missed_failure(mut st) }
+    let msg = fb.missed.clone()
+    if fb.missed_shown_ns == 0 { st.overlay.feedback.missed_shown_ns = std.sys.Clock.now() }
+    app_clear_toast(mut st)
+    st.overlay.toast = msg
+    st.overlay.feedback.kind = .Report
+    st.overlay.toast_until_ns = now_ns + failure_ns(st.overrides.values)
+    st.overlay.feedback.phase = ToastPhase.Failure
+    st.overlay.feedback.announce = true
+    st.dirty = true
+}
+
+/// Show feedback in the footer toast; on live runs also pop a non-activating floating HUD toast
+/// while the panel is hidden and announce the message for VoiceOver.
+priv fn app_notify_hud(mut st: LauncherState, host: HostHandle, msg: str, ttl_ms: u64, now_ns: u64) needs { Notify } {
+    if msg.len() == 0 { return () }
+    app_set_toast(mut st, msg, now_ns)
+    if audio_feedback_target(st.visible, st.run_mode()) is AudioFeedbackTarget.FloatingToast {
+        host_ai_toast(host, app_message_said(st, msg), if st.overrides.values.message_seconds > MESSAGE_SECONDS_MIN { std.num.max(ttl_ms, message_ns(st.overrides.values) / 1_000_000) } else { ttl_ms })
+    }
+    host_announce(host, st.overlay.toast)
+}
+
+/// Reserve the slot silently so short operations never flash a progress indicator.
+priv fn app_begin_feedback(mut st: LauncherState) -> u64 {
+    app_clear_toast(mut st)
+    st.dirty = true
+    st.overlay.feedback.generation
+}
+
+priv fn app_show_feedback(mut st: LauncherState, generation: u64, phase: ToastPhase, msg: str, now_ns: u64) {
+    if generation != st.overlay.feedback.generation || !st.visible { return () }
+    if phase is ToastPhase.Pending && st.overlay.feedback.phase is ToastPhase.Pending { return () }
+    if phase is ToastPhase.Pending {
+        st.overlay.toast = app_message_said(st, msg)
+        st.dirty = true
+    } else if phase is ToastPhase.Failure {
+        app_show_words(mut st, msg, now_ns)
+    } else {
+        app_set_toast(mut st, msg, now_ns)
+    }
+    st.overlay.feedback.phase = phase
+    st.overlay.feedback.kind = .Report
+    st.overlay.feedback.announce = true
+}
+
+/// Consume the focused-row transition too, so the same exit isn't spoken twice.
+priv fn app_footer_announcement(mut st: LauncherState) -> str {
+    if st.overlay.actions.recording() && st.overlay.actions.rec.announce {
+        st.overlay.actions.rec.announce = false
+        return recorder_notice(st.overlay.actions.rec, !st.platform.is_macos())
+    }
+    if st.mode is ViewMode.FileTools && st.files.announced != st.files.run.phase {
+        st.files.announced = st.files.run.phase
+        if file_missing(st.files) { return tool_install_text(st.files.run.tool) }
+        return file_status(st.files)
+    }
+    let use_in = use_in_said(mut st)
+    if use_in.len() > 0 { return use_in }
+    let running = app_running_announcement(mut st)
+    if st.overlay.feedback.announce {
+        st.overlay.feedback.announce = false
+        if st.overlay.shortcut_undo is .Some(u) {
+            let key = if st.platform.is_macos() { "Command Z" } else { "Control Z" }
+            return "${u.label} ${u.message}. $key to undo."
+        }
+        if proc_panel_active(st) && st.live.inspector.editing > 0 && st.live.inspector.save_error.len() > 0 { return st.live.inspector.save_error.clone() }
+        if st.overlay.fields_gallery is .Some(gallery) && gallery.view_of()[0].keyword.value == ";pf" { return FIELDS_ERROR }
+        return st.overlay.toast.clone()
+    }
+    if st.catalog.quitting.next_ns > 0 && st.catalog.quitting.generation == st.overlay.feedback.generation
+        && st.selected < st.rows.len() && st.rows[st.selected].copy_text == st.catalog.quitting.path {
+        return ""
+    }
+    running
+}

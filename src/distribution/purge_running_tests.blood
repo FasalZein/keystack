@@ -1,0 +1,192 @@
+/// Remove while a copy of the extension runs (delivery_pump in window.blood).
+namespace switchblade
+
+/// An open copy "sample" with one line for its log, an uncounted refusal and, when `waiting`, values and passwords that could not be saved yet.
+priv fn prun_open(mut st: LauncherState, values: plugin.host.PluginKv, waiting: bool)
+    needs { Store, std.sys.Fs, plugin.host.Entropy, std.sys.Clock } fails { std.sys.IoError } {
+    let wasm = pst_init_calls_wasm([.LogWrite { level: .Info, message: "opened" }])
+    let ctx = plugin.InitContext { trigger: .Command { name: "open", arg: "" }, plugin: plugin.Info { slug: "sample", version: "0.1.0" },
+        selection: .None, env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false }, now_ms: 1_000, mono_ms: 1, last_trap: .None }
+    let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+    let .Ok((inst, _)) = plugin.host.PluginInstance.spawn(wasm.view_of(), plugin.Grants { store: true, secrets: true }, plugin.host.Config {}, values,
+        values, ctx, turn) else { assert false; return }
+    assert inst.logs().len() == 1
+    st.live.plugin.slug = "sample"
+    st.live.plugin.instance_id = 7
+    if waiting {
+        for secrets in [false, true] {
+            let path = plugin_data_path(st.home, "sample", secrets)
+            std.sys.Fs.make_dir_all(path)?
+            plugin_persist_kv(mut st, "sample", 7, mut inst, secrets)
+            std.sys.Fs.remove_tree(path)?
+        }
+        assert st.live.plugin_root.pending_saves.len() == 2
+    }
+    st.live.plugin.inst = .Some(move inst)
+    plugin_used_refused(mut st, "sample", "clipboard")
+}
+
+/// Ask for "VERB:SLUG" in the window, answer yes and apply it.
+priv fn prun_apply(mut st: LauncherState, host: HostHandle, action: str) -> str
+    needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let d = Develop { page: .Tests }
+    let _ = develop_step(mut d, .Browse)
+    let _ = develop_step(mut d, .Inspect(action.clone()))
+    delivery_pump(mut st, host, mut d)
+    assert develop_step(mut d, .Commit)
+    delivery_pump(mut st, host, mut d)
+    d.notice.clone()
+}
+
+priv fn prun_left(home: str, slug: str) -> str needs { Store } {
+    let left: Vec<str> = []
+    for kind in plugin_data_kinds() {
+        if !(Store.read_private_checked(plugin_kind_path(home, slug, kind)) is .Missing) { left.push(plugin_kind_label(kind)) }
+    }
+    std.text.join(left, ", ")
+}
+
+test "an open copy writes nothing back after Remove with Data, and Remove keeps what it had waiting" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for purge in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-purge-open")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let dest = "${host_extensions_dir(home)}/sample"
+                std.sys.Fs.make_dir_all(dest)?
+                std.sys.Fs.make_dir_all(host_data_dir(home))?
+                assert ext_publish_install(dest, ext_manifest_starter("sample"), [], "dev:$tmp")
+                let st = test_launcher(.Root, false)
+                st.home = home.clone()
+                st.visible = true
+                let host = HostHandle { raw: 0 }
+                app_reload_extensions(mut st, host)
+                let values = plugin.host.PluginKv.new()
+                assert values.commit([plugin.StoreOp { key: "one", value: .Some([1]) }], .None) is .Ok
+                prun_open(mut st, values, true)?
+                let notice = prun_apply(mut st, host, if purge { "Purge:sample" } else { "Remove:sample" })
+                assert notice == "Removed Sample"
+                assert st.live.plugin.inst is .None && st.live.plugin_root.pending_saves.is_empty() && st.live.plugin_root.used.entries.is_empty()
+                if purge { assert prun_left(home, "sample") == "" } else {
+                    assert prun_left(home, "sample") == "saved values, passwords, log"
+                    for secrets in [false, true] { assert plugin_load_kv(plugin_data_path(home, "sample", secrets)) == values }
+                }
+            }
+        }
+    }
+}
+
+test "a search answer that lands after Remove with Data leaves no file" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-purge-late")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let host = HostHandle { raw: 0 }
+            let desk = plugin_turn_desk(true, 0)
+            defer plugin_turn_desk_close(move desk)
+            provide { PluginTurnsOn(desk) } {
+                let data: Vec<u8> = [0, 0, 0, 0]
+                let update: Vec<u8> = []
+                ptt_push_call(mut update, mut data, .LogWrite { level: .Info, message: "asked" })
+                ptt_push_i32(mut update, 1)
+                let view: Vec<u8> = []
+                let (p, l) = ptt_append_data(mut data, plugin.encode_view(plugin.inline([plugin.item("r1", "Server one")])))
+                ptt_push_write(mut view, p, l)
+                ptt_push_i32(mut view, 0)
+                let st = test_launcher(.Root, false)
+                ptn_setup(mut st, tmp, ptt_build_wasm([0x42, 0x01], update, view, data), 1)?
+                ptn_ask(mut st, host, "z")
+                ptn_land(mut st, host)
+                assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) > 0
+                ptn_ask(mut st, host, "zz")
+                assert st.live.plugin_root.turns_out == 1 && ptn_arrive(st)
+                let listed = st.catalog.exts.packs.clone()
+                assert prun_apply(mut st, host, "Purge:srv") == "Deleted the data of srv"
+                // Also when it is installed again before the answer lands.
+                st.catalog.exts.packs = move listed
+                app_plugin_turns_land(mut st, host, std.sys.Clock.now())
+                assert st.live.plugin_root.turns_out == 0
+                assert prun_left(st.home, "srv") == ""
+            }
+        }
+    }
+}
+
+test "a removal that fails keeps the rows and the sign-in" {
+    provide { std.sys.Host, Arena, AppTest, std.os.Libc } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-purge-fail")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.visible = true
+            let host = HostHandle { raw: 1 }
+            let dest = "${host_extensions_dir(st.home)}/demo"
+            std.sys.Fs.make_dir_all(dest)?
+            std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+            let text = "${asn_manifest("[\"auth.example.test\", \"api.example.test\"]")}\n[[commands]]\nname = \"find\"\ntitle = \"Find\"\nmode = \"inline\"\n"
+            assert ext_publish_install(dest, text, pt_build_wasm([0x42, 0x01], [0x41, 0x00], []), "dev:$tmp")
+            app_reload_extensions(mut st, host)
+            app_plugin_inline_sync_providers(mut st, host)
+            assert st.live.plugin_root.inline_providers.any(|p: InlineProvider| -> bool { p.slug == "demo" })
+            // Kept from an earlier run: the first answer brings the sign-in back.
+            let tokens = plugin.host.PluginKv.new()
+            let got = AccountGot { access: "demo-access-1", refresh: "demo-refresh-1", life_ms: 3_600_000 }
+            assert tokens.commit(account_token_ops("open", "login", ["auth.example.test", "api.example.test"], got, account_wall_ms()), .None) is .Ok
+            assert Store.write_private(plugin_secrets_path(st.home, "demo"), tokens.encode_text())
+            asn_send(mut st, 8, "https://api.example.test/me")
+            asn_answer(mut st, host, 8, 200)
+            assert st.live.http.accounts.len() == 1 && st.live.http.accounts[0].tokens.signed_in
+            let kept = Store.read_private(plugin_secrets_path(st.home, "demo"))
+            provide { Store.Refusing } { assert prun_apply(mut st, host, "Purge:demo") == "Cannot stage removal" }
+            assert Store.read_private(plugin_secrets_path(st.home, "demo")) == kept
+            assert st.catalog.exts.packs.any(|p: ExtPackSummary| -> bool { p.slug == "demo" })
+            app_plugin_inline_sync_providers(mut st, host)
+            assert st.live.plugin_root.inline_providers.any(|p: InlineProvider| -> bool { p.slug == "demo" })
+            app_accounts_step(mut st, host, account_now_ms())
+            asn_send(mut st, 9, "https://api.example.test/me")
+            asn_answer(mut st, host, 9, 200)
+            assert st.live.http.accounts.len() == 1 && st.live.http.accounts[0].tokens.signed_in
+        }
+    }
+}
+
+test "removed in a terminal while a copy is open: a purge stays, a plain removal keeps what had waited" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for purge in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-purge-two")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let dest = "${host_extensions_dir(home)}/sample"
+                std.sys.Fs.make_dir_all(dest)?
+                std.sys.Fs.make_dir_all(host_data_dir(home))?
+                assert ext_publish_install(dest, ext_manifest_starter("sample"), [], "dev:$tmp")
+                let st = test_launcher(.Root, false)
+                st.home = home.clone()
+                let host = HostHandle { raw: 0 }
+                app_reload_extensions(mut st, host)
+                let manifest = plugin_manifest(st, "sample")
+                assert manifest.manifest.starts_with(dest) && !manifest.installed.is_empty()
+                let old = plugin.host.PluginKv.new()
+                assert old.commit([plugin.StoreOp { key: "one", value: .Some([1]) }], .None) is .Ok
+                let values = old.clone()
+                assert values.commit([plugin.StoreOp { key: "two", value: .Some([2]) }], .None) is .Ok
+                prun_open(mut st, values, true)?
+                for secrets in [false, true] { assert Store.write_private(plugin_data_path(home, "sample", secrets), old.encode_text()) }
+                let .Ok(review) = delivery_remove(home, "sample", purge) else { assert false; return }
+                assert delivery_apply(home, review) is .Ok
+                // Still listed here: a first save of settings asks the disk, not the list.
+                assert plugin_save_revision(home, manifest, plugin_kind_file("sample", .Settings), 0, old) is .Conflict
+                app_reload_extensions(mut st, host)
+                app_plugin_close(mut st, host)
+                assert st.live.plugin.inst is .None && st.live.plugin_root.pending_saves.is_empty()
+                if purge { assert prun_left(home, "sample") == "" } else {
+                    assert prun_left(home, "sample") == "saved values, passwords"
+                    for secrets in [false, true] { assert plugin_load_kv(plugin_data_path(home, "sample", secrets)) == values }
+                }
+            }
+        }
+    }
+}

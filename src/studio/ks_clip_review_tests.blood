@@ -1,0 +1,229 @@
+namespace switchblade
+
+test "Reset Clipboard asks before it resumes history or link previews without deleting anything" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.overrides.clip_enabled = false
+        st.overrides.clip_enabled_set = true
+        let k = kt_open(st)
+        ks_test_page(mut k, "clipboard")
+        kt_cmd(mut k, .Actions)
+        kt_type(mut k, "defaults")
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        assert !st.overrides.clip_enabled && k.app.overlay is .Ask { ask } && ask.body.contains("history") && !ask.title.contains("delete")
+        st.overrides.link_previews = false
+        st.overrides.link_previews_set = true
+        kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+        assert ks_apply(mut k, mut st, mut vs, host, 2)
+        kt_step(mut k)
+        assert !st.overrides.link_previews && k.app.overlay is .Ask { ask } && ask.body.contains("link previews") && ask.body.contains("history")
+        let dir = std.os.env("KS_CONFIRM_PROOF_DIR") ?? ""
+        if !dir.is_empty() {
+            provide { ui.WindowHost } {
+                assert ks_window_render(mut st, KsProof { path: "$dir/clipboard-reset.png", audit: true,
+                    route: KsRoute { page: "settings", sub: "clipboard" }, keys: ["actions", "=defaults", "enter"] })
+            }
+        }
+        kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+        assert ks_apply(mut k, mut st, mut vs, host, 3)
+        assert st.overrides.clip_enabled && st.clipboard.recording && st.overrides.link_previews
+    }
+}
+
+test "Clipboard arrows stop at the bounds, and a section with no loss needs no question" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.overrides.clip_retention = .Forever
+        st.clipboard.retention = .Forever
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "old", 1)]
+        let k = kt_open(st)
+        ks_test_page(mut k, "clipboard")
+        kt_reveal(mut k)
+        kt_key(mut k, .Down, ui.slab.Mods {})
+        assert !ks_actions(k.app).any(|a: KsAction| -> bool { a.title == "Next value" && a.enabled })
+        for key in [ui.slab.KeyIn.Right, .Enter] {
+            kt_key(mut k, key, ui.slab.Mods {})
+            if key is .Enter {
+                assert k.app.overlay is .Actions { sel: 8 } && k.app.wants.is_empty()
+                kt_key(mut k, .Enter, ui.slab.Mods {})
+            }
+            let _ = ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k)
+            assert k.app.overlay is .None && st.overrides.clip_retention == .Forever && st.clipboard.items.len() == 1
+        }
+        kt_key(mut k, .Left, ui.slab.Mods {})
+        assert ks_apply(mut k, mut st, mut vs, host, 2)
+        kt_step(mut k)
+        assert k.app.overlay is .Ask { ask } && ask.title.contains("1 clip") && ask.body.contains("1 year")
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        st.clipboard.items[0].pinned = true
+        kt_cmd(mut k, .Actions)
+        kt_type(mut k, "defaults")
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        assert ks_apply(mut k, mut st, mut vs, host, 3)
+        assert k.app.overlay is .None && st.overrides.clip_retention == .Quarter && st.clipboard.items.len() == 1
+    }
+}
+
+test "Clipboard count limit counts again after another copy and protects the newest 500" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Settings, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        app_settings_set_tab(mut st, mut vs, host, .Clipboard)
+        // History Size sits first under Limits since the Clipboard tab nests it (#1517).
+        app_open_settings_group(mut st, .Limits, 0)
+        assert settings_selected_row(st) == .Some(SettingRow.ClipMaxItems)
+        let now = now_epoch_s()
+        st.clipboard = ClipboardHistory.new()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        for i in 0..501 { assert ClipboardHistory.record(mut st.clipboard, "clip $i", now) }
+        app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 1)
+        assert st.panel.settings.clip_review is .Some(first) && first.victims.len() == 1
+        assert ClipboardHistory.record(mut st.clipboard, "latest", now)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 2)
+        assert st.panel.settings.clip_review is .Some(second) && second.victims.len() == 2
+        assert st.clipboard.items.len() == 502
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 3)
+        assert st.panel.settings.clip_review is .None && st.clipboard.items.len() == 502
+        undo_run_due(mut st, host, 3 + 8_000_000_000)
+        assert st.panel.settings.clip_review is .None && st.clipboard.items.len() == 500
+        assert st.clipboard.items[0].text == "latest" && st.clipboard.items[499].text == "clip 2"
+    }
+}
+
+test "unrelated clipboard actions never prune, and a rejected retention change leaves the clips intact" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_clip_refused")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Settings, false)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "old", 1)]
+            app_settings_step_row(mut st, host, .ClipEnterAction, true, 1)
+            assert st.clipboard.items.len() == 1 && st.clipboard.enter_action == .Copy
+            st.settings_file.enabled = true
+            assert host_write_config_text(st.home, SETTINGS_FILE, "broken")
+            assert settings_file_poll(mut st, host, 2)
+            st.overrides.clip_retention = .Forever
+            st.clipboard.retention = .Forever
+            app_settings_step_row(mut st, host, .ClipRetention, false, 3)
+            assert clip_review_open(st)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 4)
+            undo_run_due(mut st, host, 4 + 8_000_000_000)
+            assert st.overlay.toast.contains("save") && !clip_review_open(st)
+            assert st.overrides.clip_retention == .Forever && st.clipboard.items.len() == 1
+        }
+    }
+}
+
+
+test "Clipboard reset confirms the exact unpinned victims and rechecks before committing" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        for section in [true, false] {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.overrides.clip_retention = .Forever
+            st.clipboard.retention = .Forever
+            st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "old", 1), clip_make_entry(ClipId { raw: 2 }, "kept", 2)]
+            st.clipboard.items[1].pinned = true
+            let k = kt_open(st)
+            assert ks_go(mut k.app, KsRoute { page: "settings", sub: "clipboard" })
+            k.win.invalidate()
+            kt_step(mut k)
+            kt_reveal(mut k)
+            kt_key(mut k, .Down, ui.slab.Mods {})
+            assert k.win.eph.focus == ks_set_row_id(.ClipRetention)
+            for cancel in [true, false] {
+                if section {
+                    kt_cmd(mut k, .Actions)
+                    kt_type(mut k, "defaults")
+                    kt_key(mut k, .Enter, ui.slab.Mods {})
+                } else { kt_key(mut k, .Backspace, ui.slab.Mods { cmd: true }) }
+                let _ = ks_apply(mut k, mut st, mut vs, host, 1)
+                kt_step(mut k)
+                assert k.app.overlay is .Ask { ask } && ask.title.contains("1 clip")
+                assert st.overrides.clip_retention == .Forever && st.clipboard.items.len() == 2
+                if cancel {
+                    // The red answer can be reached now; plain Return on it still only closes the question.
+                    kt_key(mut k, .Tab, ui.slab.Mods {})
+                    kt_key(mut k, .Enter, ui.slab.Mods {})
+                    assert k.app.overlay is .None && k.app.wants.len() == 0
+                }
+            }
+            st.clipboard.items.push(clip_make_entry(ClipId { raw: 3 }, "also old", 3))
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 2)
+            kt_step(mut k)
+            assert k.app.overlay is .Ask { ask } && ask.title.contains("2 clips")
+            assert st.overrides.clip_retention == .Forever && st.clipboard.items.len() == 3
+            st.clipboard.items[2].id = ClipId { raw: 4 }
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 3)
+            kt_step(mut k)
+            assert k.app.overlay is .Ask { .. } && st.clipboard.items.len() == 3
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 4)
+            // The delete waits for its Undo time (undo_offer.blood).
+            assert st.clipboard.items.len() == 3 && undo_wait_open(st)
+            undo_run_due(mut st, host, 4 + 8_000_000_000)
+            assert st.overrides.clip_retention == .Quarter && st.clipboard.items.len() == 1 && st.clipboard.items[0].pinned
+            assert st.overlay.toast.contains("Deleted 2 clips")
+        }
+    }
+}
+
+test "Window Clipboard reset reviews lower count and byte limits without relying on expiry" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        for platform in [Platform.MacOS, .Windows, .Linux] {
+            for count in [true, false] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.platform = platform
+                let vs = LauncherViewState.new()
+                let host = HostHandle { raw: 0 }
+                let now = now_epoch_s()
+                st.clipboard = ClipboardHistory.new()
+                if count {
+                    st.overrides.clip_max_items = .Unlimited
+                    st.clipboard.max_items = .Unlimited
+                    for i: u32 in 1..2003 { st.clipboard.items.push(clip_make_entry(ClipId { raw: i }, "Clip $i", now)) }
+                } else {
+                    st.overrides.clip_max_bytes = .Unlimited
+                    st.clipboard.max_bytes = .Unlimited
+                    // Eviction always protects the newest item.
+                    st.clipboard.items.push(clip_make_entry(ClipId { raw: 2 }, "Keep", now))
+                    st.clipboard.items.push(clip_make_image_entry(ClipId { raw: 1 }, "", 1, 1, ClipMaxBytes.Mb512.cap() + 1, now))
+                }
+                let before = st.clipboard.items.len()
+                let k = kt_open(st)
+                ks_test_page(mut k, "clipboard")
+                for confirm in [false, true] {
+                    kt_cmd(mut k, .Actions)
+                    kt_type(mut k, "defaults")
+                    kt_key(mut k, .Enter, ui.slab.Mods {})
+                    assert ks_apply(mut k, mut st, mut vs, host, 1)
+                    kt_step(mut k)
+                    assert k.app.overlay is .Ask { ask } && ask.shortcut_only && ask.title.contains(if count { "delete 2 clips" } else { "delete 1 clip" })
+                    assert st.clipboard.items.len() == before
+                    kt_key(mut k, .Enter, ui.slab.Mods { cmd: confirm })
+                    if !confirm { assert k.app.wants.is_empty() && st.clipboard.items.len() == before }
+                }
+                assert ks_apply(mut k, mut st, mut vs, host, 2)
+                assert st.clipboard.items.len() == before
+                undo_run_due(mut st, host, 2 + 8_000_000_000)
+                assert st.clipboard.items.len() == (if count { 2000 } else { 1 })
+                assert st.clipboard.max_items == .TwoThousand && st.clipboard.max_bytes == .Mb512
+            }
+        }
+    }
+}

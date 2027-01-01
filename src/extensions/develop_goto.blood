@@ -1,0 +1,79 @@
+/// Open in Editor at the line of a build error, through VS Code's command line. The key only queues the
+/// file; the frame loop starts the command and keeps drawing while it runs. One file at a time: a second
+/// Return on the way opens nothing, and a failure never hands the file to another editor.
+namespace switchblade
+
+/// After this the command counts as started: a cold VS Code may take long to answer.
+priv const DEVELOP_GOTO_WAIT_NS: u64 = 10_000_000_000
+
+priv enum DevelopGoto {
+    Idle,
+    Queued { program: str, path: str, src: str, line: u64 },
+    Running,
+}
+
+/// Take the file for the next frame; false when another one is still on its way.
+priv fn develop_goto_queue(mut st: LauncherState, program: str, path: str, src: str, line: u64) -> bool {
+    if !(st.rt.develop_goto is .Idle) { return false }
+    st.rt.develop_goto = .Queued { program: program.clone(), path: path.clone(), src: src.clone(), line }
+    true
+}
+
+/// How the start ended: with a status, or still running when nobody waits for it any more.
+@derive(Copy)
+priv enum DevelopGotoEnd { Opened, Failed, Left }
+
+priv fn develop_goto_watched(st: LauncherState) -> bool {
+    if !st.visible || st.should_quit { return false }
+    // A build that waits in the queue goes first.
+    !(st.overlay.develop is .Some(box) && box.view_of()[0].phase is .Queued(_))
+}
+
+priv fn develop_goto_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let .Queued { program, path, src, line } = std.mem.replace(mut st.rt.develop_goto, .Running) else { st.rt.develop_goto = .Idle; return }
+    let end = develop_goto_wait(host, mut st, mut vs, mut events, mut clip, program, develop_goto_args(path, line))
+    st.rt.develop_goto = .Idle
+    let said = match end {
+        .Opened => "Opened $src. The error is on line $line."
+        .Failed => "VS Code couldn’t open $src. The error is on line $line."
+        .Left => ""
+    }
+    if end is .Failed { app_fail_toast(mut st, said, std.sys.Clock.now()) }
+    let box = std.mem.replace(mut st.overlay.develop, .None) ?? return
+    let d = box.take()
+    // Only the line this start wrote: a newer notice stays.
+    if d.notice == develop_goto_notice(src, line) { d.notice = said }
+    box.set(move d)
+    st.overlay.develop = .Some(move box)
+    st.dirty = true
+}
+
+priv fn develop_goto_notice(src: str, line: u64) -> str {
+    "Opening $src in VS Code at line $line…"
+}
+
+priv fn develop_goto_wait(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], program: str, args: Vec<str>) -> DevelopGotoEnd
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, opts) ?? return .Failed
+    let status: Option<std.sys.Exit> = .None
+    let deadline = std.sys.Clock.now() + DEVELOP_GOTO_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        status = std.sys.IoChild.try_wait(mut child) ?? Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
+        if status is .Some || !develop_goto_watched(st) { break }
+        app_pump_frame(host, mut st, mut vs, std.num.min<u64>(16, app_next_wait_ms(st, vs)), mut events, mut clip)
+    }
+    if status is .Some(code) {
+        let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown
+        return if code == (std.sys.Exit.Code { code: 0 }) { .Opened } else { .Failed }
+    }
+    // Still starting: leave it alone. Ending it here could close the window it is about to open.
+    match std.sys.IoChild.detach(move child) {
+        .Ok => ()
+        .Err(std.sys.IoDetachError { child: rest, error: _ }) => std.sys.IoChild.abort(move rest)
+    }
+    .Left
+}

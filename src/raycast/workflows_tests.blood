@@ -1,0 +1,162 @@
+namespace switchblade
+
+/// Real worker and dispatcher; the transport provides a captured public GET
+/// response. No personal clipboard and no network in the normal test suite.
+priv fn flow_wait(mut state: RaySession, host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState,
+    mut events: [ui.HostEvent], mut clip: [u8], run: JsRun, mut broker: JsBroker, auth: PluginAuthority, mut out: plugin.host.TurnOutcome, response: str)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, HttpSimControl } {
+    let started = std.sys.Clock.now()
+    let delivered = false
+    loop {
+        assert std.sys.Clock.now() - started < JS_DEADLINE_NS && !js_finished(run)
+        if ray_step(mut state, host, mut st, run, mut broker, auth, mut out) is .Err(reason) {
+            let _ = std.os.eprint("Raycast workflow failed: $reason\n") ?? ()
+            assert false
+        }
+        if !delivered && js_pending_http(run).is_some() {
+            assert !response.is_empty()
+            let requests = HttpSimControl.requests()
+            assert requests.len() > 0
+            let request = requests[requests.len() - 1]
+            assert request.url == "https://icanhazdadjoke.com/" && request.method == "GET" && request.body_len == 0
+            HttpSimControl.push_event(sim_http_resp(request.req_id, 200, response, 0), false)
+            app_http_on_ready(mut st, mut vs, host, std.sys.Clock.now())
+            delivered = true
+        }
+        if state.phase is .Showing { .. } && st.live.plugin.script is .Idle { break }
+        app_pump_frame(host, mut st, mut vs, 4, mut events, mut clip)
+    }
+}
+
+priv fn flow_type(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, values: Vec<str>)
+    needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    for i in 0..values.len() {
+        if i > 0 { app_handle_key(mut st, mut vs, host, KEY_TAB, 0, std.sys.Clock.now()) }
+        app_plugin_form_insert(mut st, host, values[i], std.sys.Clock.now())
+    }
+}
+
+priv fn workflow_session(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], dir: str,
+    slug: str, response: str) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env,
+        switchblade_host.DesktopHost, ui.WindowHost, ClipboardSimControl, HttpSimControl } {
+    let .Some(auth) = plugin_current_authority(st, st.live.plugin.instance_id) else { assert false; return }
+    let .Queued(event) = st.live.plugin.script.clone() else { assert false; return }
+    script_step(mut st.live.plugin, .Begin)
+    let code = Extensions.read_wasm(auth.pack.wasm_path)
+    let source = ext_script_source(code.view_of()) ?? { assert false; return () }
+    let run = JsRun.new(JsScript { binary: "$dir/keystack-raycast", file: "session.ray.js", source, query: "" }, event)
+    let now = std.sys.Clock.now()
+    let state = RaySession { last_input: now, approved_at: now, phase: .Rendering { gesture: run.gesture, queued: .None, checkpoint: true } }
+    let empty = plugin.host.PluginKv.new()
+    let kv = if auth.pack.wasm_grants.store { ray_values_load(st.home, slug) } else { plugin.host.PluginKv.new() }
+    let broker = JsBroker.new(auth.pack.wasm_grants, auth.pack.wasm_grants, kv, empty)
+    let out = script_empty_outcome()
+    let joined = scope {
+        let task = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+        flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+        raycast_proof(mut st, "workflow-$slug-open")
+        let before = ClipboardSimControl.writes().len()
+        if slug == "css-calculations" || slug == "loan-calculator" {
+            assert st.live.plugin.view is .Form(_)
+            if slug == "css-calculations" { flow_type(mut st, mut vs, host, ["16", "32"]) }
+            else { flow_type(mut st, mut vs, host, ["10000", "5", "0", "6"]) }
+            raycast_proof(mut st, "workflow-$slug-typed")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+            raycast_proof(mut st, "workflow-$slug-result")
+            if slug == "css-calculations" {
+                let writes = ClipboardSimControl.writes()
+                assert writes.len() == before + 1 && writes[before].value == "clamp(1rem, 0.6341rem + 1.561vw, 2rem)"
+            } else {
+                assert st.live.plugin.flat_items.len() > 0 && st.live.plugin.flat_items[0].title == "Total Payments"
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+                flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+                assert st.live.plugin.view is .Form(_) && plugin_form_get_value(st.live.plugin, "loanAmount") == .Some(.Text("10000"))
+                raycast_proof(mut st, "workflow-$slug-pop")
+            }
+        } else if slug == "dad-jokes" {
+            assert st.live.plugin.view is .Detail(d) && d.markdown.len() > 6 && !d.markdown.contains("Loading")
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, std.sys.Clock.now())
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, std.sys.Clock.now())
+            raycast_proof(mut st, "workflow-$slug-copy")
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+            flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+            let writes = ClipboardSimControl.writes()
+            assert writes.len() == before + 1 && response.contains(writes[before].value)
+        } else {
+            assert st.live.plugin.view is .List(lv) && !lv.show_detail
+            st.query = "application/zip"
+            app_plugin_on_query(mut st, host, std.sys.Clock.now())
+            flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+            assert st.live.plugin.flat_items.len() == 1
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, std.sys.Clock.now())
+            app_handle_key(mut st, mut vs, host, 'd', MOD_CMD | MOD_SHIFT, std.sys.Clock.now())
+            flow_wait(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out, response)
+            assert st.live.plugin.view is .List(lv) && lv.show_detail
+            assert ray_flush(host, mut st, mut vs, mut events, mut clip, auth, kv.rev(), broker.host.kv)
+            assert plugin_load_kv(plugin_kv_path(st.home, slug)).get("state:settings") == .Some(std.bytes.of_str("true"))
+            raycast_proof(mut st, "workflow-$slug-saved")
+        }
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now())
+        if st.mode is .Plugin { app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, std.sys.Clock.now()) }
+        assert st.mode is .Root && !ray_active(st, auth)
+        js_abort(run, mut broker, mut out)
+        std.tasks.Task.join(move task)
+    }
+    assert joined is .Ok
+    let _ = js_finish(move run, mut broker, mut out)
+}
+
+test "imported commands fetch, calculate, push and pop, save, and run without a view" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, ClipboardSimStore, HttpSimStore } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Clipboard.Sim, Http.Sim, ui.WindowHost, Panel.Live } {
+            let dir = std.os.env("KS_RAYCAST_FLOW_DIR") ?? ""
+            if dir.is_empty() { test_left_out("Raycast workflows: see src/raycast/README.md"); return }
+            let response = std.sys.Fs.read_text("$dir/raycast/flows/joke.json")?
+            for slug in ["dad-jokes", "css-calculations", "loan-calculator", "http-mime", "markdown-table-generator"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-workflow")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                std.sys.Fs.make_dir_all("$tmp/share")?
+                let home = resolve_store_home("/Users/demo", tmp)
+                let folder = "$dir/raycast/flows/$slug"
+                let manifest = std.sys.Fs.read_text("$folder/switchblade.toml")?
+                let parsed = parse_ext_manifest(manifest, true)
+                assert parsed.ok
+                let code = std.sys.Fs.read("$folder/main.raycast")?
+                assert ext_cli_finish_install(home, manifest, parsed.manifest, code, true) == 0
+                let st = test_launcher(.Root, false)
+                st.home = home.clone()
+                st.visible = true
+                st.rt.synthetic_catalog = true
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                let path = "${host_extensions_dir(home)}/$slug/switchblade.toml"
+                let installed = parse_ext_manifest(std.sys.Fs.read_text(path)?, true)
+                let seen: Map<str, bool> = Map.new()
+                assert st.catalog.exts.register_manifest(mut seen, installed.manifest, .UserExt, path, "", "")
+                let pack = st.catalog.exts.packs[0].clone()
+                let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+                assert !review.approved && ext_approval_approve(home, pack, review)
+                let cmd = st.catalog.exts.items[0].clone()
+                app_launch_ext_cmd(mut st, mut vs, host, cmd, "", std.sys.Clock.now())
+                if slug == "markdown-table-generator" {
+                    assert st.live.plugin.argument_prompt.is_some()
+                    flow_type(mut st, mut vs, host, ["2", "3"])
+                    raycast_proof(mut st, "workflow-$slug-arguments")
+                    let before = ClipboardSimControl.writes().len()
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, std.sys.Clock.now())
+                    assert st.mode is .Root && st.live.plugin.no_view
+                    script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/keystack-js")
+                    let writes = ClipboardSimControl.writes()
+                    assert writes.len() == before + 1 && writes[before].value.contains("Cell 2-3") && !writes[before].value.contains("Cell 3-1")
+                    assert st.mode is .Root && !script_active(st.live.plugin)
+                } else { workflow_session(host, mut st, mut vs, mut events, mut clip, dir, slug, response) }
+                raycast_proof(mut st, "workflow-$slug-back")
+                assert ext_cli_remove(["ext", "remove", slug.clone()], home) == 0
+                assert !(try std.sys.Fs.stat(ray_store_dir(home, slug))).is_ok()
+            }
+        }
+    }
+}

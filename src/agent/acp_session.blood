@@ -1,0 +1,190 @@
+/// One ACP agent child: spawned with two-way pipes (std.sys.spawn_io, macOS, Linux and Windows),
+/// in its own process group, with a cleaned environment. The UI thread calls acp_session_pump
+/// each tick; only the worker waits on the agent.
+namespace switchblade
+
+priv const ACP_LOST: str = "The agent stopped unexpectedly."
+priv const ACP_PI_TIMEOUT: str = "Pi did not confirm that Keystack's approval extension is active within 60 seconds, so no message was sent."
+
+/// How long a permission question may stay open before it is rejected (10 minutes).
+pub const ACP_PERMISSION_TIMEOUT_NS: u64 = 600 * 1_000_000_000
+/// How long the agent may take to answer initialize and open the session (60 seconds).
+pub const ACP_START_TIMEOUT_NS: u64 = 60 * 1_000_000_000
+/// Most bytes queued for an agent that does not read: past it the agent counts as stuck (64 MiB).
+pub const ACP_OUTQ_MAX: u64 = 64 * 1024 * 1024
+/// Stderr kept for diagnostics; the count of dropped bytes is reported, not hidden.
+pub const ACP_STDERR_KEEP: u64 = 16 * 1024
+
+pub struct AcpSession {
+    pub conn: AcpConn,
+    pub ticket: str = "",
+    pub stderr_tail: std.bytes.Bytes,
+    pub stderr_dropped: u64,
+    /// Bytes waiting for the child's stdin; written only as fast as the pipe accepts them.
+    pub outq: std.bytes.Bytes,
+    priv framer: AcpFramer,
+    priv worker: Vec<AcpWorker>,
+    priv exchange: AcpExchange = AcpExchange.Idle,
+    priv started_ns: u64,
+    pub pump_wait_ns: u64,
+    pub permission_timeout_ns: u64,
+    pub start_timeout_ns: u64,
+}
+
+pub struct AcpLaunch {
+    pub program: str,
+    pub args: Vec<str>,
+    pub env: Vec<str>,
+    pub cwd: str,
+    /// A Windows .cmd or .bat shim: start it as cmd.exe /d /s /c with acp_win_cmd_raw.
+    pub via_cmd: bool = false,
+    pub proto: AcpProto = AcpProto.Acp,
+    /// Pi: the nonce the approval extension must report (also passed in its environment).
+    pub guard_nonce: str = "",
+}
+
+/// The guard is installed atomically in a separate, private directory before each start.
+priv fn acp_pi_launch(pi_program: str, via_cmd: bool, guard_path: str, nonce: str, cwd: str) -> Option<AcpLaunch> needs { Store, std.sys.Env, std.sys.Fs } {
+    if (try std.sys.Fs.lstat(guard_path)).ok() is .Some(old) && !(old.kind is std.sys.FileKind.File) { return .None }
+    if !host_write_private_path(guard_path, ACP_PI_GUARD_TS) { return .None }
+    let meta = std.sys.Fs.lstat(guard_path) ?? return .None
+    if !std.os.windows() && meta.mode & 511u16 != 384u16 { return .None }
+    if !(meta.kind is std.sys.FileKind.File) || (std.sys.Fs.read_text(guard_path) ?? "") != ACP_PI_GUARD_TS { return .None }
+    let env = acp_clean_env(std.sys.Env.vars(), [(ACP_PI_GUARD_NONCE_ENV, nonce.clone())])
+    .Some(AcpLaunch { program: pi_program.clone(), args: acp_pi_args(guard_path), env, cwd: cwd.clone(), via_cmd, proto: AcpProto.PiRpc, guard_nonce: nonce.clone() })
+}
+
+/// Builds the launch for a resolved backend with the cleaned environment.
+pub fn acp_launch_of(program: str, args: Vec<str>, env_extra: Vec<(str, str)>, cwd: str) -> AcpLaunch needs { std.sys.Env } {
+    AcpLaunch { program: program.clone(), args: args.clone(), env: acp_clean_env(std.sys.Env.vars(), env_extra), cwd: cwd.clone() }
+}
+
+/// Starts the child and sends initialize. A spawn failure returns a session already Failed.
+pub fn acp_session_start(launch: AcpLaunch, open: AcpOpen, client_version: str) -> (AcpSession, Vec<AcpOutput>) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Threads, std.tasks.Tasks } {
+    let s = AcpSession {
+        conn: if launch.proto == AcpProto.PiRpc { AcpConn.new_pi(launch.guard_nonce) } else { AcpConn.new() }, stderr_tail: std.bytes.Bytes.new(), stderr_dropped: 0, outq: std.bytes.Bytes.new(), framer: AcpFramer.new(),
+        worker: Vec.new_linear<AcpWorker>(), started_ns: std.sys.Clock.now(), pump_wait_ns: 1_000_000,
+        permission_timeout_ns: ACP_PERMISSION_TIMEOUT_NS, start_timeout_ns: ACP_START_TIMEOUT_NS,
+    }
+    let cmd = std.sys.command(launch.program)
+    if launch.via_cmd {
+        match acp_win_cmd_raw(launch.program, launch.args) {
+            .Some(raw) => cmd = std.sys.Command.win_shell(acp_win_cmd_exe(), raw)
+            .None => {
+                let p = launch.program.clone()
+                let outs = acp_step(mut s.conn, AcpInput.ChildLost { reason: "Keystack cannot start $p safely through cmd.exe." })
+                let ui0: Vec<AcpOutput> = []
+                acp_session_apply(mut s, outs, mut ui0)
+                return (s, ui0)
+            }
+        }
+    } else {
+        for a in launch.args { std.sys.arg(mut cmd, a) }
+    }
+    if launch.cwd.len() > 0 { std.sys.in_dir(mut cmd, launch.cwd) }
+    cmd.env = .Some(launch.env.clone())
+    let ui: Vec<AcpOutput> = []
+    if !acp_worker_start(mut s, cmd) {
+        let p = launch.program.clone()
+        let outs = acp_step(mut s.conn, AcpInput.ChildLost { reason: "Could not start $p." })
+        acp_session_apply(mut s, outs, mut ui)
+        return (s, ui)
+    }
+    let outs = acp_step(mut s.conn, AcpInput.Start { cwd: launch.cwd.clone(), open: open.clone(), client_version: client_version.clone() })
+    acp_session_apply(mut s, outs, mut ui)
+    (s, ui)
+}
+
+/// Runs a UI command (prompt, cancel, answer, mode, option, close) and returns UI events.
+pub fn acp_session_input(mut s: AcpSession, input: AcpInput) -> Vec<AcpOutput> needs { std.sys.Process } {
+    let ui: Vec<AcpOutput> = []
+    let outs = acp_step(mut s.conn, input)
+    acp_session_apply(mut s, outs, mut ui)
+    ui
+}
+
+/// Performs Send and Kill; everything else goes to the UI.
+priv fn acp_session_apply(mut s: AcpSession, outs: Vec<AcpOutput>, mut ui: Vec<AcpOutput>) needs { std.sys.Process } {
+    for o in outs {
+        match o {
+            AcpOutput.Send { line } => {
+                if !acp_session_write(mut s, line) {
+                    let more = acp_step(mut s.conn, AcpInput.ChildLost { reason: "The agent stopped reading its input." })
+                    acp_session_apply(mut s, more, mut ui)
+                }
+            }
+            AcpOutput.Kill => acp_worker_kill(mut s)
+            _ => ui.push(o.clone())
+        }
+    }
+}
+
+/// The next pump hands these bytes to the worker, in order.
+priv fn acp_session_write(mut s: AcpSession, line: str) -> bool {
+    if s.worker.is_empty_linear() { return false }
+    let pending = match s.exchange { .Idle => 0, .Sent { bytes, .. } => bytes }
+    if pending + s.outq.len() + line.len() + 1 > ACP_OUTQ_MAX { return false }
+    s.outq.push_str(line)
+    s.outq.push_byte('\n')
+    true
+}
+
+priv fn acp_session_keep_stderr(mut s: AcpSession, chunk: std.bytes.Bytes) {
+    for i in 0..chunk.len() {
+        if s.stderr_tail.len() >= ACP_STDERR_KEEP {
+            s.stderr_dropped += 1
+        } else {
+            s.stderr_tail.push_byte(chunk.byte(i))
+        }
+    }
+}
+
+priv fn acp_session_frames(mut s: AcpSession, frames: Vec<AcpFrame>, now: u64, mut ui: Vec<AcpOutput>) needs { std.sys.Process } {
+    for f in frames {
+        let input = match f {
+            AcpFrame.Line { text } => AcpInput.Line { text: text.clone(), now_ns: now }
+            AcpFrame.Oversize { bytes } => AcpInput.Dropped { what: "a message of $bytes bytes, over the 16 MiB limit" }
+            AcpFrame.BadUtf8 { bytes } => AcpInput.Dropped { what: "a $bytes-byte line that is not UTF-8" }
+        }
+        let outs = acp_step(mut s.conn, input)
+        acp_session_apply(mut s, outs, mut ui)
+    }
+}
+
+/// Reads what the agent wrote, notices exits and timeouts. Call it from the UI loop.
+pub fn acp_session_pump(mut s: AcpSession) -> Vec<AcpOutput> needs { std.sys.Process, std.sys.Clock } {
+    let ui: Vec<AcpOutput> = []
+    if s.worker.is_empty_linear() { return ui }
+    let now = std.sys.Clock.now()
+    let reply = acp_worker_poll(mut s, now)
+    if reply is .Some(r) {
+        acp_session_keep_stderr(mut s, r.err)
+        let frames = acp_frame_feed(mut s.framer, r.out.view_of())
+        acp_session_frames(mut s, frames, now, mut ui)
+    }
+    if reply is .Some(r) && r.lost {
+        let rest = acp_frame_finish(mut s.framer)
+        acp_session_frames(mut s, rest, now, mut ui)
+        let outs = acp_step(mut s.conn, AcpInput.ChildLost { reason: ACP_LOST })
+        acp_session_apply(mut s, outs, mut ui)
+        acp_worker_kill(mut s)
+        return ui
+    }
+    if s.conn.phase == AcpPhase.Starting && now - s.started_ns > s.start_timeout_ns {
+        let why = if s.conn.proto == AcpProto.PiRpc { ACP_PI_TIMEOUT } else { "The agent did not answer within 60 seconds." }
+        let outs = acp_step(mut s.conn, AcpInput.ChildLost { reason: why })
+        acp_session_apply(mut s, outs, mut ui)
+    }
+    if s.conn.phase == AcpPhase.AwaitingPermission {
+        let outs = acp_step(mut s.conn, AcpInput.Tick { now_ns: now, timeout_ns: s.permission_timeout_ns })
+        acp_session_apply(mut s, outs, mut ui)
+    }
+    ui
+}
+
+/// Closes the session: open questions are rejected, then the child and its group are ended.
+pub fn acp_session_close(move s: AcpSession) -> Vec<AcpOutput> needs { std.sys.Process } {
+    let ui = acp_session_input(mut s, AcpInput.Close)
+    for w in move s.worker { acp_worker_close(move w) }
+    ui
+}

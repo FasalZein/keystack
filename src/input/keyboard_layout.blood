@@ -1,0 +1,136 @@
+/// Keyboard layout while the launcher is open: switch to a chosen input source on show, put the person's own
+/// back on hide, on quit, when the setting changes while open, and at the next start after a crash. Nothing
+/// switches when the chosen layout is gone. macOS through Text Input Sources (`src/host/input_source.m`);
+/// Windows and Linux answer empty, so nothing switches there and the Settings row says so.
+namespace switchblade
+
+/// One enabled keyboard layout: its TIS id (`com.apple.keylayout.ABC`) and the name the system shows.
+pub struct KeyboardSource {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// The input-source side, one call each. Ids are TIS ids such as `com.apple.keylayout.ABC`.
+pub service KeyboardLayout {
+    /// The selected keyboard input source, empty when the system cannot say (Windows, Linux).
+    fn current() -> str
+    /// True when `id` is an enabled, selectable keyboard input source.
+    fn has(id: str) -> bool
+    /// Select `id`; false when the system refused.
+    fn select(id: str) -> bool
+    /// The enabled, selectable keyboard input sources as `id\tname` lines; empty when the system cannot say.
+    fn enabled() -> str
+}
+
+priv const KEYBOARD_LAYOUT_ID_CAP: u64 = 512
+priv const KEYBOARD_LAYOUT_LIST_CAP: u64 = 32768
+/// Longest id the setting keeps; TIS ids are short reverse-DNS names.
+priv const KEYBOARD_LAYOUT_ID_MAX: u64 = 200
+
+priv extern service KeyboardLayoutNative {
+    fn current(mut buf: [u8]) -> u64 = "keyboard_source_current"
+    fn has(id: [u8]) -> u64 = "keyboard_source_has"
+    fn select(id: [u8]) -> u64 = "keyboard_source_select"
+    fn list(mut buf: [u8]) -> u64 = "keyboard_source_list"
+}
+
+pub layer KeyboardLayout.Live: KeyboardLayout needs { KeyboardLayoutNative } {
+    fn current() -> str {
+        provide { Arena } {
+            let buf: [u8] = std.slice.new<u8>(KEYBOARD_LAYOUT_ID_CAP, 0)
+            let n = KeyboardLayoutNative.current(mut buf)
+            host_bytes_to_str(buf, n, true)
+        }
+    }
+    fn has(id: str) -> bool {
+        let b = std.bytes.of_str(id)
+        KeyboardLayoutNative.has(b.view_of()) != 0
+    }
+    fn select(id: str) -> bool {
+        let b = std.bytes.of_str(id)
+        KeyboardLayoutNative.select(b.view_of()) != 0
+    }
+    fn enabled() -> str {
+        provide { Arena } {
+            let buf: [u8] = std.slice.new<u8>(KEYBOARD_LAYOUT_LIST_CAP, 0)
+            let n = KeyboardLayoutNative.list(mut buf)
+            host_bytes_to_str(buf, n, false)
+        }
+    }
+}
+
+/// Demo and headless runs never touch the real keyboard layout.
+pub layer KeyboardLayout.None: KeyboardLayout {
+    fn current() -> str { "" }
+    fn has(id: str) -> bool { let _ = id; false }
+    fn select(id: str) -> bool { let _ = id; false }
+    fn enabled() -> str { "" }
+}
+
+/// The source to put back on hide and the one switched to; both empty while nothing was switched.
+pub struct KeyboardLayoutSwap {
+    pub saved: str = ""
+    pub chosen: str = ""
+}
+
+/// A stored setting value: a plain TIS id, or empty (off). Anything else reads as off.
+pub fn keyboard_layout_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > KEYBOARD_LAYOUT_ID_MAX { return false }
+    for b in std.bytes.of_str(id).view_of() {
+        if b <= ' ' || b > '~' { return false }
+    }
+    true
+}
+
+/// The `id\tname` lines of `KeyboardLayout.enabled`, without broken rows or repeated ids; a row
+/// without a name shows its id.
+priv fn keyboard_sources_parse(text: str) -> Vec<KeyboardSource> {
+    let out: Vec<KeyboardSource> = []
+    for line in std.text.split(text, "\n") {
+        let cols = std.text.split(line, "\t")
+        let id = std.text.trim(cols[0])
+        if !keyboard_layout_id_valid(id) { continue }
+        let seen = false
+        for s in out { if s.id == id { seen = true } }
+        if seen { continue }
+        let name = if cols.len() > 1 && !std.text.trim(cols[1]).is_empty() { std.text.trim(cols[1]) } else { id.clone() }
+        out.push(KeyboardSource { id: id.clone(), name: name.clone() })
+    }
+    out
+}
+
+/// On show: switch to `chosen` when it is set, present and not already selected, and remember the
+/// person's own source. True when it switched. An empty `chosen` is the setting switched off.
+priv fn keyboard_layout_show(mut swap: KeyboardLayoutSwap, chosen: str) -> bool needs { KeyboardLayout } {
+    if !keyboard_layout_id_valid(chosen) || !swap.saved.is_empty() { return false }
+    let own = KeyboardLayout.current()
+    if own.is_empty() || own == chosen || !KeyboardLayout.has(chosen) { return false }
+    if !KeyboardLayout.select(chosen) { return false }
+    swap.saved = own
+    swap.chosen = chosen.clone()
+    true
+}
+
+/// On hide: put the remembered source back, unless the person picked another one while open or the
+/// remembered one is gone. Returns the id it selected.
+priv fn keyboard_layout_hide(mut swap: KeyboardLayoutSwap, chosen: str) -> Option<str> needs { KeyboardLayout } {
+    if swap.saved.is_empty() { return .None }
+    let own = swap.saved.clone()
+    swap.saved = ""
+    swap.chosen = ""
+    if KeyboardLayout.current() != chosen || !KeyboardLayout.has(own) { return .None }
+    if KeyboardLayout.select(own) { .Some(own) } else { .None }
+}
+
+/// The crash memo: written when a show switched, removed when the layout went back.
+priv fn keyboard_layout_memo_text(swap: KeyboardLayoutSwap) -> str { "${swap.saved}\t${swap.chosen}\n" }
+
+/// The switch a crashed run left in its memo, put back like a hide; a broken memo restores nothing.
+priv fn keyboard_layout_recover_text(text: str) -> Option<str> needs { KeyboardLayout } {
+    let cols = std.text.split(std.text.trim(text), "\t")
+    if cols.len() != 2 || !keyboard_layout_id_valid(cols[0]) || !keyboard_layout_id_valid(cols[1]) { return .None }
+    let swap = KeyboardLayoutSwap { saved: cols[0].clone(), chosen: cols[1].clone() }
+    keyboard_layout_hide(mut swap, cols[1])
+}
+
+priv fn keyboard_layout_memo_path(home: str) -> str { "${host_config_dir(home)}/keyboard-layout-restore.tsv" }

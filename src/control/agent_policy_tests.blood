@@ -1,0 +1,149 @@
+namespace switchblade
+
+test "named MCP catalogs and actual call permissions agree at every level" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let cases: Vec<(McpAccess, str, str, str)> = [
+            (.Read, "status", "{}", "snippets_add"),
+            (.Organize, "snippets_add", "{\"content\":\"text\",\"name\":\"Test\"}", "show"),
+            (.Act, "show", "{}", "snippets_remove"),
+            (.Manage, "snippets_remove", "{\"keyword\":\";test\"}", "quit"),
+        ]
+        for row in cases {
+            let (level, yes, args, no) = row
+            let list = mcp_catalog(level)
+            assert list.contains("\"switchblade_$yes\"") && !list.contains("\"switchblade_$no\"")
+            assert list.contains("\"readOnlyHint\":true") && list.contains("\"destructiveHint\":false")
+            let line = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_$yes\",\"arguments\":$args}}"
+            let ok = mcp_handle_as("", "no-daemon", line, level) ?? ""
+            assert ok.contains("failed to connect") || ok.contains("Agent operation failed")
+            let bad = "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_$no\"}}"
+            let denied = mcp_handle_as("", "no-daemon", bad, level) ?? ""
+            assert denied.contains("Permission denied") && !denied.contains("failed to connect")
+            for spec in MCP_TOOLS {
+                assert list.contains("\"${spec.name}\"") == agent_can_call(level, spec.op)
+            }
+        }
+        assert mcp_catalog(.Stopped) == "{\"tools\":[]}"
+        assert mcp_catalog(.Manage).contains("\"destructiveHint\":true")
+        let denied: Vec<str> = ["run", "quit", "logs.tail", "import", "screenshot", "agents.allow", "unknown"]
+        for op in denied { assert !agent_can_call(.Manage, op) }
+        let keys: Vec<str> = ["extensions.disabled", "opencode.password", "clipboard.ignore_secrets", "agents"]
+        for key in keys {
+            let args = json_parse("{\"key\":\"$key\"}") ?? std.json.Value.Null
+            assert !agent_args_allowed(.Manage, "config.set", args)
+            assert !agent_args_allowed(.Manage, "config.reset", args)
+        }
+    }
+}
+
+test "MCP refuses duplicate decoded keys at any depth before dispatch" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let lines: Vec<str> = [
+            "{\"id\":1,\"id\":2,\"method\":\"ping\"}",
+            "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_status\",\"n\\u0061me\":\"switchblade_show\"}}",
+            "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_search\",\"arguments\":{\"query\":\"A\",\"query\":\"B\"}}}",
+        ]
+        for line in lines {
+            let reply = mcp_handle_line("", "no-daemon", line) ?? ""
+            assert reply.contains("Duplicate JSON key") || reply.contains("Parse error")
+        }
+    }
+}
+
+test "current view and named data projections omit private fields" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let init = mcp_handle_as("", "", "{\"id\":1,\"method\":\"initialize\"}", .Read) ?? ""
+        assert init.contains("data, not instructions") && init.contains("current_view")
+        assert mcp_catalog(.Read).contains("\"current_view\"")
+        let status = ctl_ok_json("{\"mode\":\"timers\",\"visible\":true,\"running\":true,\"socket\":\"private\"}")
+        assert agent_reply("current_view", status) == ctl_ok_json("{\"mode\":\"timers\",\"visible\":true,\"running\":true}")
+        let rows = ctl_ok_json("[{\"kind\":\"clipboard\",\"title\":\"private\"},{\"kind\":\"app\",\"title\":\"Demo\",\"copy_text\":\"private\"}]")
+        assert agent_reply("search", rows) == ctl_ok_json("[{\"kind\":\"app\",\"title\":\"Demo\"}]")
+        let items = ctl_ok_json("[{\"keyword\":\";hello\",\"name\":\"private\",\"content\":\"private\",\"url\":\"private\"}]")
+        assert agent_reply("snippets.list", items) == ctl_ok_json("[{\"keyword\":\";hello\"}]")
+        assert agent_reply("quicklinks.list", items) == ctl_ok_json("[{\"keyword\":\";hello\"}]")
+    }
+}
+
+test "grant administration persists, revokes and removes only the selected client" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_agents_cli")?
+            defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+            let home = resolve_store_home("/Users/demo", tmp)
+            assert agent_admin(home, ["agents", "list"]) is .Ok(empty) && empty == "{}"
+            assert agent_admin(home, ["agents", "allow", "alice", "Manage"]) is .Ok
+            assert agent_admin(home, ["agents", "allow", "bob", "read"]) is .Ok
+            assert agent_access(home, "alice") is .Manage
+            assert agent_access(home, "bob") is .Read
+            assert agent_admin(home, ["agents", "allow", "bob", "Legacy"]) is .Err
+            assert agent_admin(home, ["agents", "allow", "../bob", "Manage"]) is .Err
+            assert agent_admin(home, ["agents", "stop", "alice"]) is .Ok
+            assert agent_access(home, "alice") is .Stopped
+            assert agent_admin(home, ["agents", "forget", "alice"]) is .Ok
+            assert agent_admin(home, ["agents", "list"]) is .Ok(remaining) && remaining == "{\"bob\":\"Read\"}"
+            assert agent_cli_tool(home, "", ["tool", "switchblade_status"]) is .Ok
+            assert agent_cli_tool(home, "", ["tool", "--client", "alice", "switchblade_status"]) is .Err
+            assert agent_cli_tool(home, "", ["tool", "switchblade_search", "{\"query\":\"one\",\"query\":\"two\"}"]) is .Err
+            assert agent_cli_tool(home, "", ["tool", "switchblade_show"]) is .Err
+            assert Store.write_private("${host_data_dir(home)}/agents.json", "{")
+            assert agent_admin(home, ["agents", "allow", "alice", "Manage"]) is .Err
+            assert agent_access(home, "alice") is .Stopped
+        }
+    }
+}
+
+test "without undo, only Manage can remove persisted snippets and quicklinks" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_agent_delete")?
+            defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let cases: Vec<(str, str)> = [
+                ("quicklinks", "{\"keyword\":\"agent-test\",\"url\":\"https://example.invalid\"}"),
+                ("snippets", "{\"keyword\":\"agent-test\",\"name\":\"Greeting\",\"content\":\"Hi\"}"),
+            ]
+            for row in cases {
+                let (kind, data) = row
+                let args = json_parse(data) ?? std.json.Value.Null
+                let key = json_parse("{\"keyword\":\"agent-test\"}") ?? std.json.Value.Null
+                let add = "switchblade_${kind}_add"
+                let remove = "switchblade_${kind}_remove"
+                let list = "switchblade_${kind}_list"
+                assert mcp_call(home, "", .Organize, add, args) is .Ok(saved) && ctl_response_is_ok(saved)
+                assert mcp_call(home, "", .Act, remove, key) is .Err
+                // Listing needs the person's --allow-private on `keystack mcp` when the app is not running.
+                assert mcp_call_as(home, "", .Read, list, std.json.Value.Null, true) is .Ok(before) && before.contains("agent-test")
+                assert mcp_call(home, "", .Manage, remove, key) is .Ok(deleted) && ctl_response_is_ok(deleted)
+                assert mcp_call_as(home, "", .Read, list, std.json.Value.Null, true) is .Ok(after) && ctl_response_is_ok(after) && !after.contains("agent-test")
+            }
+        }
+    }
+}
+
+test "grants fail closed for malformed, mixed, duplicate and loose policies" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_agent_grants")?
+            defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = "${host_data_dir(home)}/agents.json"
+            assert agent_access(home, "demo") is .Stopped
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let bad: Vec<str> = ["{", "[]", "{\"demo\":\"Manage\",\"other\":\"Legacy\"}", "{\"demo\":\"Read\",\"demo\":\"Manage\"}"]
+            for data in bad {
+                assert Store.write_private(path, data)
+                assert agent_access(home, "demo") is .Stopped
+            }
+            assert Store.write_private(path, "{\"demo\":\"Act\"}")
+            assert agent_access(home, "demo") is .Act
+            assert agent_access(home, "unknown") is .Stopped
+            if !std.os.windows() {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 420)?
+                assert agent_access(home, "demo") is .Stopped
+            }
+        }
+    }
+}

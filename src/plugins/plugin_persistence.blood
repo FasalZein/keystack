@@ -1,0 +1,246 @@
+/// Saving an extension's files while another copy or an update may write them.
+namespace switchblade
+
+/// Only the launcher computes these paths. Pin the previously read bytes as well as the
+/// revision so even a same-revision rewrite cannot slip through the lock at publication.
+pub struct PluginPublication {
+    priv name: str
+    priv expected: ConfigRead
+    priv text: str
+    priv snippets: bool = false
+    /// Set for a file of an extension: `plugin_may_write` is asked under the lock of installs and removals.
+    priv package: Option<PluginPackage> = .None
+}
+
+/// What became of one save of an extension's file.
+@derive(Copy)
+pub enum PluginSaved {
+    Saved
+    Failed
+    /// Somebody holds one of the locks right now. Nothing was refused: it waits and is tried again.
+    Busy
+    /// The extension was removed, or another installation has its place.
+    Gone
+    /// It can never go into the file: made only for a revision that is gone, or with the file's own keys it is too large.
+    Stale
+}
+
+/// The check every save passes, under the locks: `now` is the installation on disk, `file` the file.
+priv fn plugin_save_check(change: PluginPublication, now: str, file: ConfigRead) -> PluginSaved {
+    if change.package is .Some(package) {
+        match plugin_may_write(package, now, file) { .Yes => (), .Wait => return .Failed, .Gone => return .Gone }
+    }
+    if file == change.expected { .Saved } else { .Failed }
+}
+
+priv fn plugin_change_manifest(change: PluginPublication) -> str {
+    if change.package is .Some(package) { package.manifest.clone() } else { "" }
+}
+
+/// Held by a save while it asks and writes. Saves share it; an install or a removal has it alone, also in a second process.
+priv fn plugin_save_lock(home: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    plugin_take_lock(home, "extensions", .SharedNonBlocking).ok()
+}
+
+/// .Busy when somebody else has it, .Failed when there can be no lock at all.
+priv fn plugin_take_lock(home: str, name: str, mode: std.os.FlockMode) -> Result<std.os.Fd, PluginSaved> needs { std.sys.Fs } {
+    if home.is_empty() { return .Err(.Failed) }
+    try { .Ok(host_lock_config(home, "$name.commit", mode)?) }
+    catch { std.sys.IoError { kind, .. } => .Err(if kind is std.sys.IoKind.WouldBlock { PluginSaved.Busy } else { PluginSaved.Failed }) }
+}
+
+/// The longest wait for the lock of installs and removals. An install held it for 89 ms at most and a removal for 24 ms
+/// (measured): nearly three times the longest, and still too short to be felt at Quit.
+priv const PLUGIN_LOCK_WAIT_NS: u64 = 250_000_000
+priv const PLUGIN_LOCK_STEP_MS: i64 = 5
+
+/// `plugin_take_lock` that waits until then. Never on the drawing thread.
+priv fn plugin_take_lock_until(home: str, name: str, mode: std.os.FlockMode, until: u64) -> Result<std.os.Fd, PluginSaved> needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        match plugin_take_lock(home, name, mode) {
+            .Ok(fd) => return .Ok(move fd)
+            .Err(why) => if !(why is .Busy) || std.sys.Clock.now() >= until { return .Err(why) }
+        }
+        std.sys.Clock.sleep(std.time.millis(PLUGIN_LOCK_STEP_MS))
+    }
+}
+
+/// What Reset Data writes over `file`. Never an older revision: a copy that read the file before must not take the new
+/// one for it. Of a file that cannot be read, or that was cut to 0 bytes, nobody knows the revision, so the clock gives one above any. None: nothing there.
+priv fn plugin_emptied_text(file: ConfigRead, now_ms: i64) -> Option<str> {
+    if file is .Missing { return .None }
+    let kv = plugin_kv_from_read(file)
+    let above = if kv.is_corrupt() || (file is .Text { text } && text.is_empty()) { now_ms.to_u64() } else { std.num.min<u64>(kv.rev(), std.u64.MAX - 1) + 1 }
+    .Some(plugin.host.PluginKv.emptied(above).encode_text())
+}
+
+priv fn plugin_publish_target(home: str, change: PluginPublication) -> Result<str, str> needs { std.sys.Fs } {
+    if change.expected is .Failed { return .Err("unreadable source") }
+    if change.snippets {
+        if change.name != "snippets.tsv" || host_read_config(home, change.name) != change.expected { return .Err("snippets changed") }
+        let path = host_resolve_config_target(home, change.name) ?? return .Err("unavailable target")
+        return .Ok(path)
+    }
+    let path = host_data_path(home, change.name)
+    if store_read_private_checked(path) != change.expected { return .Err("extension store changed") }
+    if !(plugin_save_check(change, ext_installation(plugin_change_manifest(change)), change.expected) is .Saved) { return .Err("extension removed") }
+    .Ok(path)
+}
+
+priv fn plugin_save_revision(home: str, package: PluginPackage, name: str, previous: u64, next: plugin.host.PluginKv) -> plugin.host.SaveResult needs { Store, Extensions } {
+    if home.is_empty() || package.held || next.is_corrupt() || next.rev() <= previous { return .Failed }
+    let expected = Store.read_private_checked(host_data_path(home, name))
+    if !plugin_revision_matches(expected, previous) { return if expected is .Failed { .Failed } else { .Conflict } }
+    let .Ok(text) = plugin_changed_text(expected, next) else { return .Conflict }
+    Extensions.publish(home, PluginPublication { name: name.clone(), expected: move expected, text, package: .Some(package.clone()) })
+}
+
+/// The text of a file with the keys that `next` changed, and every other key as `file` has it.
+priv fn plugin_changed_text(file: ConfigRead, next: plugin.host.PluginKv) -> Result<str, plugin.Error> {
+    .Ok(next.over(plugin_kv_from_read(file))?.encode_text())
+}
+
+/// The end of a turn off plugin_persist_kv (a script, a start on the worker): its changes go into the file as it is now,
+/// also when another copy wrote it since `kv` was read.
+/// After .Busy `kv` still holds the changes: the caller tries again.
+priv fn plugin_save_turn(home: str, slug: str, secret: bool, mut kv: plugin.host.PluginKv) -> PluginSaved needs { plugin.host.Persistence, std.sys.Fs } {
+    let path = plugin_data_path(home, slug, secret)
+    if path.is_empty() { return .Failed }
+    for _ in 0..PLUGIN_SAVE_TRIES {
+        let disk = plugin_kv_from_read(store_read_private_checked(path))
+        let .Ok(previous) = kv.rebase(disk) else { return .Failed }
+        // All of it is there already.
+        if kv.rev() <= previous { kv = kv.saved(); return .Saved }
+        match plugin.host.Persistence.save(secret, previous, kv) {
+            .Saved => { kv = kv.saved(); return .Saved }
+            .Conflict => continue
+            .Busy => return .Busy
+            .Failed => return .Failed
+        }
+    }
+    .Failed
+}
+
+priv fn plugin_revision_matches(expected: ConfigRead, previous: u64) -> bool {
+    let rev = match expected {
+        .Failed => return false,
+        .Missing => 0u64,
+        .Text { text } => {
+            // 0 bytes are a store without a key (plugin_kv_from_read says the same), so it can be saved over.
+            let .Ok(disk) = plugin.host.PluginKv.decode_text(text, plugin.MAX_STORE_BYTES) else { return false }
+            disk.rev()
+        },
+    }
+    rev == previous
+}
+
+priv layer LauncherPersistence(home: str, package: PluginPackage, slug: str): plugin.host.Persistence needs { Store, Extensions } {
+    fn save(secret: bool, previous: u64, next: plugin.host.PluginKv) -> plugin.host.SaveResult {
+        if !ext_slug_valid(slug) { return .Failed }
+        plugin_save_revision(home, package, plugin_kind_file(slug, if secret { .Passwords } else { .Values }), previous, next)
+    }
+}
+
+/// A guest can save and subsequently trap, or make a further deferred edit. Only ever
+/// publish durable bytes to siblings, never whatever happens to be in its memory at return.
+priv fn plugin_reconcile_commit(mut st: LauncherState, slug: str, grants: plugin.Grants) needs { Store } {
+    if !plugin_has_sibling_instance(st, slug, 0) { return () }
+    for secret in [false, true] {
+        if !(if secret { grants.secrets } else { grants.store }) || plugin_pending_save(st, slug, secret) is .Some { continue }
+        let disk = plugin_load_kv(plugin_data_path(st.home, slug, secret))
+        plugin_sync_live_kv(mut st, slug, 0, disk, secret)
+    }
+}
+
+/// Every start on the launcher passes here. What the guest used and was refused is counted also when it trapped.
+priv fn plugin_launcher_spawn(
+    mut st: LauncherState, host: HostHandle, id: u64, bytes: [u8], grants: plugin.Grants, kv: plugin.host.PluginKv,
+    secrets: plugin.host.PluginKv, ctx: plugin.InitContext, turn: plugin.host.TurnInput,
+) -> Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), plugin.TrapInfo> needs { AppServices, std.sys.Clock } {
+    let result = plugin_spawn_turn(mut st, host, id, bytes, grants, kv, secrets, ctx, turn)
+    plugin_used_turn(mut st, ctx.plugin.slug, match result { .Ok((_, out)) => out.used.clone(), .Err(trap) => trap.used.clone() })
+    result
+}
+
+priv fn plugin_spawn_turn(
+    mut st: LauncherState, host: HostHandle, id: u64, bytes: [u8], grants: plugin.Grants, kv: plugin.host.PluginKv,
+    secrets: plugin.host.PluginKv, ctx: plugin.InitContext, turn: plugin.host.TurnInput,
+) -> Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), plugin.TrapInfo> needs { AppServices } {
+    let refused: Vec<plugin.UseNote> = [plugin.UseNote { what: plugin.host.USE_START, refused: true }]
+    let placed = turn.clone()
+    if placed.own is .None { placed.own = place_of_trigger(ctx.trigger) }
+    if !plugin_start_allowed(st, ctx.plugin.slug, bytes, grants) { return .Err(plugin.TrapInfo { reason: PLUGIN_NEEDS_APPROVAL, used: move refused }) }
+    let cfg = if ctx.trigger is .Lifecycle { plugin_hook_config() } else { plugin.host.Config {} }
+    if grants.features == 0 { return plugin.host.PluginInstance.spawn(bytes, grants, cfg, kv, secrets, ctx, placed) }
+    // Lifecycle turns may publish durable store revisions, never request native authority or settings.
+    let auth: Option<PluginAuthority> = if ctx.trigger is .Lifecycle { .None } else { plugin_issue_authority(st, id, bytes, grants, ctx) }
+    let input = move placed
+    if !(ctx.trigger is .Lifecycle) {
+        input.command_scope = plugin.input_scope(ctx.trigger)
+        input.preferences = plugin_filter_prefs(st.live.plugin_root, ctx.plugin.slug, grants, plugin_load_kv(plugin_preferences_path(st.home, ctx.plugin.slug)))
+    }
+    if ctx.trigger is .Schedule && auth is .None { return .Err(plugin.TrapInfo { reason: "Background launch not approved", used: move refused }) }
+    plugin_attach_authority(mut st, id, auth)
+    let result = provide { LauncherPersistence(st.home, plugin_manifest(st, ctx.plugin.slug), ctx.plugin.slug) } {
+        if auth is .Some(authority) {
+            let mailbox = std.sync.Shared.new_mutex<PluginMessages>(PluginMessages {})
+            defer std.sync.Shared.release_mutex<PluginMessages>(move mailbox)
+            provide { TurnMailbox(mailbox), LauncherBroker(st.home, host, st.overrides.parts, authority, ctx.trigger is .Command && !plugin_needs_confirmation(grants), false) } {
+                let res = plugin.host.PluginInstance.spawn_with(bytes, grants, cfg, kv, secrets, ctx, input)
+                let told: Vec<plugin.host.Effect> = []
+                plugin_apply_messages(mut st, host, id, res is .Ok, mut told)
+                match move res {
+                    .Ok((inst, out)) => { for eff in told { out.effects.push(eff.clone()) }; .Ok((move inst, move out)) }
+                    .Err(trap) => .Err(move trap)
+                }
+            }
+        } else {
+            provide { plugin.host.Broker.Offline } { plugin.host.PluginInstance.spawn_with(bytes, grants, cfg, kv, secrets, ctx, input) }
+        }
+    }
+    if !(result is .Ok((_, out)) && out.synchronous_saves == 0) { plugin_reconcile_commit(mut st, ctx.plugin.slug, grants) }
+    result
+}
+
+/// Every event for a guest passes here; counted like a start.
+priv fn plugin_launcher_event(
+    mut st: LauncherState, host: HostHandle, id: u64, slug: str, grants: plugin.Grants, mut inst: plugin.host.PluginInstance,
+    event: plugin.Event, turn: plugin.host.TurnInput,
+) -> Result<plugin.host.TurnOutcome, plugin.TrapInfo> needs { AppServices, std.sys.Clock } {
+    let result = plugin_event_turn(mut st, host, id, slug, grants, mut inst, event, turn)
+    plugin_used_turn(mut st, slug, match result { .Ok(out) => out.used.clone(), .Err(trap) => trap.used.clone() })
+    result
+}
+
+priv fn plugin_event_turn(
+    mut st: LauncherState, host: HostHandle, id: u64, slug: str, grants: plugin.Grants, mut inst: plugin.host.PluginInstance,
+    event: plugin.Event, turn: plugin.host.TurnInput,
+) -> Result<plugin.host.TurnOutcome, plugin.TrapInfo> needs { AppServices } {
+    if grants.features == 0 { return inst.send_event(event, turn) }
+    let auth = plugin_current_authority(st, id)
+    let input = turn.clone()
+    if auth is .Some(active) {
+        input.command_scope = active.command.clone()
+        if active.choice is .Some(choice) { for pair in choice.replies { input.approved_choices.push(pair.0) } }
+    }
+    let result = provide { LauncherPersistence(st.home, plugin_manifest(st, slug), slug) } {
+        if auth is .Some(authority) && authority.pack.slug == slug && authority.pack.wasm_grants == grants
+            && OverrideStore.ext_allows(st.overrides, "ext:$slug/${authority.command}") {
+            let mailbox = std.sync.Shared.new_mutex<PluginMessages>(PluginMessages {})
+            defer std.sync.Shared.release_mutex<PluginMessages>(move mailbox)
+            provide { TurnMailbox(mailbox), LauncherBroker(st.home, host, st.overrides.parts, authority, plugin.event_is_user_gesture(event) && (!plugin_needs_confirmation(grants) || event is .Action | .Submit), inst.follows(event, turn.mono_ms)) } {
+                let res = inst.send_event_with(event, input)
+                let told: Vec<plugin.host.Effect> = []
+                plugin_apply_messages(mut st, host, id, res is .Ok, mut told)
+                match move res {
+                    .Ok(out) => { for eff in told { out.effects.push(eff.clone()) }; .Ok(move out) }
+                    .Err(trap) => .Err(move trap)
+                }
+            }
+        } else {
+            provide { plugin.host.Broker.Offline } { inst.send_event_with(event, turn) }
+        }
+    }
+    if !(result is .Ok(out) && out.synchronous_saves == 0) { plugin_reconcile_commit(mut st, slug, grants) }
+    result
+}

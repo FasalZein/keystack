@@ -1,0 +1,211 @@
+/// Registry-backed TOML. Retain byte offsets rather than reformatting the user's document.
+namespace switchblade
+
+priv const SETTINGS_FILE: str = "settings.toml"
+priv const SETTINGS_FILE_LIMIT: u64 = 1048576
+
+priv struct SettingsLine {
+    idx: u64
+    line: u32
+    start: u64
+    end: u64
+    value: str
+}
+
+priv struct SettingsDocument {
+    rows: Vec<SettingsLine> = []
+    clean_keep: Vec<str> = []
+    sections: Map<str, u64> = Map.new()
+    map_error: str = ""
+    parts: PartStates = PartStates {}
+    part_lines: Vec<PartLine> = []
+    part_error: str = ""
+    screens: ScreenChoices = ScreenChoices {}
+    root_end: u64
+}
+
+priv fn settings_error(line: u32, reason: str) -> str {
+    "$SETTINGS_FILE:$line: $reason"
+}
+
+priv fn settings_secret(key: str) -> bool {
+    let k = std.text.lower(key)
+    k == "gif.klipy_key" || k == "gif.giphy_key" || k.contains("password") || k.ends_with("secret") || k.ends_with("token") || k.ends_with("api_key") || k.ends_with("api-key") || k.ends_with("apikey") || k.ends_with("private_key")
+}
+
+priv fn settings_key(mut c: TomlCursor) -> Result<str, str> {
+    let parts: Vec<str> = []
+    while true {
+        toml_skip_hspace(mut c)
+        let start = c.pos
+        while c.pos < c.src.len() && toml_is_key_byte(c.src.byte(c.pos)) { c.pos = c.pos + 1 }
+        if c.pos - start > 256 || parts.len() >= 8 { return .Err(settings_error(c.line, "key too long or deeply nested")) }
+        if c.pos == start { return .Err(settings_error(c.line, "expected a bare TOML key")) }
+        parts.push(c.src[start..c.pos].clone())
+        toml_skip_hspace(mut c)
+        if c.pos >= c.src.len() || c.src.byte(c.pos) != '.' { break () }
+        c.pos = c.pos + 1
+    }
+    .Ok(std.text.join(parts, "."))
+}
+
+priv fn settings_value(mut c: TomlCursor) -> Result<str, str> {
+    let line = c.line
+    let negative = c.pos < c.src.len() && c.src.byte(c.pos) == '-'
+    if negative || (c.pos < c.src.len() && c.src.byte(c.pos) == '+') {
+        c.pos = c.pos + 1
+        if c.pos >= c.src.len() || !std.text.is_ascii_digit(c.src.byte(c.pos)) {
+            return .Err(settings_error(line, "expected a digit after the sign"))
+        }
+    }
+    let start = c.pos
+    let diags: Vec<ExtDiagnostic> = []
+    let val = toml_parse_value(mut c, mut diags)
+    // The manifest diagnostic can quote an untrusted token. Never copy it to a log.
+    if diags.len() > 0 || c.line != line {
+        return .Err(settings_error(line, "invalid TOML; use a single-line quoted string, boolean, integer or string array"))
+    }
+    match val {
+        TomlVal.Bool { v } => .Ok(jbool(v))
+        TomlVal.Int { v } => {
+            let raw = c.src[start..c.pos]
+            if raw.starts_with("_") || raw.ends_with("_") || raw.contains("__") || (raw.len() > 1 && raw.starts_with("0")) {
+                return .Err(settings_error(line, "invalid decimal integer"))
+            }
+            .Ok(if negative { "-$v" } else { "$v" })
+        }
+        TomlVal.Str { v } => .Ok(jstr(v))
+        TomlVal.Array { .. } | TomlVal.Table { .. } => {
+            let items = ext_expect_str_list(val, line, "setting", mut diags) ?? return .Err(settings_error(line, "invalid TOML; use a single-line quoted string, boolean, integer or string array"))
+            .Ok(std.json.encode<Vec<str>>(items))
+        }
+        TomlVal.Other | TomlVal.Invalid => .Err(settings_error(line, "invalid TOML value"))
+    }
+}
+
+priv fn settings_parse(src: str) -> Result<SettingsDocument, str> {
+    settings_parse_with_parts(src, PartStates {})
+}
+
+priv fn settings_parse_with_parts(src: str, previous: PartStates) -> Result<SettingsDocument, str> {
+    if src.len() > SETTINGS_FILE_LIMIT { return .Err("$SETTINGS_FILE exceeds 1 MiB") }
+    let line: u32 = 1
+    for i: u64 in 0..src.len() {
+        let ch = src.byte(i)
+        if ch == '\n' { line = line + 1; continue }
+        if ch == '\r' && i + 1 < src.len() && src.byte(i + 1) == '\n' { continue }
+        if (ch < ' ' && ch != '\t') || ch == 127 { return .Err(settings_error(line, "invalid control character")) }
+    }
+    let c = TomlCursor { src: src.clone() }
+    let doc = SettingsDocument { root_end: src.len() }
+    let seen: Map<str, bool> = Map.new()
+    let prefixes: Map<str, bool> = Map.new()
+    let section = ""
+    while c.pos < src.len() {
+        let bol = c.pos
+        toml_skip_hspace(mut c)
+        if c.pos == src.len() { break () }
+        let b = src.byte(c.pos)
+        if b == '#' || b == '\r' || b == '\n' { toml_skip_to_eol(mut c); continue }
+        let line = c.line
+        if b == '[' {
+            c.pos = c.pos + 1
+            section = settings_key(mut c)?
+            if c.pos == src.len() || src.byte(c.pos) != ']' || (section.contains(".") && section != "keys.map") {
+                return .Err(settings_error(line, "expected a single [section] name"))
+            }
+            if section == "keys.map" && seen.contains("keys") { return .Err(settings_error(line, "key conflicts with an existing value")) }
+            if prefixes.contains(section) || seen.contains(section) { return .Err(settings_error(line, "duplicate table")) }
+            prefixes.insert(section.clone(), true)
+            c.pos = c.pos + 1
+            doc.root_end = std.num.min(doc.root_end, bol)
+        } else {
+            let name = if section == "parts" { settings_part_key(mut c)? } else { settings_key(mut c)? }
+            let key = if section.len() == 0 { name.clone() } else { "$section.$name" }
+            if settings_secret(key) { return .Err(settings_error(line, "secrets are not allowed; $CFG_PASSWORD_HINT")) }
+            if seen.contains(key) || prefixes.contains(key) { return .Err(settings_error(line, "duplicate or conflicting key")) }
+            // Part IDs are literal keys: clipboard.row and clipboard.row.actions are siblings.
+            for i: u64 in 0..key.len() {
+                if section == "parts" { break }
+                if key.byte(i) == '.' {
+                    let prefix = key[0..i].clone()
+                    if seen.contains(prefix) { return .Err(settings_error(line, "key conflicts with an existing value")) }
+                    prefixes.insert(prefix, true)
+                }
+            }
+            seen.insert(key.clone(), true)
+            if c.pos == src.len() || src.byte(c.pos) != '=' { return .Err(settings_error(line, "expected '=' after key")) }
+            c.pos = c.pos + 1
+            toml_skip_hspace(mut c)
+            let start = c.pos
+            let value = settings_value(mut c)?
+            if key == "opencode.url" && json_parse(value) is .Some(std.json.Value.Str { value: url }) && opencode_url_has_userinfo(url) {
+                return .Err(settings_error(line, "credentials in URL are not allowed; $CFG_PASSWORD_HINT"))
+            }
+            if key == "storage.keep" {
+                doc.clean_keep = clean_keep_values(value)?
+            } else if key.starts_with("parts.") {
+                let id = key[6..key.len()].clone()
+                let error = screen_setting(mut doc.screens, mut doc.parts, previous, id, value)
+                doc.part_lines.push(PartLine { id: id.clone(), start, end: c.pos })
+                if error.len() > 0 && doc.part_error.len() == 0 { doc.part_error = settings_error(line, error) }
+            } else if config_find_idx(key) is .Some(idx) {
+                doc.rows.push(SettingsLine { idx, line, start, end: c.pos, value })
+            } else if key.starts_with("keys.map.") && doc.map_error.len() == 0 {
+                doc.map_error = settings_error(line, "unknown key action: ${search_safe_token(key[9..key.len()].clone())}")
+            }
+        }
+        toml_skip_hspace(mut c)
+        if c.pos < src.len() && src.byte(c.pos) != '#' && src.byte(c.pos) != '\r' && src.byte(c.pos) != '\n' {
+            return .Err(settings_error(line, "unexpected text at end of line"))
+        }
+        toml_skip_to_eol(mut c)
+        if b == '[' { doc.sections.insert(section.clone(), c.pos) }
+    }
+    .Ok(doc)
+}
+
+priv fn settings_edit(src: str, idx: u64, value: str, platform: Platform) -> Result<str, str> {
+    let doc = settings_parse(src)?
+    // The registry only accepts built-in glass presets. Deactivate the line when the UI
+    // switches to a saved preset so it cannot shadow that preset's values in glass.tsv.
+    if CONFIG_SPECS[idx].id is ConfigKey.GlassPreset && (value.starts_with("\"custom") || value.starts_with("\"preset-")) {
+        for row in doc.rows {
+            if row.idx == idx {
+                let bol = row.start
+                while bol > 0 && src.byte(bol - 1) != '\n' { bol = bol - 1 }
+                return .Ok("${src[0..bol]}# ${src[bol..src.len()]}")
+            }
+        }
+        return .Ok(src.clone())
+    }
+    for row in doc.rows {
+        if row.idx == idx { return .Ok("${src[0..row.start]}$value${src[row.end..src.len()]}") }
+    }
+    let spec = CONFIG_SPECS[idx]
+    let key = spec.key
+    let parts = std.text.split(key, ".")
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" }
+    let pos = doc.root_end
+    let name = key.clone()
+    if parts.len() == 3 && doc.sections.lookup("keys.map") is .Some(at) {
+        pos = at
+        name = parts[2].clone()
+    } else if parts.len() >= 2 && doc.sections.lookup(parts[0]) is .Some(at) {
+        pos = at
+        name = key[parts[0].len() + 1..key.len()].clone()
+    } else {
+        // Activate only a generated default, never arbitrary prose or an old commented override.
+        let marker = "# $key = ${config_default_json(spec.id, platform)}"
+        let c = TomlCursor { src: src.clone() }
+        while c.pos < doc.root_end {
+            let start = c.pos
+            toml_skip_to_eol(mut c)
+            if std.text.trim(src[start..c.pos]) == marker && src[start..c.pos].starts_with(marker) {
+                return .Ok("${src[0..start]}$key = $value${src[start + marker.len()..src.len()]}")
+            }
+        }
+    }
+    let sep = if pos > 0 && src.byte(pos - 1) != '\n' { eol.clone() } else { "" }
+    .Ok("${src[0..pos]}$sep$name = $value$eol${src[pos..src.len()]}")
+}

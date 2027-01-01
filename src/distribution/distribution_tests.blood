@@ -1,0 +1,144 @@
+namespace switchblade
+
+test "authoring follows the installed executable, not the current folder" {
+    if std.os.windows() {
+        assert ext_author_resources("C:\\Apps\\Keystack\\keystack-js.exe") == "C:\\Apps\\Keystack/authoring"
+    } else {
+        assert ext_author_resources("/demo/App.app/Contents/MacOS/keystack-js") == "/demo/App.app/Contents/Resources/authoring"
+        assert ext_author_resources("/demo/usr/bin/keystack-js") == "/demo/usr/share/keystack/authoring"
+        assert ext_author_resources("/opt/Keystack/keystack-js") == "/opt/Keystack/authoring"
+    }
+    assert ext_author_resources("keystack-js").is_empty()
+}
+
+test "GitHub review accepts a well-formed release but never commits without consent" {
+    provide { std.sys.Host, AppTest } {
+        let d = Develop { page: .Tests }
+        let _ = develop_step(mut d, .Browse)
+        assert develop_step(mut d, .Inspect("github:owner/repo@v1"))
+        assert delivery_download_request("", "github:owner/repo@v1") is .Ok(.Some(req)) && req.source == "github:owner/repo@v1"
+        assert delivery_download_request("", "github:owner/../repo@v1") is .Err
+        assert !develop_step(mut d, .Commit)
+        assert develop_step(mut d, .Browse)
+        assert !develop_step(mut d, .Commit)
+    }
+}
+
+test "finding a folder and pressing Return is read-only until a separate confirmation" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-review")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Settings, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.rt.synthetic_catalog = true
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let path = "${host_extensions_dir(st.home)}/local/switchblade.toml"
+            let text = ext_manifest_starter("local")
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(text))?
+            app_run_system_action(mut st, mut vs, host, .TestExtension, 1)
+            dev_key(mut st, mut vs, 'd', MOD_CMD)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Browse
+            dev_key(mut st, mut vs, KEY_ESCAPE, 0)
+            app_settings_select_ext(mut st, "discover:")
+            let snap = et_snapshot(mut vs, st)
+            assert et_find(snap, "discover:") is .Some(UiElement { checked: .None, .. })
+            // Without a window of its own the launcher shows the page.
+            st.headless = true
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1)
+            st.headless = false
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Browse
+            develop_home_find(mut st, .Launcher)
+            dev_type(mut st, mut vs, tmp)
+            dev_key(mut st, mut vs, KEY_RETURN, 0)
+            develop_pump(host, mut st, mut vs, mut events, mut clip)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Consent(_)
+            dev_key(mut st, mut vs, KEY_RETURN, 0)
+            develop_pump(host, mut st, mut vs, mut events, mut clip)
+            assert Store.read_private_checked(path) is .Missing
+            dev_key(mut st, mut vs, KEY_ESCAPE, 0)
+            dev_key(mut st, mut vs, KEY_RETURN, 0)
+            develop_pump(host, mut st, mut vs, mut events, mut clip)
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str("broken"))?
+            // Right after the review appeared the same key is no answer yet.
+            dev_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Consent(_)
+            // The wait, without sleeping through it.
+            let box = develop_take(mut st, .Launcher) ?? { assert false; return }
+            let d = box.take()
+            d.asked_ns -= DELIVERY_SETTLE_NS
+            develop_put(mut st, move box, move d)
+            dev_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            develop_pump(host, mut st, mut vs, mut events, mut clip)
+            assert Store.read_private(path).starts_with(text)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].notice == "Installed Local"
+        }
+    }
+}
+
+test "the bundled hash is sufficient and the sample signature never authorizes a remote catalog" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("src/distribution/catalog.json")?
+        let sig = std.text.trim(std.sys.Fs.read_text("src/distribution/catalog.sig")?)
+        assert delivery_remote_index(raw, sig, 1, .None) is .None
+        assert delivery_remote_index(raw, sig, 1, .Some(0)) is .None
+        assert delivery_index("$raw ") is .None
+        let .Some(index) = delivery_index(raw) else { assert false; return }
+        assert index.entries.len() == 2
+        for entry in index.entries {
+            let folder = "plugins/${entry.slug}"
+            let text = std.sys.Fs.read_text("$folder/switchblade.toml")?
+            let bytes = if entry.module_size == 0 { [] } else { std.sys.Fs.read("$folder/main.ts")? }
+            assert delivery_matches(entry, text, bytes.view_of())
+            assert !delivery_matches(entry, "$text ", bytes.view_of())
+            if !bytes.is_empty() { bytes[0] = '!' } else { bytes.push('!') }
+            assert !delivery_matches(entry, text, bytes.view_of())
+        }
+    }
+}
+
+test "rollback recovers both files, rejects stale consent and revokes the active approval" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-restore")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let dest = "${host_extensions_dir(home)}/sample"
+            std.sys.Fs.make_dir_all(dest)?
+            let text = ext_script_manifest("sample")
+            let first = std.bytes.of_str(ext_typescript_starter("sample"))
+            let second = std.bytes.of_str(ext_typescript_starter("second"))
+            assert ext_publish_install(dest, text, first, "dev:$tmp")
+            let original = Store.read_private("$dest/switchblade.toml")
+            assert ext_publish_install(dest, text, second, "dev:$tmp")
+            let .Ok(review) = delivery_restore(home, "sample") else { assert false; return }
+            assert Store.write_private(ext_approval_path(home, "sample"), "approved")
+            assert delivery_apply(home, review) is .Ok
+            assert delivery_apply(home, review) is .Err
+            assert Store.read_private_checked(ext_approval_path(home, "sample")) is .Missing
+            let restored = Store.read_private("$dest/switchblade.toml")
+            assert restored == original
+            let file = parse_ext_manifest(restored, true).manifest.script
+            assert std.sys.Fs.read("$dest/$file")? == first
+        }
+    }
+}
+
+test "update and set back name new rights first, then gone and same, and say when more is asked" {
+    let head = "schema = 2\nabi = 1\nslug = 'sample'\ntitle = 'Sample'\nversion = '1.0.0'\nwasm = 'plugin.wasm'\n[[commands]]\nname = 'open'\ntitle = 'Open'\n[capabilities]\n"
+    let old = "${head}http = ['a.org', 'c.org']\n"
+    let next = parse_ext_manifest("${head}http = ['b.org', 'c.org']\n", true)
+    assert parse_ext_manifest(old, true).ok && next.ok
+    let text = delivery_rights(old, next.manifest)
+    let new_at = std.text.find_sub_in(text, 0, text.len(), "New: Can contact b.org") ?? 9999
+    let gone_at = std.text.find_sub_in(text, 0, text.len(), "Gone: Can contact a.org") ?? 0
+    let same_at = std.text.find_sub_in(text, 0, text.len(), "Same: Can contact c.org") ?? 0
+    assert text.contains("asks for more") && new_at < gone_at && gone_at < same_at
+    let fewer = parse_ext_manifest("${head}http = ['c.org']\n", true)
+    let less = delivery_rights(old, fewer.manifest)
+    assert less.contains("no new ones") && less.contains("Gone: Can contact a.org") && !less.contains("New:")
+    assert delivery_rights("", next.manifest).starts_with("Not installed\n")
+}

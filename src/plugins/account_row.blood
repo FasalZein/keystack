@@ -1,0 +1,282 @@
+/// What the account row on an extension's page asks of the sign-in engine: begin, cancel, leave, and the
+/// name of who signed in. A sign-in that was cancelled or left is forgotten here: its listener is closed,
+/// its request cancelled, and a later answer finds nothing.
+namespace switchblade
+
+/// The press on Sign In or Cancel, carried out once at the end of the same frame.
+priv struct AccountAsk {
+    slug: str
+    name: str
+    stop: bool = false
+}
+
+/// The longest name kept and drawn, in characters (Unicode scalars, so a letter under many marks is short too).
+priv const ACCOUNT_WHO_MAX: u64 = 64
+
+/// How often the service is asked for the name after one sign-in: again when the token was renewed meanwhile.
+priv const ACCOUNT_WHO_TRIES: u64 = 3
+
+/// A double press on Sign In lands on "Open the page again": within this time it opens nothing more.
+priv const ACCOUNT_AGAIN_MS: u64 = 600
+
+/// A sign-in the person started and that has no end yet.
+@budget(max_heap_allocs: 0)
+priv fn account_pending(s: AccountSession) -> bool { !s.gone && (s.listener is .Some(_) || s.first && s.req != 0) }
+
+/// Ends the pending sign-in at `i`. An account that was signed in before stays so.
+priv fn account_stop(mut st: LauncherState, host: HostHandle, i: u64) needs { Http, std.os.Libc } {
+    if st.live.http.accounts[i].listener is .Some(l) {
+        let c = l.clone()
+        account_listen_close(mut c)
+    }
+    let req = st.live.http.accounts[i].req
+    if req != 0 {
+        let _ = host_http_cancel(host, req)
+        HttpRouter.remove(mut st.live.http, req)
+    }
+    if !st.live.http.accounts[i].tokens.signed_in {
+        let slug = st.live.http.accounts[i].slug.clone()
+        st.live.http.account_loaded.retain(|it: str| -> bool { it != slug })
+        let _ = (try st.live.http.accounts.remove(i)).ok()
+        return ()
+    }
+    let kept = st.live.http.accounts[i].clone()
+    kept.listener = .None
+    kept.req = 0
+    kept.first = false
+    kept.verifier = ""
+    kept.page = ""
+    kept.step = .TimedOut
+    kept.note = "Signed in"
+    st.live.http.accounts[i] = move kept
+    account_turned(mut st, i)
+}
+
+/// Cancel on the row.
+priv fn account_cancel(mut st: LauncherState, host: HostHandle, slug: str, name: str) needs { Http, std.os.Libc } {
+    st.live.http.account_ask = .None
+    let i = account_at(st, slug, name) ?? return ()
+    if account_pending(st.live.http.accounts[i]) { account_stop(mut st, host, i) }
+}
+
+/// The page shows the extension `open` ("" for none): a sign-in of any other one was left, and ends.
+priv fn account_leave(mut st: LauncherState, host: HostHandle, open: str) needs { Http, std.os.Libc } {
+    if st.live.http.account_ask is .Some(ask) && ask.slug != open { st.live.http.account_ask = .None }
+    let i = st.live.http.accounts.len()
+    while i > 0 {
+        i -= 1
+        if account_pending(st.live.http.accounts[i]) && st.live.http.accounts[i].slug != open { account_stop(mut st, host, i) }
+    }
+}
+
+/// Carries out the press on Sign In or Cancel.
+priv fn account_row_step(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Extensions, SignInLock, std.os.Libc, std.sys.Random } {
+    if st.live.http.account_ask is .Some(kept) {
+        let ask = kept.clone()
+        st.live.http.account_ask = .None
+        if ask.stop { account_cancel(mut st, host, ask.slug, ask.name) }
+        else { match app_account_sign_in(mut st, ask.slug, ask.name, now_ns / 1_000_000) {
+            .Ok(url) => if !Extensions.open_url(url) {
+                account_cancel(mut st, host, ask.slug, ask.name)
+                app_set_toast(mut st, "Couldn’t open your browser", now_ns)
+            }
+            .Err(why) => app_set_toast(mut st, why, now_ns)
+        } }
+        st.dirty = true
+    }
+}
+
+priv fn account_who_key(command: str, name: str) -> str { "setting/$command/$name/who" }
+
+priv fn account_kept_who(secrets: plugin.host.PluginKv, command: str, name: str) -> str {
+    let raw = secrets.get(account_who_key(command, name)) ?? return ""
+    account_short_name(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+/// One line without control and direction characters, at most ACCOUNT_WHO_MAX characters.
+priv fn account_short_name(raw: str) -> str {
+    let who = std.text.trim(plugin.sanitize_text(raw, false).replace("\u{2028}", "").replace("\u{2029}", "")).clone()
+    let at: u64 = 0
+    let n: u64 = 0
+    // Where the text is cut when it is too long: at the last whole letter that leaves room for the dots.
+    let cut: u64 = 0
+    let last: u64 = 0
+    let letter: u64 = 0
+    while at < who.len() && n < ACCOUNT_WHO_MAX {
+        if at == letter { cut = at; letter = std.text.next_grapheme(who, at) }
+        last = at
+        at += std.text.decode_char(who, at).len
+        n += 1
+    }
+    if at >= who.len() { return who }
+    "${who[0..(if cut == 0 { last } else { cut })]}…"
+}
+
+/// Keeps a token of this run out of any later name: 16 bytes each, none is forgotten while the app runs.
+priv fn account_remember(mut s: AccountSession, token: str) {
+    let mark = account_mark(token)
+    if mark.len > 0 && !s.known.contains(mark) { s.known.push(mark) }
+}
+
+/// The service's word for who signed in, on one short line. It is drawn, so it is cleaned, and an
+/// answer that repeats a token gives no name.
+priv fn account_who_name(body: str, secrets: Vec<AccountMark>) -> str {
+    let doc = json_parse(body) ?? return ""
+    let places: Vec<std.json.Value> = [doc.clone()]
+    for key in ["user", "data", "viewer"] { if json_get(doc, key) is .Some(inner) { places.push(inner.clone()) } }
+    for place in places {
+        for key in ["email", "login", "username", "preferred_username", "name", "display_name"] {
+            let who = std.text.trim(plugin.sanitize_text(json_str(place, key), false).replace("\u{2028}", "").replace("\u{2029}", "")).clone()
+            if who.is_empty() { continue }
+            if secrets.any(|s: AccountMark| -> bool { account_marked(who, s) }) { return "" }
+            return account_short_name(who)
+        }
+    }
+    ""
+}
+
+/// Asks the `who` address of the description once, right after the sign-in was saved.
+priv fn account_ask_who(mut st: LauncherState, host: HostHandle, i: u64) needs { Http, Store } {
+    st.live.http.accounts[i].who_due = false
+    let s = st.live.http.accounts[i].clone()
+    let raw = plugin_load_kv(plugin_secrets_path(st.home, s.slug)).get(account_access_key(s.command, s.name)) ?? return ()
+    let access = std.text.from_utf8_lossy(raw.view_of())
+    // Another copy's sign-in is not this one's to ask about.
+    if account_mark(access) != s.uses.access { return () }
+    // The description was checked when the session began; the token leaves only for an address the extension may reach.
+    if !plugin.url_host_allowed(s.spec.who, s.spec.sites) { return () }
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Authorization", value: "Bearer $access" }, HttpHeader { name: "Accept", value: "application/json" }]
+    let call = HttpSpec { method: "GET", url: s.spec.who.clone(), headers, flags: plugin_http_flags(s.spec.who, s.spec.sites, false), timeout_ms: 30_000, max_bytes: 65_536 }
+    let id = HttpRouter.alloc_id(mut st.live.http)
+    let none: Vec<u8> = []
+    if !host_http_send(host, id, call, none.view_of()) { return () }
+    HttpRouter.register(mut st.live.http, id, HttpOwner.Account { seq: id })
+    st.live.http.accounts[i].who_req = id
+    st.live.http.accounts[i].who_with = s.uses.access
+    st.live.http.accounts[i].who_tries = s.who_tries + 1
+}
+
+/// The answer to `who`. Without a usable name the row says only "Signed in".
+priv fn account_on_who(mut st: LauncherState, i: u64, ev: HttpEvent) needs { Store, Extensions } {
+    st.live.http.accounts[i].who_req = 0
+    let s = st.live.http.accounts[i].clone()
+    if ev.kind is .Error || ev.status < 200 || ev.status > 299 || !s.tokens.signed_in || !account_still_ours(st, s) { return () }
+    // Renewed here while the service was asked: the name belongs to a token that is gone, so it is asked again.
+    if s.uses.access != s.who_with {
+        st.live.http.accounts[i].who_due = s.who_tries < ACCOUNT_WHO_TRIES
+        return ()
+    }
+    let who = account_who_name(std.text.from_utf8_lossy(ev.body.view_of()), s.known)
+    if who.is_empty() { return () }
+    // Saved only beside the token it was asked with; the row names what the file holds.
+    if account_change(account_place(st, s, .Some(s.uses)), .Name { who: who.clone() }) is .Written {
+        st.live.http.accounts[i].who = who
+        account_turned(mut st, i)
+        plugin_sync_live_kv(mut st, s.slug, 0, plugin_load_kv(plugin_secrets_path(st.home, s.slug)), true)
+    }
+}
+
+/// Whether this run holds tokens of the account, on disk or in memory.
+@budget(max_heap_allocs: 0)
+priv fn account_holds(s: AccountSession) -> bool { s.tokens.signed_in || s.held is .Some(_) || s.undeleted }
+
+/// Where this session's tokens live, and which ones a change may touch.
+priv fn account_place(st: LauncherState, s: AccountSession, only: Option<AccountUses>) -> AccountPlace {
+    AccountPlace { home: st.home.clone(), slug: s.slug.clone(), command: s.command.clone(), name: s.name.clone(), only, manifest: plugin_manifest(st, s.slug) }
+}
+
+/// The session took a step: the open page reads the file again.
+priv fn account_turned(mut st: LauncherState, i: u64) {
+    let turn = HttpRouter.alloc_id(mut st.live.http)
+    st.live.http.accounts[i].turn = turn
+}
+
+/// The service ended the sign-in with the tokens this copy sent: they are deleted first, and only then the
+/// row says so. Newer ones of another copy are taken over instead, also those it is just getting: without the lock
+/// nothing is deleted. A refused deletion keeps Sign Out.
+priv fn account_end(mut st: LauncherState, i: u64, said: str, now: u64) needs { Store, Extensions, SignInLock, std.sys.Clock } {
+    if !account_lock(mut st, i) {
+        st.live.http.accounts[i].tokens.signed_in = true
+        return account_other_renews(mut st, i, now)
+    }
+    let s = st.live.http.accounts[i].clone()
+    match account_sign_out(account_place(st, s, .Some(s.uses)), mut st.live.http.accounts[i].tokens) {
+        .Newer | .Gone => return account_meet(mut st, i, now)
+        .Unread => {
+            st.live.http.accounts[i].tokens.signed_in = true
+            return account_unread(mut st, i, now)
+        }
+        .Written => {
+            account_sign_out_session(mut st, i)
+            st.live.http.accounts[i].note = said.clone()
+        }
+        .Refused => {
+            let ended = st.live.http.accounts[i].clone()
+            ended.first = false
+            ended.held = .None
+            ended.undeleted = true
+            ended.who_due = false
+            ended.note = ACCOUNT_UNDELETED.clone()
+            st.live.http.accounts[i] = move ended
+            account_turned(mut st, i)
+        }
+    }
+    plugin_sync_live_kv(mut st, s.slug, 0, plugin_load_kv(plugin_secrets_path(st.home, s.slug)), true)
+}
+
+/// The file cannot be read now: the sign-in stays as it was, and the next try waits.
+priv fn account_unread(mut st: LauncherState, i: u64, now: u64) {
+    account_pause(mut st, i, now)
+    st.live.http.accounts[i].note = ACCOUNT_UNREAD.clone()
+}
+
+/// Another running copy changed the file: what it holds now counts, and the next request goes out with it. An answer
+/// that is still on its way was for other tokens: nobody waits for it any more.
+priv fn account_meet(mut st: LauncherState, i: u64, now: u64) needs { Store, std.sys.Clock } {
+    let s = st.live.http.accounts[i].clone()
+    let path = plugin_secrets_path(st.home, s.slug)
+    if path.is_empty() { return () }
+    let kv = plugin_load_kv(path)
+    if kv.is_corrupt() { return account_unread(mut st, i, now) }
+    if !account_is_kept(kv, s.command, s.name) { account_sign_out_session(mut st, i) }
+    else {
+        let number = account_number(mut st)
+        let next = s.clone()
+        next.req = 0
+        next.since = 0
+        next.tokens = AccountTokens { signed_in: true, access_ends: account_kept_end(kv, s.command, s.name, now, account_wall_ms()), renewing: false, gen: number }
+        next.uses = account_uses(kv, s.command, s.name)
+        if next.uses != s.uses { next.line = number }
+        next.held = .None
+        next.held_wait = 0
+        next.over = .None
+        next.first = false
+        next.undeleted = false
+        next.retry_at = 0
+        next.retry_wait = 0
+        next.who = account_kept_who(kv, s.command, s.name)
+        next.note = "Signed in"
+        for mark in [next.uses.access, next.uses.refresh] { if mark.len > 0 && !next.known.contains(mark) { next.known.push(mark) } }
+        // Kept for other sites than this description names: they are not renewed into these.
+        next.gone = s.gone || plugin.host.sited_value(account_secret_spec(s.command, s.name, s.spec.sites), kv) is .None
+        st.live.http.accounts[i] = move next
+        account_turned(mut st, i)
+    }
+    plugin_sync_live_kv(mut st, s.slug, 0, kv, true)
+}
+
+/// A required account that is not signed in: the run waits, and Settings opens on its row. The sign-in never
+/// goes through the password form.
+priv fn account_asked_first(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, meta: PluginLaunchMeta, missing: Vec<plugin.InputSpec>, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !missing.any(|s: plugin.InputSpec| -> bool { plugin.host.is_sited_password(s) }) { return false }
+    let known = for pack in st.catalog.exts.packs { if pack.slug == meta.slug { break parse_ext_manifest(Extensions.read_manifest(pack.manifest_path), true).manifest } } else { return false }
+    let asks = known.accounts.any(|a: ExtAccount| -> bool {
+        a.typed && a.setting < known.wasm_grants.settings.len()
+            && missing.any(|s: plugin.InputSpec| -> bool { s.name == known.wasm_grants.settings[a.setting].name && s.command == known.wasm_grants.settings[a.setting].command })
+    })
+    if !asks { return false }
+    st.live.http.account_show = meta.slug.clone()
+    ks_request_settings(mut st, mut vs, host, .Extensions)
+    app_set_toast(mut st, "Sign in first, then run ${meta.title} again", now_ns)
+    true
+}

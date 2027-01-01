@@ -1,0 +1,120 @@
+/// Linux Eject All Disks: unmount every partition of a removable disk mounted under /media or /run/media,
+/// then power off each whole USB disk, through udisksctl. Fixed and internal disks are never touched.
+namespace switchblade
+
+/// One block device as /sys/block says it: `removable` reads 1, or its device path runs over USB.
+pub struct LinuxBlock {
+    pub name: str
+    pub removable: bool = false
+    pub usb: bool = false
+}
+
+/// A disk to eject: its block name ("sdb"), the mounted partitions to unmount, and whether to power it off after.
+pub struct LinuxEjectDisk {
+    pub disk: str
+    pub parts: Vec<str> = []
+    pub power_off: bool = false
+}
+
+/// The whole disk of a partition: /dev/sdb1 -> sdb, /dev/mmcblk0p1 -> mmcblk0, /dev/nvme0n1p2 -> nvme0n1.
+/// .None for anything that is not a plain /dev node (mapper, loop, by-label links, network shares).
+priv fn linux_eject_disk_of(dev: str) -> Option<str> {
+    if !dev.starts_with("/dev/") { return .None }
+    let name = dev[5..dev.len()].clone()
+    if name.len() == 0 || name.contains("/") || name.starts_with("loop") || name.starts_with("dm-") { return .None }
+    let end = name.len()
+    while end > 0 && std.text.is_ascii_digit(name.byte(end - 1)) { end = end - 1 }
+    if end == name.len() { return .Some(name) }
+    // mmcblk0p1, nvme0n1p2: the partition number follows a "p" after a digit.
+    if end >= 2 && name.byte(end - 1) == 'p' && std.text.is_ascii_digit(name.byte(end - 2)) { return .Some(name[0..end - 1].clone()) }
+    if end == 0 { return .None }
+    .Some(name[0..end].clone())
+}
+
+/// The block entry named `disk`, when /sys/block lists it.
+priv fn linux_eject_block(blocks: Vec<LinuxBlock>, disk: str) -> Option<LinuxBlock> {
+    for b in blocks { if b.name == disk { return .Some(b.clone()) } }
+    .None
+}
+
+/// The disks to eject from the text of /proc/mounts and the blocks of /sys/block. Only mounts under
+/// /media/ or /run/media/ of a disk that is removable or on USB count; each partition is listed once.
+priv fn linux_eject_plan(mounts: str, blocks: Vec<LinuxBlock>) -> Vec<LinuxEjectDisk> {
+    let out: Vec<LinuxEjectDisk> = []
+    for line in mounts.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 2 { continue }
+        let dev = fields[0].clone()
+        let at = fields[1].clone()
+        if !at.starts_with("/media/") && !at.starts_with("/run/media/") { continue }
+        let part_of = linux_eject_disk_of(dev) ?? continue
+        // A whole disk mounted as is (sr0, a partitionless stick) is its own block.
+        let whole = dev[5..dev.len()].clone()
+        let disk = if linux_eject_block(blocks, whole) is .Some { whole } else { part_of }
+        let b = linux_eject_block(blocks, disk) ?? continue
+        if !b.removable && !b.usb { continue }
+        let found = false
+        for i: u64 in 0..out.len() {
+            if out[i].disk != disk { continue }
+            found = true
+            let seen = false
+            for p in out[i].parts { if p == dev { seen = true } }
+            if !seen { out[i].parts.push(dev.clone()) }
+        }
+        if !found { out.push(LinuxEjectDisk { disk: disk.clone(), parts: [dev.clone()], power_off: b.usb }) }
+    }
+    out
+}
+
+priv fn linux_eject_unmount_argv(dev: str) -> Vec<str> { ["udisksctl", "unmount", "--no-user-interaction", "-b", dev.clone()] }
+
+priv fn linux_eject_power_off_argv(disk: str) -> Vec<str> { ["udisksctl", "power-off", "--no-user-interaction", "-b", "/dev/${disk}"] }
+
+/// Words for the end of an eject: how many disks were ejected and how many could not be.
+priv fn linux_eject_words(ejected: u64, failed: u64) -> LinuxJobEnd {
+    if failed > 0 {
+        let what = if failed == 1 { "1 disk" } else { "${failed} disks" }
+        return LinuxJobEnd { text: "Couldn't eject ${what}: it may be in use", failed: true }
+    }
+    if ejected == 0 { return LinuxJobEnd { text: "No removable disks to eject" } }
+    LinuxJobEnd { text: if ejected == 1 { "Ejected 1 disk" } else { "Ejected ${ejected} disks" } }
+}
+
+/// The blocks of /sys/block with their removable flag and whether their device path runs over USB.
+priv fn linux_eject_blocks_now() -> Vec<LinuxBlock> needs { std.sys.Fs } {
+    let out: Vec<LinuxBlock> = []
+    let entries = (try std.sys.Fs.list("/sys/block")).ok() ?? return out
+    for e in entries {
+        let name = e.name.clone()
+        let removable = std.text.trim((try std.sys.Fs.read_text("/sys/block/${name}/removable")).ok() ?? "") == "1"
+        let real = (try std.sys.Fs.resolve("/sys/block/${name}")).ok() ?? ""
+        out.push(LinuxBlock { name, removable, usb: real.contains("/usb") })
+    }
+    out
+}
+
+/// The worker's eject: read the mounts, unmount each disk's partitions, power off a USB disk whose
+/// partitions all came off. Runs off the drawing thread, as every LinuxJob does.
+priv fn linux_eject_work(timeout_ms: u64) -> LinuxJobEnd needs { std.sys.Fs, std.sys.Process } {
+    let mounts = (try std.sys.Fs.read_text("/proc/mounts")).ok() ?? return LinuxJobEnd { text: "Couldn't read the mounted disks", failed: true }
+    let ejected: u64 = 0
+    let failed: u64 = 0
+    for d in linux_eject_plan(mounts, linux_eject_blocks_now()) {
+        let ok = true
+        for p in d.parts { if linux_job_exec(linux_eject_unmount_argv(p), timeout_ms) is .None { ok = false } }
+        // A disk whose partitions came off counts as ejected even when it cannot be powered off (card readers).
+        if ok && d.power_off { let _ = linux_job_exec(linux_eject_power_off_argv(d.disk), timeout_ms) }
+        if ok { ejected = ejected + 1 } else { failed = failed + 1 }
+    }
+    linux_eject_words(ejected, failed)
+}
+
+/// Eject All Disks on a live Linux run: say what is missing, or hide and queue the worker.
+priv fn app_run_linux_eject(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let found = false
+    for t in st.live.linux_desk.tools { if t == "udisksctl" { found = true } }
+    if !found { return app_set_toast(mut st, "Needs udisks2 (udisksctl)", now_ns) }
+    st.panel.reset_to_root_on_show = true
+    app_hide(mut st, host)
+    linux_job_ask(mut st, LinuxJob.Eject)
+}

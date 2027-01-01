@@ -1,0 +1,452 @@
+/// The account row on an extension's page: Sign In, waiting for the browser, signed in as NAME, signed
+/// out by the service, no network. While the disk holds the sign-in the row says so and has Sign Out, also
+/// when the extension is off, not approved or asks for more sites. The row reads the sign-in engine (account_session.blood) and never
+/// holds a token. Two buttons at most; both keep their places and the focus through all states.
+namespace switchblade
+
+@derive(Copy, Eq)
+priv enum KsAccountPhase { Out, Waiting, Sending, In }
+
+@derive(Eq)
+priv struct KsAccount {
+    phase: KsAccountPhase = .Out
+    /// Who signed in, or "".
+    who: str = ""
+    /// What went wrong or ended, in the engine's plain words.
+    note: str = ""
+    /// The site whose sign-in page opens.
+    site: str = ""
+    /// The tokens are still on disk. What the row shows once this run knows nothing better.
+    kept: bool = false
+    /// They were kept for fewer sites than the description names now, so the extension cannot use them.
+    more: bool = false
+    /// The tokens the file held when it was read: Sign Out deletes only these.
+    uses: AccountUses = AccountUses {}
+    /// The session's step when the file was read (AccountSession.turn), 0 without a session.
+    turn: u64 = 0
+    /// The file held something else than the session then: another running copy wrote it, so the file counts.
+    apart: bool = false
+}
+
+@derive(Copy)
+pub enum KsAccountAct { SignIn, Again, Cancel, AskOut, SignOut }
+
+/// The row's state from the session of this run, else from what the disk said when it was read.
+priv fn ks_account_now(st: LauncherState, slug: str, name: str, rest: KsAccount) -> KsAccount {
+    let i = account_at(st, slug, name) ?? return ks_account_kept(rest, rest.note)
+    let s = st.live.http.accounts[i]
+    if s.gone { return ks_account_kept(rest, "") }
+    let on = account_holds(s)
+    if ks_account_apart(rest, s) { return ks_account_kept(rest, rest.note) }
+    let kept = on || s.first && rest.kept
+    let now = KsAccount { who: if on { s.who.clone() } else if kept { rest.who.clone() } else { "" }, note: "", kept, more: rest.more && kept, ..rest.clone() }
+    if s.listener is .Some(_) { return KsAccount { phase: .Waiting, ..now } }
+    if account_pending(s) { return KsAccount { phase: .Sending, ..now } }
+    // Whether the file can be read is what the last look at it says, not the session.
+    KsAccount { phase: if kept { .In } else { .Out }, note: if on && (s.note == "Signed in" || s.note == ACCOUNT_UNREAD) { "" } else { s.note.clone() }, ..now }
+}
+
+/// The file, read after the session's last step, holds something else than the session.
+@budget(max_heap_allocs: 0)
+priv fn ks_account_apart(rest: KsAccount, s: AccountSession) -> bool { rest.apart && rest.turn == s.turn && !account_pending(s) }
+
+/// The row by the disk alone: "not signed in" only when nothing is kept.
+priv fn ks_account_kept(rest: KsAccount, note: str) -> KsAccount {
+    KsAccount { phase: if rest.kept { .In } else { .Out }, who: if rest.kept { rest.who.clone() } else { "" }, note: note.clone(), ..rest.clone() }
+}
+
+/// The account of this setting as the disk has it, or .None for a setting of another kind.
+priv fn ks_account_read(st: LauncherState, pack: ExtPackSummary, m: ExtManifest, spec: plugin.InputSpec) -> Option<KsAccount> needs { Store } {
+    if !(spec.kind is .Password) { return .None }
+    for a in m.accounts {
+        if !a.typed || a.setting >= m.wasm_grants.settings.len() { continue }
+        let own = m.wasm_grants.settings[a.setting]
+        if own.name != spec.name || own.command != spec.command { continue }
+        let site = account_host(a.spec.sign_in)
+        let secrets = plugin_load_kv(plugin_secrets_path(st.home, pack.slug))
+        // An unreadable file may hold the sign-in: it is never called signed out.
+        let blind = secrets.is_corrupt()
+        let kept = blind || account_is_kept(secrets, own.command, own.name)
+        let rest = KsAccount { who: account_kept_who(secrets, own.command, own.name), note: if blind { ACCOUNT_UNREAD } else { "" }, site, uses: account_uses(secrets, own.command, own.name), kept, more: kept && !blind && plugin.host.sited_value(own, secrets) is .None }
+        if account_at(st, pack.slug, spec.name) is .Some(i) {
+            let s = st.live.http.accounts[i]
+            rest.turn = s.turn
+            // Tokens held in memory after a refused save are newer than the file.
+            rest.apart = s.held is .None && (blind || rest.uses != s.uses || rest.who != s.who)
+        }
+        return .Some(ks_account_now(st, pack.slug, spec.name, rest))
+    }
+    .None
+}
+
+priv fn ks_account_slug(m: KsModel) -> str {
+    if m.pages.settings.ext.page is .Package { page } && ks_ext_active(m) && page.row.key.starts_with("ext:") { page.row.key[4..page.row.key.len()].clone() } else { "" }
+}
+
+/// Whether the page has accounts to follow; a demo has none on disk.
+priv fn ks_page_accounts(m: KsModel, page: KsReview) -> bool {
+    !m.demo && page.fields.any(|f: KsExtField| -> bool { f.account is .Some(_) })
+}
+
+/// The accounts of the open page as the disk has them now: after the extension was switched, when the window
+/// comes to the front and after each step of a sign-in. True when a row changed.
+priv fn ks_account_reread(mut m: KsModel, st: LauncherState) -> bool needs { Store, Extensions } {
+    let .Package { page } = m.pages.settings.ext.page else { return false }
+    if !ks_page_accounts(m, page) { return false }
+    let slug = ks_account_slug(m)
+    let next = page.clone()
+    for pack in st.catalog.exts.packs {
+        if pack.slug != slug { continue }
+        let known = parse_ext_manifest(Extensions.read_manifest(pack.manifest_path), true).manifest
+        for i: u64 in 0..next.fields.len() {
+            if next.fields[i].account is .Some(_) && ks_account_read(st, pack, known, next.fields[i].spec) is .Some(a) { next.fields[i].account = .Some(a) }
+        }
+    }
+    ks_account_put(mut m, move next)
+}
+
+/// Whether a session took a step since the page read the file.
+priv fn ks_account_behind(m: KsModel, st: LauncherState) -> bool {
+    let .Package { page } = m.pages.settings.ext.page else { return false }
+    if !ks_page_accounts(m, page) { return false }
+    let slug = ks_account_slug(m)
+    for f in page.fields {
+        let a = f.account ?? continue
+        let turn: u64 = if account_at(st, slug, f.spec.name) is .Some(i) { st.live.http.accounts[i].turn } else { 0 }
+        if a.turn != turn { return true }
+    }
+    false
+}
+
+/// The rows after an answer: the file is read again once for each step.
+priv fn ks_account_follow(mut k: KsWindow, st: LauncherState) needs { Store, Extensions } {
+    if ks_account_behind(k.app, st) && ks_account_reread(mut k.app, st) { k.win.invalidate() }
+}
+
+/// Whether the engine moved on since the page was drawn.
+priv fn ks_account_moved(m: KsModel, st: LauncherState) -> bool {
+    let .Package { page } = m.pages.settings.ext.page else { return false }
+    if !ks_page_accounts(m, page) { return false }
+    let slug = ks_account_slug(m)
+    for f in page.fields { if f.account is .Some(a) && ks_account_now(st, slug, f.spec.name, a) != a { return true } }
+    false
+}
+
+/// Bring the rows up to date with the engine.
+priv fn ks_account_sync(mut m: KsModel, st: LauncherState) {
+    if !(m.pages.settings.ext.page is .Package { .. }) { m.pages.settings.ext.account_said = "" }
+    if !ks_account_moved(m, st) { return () }
+    let slug = ks_account_slug(m)
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    let next = page.clone()
+    for i: u64 in 0..next.fields.len() {
+        if next.fields[i].account is .Some(before) {
+            let kept = before.clone()
+            next.fields[i].account = .Some(ks_account_now(st, slug, next.fields[i].spec.name, kept))
+        }
+    }
+    let _ = ks_account_put(mut m, move next)
+}
+
+/// Puts new rows on the page and keeps a change for a screen reader. Focus on Cancel goes to the
+/// button that stays; an open Actions menu keeps its entry, or goes to the first when it is gone.
+priv fn ks_account_put(mut m: KsModel, move next: KsReview) -> bool {
+    let .Package { page } = m.pages.settings.ext.page else { return false }
+    let old = page.clone()
+    let moved = false
+    let entry = if m.overlay is .Actions { sel } && m.picker is .Actions { let items = ks_menu_items(m); if sel < items.len() { items[sel].title.clone() } else { "" } } else { "" }
+    for i: u64 in 0..next.fields.len() {
+        if next.fields[i].account is .Some(now) && old.fields[i].account is .Some(kept) {
+            let a = now.clone()
+            next.fields[i].set = a.phase is .In
+            if a.phase != kept.phase || a.who != kept.who || a.note != kept.note || a.kept != kept.kept || a.more != kept.more {
+                moved = true
+                m.pages.settings.ext.account_said = ks_account_box(next, i)
+            }
+            if m.focus == ks_account_id(m, next, i, "cancel") && a.phase is .In | .Out { m.focus_next = .Id { id: ks_account_id(m, next, i, "main") } }
+        }
+    }
+    m.pages.settings.ext.page = .Package { page: move next }
+    if entry.is_empty() { return moved }
+    let items = ks_menu_items(m)
+    let sel = for n: u64 in 0..items.len() { if items[n].title == entry { break n } } else { 0 }
+    m.overlay = .Actions { sel }
+    moved
+}
+
+/// What a screen reader is given: the words the row shows now, so it can never lag behind them.
+priv fn ks_account_spoken(m: KsModel) -> str {
+    if m.pages.settings.ext.account_said.is_empty() { return "" }
+    let .Package { page } = m.pages.settings.ext.page else { return "" }
+    for i: u64 in 0..page.fields.len() {
+        if page.fields[i].account is .Some(a) && ks_account_box(page, i) == m.pages.settings.ext.account_said {
+            let under = ks_account_under(page, a)
+            let said = "${ks_account_title(page.fields[i].spec)}: ${ks_account_status(m, page, a)}"
+            if under.is_empty() { return said }
+            return if said.ends_with(".") { "$said $under" } else { "$said. $under" }
+        }
+    }
+    ""
+}
+
+/// After each frame of the full window: leaving the page or closing the window ends a waiting sign-in,
+/// so a late answer changes nothing. A run that needs an account first gets its page.
+priv fn ks_account_watch(host: HostHandle, mut st: LauncherState, mut slot: KsSlot) needs { Http, Store, Extensions, SignInLock, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    if !st.live.http.account_show.is_empty() { ks_account_show(mut st, mut slot) }
+    if st.live.http.account_ask is .None && st.live.http.accounts.is_empty() { return () }
+    let open = if slot.shell is .Some(k) { ks_account_slug(k.win.app) } else { "" }
+    account_leave(mut st, host, open)
+    account_row_step(mut st, host, std.sys.Clock.now())
+    let taken = std.mem.replace(mut slot.shell, .None)
+    if move taken is .Some(k) {
+        ks_account_follow(mut k.win, st)
+        slot.shell = .Some(move k)
+    }
+}
+
+/// Opens the page of the extension whose account a run needs, once the window is there. A question that is
+/// open there stays, and the page with it.
+priv fn ks_account_show(mut st: LauncherState, mut slot: KsSlot) {
+    let slug = std.mem.replace(mut st.live.http.account_show, "")
+    let taken = std.mem.replace(mut slot.shell, .None)
+    let .Some(k) = move taken else {
+        if st.rt.settings_entry is .Some(_) { st.live.http.account_show = slug }
+        return ()
+    }
+    if k.win.app.overlay is .None {
+        k.win.app.pages.settings.ext.account_first = slug.clone()
+        k.win.send(.Go { route: ks_side_route(ext_pack_key(slug)) })
+    }
+    slot.shell = .Some(move k)
+}
+
+/// The page opened for a run that needs its account: the focus stands on Sign In.
+priv fn ks_account_arrive(mut m: KsModel) {
+    let slug = std.mem.replace(mut m.pages.settings.ext.account_first, "")
+    if slug.is_empty() || ks_account_slug(m) != slug { return () }
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    for i: u64 in 0..page.fields.len() {
+        if page.fields[i].account is .Some(a) && (a.phase is .In || ks_account_ready(page)) {
+            m.focus_next = .Id { id: ks_account_id(m, page, i, "main") }
+            return ()
+        }
+    }
+}
+
+/// A sign-in as the question of Sign Out names it, and as the file has it when it is answered.
+priv struct KsSignIn {
+    uses: AccountUses = AccountUses {}
+    /// AccountSession.line, 0 when only the file knows these tokens.
+    line: u64 = 0
+    who: str = ""
+}
+
+/// The sign-in behind the name on the row.
+priv fn ks_account_behind_name(st: LauncherState, slug: str, name: str, a: KsAccount) -> KsSignIn {
+    if account_at(st, slug, name) is .Some(i) && !ks_account_apart(a, st.live.http.accounts[i]) { KsSignIn { uses: st.live.http.accounts[i].uses, line: st.live.http.accounts[i].line, who: a.who.clone() } } else { KsSignIn { uses: a.uses, who: a.who.clone() } }
+}
+
+/// The sign-in that the file holds now.
+priv fn ks_account_in_file(st: LauncherState, slug: str, spec: plugin.InputSpec) -> Option<KsSignIn> needs { Store } {
+    let kv = plugin_load_kv(plugin_secrets_path(st.home, slug))
+    if kv.is_corrupt() || !account_is_kept(kv, spec.command, spec.name) { return .None }
+    let uses = account_uses(kv, spec.command, spec.name)
+    let line: u64 = if account_at(st, slug, spec.name) is .Some(i) && st.live.http.accounts[i].uses == uses { st.live.http.accounts[i].line } else { 0 }
+    .Some(KsSignIn { uses, line, who: account_kept_who(kv, spec.command, spec.name) })
+}
+
+/// Whether `now` is the sign-in `asked`, at most renewed. The time of a sign-in says so. Where a version without it wrote
+/// the file, the renewals of this run do, or else the same person's name.
+priv fn ks_same_sign_in(asked: KsSignIn, now: KsSignIn) -> bool {
+    if asked.uses == now.uses { return true }
+    if asked.uses.since != now.uses.since { return false }
+    asked.uses.since > 0 || asked.line != 0 && asked.line == now.line || !asked.who.is_empty() && asked.who == now.who
+}
+
+priv fn ks_account_apply(mut m: KsModel, mut st: LauncherState, host: HostHandle, index: u64, act: KsAccountAct, now: u64) needs { AppServices, std.sys.Clock } {
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    let shown = page.shown ?? return ()
+    if index >= page.fields.len() { return () }
+    let a = page.fields[index].account ?? return ()
+    let name = page.fields[index].spec.name.clone()
+    let slug = shown.id.clone()
+    if act is .AskOut {
+        if !(a.phase is .In) { return () }
+        m.pages.settings.ext.account_asked = now
+        m.pages.settings.ext.account_out = ks_account_behind_name(st, slug, name, a)
+        return ks_open_overlay(mut m, .Ask { ask: ks_account_out_ask(a, ks_account_title(page.fields[index].spec), index) })
+    }
+    if m.demo { return app_set_toast(mut st, "Demo data: nothing is opened or signed out", now) }
+    match act {
+        .SignIn => {
+            if !(a.phase is .Out) || !ks_account_ready(page) { return () }
+            if !ks_review_current(st, shown) { return app_set_toast(mut st, "The extension changed. Refresh details and try again.", now) }
+            st.live.http.account_ask = .Some(AccountAsk { slug, name })
+        }
+        .Again => if account_at(st, slug, name) is .Some(i) && st.live.http.accounts[i].listener is .Some(_) && now / 1_000_000 >= st.live.http.accounts[i].opened + ACCOUNT_AGAIN_MS {
+            st.live.http.accounts[i].opened = now / 1_000_000
+            let url = st.live.http.accounts[i].page.clone()
+            if !Extensions.open_url(url) { app_set_toast(mut st, "Couldn’t open your browser", now) }
+        }
+        .Cancel => st.live.http.account_ask = .Some(AccountAsk { slug, name, stop: true })
+        .AskOut => ()
+        .SignOut => {
+            if !(a.phase is .In) { return () }
+            let asked = m.pages.settings.ext.account_out.clone()
+            // Answered before the person could see the question: it stays open. With another name in it, it is a new one.
+            if !delivery_settled(m.pages.settings.ext.account_asked, now) {
+                let behind = ks_account_behind_name(st, slug, name, a)
+                if !ks_same_sign_in(asked, behind) { m.pages.settings.ext.account_asked = now }
+                m.pages.settings.ext.account_out = move behind
+                return ks_open_overlay(mut m, .Ask { ask: ks_account_out_ask(a, ks_account_title(page.fields[index].spec), index) })
+            }
+            // The sign-in the question named, and no other. Renewed meanwhile, it is still the same one.
+            let only = if ks_account_in_file(st, slug, page.fields[index].spec) is .Some(there) && ks_same_sign_in(asked, there) { there.uses } else { asked.uses }
+            let said = app_account_sign_out(mut st, slug, name, .Some(only))
+            let row = page.row.clone()
+            let fresh = ks_load_review(st, row)
+            // The row says a refusal itself, in the place of the name.
+            if said == ACCOUNT_NOT_DELETED && index < fresh.fields.len() && fresh.fields[index].account is .Some(kept) { fresh.fields[index].account = .Some(KsAccount { note: said.clone(), ..kept.clone() }) }
+            m.pages.settings.ext.account_said = if index < fresh.fields.len() { ks_account_box(fresh, index) } else { "" }
+            m.pages.settings.ext.page = .Package { page: move fresh }
+            if said != ACCOUNT_NOT_DELETED { app_set_toast(mut st, said, now) }
+        }
+    }
+}
+
+/// Signing in needs the approval and the extension switched on.
+priv fn ks_account_ready(page: KsReview) -> bool { page.row.on && page.shown is .Some(shown) && shown.approved }
+
+priv fn ks_account_status(m: KsModel, page: KsReview, a: KsAccount) -> str {
+    match a.phase {
+        .Waiting => "Finish signing in at ${a.site} in your browser."
+        .Sending => "Signing in at ${a.site}"
+        // A problem takes the line, so the row stays as high as it was; Sign Out shows it is signed in.
+        .In => if !a.note.is_empty() { ks_account_brief(m, a.note) } else if a.who.is_empty() { "Signed in" } else { "Signed in as ${a.who}" }
+        .Out => if !a.note.is_empty() { ks_account_brief(m, a.note) }
+            else if !(page.shown is .Some(shown) && shown.approved) { "Not signed in. Approve this version first." }
+            else if !page.row.on { "Not signed in. Turn the extension on first." }
+            else { "Not signed in. Opens ${a.site} in your browser." }
+    }
+}
+
+/// The line under a kept account the extension cannot use now, or "".
+priv fn ks_account_under(page: KsReview, a: KsAccount) -> str {
+    if !(a.phase is .In) { "" }
+    else if !(page.shown is .Some(shown) && shown.approved) { "The extension is off until you approve this version." }
+    else if !page.row.on { "The extension is off." }
+    else if a.more { "This version uses more sites. Sign out, then sign in again." }
+    else { "" }
+}
+
+priv fn ks_account_title(spec: plugin.InputSpec) -> str {
+    let title = if spec.title.is_empty() { "Account" } else { spec.title.clone() }
+    if spec.command.is_empty() { title } else { "$title · ${spec.command}" }
+}
+
+priv fn ks_account_out_ask(a: KsAccount, title: str, index: u64) -> KsAsk {
+    KsAsk { title: if a.who.is_empty() { "Sign out of $title?" } else { "Sign out ${a.who}?" }, body: "The extension can’t use this account until you sign in again. ${account_sign_out_note(a.site)}", yes: "Sign Out", danger: true, shortcut_only: true, symbol: "person.crop.circle", msg: ks_ext_msg(.Account { index, act: .SignOut }) }
+}
+
+/// The width of the row between its paddings.
+@budget(max_heap_allocs: 0)
+priv fn ks_account_room(m: KsModel) -> f32 { m.vw - ks_side_w(m) - KS_RULE - (ks_page_pad(m) + KS_PAD_ROW_X) * 2.0 }
+
+/// In a narrow row the status takes the whole line under the title and the buttons, so one button never
+/// stands alone and the row keeps its height from state to state.
+@budget(max_heap_allocs: 0)
+priv fn ks_account_narrow(m: KsModel) -> bool { ks_account_room(m) < 560.0 }
+
+/// About the width of a letter in the title and in the status, for the two choices below.
+priv const KS_ACCOUNT_TITLE_PT: f32 = 7.6
+priv const KS_ACCOUNT_SMALL_PT: f32 = 6.0
+/// Cancel beside "Open the page again", with the gaps.
+priv const KS_ACCOUNT_BOTH_W: f32 = 243.0
+
+priv fn ks_account_letters(s: str) -> f32 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() { at = std.text.next_grapheme(s, at); n += 1 }
+    n.to_f32()
+}
+
+/// A narrow row whose long title leaves no room for two buttons beside it: they stand under the title.
+priv fn ks_account_drops(m: KsModel, a: KsAccount, title: str) -> bool {
+    a.phase is .Waiting | .Sending && ks_account_narrow(m) && ks_account_letters(title) * KS_ACCOUNT_TITLE_PT > ks_account_room(m) - KS_ACCOUNT_BOTH_W
+}
+
+/// A failure can come without a press: in a narrow row it leaves out the advice, so nothing below moves.
+priv fn ks_account_brief(m: KsModel, note: str) -> str {
+    let advice = " Check your connection."
+    if ks_account_narrow(m) && note.ends_with(advice) && ks_account_letters(note) * KS_ACCOUNT_SMALL_PT > ks_account_room(m) { note[0..note.len() - advice.len()].clone() } else { note.clone() }
+}
+
+priv fn ks_account_box(page: KsReview, index: u64) -> str { "field ${page.row.key} $index ${page.fields[index].spec.name}" }
+
+priv fn ks_account_id(m: KsModel, page: KsReview, index: u64, key: str) -> ui.Id {
+    ks_page_id().child("rows").child("Settings").child("card").child(ks_account_box(page, index)).child("head").child("answers").child(key)
+}
+
+priv fn ks_account_buttons(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, page: KsReview, a: KsAccount, title: str, index: u64) {
+    if a.phase is .Waiting | .Sending {
+        ks_button(m, c, mut v, "cancel", "Cancel", c.control, c.title, ks_ext_msg(.Account { index, act: .Cancel }))
+        v.describe(0u8, title)
+    }
+    match a.phase {
+        // While the service is asked it stays in place, dimmed and without effect: Cancel never moves.
+        .Waiting | .Sending => ks_button(m, c, mut v, "main", "Open the page again", c.control, if a.phase is .Sending { c.waits } else { c.title }, ks_ext_msg(.Account { index, act: .Again }))
+        .In => ks_button(m, c, mut v, "main", "Sign Out", c.control, c.title, ks_ext_msg(.Account { index, act: .AskOut }))
+        .Out => if ks_account_ready(page) { ks_button(m, c, mut v, "main", "Sign In", c.control, c.title, ks_ext_msg(.Account { index, act: .SignIn })) } else { return () }
+    }
+    v.describe(0u8, if a.phase is .Sending { "$title, not available while signing in" } else { title })
+}
+
+priv fn ks_account_field(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, page: KsReview, a: KsAccount, index: u64) {
+    let title = ks_account_title(page.fields[index].spec)
+    let narrow = ks_account_narrow(m)
+    let drops = ks_account_drops(m, a, title)
+    let box = v.col(ks_account_box(page, index), .Fill, .Hug, 2.0)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_PAD_ROW_X, KS_PAD_ROW_Y) })
+    // The buttons keep one place in the tree at every width, so the focus stays on them.
+    let head = if drops { v.col("head", .Fill, .Hug, KS_GAP_TILE) } else { v.aligned("head", .Fill, .Hug, KS_GAP_CONTROL, .Center) }
+    let words = v.col("words", .Fill, .Hug, 2.0)
+    v.text_box("name", title, .Fill, .Hug, ks_type_strong())
+    v.style(ui.slab.Style { ink_color: .Some(c.title) })
+    if !narrow { ks_account_words(m, c, mut v, page, a) }
+    v.end(move words)
+    let line = v.aligned("answers", if drops { .Fill } else { .Hug }, .Fixed { pt: KS_FIELD_H }, KS_GAP_CONTROL, .Center)
+    if drops { v.spacer("lead", .Fill, .Fixed { pt: 1.0 }) }
+    ks_account_buttons(m, c, mut v, page, a, title, index)
+    v.end(move line)
+    v.end(move head)
+    if narrow { ks_account_words(m, c, mut v, page, a) }
+    v.end(move box)
+}
+
+/// The status, and under it why the extension cannot use the account now.
+priv fn ks_account_words(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, page: KsReview, a: KsAccount) {
+    v.text_box("state", ks_account_status(m, page, a), .Fill, .Hug, ks_type_small())
+    v.style(ui.slab.Style { ink_color: .Some(if a.note.is_empty() { c.quiet } else { c.warn }) })
+    let under = ks_account_under(page, a)
+    if !under.is_empty() { ks_text(mut v, "under", under, ks_type_small(), c.quiet) }
+}
+
+/// The same actions in the menu at the bottom right.
+priv fn ks_account_actions(m: KsModel, page: KsReview, mut out: Vec<KsAction>) {
+    let n: u64 = 0
+    for f in page.fields { if f.account is .Some(_) { n += 1 } }
+    for i: u64 in 0..page.fields.len() {
+        let a = page.fields[i].account ?? continue
+        let title = ks_account_title(page.fields[i].spec)
+        // One account needs no name; several do.
+        let of = if n == 1 { "" } else { " · $title" }
+        match a.phase {
+            .Out => if ks_account_ready(page) { out.push(KsAction { title: "Sign In$of", symbol: "globe", msg: ks_ext_msg(.Account { index: i, act: .SignIn }) }) }
+            .In => out.push(KsAction { title: "Sign Out$of", symbol: "person.crop.circle", msg: ks_ext_msg(.Account { index: i, act: .AskOut }) })
+            .Waiting | .Sending => {
+                if a.phase is .Waiting { out.push(KsAction { title: "Open the page again$of", symbol: "globe", msg: ks_ext_msg(.Account { index: i, act: .Again }) }) }
+                out.push(KsAction { title: "Cancel sign-in$of", symbol: "xmark", msg: ks_ext_msg(.Account { index: i, act: .Cancel }) })
+            }
+        }
+    }
+}

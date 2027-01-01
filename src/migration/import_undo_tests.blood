@@ -1,0 +1,213 @@
+/// Safe links stay importable, the undo log never locks itself out,
+/// rows are compared as rows, and undo run twice is the same as once.
+namespace switchblade
+
+priv fn iu_t_entry(before: str) -> ImportUndoEntry {
+    let items: Vec<MigrationItem> = [MigrationItem { kind: MigrationKind.Snippet, name: "New", keyword: "", value: "text of New" }]
+    ImportUndoEntry { file: "snippets.tsv", before: before.clone(), after: import_plan(items, true, before).after, time_s: 1 }
+}
+
+priv fn iu_t_big(rows: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(rows * 1010)
+    for _i: u64 in 0..rows { buf.push_str("\tRow\t\tcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n") }
+    bytes_into_str(buf)
+}
+
+test "a link is refused only when it really runs a file" {
+    // Links base c6d54db2 imported: the end of a mail domain, host or app address is no file.
+    for link in ["mailto:support@linear.app", "mailto:hi@bun.sh", "vscode://file/tmp/fixture/deploy.sh",
+        "https://example.invalid/run.sh", "http://example.invalid/Tool.app", "obsidian://open?vault=notes.command",
+        "shortcuts://run-shortcut?name=site.webloc", "mailto:support@example.com"] {
+        assert import_link_refused(link) == ""
+        let batch = import_items("[{\"name\":\"Kept\",\"link\":\"$link\"}]")
+        assert batch.skips.len() == 0
+        assert batch.items.len() == 1
+    }
+    // File paths and file: links to runnable files, and the other reasons, stay refused.
+    assert import_link_refused("file:///Applications/Tool.app").contains("Runnable files (.app)")
+    assert import_link_refused("file:///Applications/Tool.app/").contains("Runnable files (.app)")
+    assert import_link_refused("/tmp/fixture/run.command").contains("Runnable files (.command)")
+    assert import_link_refused("~/bin/go.sh").contains("Runnable files (.sh)")
+    assert import_link_refused("/tmp/fixture/site.webloc").contains("Runnable files (.webloc)")
+    assert import_link_refused("javascript:alert(1)").contains("javascript:")
+    assert import_link_refused("data:text/html,hi").contains("data:")
+    assert import_link_refused("raycast://extensions/raycast/x").contains("raycast://")
+    assert import_link_refused("{argument}://example.invalid").contains("fill-in")
+}
+
+test "one big import does not lock later imports or undos out, and older entries stay" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-iu-big-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let older = ImportUndoEntry { file: "quicklinks.tsv", before: "", after: "o\tOld\thttps://example.invalid\t\n", time_s: 1 }
+            assert import_undo_record(home, older) == ""
+            let big = iu_t_big(9216)
+            let huge = ImportUndoEntry { file: "snippets.tsv", before: big.clone(), after: "${big}\tNew\t\tx\n", time_s: 2 }
+            assert import_undo_too_big(huge)
+            assert !import_undo_too_big(older)
+            assert import_undo_record(home, huge) == ""
+            let second = import_undo_record(home, ImportUndoEntry { file: "quicklinks.tsv", before: "", after: "k\tN\thttps://example.invalid\t\n", time_s: 3 })
+            assert second == ""
+            let log = import_undo_load(home).ok() ?? return assert false
+            // The large one keeps its place without its rows.
+            assert log.1.len() == 3 && log.1[1].too_big && log.1[1].after.len() == 0
+            assert log.1[2] == older
+            assert import_undo_find(log.1, "snippets.tsv") is .None
+        }
+    }
+}
+
+test "the log keeps under its read limit by dropping the oldest entries" {
+    let half = iu_t_big(3000)
+    let log: Vec<ImportUndoEntry> = []
+    for n: u64 in 0..4 { log = import_undo_push(log, ImportUndoEntry { file: "snippets.tsv", before: half.clone(), after: "x", time_s: n }) }
+    assert import_undo_encode(log).len() > IMPORT_UNDO_MAX_BYTES
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-iu-cap-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            for e in log { assert import_undo_record(home, e) == "" }
+            let back = import_undo_load(home).ok() ?? return assert false
+            assert back.1.len() >= 1 && back.1.len() < 4
+            assert back.1[0].time_s == 0
+            // Reading the log as the Cmd K menu does: measured, not on the drawing thread budget.
+            let t0 = std.perf.now_ns()
+            assert import_undo_has(home, "snippets.tsv")
+            let t1 = std.perf.now_ns()
+            std.sys.Stdio.eprintln("UNDO_LOG_HAS bytes=${import_undo_encode(back.1).len()} ms=${(t1 - t0) / 1_000_000}")
+        }
+    }
+}
+
+test "rows are compared as rows: CRLF, no last newline and spaces at the end are no change" {
+    let e = iu_t_entry("\tA\t\ta\r\n\tLast\t\tz")
+    assert e.after.contains("text of New")
+    let edited = std.text.replace(e.after, "\tLast\t\tz", "\tLast\t\tz edited")
+    let once = import_undo_merge(e, edited)
+    assert !once.contains("text of New")
+    assert !once.contains("before import")
+    let other = std.text.replace(e.after, "\tA\t\ta", "\tA\t\ta edited")
+    let moved = import_undo_merge(e, other)
+    assert !moved.contains("text of New") && !moved.contains("before import")
+    assert std.text.split(moved, "Last").len() == 2 && moved.contains("\tA\t\ta edited\r\n\tLast\t\tz")
+    // The same file saved again with LF endings and spaces at the end of rows.
+    let plain = iu_t_entry("\tA\t\ta\n\tB\t\tb\n")
+    let resaved = "${std.text.replace(plain.after, "\n", " \r\n")}\tMine\t\tm\r\n"
+    assert import_undo_merge(plain, resaved) == "\tA\t\ta \r\n\tB\t\tb \r\n\tMine\t\tm\r\n"
+}
+
+test "undo run twice changes nothing more, and a replaced row comes back once" {
+    let e = iu_t_entry("\tA\t\ta\r\n\tLast\t\tz")
+    let current = std.text.replace(e.after, "\tLast\t\tz", "\tLast\t\tz edited")
+    let once = import_undo_merge(e, current)
+    assert import_undo_merge(e, once) == once
+    let r = ImportUndoEntry { file: "snippets.tsv", before: "\tNote\t\tmine\n", after: "\tNote\t\ttheirs\n" }
+    let first = import_undo_merge(r, "\tNote\t\ttheirs edited\n")
+    assert first == "\tNote\t\ttheirs edited\n\tNote before import\t\tmine\n"
+    assert import_undo_merge(r, first) == first
+    let plain = import_undo_merge(r, "\tOther\t\to\n")
+    assert import_undo_merge(r, plain) == plain
+}
+
+test "an undo stopped between the file and the log is finished by the next undo" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-iu-stop-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let entry = ImportUndoEntry { file: "snippets.tsv", before: "\tNote\t\tmine\n", after: "\tNote\t\ttheirs\n\tNew\t\tx\n", time_s: 1 }
+            assert import_undo_record(home, entry) == ""
+            let edited = "\tNote\t\ttheirs edited\n\tNew\t\tx\n"
+            assert Store.write_config(home, "snippets.tsv", edited)
+            let want = import_undo_merge(entry, edited)
+            assert want == "\tNote\t\ttheirs edited\n\tNote before import\t\tmine\n"
+
+            // Stop after the mark and the file, before the entry is removed.
+            let marked = entry.clone()
+            marked.undoing = true
+            assert import_undo_update(home, entry, .Some(marked))
+            assert Store.write_config(home, "snippets.tsv", want)
+            let again = import_undo_run(home, "snippets.tsv")
+            assert again.done && again.text == "Import undone"
+            assert host_read_config_text(home, "snippets.tsv") == want
+            assert !import_undo_has(home, "snippets.tsv")
+            assert import_undo_run(home, "snippets.tsv").text == "No import to undo"
+
+            // A whole undo in one go.
+            assert import_undo_record(home, entry) == ""
+            assert Store.write_config(home, "snippets.tsv", entry.after)
+            let full = import_undo_run(home, "snippets.tsv")
+            assert full.done && host_read_config_text(home, "snippets.tsv") == entry.before
+            assert !import_undo_has(home, "snippets.tsv")
+        }
+    }
+}
+
+test "the menu offers undo from the hint in state, refreshed when the log's size or time changed" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-iu-hint-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let hint = ImportUndoHint {}
+            import_undo_hint_refresh(mut hint, home)
+            assert hint.files.len() == 0 && hint.len == 0
+            let entry = ImportUndoEntry { file: "snippets.tsv", before: "", after: "\tNew\t\tx\n", time_s: 1 }
+            assert import_undo_record(home, entry) == ""
+            import_undo_hint_refresh(mut hint, home)
+            assert hint.files == ["snippets.tsv"] && hint.len > 0
+            // Another process adds an import: the size changes, so the hint is read again.
+            assert import_undo_record(home, ImportUndoEntry { file: "quicklinks.tsv", before: "", after: "k\tN\thttps://example.invalid\t\n", time_s: 2 }) == ""
+            import_undo_hint_refresh(mut hint, home)
+            assert hint.files.contains("quicklinks.tsv") && hint.files.contains("snippets.tsv")
+            assert Store.write_config(home, "snippets.tsv", entry.after)
+            assert import_undo_run(home, "snippets.tsv").done
+            import_undo_hint_refresh(mut hint, home)
+            assert hint.files == ["quicklinks.tsv"]
+        }
+    }
+}
+
+test "an import too large to log is never skipped: undo leaves the import before it alone" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-undo-big-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let base = "\tOld\t\tkept\n"
+            assert Store.write_config(home, "snippets.tsv", base)
+            let items: Vec<MigrationItem> = [MigrationItem { kind: MigrationKind.Snippet, name: "Earlier", keyword: "", value: "text of Earlier" }]
+            let a = ImportUndoEntry { file: "snippets.tsv", before: base.clone(), after: import_plan(items, true, base).after, time_s: 1 }
+            assert a.after.contains("text of Earlier")
+            assert import_undo_record(home, a) == ""
+            assert Store.write_config(home, "snippets.tsv", a.after)
+            let buf = std.bytes.Bytes.with_capacity(9_500_000)
+            for i: u64 in 0..90000 { buf.push_str("\tBig ${i}\t\tcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n") }
+            let big = bytes_into_str(buf)
+            let b = ImportUndoEntry { file: "snippets.tsv", before: a.after.clone(), after: "${a.after}${big}", time_s: 2 }
+            assert import_undo_too_big(b)
+            assert import_undo_record(home, b) == ""
+            assert Store.write_config(home, "snippets.tsv", b.after)
+            let hint = ImportUndoHint {}
+            import_undo_hint_refresh(mut hint, home)
+            assert !hint.files.contains("snippets.tsv")
+            let run = import_undo_run(home, "snippets.tsv")
+            assert !run.done && run.text == "No import to undo"
+            assert host_read_config_text(home, "snippets.tsv").contains("text of Earlier")
+
+            // The large import was not saved after all: the one before it can be taken back again.
+            assert import_undo_forget(home, b) && Store.write_config(home, "snippets.tsv", a.after)
+            import_undo_hint_refresh(mut hint, home)
+            assert hint.files.contains("snippets.tsv")
+            assert import_undo_run(home, "snippets.tsv").done && host_read_config_text(home, "snippets.tsv") == base
+        }
+    }
+}

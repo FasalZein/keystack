@@ -1,0 +1,78 @@
+/// One turn of an extension that replaces a screen, and its checked answer.
+namespace switchblade
+
+priv enum ScreenBody {
+    Rows(Vec<plugin.ListItem>)
+    Definition(Vec<str>)
+    Footer(str)
+    Plain(str)
+}
+
+/// Host selection and actions always refer to the same row as the rendering.
+/// No guest actions, private handles or effects survive this one-shot turn.
+priv fn screen_body(r: ScreenReplace, v: plugin.View, count: u64) -> Result<ScreenBody, str> {
+    if r.part == SOURCE_TRANSFORM || r.part == SOURCE_TOOL { return source_transform_body(v) }
+    if r.part == FILL_PART { return fill_body(v) }
+    if r.part == "root.groups" && v is .List(list) && !list.loading && list.error.is_empty() && list.actions.is_empty()
+        && list.sections.len() == 1 && !list.sections[0].items.is_empty() && list.sections[0].items.len() <= 8 {
+        for item in list.sections[0].items {
+            if !item.actions.is_empty() || std.text.trim(item.title).is_empty() || item.title.len() > 96 || item.subtitle.len() > 128
+                || plugin.sanitize_text(item.title, false) != item.title || plugin.sanitize_text(item.subtitle, false) != item.subtitle {
+                return .Err("Invalid launcher row")
+            }
+        }
+        return .Ok(.Rows(list.sections[0].items.clone()))
+    }
+    if v is .Detail(d) && !d.loading && d.error.is_empty() && d.actions.is_empty() && !std.text.trim(d.markdown).is_empty() {
+        if r.mode == "wrap" && d.markdown.len() <= 64 && plugin.sanitize_text(d.markdown, false) == d.markdown {
+            return .Ok(.Footer(d.markdown.clone()))
+        }
+        if r.mode == "replace" && (screen_mapping(r.part) is .Detail || count == 0) {
+            let lines = plugin_detail_wrap_lines(d)
+            if !lines.is_empty() && lines.len() <= plugin_detail_visible_lines() { return .Ok(.Definition(move lines)) }
+        }
+    }
+    if r.mode == "replace" && screen_mapping(r.part) is .Ordered && v is .List(list) && !list.loading && list.error.is_empty()
+        && list.actions.is_empty() && list.sections.len() == 1 && count > 0 && list.sections[0].items.len() == count {
+        for i in 0..count {
+            let item = list.sections[0].items[i]
+            if item.id != "$i" || std.text.trim(item.title).is_empty() || !item.actions.is_empty() { return .Err("Invalid history row") }
+        }
+        return .Ok(.Rows(list.sections[0].items.clone()))
+    }
+    .Err("Invalid or empty view")
+}
+
+priv fn screen_result(r: ScreenReplace, view: plugin.View, count: u64, input: str) -> Result<ScreenBody, str> {
+    if r.mode == "replace" && screen_mapping(r.part) is .Keyed { return screen_keyed(view, input) }
+    screen_body(r, view, count)
+}
+
+priv fn screen_turn(pack: ExtPackSummary, r: ScreenReplace, bytes: [u8], input: str, binary: str, count: u64, mut notes: Vec<plugin.UseNote>) -> Result<ScreenBody, str>
+    needs { std.sys.Process, std.sys.Clock, plugin.host.Entropy } {
+    if input.len() > 32_768 { return .Err("Screen too large") }
+    let sent = screen_sent(r.part, input)
+    let grants = plugin.Grants { sensitive: true, memory_mb: pack.wasm_grants.memory_mb }
+    if ext_script_path(pack.wasm_path) {
+        let broker = JsBroker.new(grants, grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), plugin.RunFrom { command: r.command.clone(), place: r.part.clone() })
+        // A screen part gets no rights; the record still names the sites of its description.
+        broker.host.described = pack.wasm_grants.clone()
+        let out = script_empty_outcome()
+        let view = part_script_turn(pack, r.command, bytes, sent, binary, move broker, mut out, mut notes)?
+        if !out.effects.is_empty() { return .Err("Unexpected effect") }
+        return screen_result(r, view, count, input)
+    }
+    let ctx = plugin.InitContext { trigger: .Command { name: r.command.clone(), arg: sent.clone() },
+        plugin: plugin.Info { slug: pack.slug.clone(), version: pack.version.clone() } }
+    let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0, command_scope: r.command.clone(), place: r.part.clone(), described: .Some(pack.wasm_grants.clone()) }
+    let started = plugin.host.PluginInstance.spawn(bytes, grants, plugin.host.Config {},
+        plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn)
+    notes = match started { .Ok((_, out)) => out.used.clone(), .Err(trap) => trap.used.clone() }
+    let .Ok((inst, out)) = move started else { return .Err("Invalid module, trap or fuel limit") }
+    let result = inst.render_view(plugin.SLOT_MAIN, 0)
+    if result is .Err(trap) { for note in trap.used { notes.push(note.clone()) } }
+    inst.close()
+    if !out.effects.is_empty() { return .Err("Unexpected effect") }
+    let .Ok(view) = result else { return .Err("Invalid view or trap") }
+    screen_result(r, view, count, input)
+}

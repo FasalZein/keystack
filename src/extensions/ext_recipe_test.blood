@@ -1,0 +1,147 @@
+/// `keystack ext test` for a recipe: run each block against the answers in fixtures.json. No network, no helper:
+/// the engine is pure, so the same text and answers give the same rows as in the launcher.
+namespace switchblade
+
+/// One recipe block in fixtures.json: { "search": { "typed": "serde", "answers": [{ "status": 200, "body": "{...}" }], "expect": ["serde"] } }.
+/// A body may be text or any JSON value.
+priv fn recipe_fixture_answers(f: std.json.Value) -> Result<Vec<recipe.Answer>, str> {
+    let out: Vec<recipe.Answer> = []
+    let list = json_get(f, "answers") ?? return .Ok(out)
+    let .List { items } = list else { return .Err("answers is a list") }
+    for k in 0..items.len() {
+        let a = items[k].clone()
+        let status: u64 = match json_get(a, "status") {
+            .None => 200
+            .Some(v) => {
+                let n = std.num.parse_u64(json_as_num_text(v) ?? "") ?? return .Err("status is a whole number")
+                if n > 999 { return .Err("status is a whole number") }
+                n
+            }
+        }
+        let body = match json_get(a, "body") {
+            .Some(.Str { value }) => value.clone()
+            .Some(v) => std.json.encode<std.json.Value>(v)
+            .None => ""
+        }
+        out.push(recipe.Answer { status, body })
+    }
+    .Ok(out)
+}
+
+/// Run one block to its view with the fixture answers; a request without an answer is an error that names its line.
+priv fn recipe_fixture_run(source: str, command: str, typed: str, answers: Vec<recipe.Answer>) -> Result<plugin.View, str> {
+    let given: Vec<recipe.Answer> = []
+    for _ in 0..recipe.MAX_ROUNDS + 1 {
+        match recipe.cook(recipe.Ask { recipe: source.clone(), command: command.clone(), typed: typed.clone(), answers: given.clone() }) {
+            .Fetch(requests) => {
+                for r in requests {
+                    if given.len() >= answers.len() { return .Err("recipe.txt:${r.line}: [$command] asks ${r.url} and fixtures.json gives no answer for it") }
+                    given.push(answers[given.len()].clone())
+                }
+            }
+            .Show(view) => return .Ok(move view)
+            .Broken(problems) => {
+                let lines: Vec<str> = []
+                for p in problems { lines.push("recipe.txt: ${recipe.problem_text(p)}") }
+                return .Err(std.text.join(lines, "\n"))
+            }
+            .Stopped(why) => return .Err("recipe.txt: [$command] $why")
+        }
+    }
+    .Err("recipe.txt: [$command] asked sites more than 8 times in a row")
+}
+
+priv fn recipe_view_titles(view: plugin.View) -> Vec<str> {
+    let out: Vec<str> = []
+    if view is .List(v) { for s in v.sections { for it in s.items { out.push(it.title.clone()) } } }
+    out
+}
+
+/// Words of Bloodcast recipes Keystack does not run yet (go, do, ask): refused with line and word in ext test, at
+/// install and in the helper (src/exthost/recipe.blood.in), never ignored.
+priv fn recipe_refusals(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in recipe.lines_of(source) {
+        if l.word == "go" || l.word == "do" || l.word == "ask" {
+            out.push("recipe.txt: Line ${l.nr}, \"${l.word}\": Keystack does not run go, do or ask yet; use open, copy or paste")
+        }
+    }
+    out
+}
+
+/// Check every block named in fixtures.json, or, without fixtures, that the text reads. Returns the lines to print.
+priv fn recipe_check(source: str, fixtures: str) -> Result<Vec<str>, str> {
+    let problems = recipe.problems_in(source)
+    if problems.len() > 0 {
+        let lines: Vec<str> = []
+        for p in problems { lines.push("recipe.txt: ${recipe.problem_text(p)}") }
+        return .Err(std.text.join(lines, "\n"))
+    }
+    let refused = recipe_refusals(source)
+    if refused.len() > 0 { return .Err(std.text.join(refused, "\n")) }
+    if fixtures.trim().is_empty() { return .Ok(["PASS recipe.txt reads (no fixtures.json: nothing was run)"]) }
+    let root = json_parse(fixtures) ?? return .Err("fixtures.json: not JSON")
+    let .Object { keys, values } = root else { return .Err("fixtures.json: expected an object keyed by block name") }
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let typed = match json_get(values[i], "typed") { .Some(.Str { value }) => value.clone(), _ => "" }
+        let answers = match recipe_fixture_answers(values[i]) {
+            .Ok(a) => a
+            .Err(e) => return .Err("fixtures.json: [${keys[i]}] $e")
+        }
+        let view = recipe_fixture_run(source, keys[i], typed, answers)?
+        let titles = recipe_view_titles(view)
+        if json_get(values[i], "expect") is .Some(.List { items: want }) {
+            let wanted: Vec<str> = []
+            for j in 0..want.len() { if want[j] is .Str { value } { wanted.push(value.clone()) } }
+            if wanted != titles {
+                return .Err("fixtures.json: [${keys[i]}] expected rows ${std.text.join(wanted, ", ")}, got ${std.text.join(titles, ", ")}")
+            }
+        }
+        out.push("PASS [${keys[i]}] typed \"$typed\": ${titles.len()} rows")
+    }
+    .Ok(out)
+}
+
+priv fn recipe_starter_manifest(slug: str) -> str {
+    let title = ext_slug_to_title(slug)
+    "schema = 3\nslug = '$slug'\ntitle = '$title'\nversion = '0.1.0'\nrun = 'recipe.txt'\n\n[needs]\ninternet = ['crates.io']\n\n[[commands]]\nname = 'search'\ntitle = '$title'\nmode = 'view'\n"
+}
+
+priv const RECIPE_STARTER: str = "[search]\nfetch https://crates.io/api/v1/crates?per_page=20&q={typed}\neach crates\n  row {name}\n  beside {description}\n  note {downloads|short}\n  open https://crates.io/crates/{name}\n  copy cargo add {name}\nend\nnothing No crate is called that\n"
+
+priv const RECIPE_STARTER_FIXTURES: str = "{\"search\": {\"typed\": \"serde\", \"answers\": [{\"status\": 200, \"body\": {\"crates\": [{\"name\": \"serde\", \"description\": \"A serialization framework\", \"downloads\": 412345678}]}}], \"expect\": [\"serde\"]}}\n"
+
+priv fn ext_recipe_check(folder: str, bytes: [u8], m: ExtManifest, json: bool) -> u8 needs { Extensions, std.sys.Fs, std.os.Libc } {
+    let source = ext_script_source(bytes) ?? return ext_test_error("recipe.txt: missing, unsafe or over 64 KiB", json)
+    let path = "$folder/fixtures.json"
+    let raw = if (try std.sys.Fs.stat(path)).ok() is .Some { host_ext_read_manifest(path) } else { "" }
+    match recipe_check(plugin_fill_defaults(source, m), raw) {
+        .Ok(lines) => {
+            let out = if json { "{\"ok\":true,\"checks\":${lines.len()}}" } else { std.text.join(lines, "\n") }
+            let _ = std.os.print("$out\n") ?? ()
+            0
+        }
+        .Err(why) => ext_test_error(why, json)
+    }
+}
+
+/// Create Extension's recipe starter: rows from the one site the internet right names, or rows of its own without it.
+priv fn develop_recipe_manifest(req: DevelopRequest) -> str {
+    let clip = if req.clipboard { "clipboard = \"write\"\n" } else { "" }
+    let site = if req.internet { "internet = [${jstr(req.site)}]\n" } else { "" }
+    let needs = if req.internet || req.clipboard { "\n[needs]\n$site$clip" } else { "" }
+    let title = jstr(req.title)
+    "schema = 3\nslug = ${jstr(req.slug)}\ntitle = $title\nversion = \"0.1.0\"\nrun = \"recipe.txt\"\n$needs\n[[commands]]\nname = \"search\"\ntitle = $title\nmode = \"view\"\n"
+}
+
+priv fn develop_recipe_source(req: DevelopRequest) -> str {
+    if !req.internet { return "[search]\nrow Hello {typed}\ncopy {typed}\nnothing Type something\n" }
+    "[search]\nfetch https://${req.site}/search?q={typed}\neach items\n  row {title}\n  open {url}\n  copy {url}\nend\nnothing Nothing found\n"
+}
+
+priv fn develop_recipe_fixtures(req: DevelopRequest) -> str {
+    if req.kind != 7 { return "" }
+    if !req.internet { return "{\"search\": {\"typed\": \"demo\", \"expect\": [\"Hello demo\"]}}\n" }
+    "{\"search\": {\"typed\": \"demo\", \"answers\": [{\"status\": 200, \"body\": {\"items\": [{\"title\": \"Demo\", \"url\": \"https://${req.site}/demo\"}]}}], \"expect\": [\"Demo\"]}}\n"
+}

@@ -1,0 +1,526 @@
+/// The full window on the native host: a second `ui.WindowShell` beside the launcher's panel, opened as
+/// a standard window (resizable, titled, normal level) and never attached as a panel, so the
+/// launcher's placement, blur and height rules do not touch it. The `ks_window_render` path draws the
+/// same frames offscreen, without a window.
+namespace switchblade
+
+pub struct KsShell {
+    pub sh: ui.WindowShell
+    pub win: KsWindow
+    /// The last message a screen reader was told.
+    pub said: str = ""
+    /// The last step or result of Find and Create it was told.
+    priv said_work: str = ""
+    /// The try whose error it was told.
+    priv said_try: u64 = 0
+    pub published: Option<KsExpansion> = .None
+    pub refresh_switches: bool = false
+    /// What a frame held back in `ks_window_pump` still owes the screen.
+    pub held: ui.slab.FrameKind = .Idle
+    /// Frames sent to the screen (`sh.core.presented` also counts the held ones).
+    pub sent: u64 = 0
+    priv grain: bool = false
+    priv sheet_theme: Option<Theme> = .None
+}
+
+priv fn ks_ui_theme(p: Palette) -> ui.Theme { if p.mode == Theme.Light { .Light } else { .Dark } }
+
+/// Open the window at `route` over the launcher's state; `.None` when the host refuses it.
+pub fn ks_window_open(st: LauncherState, route: KsRoute) -> Option<KsShell> needs { ui.WindowHost } {
+    let mode = ui.SurfaceMode.Standard { min_w_pt: KS_MIN_W, min_h_pt: KS_MIN_H }
+    ks_window_with(st, route, mode, KS_OPEN_W, KS_OPEN_H)
+}
+
+priv fn ks_window_with(st: LauncherState, route: KsRoute, mode: ui.SurfaceMode, w: f32, h: f32) -> Option<KsShell> needs { ui.WindowHost } {
+    let m = KsModel { vw: w, vh: h }
+    ks_sync(mut m, st)
+    if !ks_go(mut m, route) { return .None }
+    let sh = ui.WindowShell.open(w.to_u64(), h.to_u64(), "Keystack", ks_ui_theme(m.th), mode)
+    if !sh.is_open() { return .None }
+    m.ember_ready = ember_install_catalog(sh.host_handle(), w, st.catalog.exts, mut m.ember_manifest, true, m.th.mode == Theme.Light)
+    let grain = lit_install_grain(sh.host_handle())
+    let k = KsShell { sh: move sh, win: KsWindow.new(move m), grain }
+    if st.panel.reduced_motion { k.win.win.prefer(ks_motion(st)) }
+    .Some(move k)
+}
+
+/// Use the layout engine's word breaks, not twice the available width.
+priv fn ks_text_fits(sh: ui.WindowShell, text: str, width: f32, font: ui.slab.Font, two_lines: bool) -> bool needs { ui.WindowHost } {
+    if !two_lines { return sh.measure_text(text, font.size_pt, font.face, "") <= width }
+    let host = sh.host_text()
+    let bytes: Vec<u8> = []
+    bytes.reserve(text.len())
+    for i: u64 in 0..text.len() { bytes.push(text.byte(i)) }
+    host.wrap(font, bytes, 0, text.len().to_u32(), width).h <= 2.0 * host.empty(font).h
+}
+
+/// Fit at grapheme boundaries with the same face and point size as the draw.
+/// Paths retain their last component; ordinary cell text keeps its beginning.
+priv fn ks_measure_bound(sh: ui.WindowShell, text: str, width: f32, font: ui.slab.Font, two_lines: bool) -> str needs { ui.WindowHost } {
+    if width <= 0.0 { return "" }
+    if ks_text_fits(sh, text, width, font, two_lines) { return text.clone() }
+    if sh.measure_text("…", font.size_pt, font.face, "") > width { return "" }
+    let stops: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < text.len() {
+        at = std.text.next_grapheme(text, at)
+        stops.push(at)
+    }
+    let numeric = text.ends_with(")") && text.contains(" (")
+    let path = text.contains("/") || text.contains("\\")
+    let lo: u64 = 0
+    let hi = stops.len() - 1
+    let best = "…"
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let suffix = if two_lines { 0 } else if numeric { std.num.min(mid, 13) } else if path { mid * 2 / 5 } else { 0 }
+        let left = stops[mid - suffix]
+        let right = stops[stops.len() - 1 - suffix]
+        let candidate = "${text[0..left]}…${text[right..text.len()]}"
+        if ks_text_fits(sh, candidate, width, font, two_lines) { lo = mid; best = candidate }
+        else { hi = mid - 1 }
+    }
+    best
+}
+
+/// Whole words on lines of `width`. A word wider than that keeps its line and wraps by itself.
+priv fn ks_break_lines(sh: ui.WindowShell, text: str, width: f32, font: ui.slab.Font) -> str needs { ui.WindowHost } {
+    let out = ""
+    let line = ""
+    for word in std.text.split(text, " ") {
+        let next = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && sh.measure_text(next, font.size_pt, font.face, "") > width { out.push("$line\n"); line = word.clone() }
+        else { line = next }
+    }
+    "$out$line"
+}
+
+/// The entry of the last frame that answers the same request, so it is not measured again.
+priv fn ks_fit_known(fits: Vec<KsFit>, want: KsFit) -> Option<u64> {
+    for i: u64 in ks_fits_from(fits, want.text)..fits.len() {
+        let old = fits[i]
+        if old.text != want.text { break }
+        if old.font != want.font { continue }
+        let same = if want.measure_only { old.measure_only } else { old.width == want.width && old.two_lines == want.two_lines && old.wraps == want.wraps }
+        if same { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ks_measure_cells(mut m: KsModel, sh: ui.WindowShell) needs { ui.WindowHost } {
+    let fits = ks_fit_requests(m)
+    ks_fits_order(mut fits)
+    for f in mut fits {
+        let known = ks_fit_known(m.fits, f)
+        if f.measure_only {
+            f.advance = if known is .Some(i) { m.fits[i].advance } else { sh.measure_text(f.text, f.font.size_pt, f.font.face, "") }
+        } else {
+            f.shown = if known is .Some(i) { m.fits[i].shown.clone() } else if f.wraps { ks_break_lines(sh, f.text, f.width, f.font) } else { ks_measure_bound(sh, f.text, f.width, f.font, f.two_lines) }
+        }
+    }
+    m.fits = fits
+}
+
+/// Build frames until focus and scrolling settle, then return what the last of them needs shown.
+priv fn KsShell.settle(mut k: KsShell) -> ui.slab.FrameKind needs { ui.WindowHost } {
+    let kind = ui.slab.FrameKind.Idle
+    k.sh.core.theme = ks_ui_theme(k.win.app.th)
+    let asks = k.win.app.overlay is .Ask { .. }
+    if (asks || k.win.app.overlay is .Actions { .. } && k.win.app.picker is .Actions) && !(k.win.app.glyphs is .Failed) {
+        let look = k.win.app.th.glyph_key(k.win.app.more_contrast) | (if asks { LAUNCHER_GLYPH_LOOK } else { 0 })
+        if k.win.app.glyphs != .Ready(look) {
+            k.win.app.glyphs = if glyph_install(k.sh.host_handle(), k.win.app.vw, look) { .Ready(look) } else { .Failed }
+            k.win.win.invalidate()
+        }
+    }
+    for _ in 0..12u64 {
+        if k.win.win.pending is .Rebuild { .. } { ks_measure_cells(mut k.win.app, k.sh) }
+        kind = kind.join(k.win.win.step_host(k.win.app, mut k.sh))
+        if !k.win.after_step() { break }
+    }
+    if !(kind is .Idle) {
+        ks_light_reserve(k.win.app, k.grain, mut k.sh.core.fb)
+        ks_light_frame(k.win, k.grain, mut k.sh.core.fb)
+    }
+    kind
+}
+
+/// Take the window's pending events and present what they changed, unless the page still waits for an
+/// answer from the launcher (`wants`): that frame would show a page nobody asked for. Never waits: the panel's poll is
+/// the loop's one wait, and on macOS and Windows it wakes for either window.
+pub fn ks_window_pump(mut k: KsShell) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let zero = ui.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }
+    let ev: buf<ui.HostEvent> = std.buf.filled<ui.HostEvent>(32, zero)
+    let n = {
+        let into: [ui.HostEvent] = std.buf.slice_mut<ui.HostEvent>(mut ev, 0, 32)
+        k.sh.poll_window(0, mut into, mut k.win.win, ui.slab.OutlineText {})
+    }
+    for i: u64 in 0..n {
+        let e = ev[i]
+        if e.kind == ui.EV_FOCUS { k.refresh_switches = true }
+        // macOS fans out menu Quit to all windows. Only the panel owns that request;
+        // treating the copy as a close would overwrite the Discard and Quit dialog.
+        if e.kind == ui.EV_QUIT {
+            if e.mods != QUIT_USER { k.win.send(.Run { cmd: .Close }) }
+            continue
+        }
+        if k.win.host_event(e) { continue }
+        if e.kind == ui.EV_RESIZE { k.win.resize(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) }
+        let _ = k.sh.route_event(e, mut k.win.win, mut k.win.app)
+        let _ = k.settle()
+    }
+    let notice = ks_window_notice(k.win.app)
+    if notice != k.said {
+        k.said = notice
+        if k.said.len() > 0 { let _ = k.sh.a11y_announce(k.said, true) }
+    }
+    let work = ks_ext_work_spoken(k.win.app)
+    let missed = ks_ext_work_missed(k.win.app)
+    if work != k.said_work || missed != 0 && missed != k.said_try {
+        k.said_work = work
+        k.said_try = missed
+        if !k.said_work.is_empty() && k.said_work != k.said { let _ = k.sh.a11y_announce(k.said_work, false) }
+    }
+    ks_ai_refresh(mut k.win)
+    let kind = k.held.join(k.settle())
+    if n > 0 && kind is .Idle { kind = .Paint }
+    k.held = if k.win.app.wants.is_empty() { .Idle } else { kind }
+    if k.win.app.wants.is_empty() && !(kind is .Idle) {
+        k.sent += 1
+        let _ = k.sh.present(mut k.win.win, kind, k.win.win.wants_frame())
+    }
+}
+
+pub fn ks_window_close(mut k: KsShell) needs { ui.WindowHost } { k.sh.close() }
+
+/// The full window beside the launcher and its life. Only `ks_slot_on` changes either.
+pub struct KsSlot {
+    pub life: KsLife = KsLife.Closed
+    pub shell: Option<KsShell> = .None
+    /// Tests only: the window opens without a screen.
+    priv offscreen: bool = false
+}
+
+/// Report `ev` to the window's life and carry out its step.
+priv fn ks_slot_on(host: HostHandle, mut st: LauncherState, mut slot: KsSlot, ev: KsLifeEv) needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    let step = ks_life_step(slot.life, ev)
+    if step.to is .Closed { st.rt.settings_unsaved = false }
+    slot.life = step.to
+    develop_window(mut st, !(step.to is .Closed))
+    match step.act {
+        .Nothing => ()
+        .Open => {
+            if st.visible && app_hides_before_own_window(st.platform, false) { app_hide(mut st, host) }
+            settings_switches_read(mut st, host, std.sys.Clock.now())
+            let route = ks_entry_route(st.rt.settings_entry ?? .Settings)
+            let opened = if slot.offscreen { ks_window_with(st, route, .Headless {}, KS_OPEN_W, KS_OPEN_H) } else { ks_window_open(st, route) }
+            if opened is .None {
+                ks_slot_on(host, mut st, mut slot, .Refused)
+            } else {
+                slot.shell = move opened
+                if st.visible { app_hide(mut st, host) }
+                ks_slot_on(host, mut st, mut slot, .Opened)
+            }
+        }
+        .Raise => { settings_switches_read(mut st, host, std.sys.Clock.now()); ks_slot_raise(host, mut st, mut slot) }
+        .Close => ks_slot_drop(mut slot)
+        .AskPage => {
+            st.should_quit = false
+            ks_slot_raise(host, mut st, mut slot)
+            let taken = std.mem.replace(mut slot.shell, .None)
+            if move taken is .Some(k) { k.win.send(.QuitApp); slot.shell = .Some(move k) }
+        }
+        .Quit => {
+            ks_slot_drop(mut slot)
+            st.should_quit = true
+        }
+    }
+}
+
+priv fn ks_slot_raise(host: HostHandle, mut st: LauncherState, mut slot: KsSlot) needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    if st.visible && app_hides_before_own_window(st.platform, true) { app_hide(mut st, host) }
+    let taken = std.mem.replace(mut slot.shell, .None)
+    if move taken is .Some(k) { k.sh.set_visible(true); slot.shell = .Some(move k) }
+    if st.visible { app_hide(mut st, host) }
+}
+
+priv fn ks_slot_drop(mut slot: KsSlot) needs { ui.WindowHost } {
+    let taken = std.mem.replace(mut slot.shell, .None)
+    if move taken is .Some(k) { ks_window_close(mut k) }
+}
+
+/// A zero-size control keeps the whole-window sheet. An empty submission
+/// restores the standard backing. AppKit can withdraw support between frames.
+priv fn ks_sync_sheet(mut k: KsShell, st: LauncherState) needs { Panel, ui.WindowHost } {
+    let want = sheet_enabled(st) && !k.win.app.more_contrast
+    if !want && !k.win.app.glass_backed { return () }
+    let host = HostHandle { raw: k.sh.host_handle() }
+    let mode = k.win.app.th.mode
+    if want && k.sheet_theme != .Some(mode) {
+        let knobs = ui.GlassKnobs { appearance: if mode == .Light { .Light } else { .Dark }, ..ui.GlassKnobs.off() }
+        let _ = k.sh.set_glass(knobs)
+        k.sheet_theme = .Some(mode)
+    }
+    let empty: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let count: u64 = if want { CONTROL_GLASS_STRIDE } else { 0 }
+    let backed = Panel.control_glass(host, empty[0..count]) && want
+    if backed != k.win.app.glass_backed {
+        k.win.app.glass_backed = backed
+        k.win.win.invalidate()
+    }
+}
+
+/// A change between dark and light is one step: no colour of the old theme fades over the new page.
+/// The next turn of the loop prefers motion again.
+priv fn ks_theme_at_once(mut k: KsShell, was: Theme) {
+    if k.win.app.th.mode != was { k.win.win.prefer(.Instant) }
+}
+
+/// Open the full window when it was asked for, then take its events and carry out its requests.
+pub fn ks_window_step(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut slot: KsSlot) needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if vs.ember_ready && ember_stale(vs.ember_manifest, st.catalog.exts, vs.th.mode == Theme.Light) {
+        vs.ember_ready = ember_refresh(host.raw, st.catalog.exts, mut vs.ember_manifest, false, vs.th.mode == Theme.Light)
+        st.dirty = true
+    }
+    if !st.visible { host_drop_large_tiles(host, mut vs) }
+    lit_grain_ready(host.raw, st, mut vs)
+    let raising = slot.life is .Open
+    if st.rt.settings_entry is .Some { ks_slot_on(host, mut st, mut slot, .Ask) }
+    let requested = ks_entry_finish(mut st, mut vs, host, slot.life)
+    let taken = std.mem.replace(mut slot.shell, .None)
+    let .Some(k) = move taken else { return () }
+    k.win.win.prefer(ks_motion(st))
+    let light = k.win.app.th.mode == Theme.Light
+    if k.win.app.ember_ready && ember_stale(k.win.app.ember_manifest, st.catalog.exts, light) {
+        let reloaded = k.win.app.ember_manifest.revision != st.catalog.exts.icon_revision
+        k.win.app.ember_ready = ember_refresh(k.sh.host_handle(), st.catalog.exts, mut k.win.app.ember_manifest, true, light)
+        if reloaded { ks_ext_sync(mut k.win.app, st) }
+        k.win.win.invalidate()
+    }
+    let recording = ks_recording_holds(k.win.app)
+    let mode = k.win.app.th.mode
+    if ks_sync_changed(mut k.win.app, st) {
+        k.win.win.invalidate()
+    }
+    ks_theme_at_once(mut k, mode)
+    if ks_ext_work_pull(mut k.win.app, st, std.sys.Clock.now()) { k.win.win.invalidate() }
+    if raising && requested is .Some(entry) && !(entry is .Settings) {
+        if k.win.app.overlay is .Actions { .. } { ks_close_overlay(mut k.win.app) }
+        if k.win.app.overlay is .None { k.win.send(.Go { route: ks_entry_route(entry) }) }
+    }
+    ks_sync_sheet(mut k, st)
+    ks_moving_power(mut k.win, std.sys.Clock.now())
+    ks_window_pump(mut k)
+    ks_ext_asked(mut k.win.app, std.sys.Clock.now())
+    if k.refresh_switches {
+        k.refresh_switches = false
+        settings_switches_read(mut st, host, std.sys.Clock.now())
+        if ks_account_reread(mut k.win.app, st) { k.win.win.invalidate() }
+        if ks_sync_changed(mut k.win.app, st) { k.win.win.invalidate() }
+    }
+    if !k.win.app.wants.is_empty() {
+        if ks_apply(mut k.win, mut st, mut vs, host, std.sys.Clock.now()) { ks_sync_sheet(mut k, st) }
+        ks_theme_at_once(mut k, mode)
+        ks_window_pump(mut k)
+    }
+    let preview: Option<u64> = if !k.win.app.closed && !k.win.app.quit && k.win.app.drag is .Some(d) { Option<u64>.Some(d.value) } else { .None }
+    if preview != st.panel.glass_preview { st.panel.glass_preview = preview; st.dirty = true }
+    let capturing = !k.win.app.closed && !k.win.app.quit && ks_recording_holds(k.win.app)
+    if capturing != recording {
+        ks_capture_registration(mut st, host, HostHandle { raw: k.sh.host_handle() }, capturing, std.sys.Clock.now())
+    }
+    st.rt.settings_unsaved = ks_unsaved(k.win.app)
+    let quit = k.win.app.quit
+    let closed = k.win.app.closed
+    let kept = slot.life is .QuitHeld && !(k.win.app.overlay is .Ask { .. })
+    slot.shell = .Some(move k)
+    if quit {
+        ks_slot_on(host, mut st, mut slot, .QuitAgreed)
+        // A launcher draft may have opened while the full window was asking.
+        if st.should_quit { app_quit_request(host, mut st, mut vs) }
+    }
+    else if closed { ks_slot_on(host, mut st, mut slot, .Closed) }
+    else if kept { ks_slot_on(host, mut st, mut slot, .QuitKept) }
+}
+
+/// The app is about to quit: let the window's page ask about unsaved changes, unless the system
+/// forces the quit. Leaves `st.should_quit` false while the user is asked.
+pub fn ks_window_quit(host: HostHandle, mut st: LauncherState, mut slot: KsSlot) needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    if !st.should_quit { return () }
+    let unsaved = if slot.shell is .Some(k) { ks_unsaved(k.win.app) } else { false }
+    ks_slot_on(host, mut st, mut slot, .Quit { unsaved, forced: st.rt.quit_forced })
+}
+
+/// What `switchblade window` draws: size, place and keys to press before the picture is taken.
+pub struct KsProof {
+    pub path: str = ""
+    priv scale: ui.BackingScale = ui.BackingScale.Retina2x
+    pub w: f32 = KS_OPEN_W
+    pub h: f32 = KS_OPEN_H
+    pub route: KsRoute = KsRoute { page: "settings" }
+    pub light: bool = false
+    /// Show the worst-case data in place of the demo data.
+    pub worst: bool = false
+    priv contrast: bool = false
+    priv drawn_glass: bool = false
+    pub audit: bool = false
+    pub keys: Vec<str> = []
+    inventory: Option<Vec<ExtFile>> = .None
+}
+
+/// Draw the window offscreen over `st`, press `p.keys`, and save a PNG.
+pub fn ks_window_render(mut st: LauncherState, p: KsProof) -> bool needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    design_watch(mut st)
+    let .Some(k) = ks_window_proof(mut st, p) else { return false }
+    let ok = k.sh.screenshot(p.path)
+    if p.audit { ok = ks_window_audit(k, p.path) && ok }
+    k.sh.close()
+    ok
+}
+
+/// The window over `st` after `p.keys`, drawn offscreen and still open.
+priv fn ks_window_proof(mut st: LauncherState, p: KsProof) -> Option<KsShell> needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    if st.demo && p.keys.any(|word: str| -> bool { word == "record-activity" }) {
+        OverrideStore.set_hotkey(mut st.overrides, "cmd:activity_inspector", 0, MOD_CTRL | MOD_ALT, "⌃⌥A")
+        st.panel.active_hotkey_registered = true
+        st.panel.active_summon_hotkey = .CmdSpace
+    }
+    if p.worst && p.route.sub == "clipboard" { ks_worst_clipboard(mut st) }
+    if p.worst && p.route.sub == "extensions" { ks_worst_extensions(mut st) }
+    // The command line sets this before; a test that only asks for a light picture gets one too.
+    if p.light { st.overrides.appearance = .Light }
+    let .Some(k) = ks_window_with(st, p.route, .Headless { scale: p.scale }, p.w, p.h) else { return .None }
+    k.win.win.prefer(.Instant)
+    if p.contrast { st.overrides.more_contrast = .On; k.win.app.more_contrast = true }
+    if p.drawn_glass && st.demo { k.win.app.glass_backed = true }
+    let vs = LauncherViewState.new()
+    if p.worst { ks_worst_settings(mut k.win.app); k.win.win.invalidate() }
+    if st.demo && p.inventory is .Some(files) { ks_inventory_publish(mut k.win.app, st, files.clone()); k.win.win.invalidate() }
+    let _ = k.settle()
+    if ks_apply(mut k.win, mut st, mut vs, HostHandle { raw: 0 }, std.sys.Clock.now()) { let _ = k.settle() }
+    for word in p.keys {
+        // A picture waits for nothing: a question counts as read.
+        if st.demo { ks_ext_asked(mut k.win.app, 0) }
+        if ks_ext_work_proof(mut k.win.app, mut st, word, 1) { k.win.win.invalidate(); let _ = k.settle(); continue }
+        if st.demo && ks_record_proof(mut k.win, word, p.worst) { let _ = k.settle(); continue }
+        for ev in ks_proof_input(word) {
+            k.win.input(ev)
+            let _ = k.settle()
+            if ks_apply(mut k.win, mut st, mut vs, HostHandle { raw: 0 }, std.sys.Clock.now()) { let _ = k.settle() }
+        }
+    }
+    k.win.win.invalidate()
+    let kind = k.settle()
+    // The first frame loads symbols and glyphs; the second draws with them.
+    let _ = k.sh.flush_offscreen(k.win.win.slab.v.decl.bytes.view_of(), kind, false)
+    let _ = k.sh.flush_offscreen(k.win.win.slab.v.decl.bytes.view_of(), kind, false)
+    .Some(move k)
+}
+
+/// Optional offscreen proof. Check the projected GPU draws, native text
+/// advances and Slab accessibility bounds together at the requested size.
+priv fn ks_window_audit(k: KsShell, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let (items, runs, warnings) = ks_window_warnings(k)
+    let report = "$items controls, $runs text runs, ${warnings.len()} warnings\n"
+    for w in warnings {
+        report.push("${w.ref_id} ${w.detail}: ${w.rect.x},${w.rect.y} ${w.rect.w}x${w.rect.h} limit ${w.limit_rect.w}x${w.limit_rect.h}\n")
+    }
+    (try std.sys.write_text("$path.audit.txt", report)).is_ok() && warnings.len() == 0
+}
+
+priv fn ks_window_warnings(k: KsShell) -> (u64, u64, Vec<ui.AuditWarning>) needs { ui.WindowHost } {
+    let items = ks_audit_items(k.win)
+    let cfg = ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, k.win.app.vw, k.win.app.vh), top_fade_h: 0.0, check_all_text_runs: true }
+    let advances: Vec<f32> = []
+    let bytes = k.win.win.slab.v.decl.bytes.view_of()
+    let family: Vec<u8> = []
+    for run in k.sh.core.fb.runs {
+        let start = run.byte_off.to_u64()
+        let end = start + run.byte_len.to_u64()
+        advances.push(if end <= bytes.len() { k.sh.measure_bytes(bytes[start..end], run.size_milli.to_f32() / 16.0, run.face, family.view_of()) } else { 0.0 })
+    }
+    let warnings: Vec<ui.AuditWarning> = []
+    let extra: Vec<ui.IconRun> = []
+    ui.audit_frame(k.sh.core.fb, extra.view_of(), advances.view_of(), items.view_of(), cfg, mut warnings)
+    spacing_audit(k.sh.core.fb, extra.view_of(), advances.view_of(), mut warnings)
+    (items.len(), advances.len(), warnings)
+}
+
+/// `actions`, `find`, `down`, `enter`… press that key; `=text` types text.
+priv fn ks_proof_input(word: str) -> Vec<ui.slab.Input> {
+    if word.starts_with("=") { return [.Commit { text: word[1..word.len()].clone() }] }
+    // The pointer, in whole points: "move:500:300" rests it there, "press:500:300" clicks there, "hold:500:300" keeps it down.
+    for name in ["move:", "press:", "hold:"] {
+        if !word.starts_with(name) { continue }
+        let at = std.text.split(word[name.len()..word.len()].clone(), ":")
+        if at.len() != 2 { return [] }
+        let x = (std.num.parse_u64(at[0]) ?? 0).to_f32()
+        let y = (std.num.parse_u64(at[1]) ?? 0).to_f32()
+        return if name == "move:" { [.Move { x, y }] } else if name == "hold:" { [.Move { x, y }, .Down { x, y }] } else { [.Move { x, y }, .Down { x, y }, .Up { x, y }] }
+    }
+    // The wheel over the sidebar or the page, by whole points.
+    for (name, x) in [("side:", 100.0f32), ("page:", 500.0)] {
+        if word.starts_with(name) { return [.Wheel { x, y: 300.0, dy: (std.num.parse_u64(word[name.len()..word.len()]) ?? 0).to_f32() }] }
+    }
+    let key: Option<KsChord> = match word {
+        "actions" => .Some(KsCmd.Actions.chord())
+        "find" => .Some(KsCmd.Find.chord())
+        "filter" => .Some(KsCmd.Filter.chord())
+        "sidebar" => .Some(KsCmd.Sidebar.chord())
+        "back" => .Some(KsCmd.Back.chord())
+        "down" => .Some(KsChord { key: .Down })
+        "up" => .Some(KsChord { key: .Up })
+        "left" => .Some(KsChord { key: .Left })
+        "right" => .Some(KsChord { key: .Right })
+        "tab" => .Some(KsChord { key: .Tab })
+        "enter" => .Some(KsChord { key: .Enter })
+        "cmd-space" => .Some(KsChord { key: .Space, mods: ui.slab.Mods { cmd: true } })
+        "remove" => .Some(KsChord { key: .Backspace, mods: ui.slab.Mods { cmd: true } })
+        "undo" => .Some(ks_cmd_key('z'))
+        "a" => .Some(KsChord { key: .Char { ch: 'a' } })
+        "alt-cmd-a" => .Some(KsChord { key: .Char { ch: 'a' }, mods: ui.slab.Mods { cmd: true, opt: true } })
+        "alt-space" => .Some(KsChord { key: .Space, mods: ui.slab.Mods { opt: true } })
+        "new" => .Some(ks_cmd_key('n'))
+        "save" => .Some(KsChord { key: .Enter, mods: ui.slab.Mods { cmd: true } })
+        "end" => .Some(KsChord { key: .End })
+        "esc" => .Some(KsChord { key: .Escape })
+        _ => .None
+    }
+    if key is .Some(k) { [.Key { key: k.key, mods: k.mods }] } else { [] }
+}
+
+pub const KS_WINDOW_USAGE: str = "usage: keystack window --demo --render PNG [--size WxH] [--section ID] [--light] [--more-contrast] [--draw-glass] [--worst] [--audit] [--keys actions,=text,down,…]\n"
+
+/// `switchblade window …` as a proof request; `.None` for any other command line.
+pub fn ks_window_cli(args: Vec<str>) -> Option<KsProof> {
+    if !args.any(|a: str| -> bool { a == "window" }) { return .None }
+    let p = KsProof {}
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        let next = args[i + 1].clone()
+        match args[i] {
+            "--render" => { p.path = next }
+            "--size" => {
+                let wh = std.text.split(next, "x")
+                if wh.len() == 2 {
+                    p.w = std.num.max(KS_MIN_W, (parse_u64(wh[0]) ?? 0).to_f32())
+                    p.h = std.num.max(KS_MIN_H, (parse_u64(wh[1]) ?? 0).to_f32())
+                }
+            }
+            // A tab of a section stands after a slash: extensions/find.
+            "--section" => {
+                let parts = std.text.split(next, "/")
+                p.route = KsRoute { page: "settings", sub: parts[0].clone(), tab: if parts.len() > 1 { parts[1].clone() } else { "" } }
+            }
+            "--keys" => { p.keys = std.text.split(next, ",") }
+            _ => ()
+        }
+        i += 1
+    }
+    p.light = args.any(|a: str| -> bool { a == "--light" })
+    p.drawn_glass = args.any(|a: str| -> bool { a == "--draw-glass" })
+    p.contrast = args.any(|a: str| -> bool { a == "--more-contrast" })
+    p.audit = args.any(|a: str| -> bool { a == "--audit" })
+    p.worst = args.any(|a: str| -> bool { a == "--worst" })
+    .Some(p)
+}

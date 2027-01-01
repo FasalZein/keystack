@@ -1,0 +1,156 @@
+/// Renaming, moving, copying and trashing a found file, after a preview.
+namespace switchblade
+
+/// Requests hold the host identity observed when selected, never a mutable row number.
+pub struct FileSubject {
+    pub path: str
+    pub identity: u64
+}
+
+@derive(Copy, Eq)
+pub enum FileChangeKind { Rename, Move, Copy, Trash }
+
+pub struct FileChange {
+    pub kind: FileChangeKind
+    pub files: Vec<FileSubject>
+}
+
+priv fn file_change_label(kind: FileChangeKind) -> str {
+    match kind {
+        .Rename => "Rename"
+        .Move => "Move"
+        .Copy => "Copy"
+        .Trash => "Move to Trash"
+    }
+}
+
+priv fn file_change_path_safe(path: str, windows: bool) -> bool {
+    if path.len() == 0 || path.len() > 160 || path != std.text.trim(path) || mig_has_ctrl(path) { return false }
+    if windows { return file_preview_path_safe(path) }
+    if !path.starts_with("/") || path.contains("\\") || path.contains("//") { return false }
+    for part in std.text.split(path, "/") { if part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn file_change_target(kind: FileChangeKind, path: str, input: str, windows: bool) -> Option<str> {
+    if !file_change_path_safe(path, windows) { return .None }
+    if kind is .Trash { return .Some("") }
+    if input.is_empty() || input != std.text.trim(input) { return .None }
+    let target = if kind is .Rename {
+        if input.contains("/") || input.contains("\\") || input == "." || input == ".." { return .None }
+        path_join_child(path_parent_dir(path), input)
+    } else {
+        if !file_change_path_safe(input, windows) { return .None }
+        path_join_child(trim_trailing_slash(input), quicklink_path_base_any(path))
+    }
+    if target == path || !file_change_path_safe(target, windows) { return .None }
+    .Some(target)
+}
+
+priv fn file_change_preview(change: FileChange, values: Vec<str>, windows: bool) -> str {
+    let lines: Vec<str> = []
+    for item in change.files {
+        lines.push(item.path.clone())
+        if values.len() > 0 && !values[0].is_empty() {
+            let dest = file_change_target(change.kind, item.path, values[0], windows) ?? return "Enter a new name or an absolute folder path."
+            lines.push("To: $dest")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn file_change_actions(mut out: Vec<RowAction>, platform: Platform, marked: u64) {
+    out.push(act_with_divider(act_make(.FileRename, "Rename…", "pencil", "")))
+    out.push(act_make(.FileMove, "Move to Folder…", "folder", ""))
+    out.push(act_make(.FileCopyTo, "Copy to Folder…", "doc.on.doc", ""))
+    if !platform.is_windows() {
+        out.push(act_make(.FileMark, "Mark or Unmark for Trash ($marked)", "checkmark.circle", ""))
+        let title: str = if marked == 0 { "Move to Trash…" } else { "Review $marked Marked for Trash…" }
+        out.push(act_make(.FileTrash, title, "trash", ""))
+    }
+}
+
+priv fn file_change_begin(mut st: LauncherState, path: str, action: RowActionKind, now: u64) needs { Tools } {
+    if st.platform.is_windows() && (action is .FileMark | .FileTrash) { return }
+    if !file_change_path_safe(path, st.platform.is_windows()) { return app_fail_toast(mut st, "Cannot review this path safely", now) }
+    let plan: Vec<FileSubject> = []
+    if action is .FileTrash && st.overlay.trash_marks.len() > 0 {
+        plan = st.overlay.trash_marks.clone()
+    } else {
+        if action is .FileMark {
+            for i in 0..st.overlay.trash_marks.len() {
+                if st.overlay.trash_marks[i].path == path {
+                    let _ = (try st.overlay.trash_marks.remove(i)).ok()
+                    return app_set_toast(mut st, "Unmarked file", now)
+                }
+            }
+            if st.overlay.trash_marks.len() >= 3 || path.len() > 100 { return app_set_toast(mut st, "Review up to three short paths at once", now) }
+        }
+        let identity = if st.is_live() { Tools.file_change(0, path, "", 0) } else { 1 }
+        if identity == 0 { return app_set_toast(mut st, "Choose a regular file you own", now) }
+        let item = FileSubject { path: path.clone(), identity }
+        if action is .FileMark {
+            st.overlay.trash_marks.push(item)
+            return app_set_toast(mut st, "Marked for Trash review", now)
+        }
+        plan.push(item)
+    }
+    let kind: FileChangeKind = match action {
+        .FileRename => .Rename
+        .FileMove => .Move
+        .FileCopyTo => .Copy
+        .FileTrash => .Trash
+        _ => return ()
+    }
+    let spec = TemplateSpec {}
+    if !(kind is .Trash) {
+        let name = if kind is .Rename { "New name" } else { "Folder path" }
+        spec.fields.push(TemplateField { name })
+    }
+    let change = FileChange { kind, files: plan }
+    tpl_open_spec(mut st.overlay.tpl_form, .FileChange { change }, move spec)
+    st.dirty = true
+}
+
+priv fn file_change_apply(mut st: LauncherState, change: FileChange, values: Vec<str>, now: u64) needs { Tools, std.sys.Clock } {
+    if (!root_files_on(st.overrides.parts) && !screenshots_is_active(st)) || part_off(st.overrides.parts, PART_FILE_ACTIONS) { return }
+    if change.kind is .Trash { st.overlay.trash_marks.clear() }
+    if !st.is_live() { return app_set_toast(mut st, "Preview only. No files changed.", now) }
+    let input = if values.len() > 0 { values[0].clone() } else { "" }
+    let op: u64 = match change.kind { .Rename | .Move => 1, .Copy => 2, .Trash => 3 }
+    let completed: u64 = 0
+    let failed: Vec<str> = []
+    for item in change.files {
+        let done = if file_change_target(change.kind, item.path, input, st.platform.is_windows()) is .Some(target) {
+            Tools.file_change(op, item.path, target, item.identity) != 0
+        } else { false }
+        if done {
+            completed += 1
+            // A renamed or moved screenshot leaves the list under its old path, as Move to Trash does.
+            if change.kind is .Rename | .Move && screenshots_is_active(st) { let _ = ScreenshotsState.remove_path(mut st.screenshots, item.path) }
+        }
+        else if change.kind is .Trash {
+            st.overlay.trash_marks.push(item.clone())
+            failed.push(quicklink_path_base_any(item.path))
+        }
+    }
+    st.rt.idx_stale = true
+    if screenshots_is_active(st) { st.rows = screenshot_scope_rows(st, now_epoch_s()) }
+    let count = change.files.len()
+    if failed.len() > 0 { return app_set_toast(mut st, "Not moved: ${std.text.join(failed, ", ")}. Still marked.", now) }
+    if completed != count { return app_set_toast(mut st, "$completed of $count completed. Check the paths and permissions.", now) }
+    let msg = if change.kind is .Trash { "Moved $count to Trash. Restore there to undo." } else { "File updated" }
+    app_set_toast(mut st, msg, now)
+}
+
+/// Use only installed desktop entries already enumerated by the launcher. Never
+/// treat the chosen document as a desktop entry or interpolate paths in a shell.
+priv fn linux_file_apps(cat: CatalogIndex) -> Vec<OpenWithApp> {
+    let out: Vec<OpenWithApp> = []
+    for app in cat.apps {
+        if app.path.starts_with("/") && app.path.ends_with(".desktop") {
+            out.push(OpenWithApp { name: app.title.clone(), app_path: app.path.clone(), is_default: false })
+        }
+    }
+    out
+}

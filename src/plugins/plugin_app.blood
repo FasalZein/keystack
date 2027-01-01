@@ -1,0 +1,240 @@
+/// Apps an extension may tell something with AppleScript (libs/plugin/apps.blood), macOS only.
+///
+/// The text of a script is no protection: AppleScript can start a shell, open addresses and use every framework. So
+/// osascript runs in a sandbox that lets it send events to one app, the approved one, and to nothing else. The rules
+/// follow Bloodcast 0.1.5, native/mac/talk.m (MIT License, Copyright (c) 2026 chloevpin). Without the sandbox
+/// nothing is run.
+namespace switchblade
+
+/// Where a listed app is looked for, in this order and nowhere else. Apple's own come first;
+/// Safari lies on the volume its updates come on, behind a link in /Applications.
+priv const APP_PLACES: [str; 6] = ["/System/Volumes/Preboot/Cryptexes/App/System/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications", "/Applications/Utilities", "/System/Library/CoreServices"]
+priv const APP_RUNNER: str = "/usr/bin/sandbox-exec"
+/// A question of macOS ("wants to control Music") counts too.
+priv const APP_LIMIT_MS: u64 = 30_000
+priv const APP_ANSWER_BYTES: u64 = 65_536
+
+/// False until the owner tried it with a real app: whether osascript finds its app without the service that lists
+/// all running programs (left out below) only that can show. Until then no command of such an extension is
+/// offered, and the real osascript is never started. Turned on, the question changes, so each approval is asked again.
+priv const APPS_OPEN: bool = false
+priv const APPS_CLOSED: str = "Not available yet: Keystack does not offer commands that tell an app something."
+
+/// The apps with a milder sentence than "everything you can do". An app stands here only when its dictionary, read on
+/// macOS 27, reaches nothing but the app itself. Music does not: it saves a playlist as a text file anywhere.
+/// The id counts only for the app Apple signed (app_refused_why).
+priv struct AppMild { name: str, id: str, words: str }
+priv const APP_MILD: [AppMild; 7] = [
+    AppMild { name: "TV", id: "com.apple.TV", words: "everything that app offers to scripts." },
+    AppMild { name: "Podcasts", id: "com.apple.podcasts", words: "everything that app offers to scripts." },
+    AppMild { name: "Photos", id: "com.apple.Photos", words: "it can read and change your pictures and save copies of them as files." },
+    AppMild { name: "Notes", id: "com.apple.Notes", words: "it can read and change everything in it." },
+    AppMild { name: "Calendar", id: "com.apple.iCal", words: "it can read and change everything in it." },
+    AppMild { name: "Reminders", id: "com.apple.reminders", words: "it can read and change everything in it." },
+    AppMild { name: "Contacts", id: "com.apple.AddressBook", words: "it can read and change everything in it." },
+]
+/// Work every other app for the person: refused whatever the question says.
+priv const APP_NEVER: [str; 2] = ["voiceover", "voiceover utility"]
+priv const APP_NEVER_IDS: [str; 2] = ["com.apple.voiceover", "com.apple.voiceoverutility"]
+/// Words in a dictionary of an app that runs scripts for the asker. Only a second look at the apps of APP_MILD.
+priv const APP_RUN_WORDS: [str; 8] = ["do script", "doscript", "do shell script", "run script", "do javascript", "execute", "run vb macro", "run macro"]
+
+priv struct AppJob { pin: str, path: str, id: str, script: str, runner: str = APP_RUNNER }
+
+priv fn app_mild(name: str) -> Option<AppMild> {
+    for m in APP_MILD { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+/// One sentence per app. The name stands in it letter by letter: the app is taken only when it is called exactly that.
+priv fn rights_of_apps(g: plugin.Grants, mut out: Vec<ExtRight>) {
+    for name in g.apps {
+        let (weight, words) = match app_mild(name) {
+            .Some(m) => (RightWeight.SendsOut, "Tells the app “$name” what to do, after your key or click: ${m.words}")
+            .None => (RightWeight.RunsAsYou, "Tells the app “$name” what to do: it can do everything you can do on this Mac, also change or delete files.")
+        }
+        rights_push(mut out, .Program, weight, words, "app $name")
+    }
+    if !APPS_OPEN && !g.apps.is_empty() { rights_push(mut out, .Program, .ChangesLook, APPS_CLOSED, "apps closed") }
+}
+
+/// `apps = ["Music"]` below [needs].
+priv fn ext_apply_apps(mut grants: plugin.Grants, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let names = ext_expect_str_list(val, line, "apps", mut diags) ?? return ()
+    for name in names {
+        if !plugin.app_name_valid(name) || shared_unclear(name) || rights_clean(name) != name || grants.apps.contains(name) {
+            ext_push_err(mut diags, line, "ext.manifest.invalid_app", "apps are names such as 'Music', each once, as the app is called on disk and without .app")
+        }
+        if shared_listed(APP_NEVER, std.text.lower(name)) { ext_push_err(mut diags, line, "ext.manifest.invalid_app", "$name works every other app for the person and is never allowed") }
+        grants.apps.push(name.clone())
+    }
+    if names.len() > plugin.MAX_APPS { ext_push_err(mut diags, line, "ext.manifest.invalid_app", "at most 4 apps") }
+    if !names.is_empty() && !grants.rights.contains(.Apps) { grants.rights.push(.Apps) }
+}
+
+priv fn ext_validate_apps(mut m: ExtManifest, seen: ExtV2Seen, mut diags: Vec<ExtDiagnostic>) {
+    if m.wasm_grants.apps.is_empty() { return () }
+    if !seen.v3 { ext_push_err(mut diags, 1, "ext.manifest.invalid_app", "apps needs schema = 3 and stands below [needs]") }
+    if ext_raycast(m.script) { ext_push_err(mut diags, 1, "ext.manifest.invalid_app", "a Raycast extension cannot use apps") }
+    // What an app says may be private: keep it out of logs, pictures and answers to other programs.
+    m.wasm_grants.sensitive = true
+    m.caps.sensitive = true
+}
+
+/// AppleScript exists on macOS only: elsewhere, and until `open`, the commands of such an extension are not offered.
+priv fn ext_apps_here(g: plugin.Grants, mac: bool, open: bool) -> bool { (mac && open) || g.apps.is_empty() }
+
+/// Every program, tool and app has one pin in the record, in this order.
+priv fn ext_pins(g: plugin.Grants) -> u64 { g.programs.len() + g.tools.len() + g.apps.len() }
+
+priv fn app_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 200 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+/// "<id> <SHA-256 of its signature's requirement> <path>", or empty. The requirement names the app and who signed
+/// it, so an update by the same maker keeps the pin and another app in its place does not. A refused app has
+/// APP_REFUSED and the reason in its place, which is no pin.
+priv fn app_pin_at(path: str) -> str needs { ScriptImage } {
+    let raw = std.bytes.of_str(path)
+    let buf = Vec.zeroed_u8(16_384)
+    let n = ScriptImage.app_pin(raw.view_of(), mut buf)
+    if n == 0 || n > buf.len() { return "" }
+    buf.truncate(n)
+    let text = std.text.from_utf8(buf) ?? return ""
+    let cut = std.text.find_sub_in(text, 0, text.len(), "\n") ?? return ""
+    let id = text[0..cut].clone()
+    if !app_id_valid(id) { return "" }
+    let need = std.bytes.of_str(text[cut + 1..text.len()])
+    "$id ${ext_digest(need.view_of())} $path"
+}
+
+priv const APP_REFUSED: str = "! "
+
+/// Asked while a version is reviewed. The first place that has the app decides: a refused one is not looked for again.
+/// Empty when no place has it.
+priv fn plugin_find_app(name: str) -> str needs { std.sys.Fs, ScriptImage } {
+    if !std.os.macos() || !plugin.app_name_valid(name) { return "" }
+    for dir in APP_PLACES {
+        let path = "$dir/$name.app"
+        if (try std.sys.Fs.lstat(path)) is .Err { continue }
+        let pin = app_pin_at(path)
+        let why = if pin.is_empty() { "it is called differently on disk, or its signature is missing, broken or names no author" } else { app_refused_why(name, pin, app_commands(path)) }
+        return if why.is_empty() { pin } else { "$APP_REFUSED$why" }
+    }
+    ""
+}
+
+/// Why an app that was found and is signed gets no pin; empty when it gets one. An app with the strong sentence
+/// needs no more: the question already says everything. `commands`: its dictionaries, .None when one could not be read.
+priv fn app_refused_why(name: str, pin: str, commands: Option<str>) -> str {
+    let id = app_pin_id(pin)
+    if shared_listed(APP_NEVER_IDS, std.text.lower(id)) { return "it works every other app for the person" }
+    let mild = app_mild(name) ?? return ""
+    let need = std.bytes.of_str("identifier \"${mild.id}\" and anchor apple")
+    if id != mild.id || !pin.starts_with("$id ${ext_digest(need.view_of())} ") { return "it is called like an app of Apple and is not that app" }
+    let said = commands ?? return "its list of commands cannot be read"
+    for word in APP_RUN_WORDS { if said.contains(word) { return "it runs scripts for others, which the question would not say" } }
+    ""
+}
+
+/// The dictionaries of the app in lower case, none when it has none; .None when one cannot be read or is too large.
+priv fn app_commands(path: str) -> Option<str> needs { std.sys.Fs } {
+    let all = ""
+    let dir = "$path/Contents/Resources"
+    for entry in ((try std.sys.Fs.list(dir)).ok() ?? return .None) {
+        if !std.text.lower(entry.name).ends_with(".sdef") { continue }
+        let meta = (try std.sys.Fs.lstat("$dir/${entry.name}")).ok() ?? return .None
+        if meta.len > 4_194_304 { return .None }
+        all.push(std.text.lower((try std.sys.Fs.read_text("$dir/${entry.name}")).ok() ?? return .None))
+    }
+    .Some(all)
+}
+
+/// What the extension hears when plugin_app_job gives it no job.
+priv fn plugin_app_missing(review: ExtApproval, grants: plugin.Grants, app: str) -> plugin.HostReply {
+    for i in 0..grants.apps.len() {
+        let at = grants.programs.len() + grants.tools.len() + i
+        if grants.apps[i] != app || at >= review.programs.len() || !review.programs[at].starts_with(APP_REFUSED) { continue }
+        let pin = review.programs[at]
+        return shared_error(.Denied, "this app was refused when the extension was reviewed: ${pin[APP_REFUSED.len()..pin.len()]}")
+    }
+    shared_error(.NotFound, "this app was not found when the extension was reviewed")
+}
+
+priv fn app_pin_id(pin: str) -> str { std.text.split(pin, " ")[0].clone() }
+
+/// The approved app as a job, or .None when it was not found at the review.
+priv fn plugin_app_job(review: ExtApproval, grants: plugin.Grants, app: str, script: str) -> Option<AppJob> {
+    if !review.approved || review.programs.len() != ext_pins(grants) { return .None }
+    for i in 0..grants.apps.len() {
+        if grants.apps[i] != app { continue }
+        let pin = review.programs[grants.programs.len() + grants.tools.len() + i].clone()
+        let parts = std.text.split(pin, " ")
+        if parts.len() < 3 || !app_id_valid(parts[0]) || parts[1].len() != 64 { return .None }
+        let path = pin[parts[0].len() + 66..pin.len()].clone()
+        if !path.ends_with("/$app.app") { return .None }
+        return .Some(AppJob { id: parts[0].clone(), path, pin, script: script.clone() })
+    }
+    .None
+}
+
+/// The rules osascript runs under. com.apple.coreservices.launchservicesd is left out on purpose: through it a script
+/// reads which programs run, which one is in front and where they lie. The id was checked letter by letter and a path holds no quotation mark or
+/// backslash, so nothing in them can end its string.
+priv fn app_profile(id: str, path: str) -> str {
+    if !app_id_valid(id) || path.contains("\"") || path.contains("\\") { return "" }
+    let reads = ""
+    for dir in ["/usr/lib", "/usr/share", "/usr/bin", "/System", "/Library/ScriptingAdditions", "/private/var/db/timezone", "/private/var/db/dyld"] { reads.push("(subpath \"$dir\")") }
+    for file in ["/", "/dev/null", "/dev/random", "/dev/urandom", "/private/etc/localtime"] { reads.push("(literal \"$file\")") }
+    let lookups = ""
+    for name in ["com.apple.coreservices.appleevents", "com.apple.trustd.agent"] { lookups.push("(global-name \"$name\")") }
+    let facts = ""
+    for name in ["hw.", "machdep.cpu.", "kern.os"] { facts.push("(sysctl-name-prefix \"$name\")") }
+    for name in ["kern.version", "sysctl.proc_translated"] { facts.push("(sysctl-name \"$name\")") }
+    "(version 1)(deny default)(allow file-read* file-map-executable $reads)(allow file-read-metadata (literal \"/var\"))(allow sysctl-read $facts)(deny process-info*)(allow process-info* (target self))(allow process-exec* (literal \"/usr/bin/osascript\"))(allow mach-lookup $lookups)(allow appleevent-send (appleevent-destination \"$id\"))(allow file-read* (subpath \"$path\"))"
+}
+
+/// Runs on the worker of plugin_later.blood. The app is checked again first.
+priv fn plugin_app_call(number: u64, job: AppJob) -> plugin.HostReply needs { ScriptImage } {
+    if !APPS_OPEN && job.runner == APP_RUNNER { return shared_error(.Denied, APPS_CLOSED) }
+    let rules = app_profile(job.id, job.path)
+    if rules.is_empty() || job.pin.is_empty() || app_pin_at(job.path) != job.pin { return shared_error(.Denied, "the app is not the one that was allowed: review the extension again") }
+    let argv = std.bytes.Bytes.new()
+    for arg in [job.runner.clone(), "-p", rules, "/usr/bin/osascript", "-"] {
+        argv.push_str(arg)
+        argv.push_byte(0)
+    }
+    let script = std.bytes.of_str(job.script)
+    let out = Vec.zeroed_u8(APP_ANSWER_BYTES)
+    app_answer(ScriptImage.app_run(number, argv.view_of(), script.view_of(), APP_LIMIT_MS, mut out), move out)
+}
+
+priv fn app_answer(code: i64, move out: Vec<u8>) -> plugin.HostReply {
+    if code >= 0 {
+        out.truncate(code.to_u64())
+        let text = std.text.from_utf8(out) ?? return shared_error(.Io, "the app answered something that is no text")
+        return .OptText(.Some(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text }))
+    }
+    match code {
+        -2 => shared_error(.Timeout, "the app did not answer in time: what was asked may still happen")
+        -3 => shared_error(.Quota, "the answer is longer than 64 KiB")
+        -4 => shared_error(.Io, "stopped")
+        -5 => app_said_no(out)
+        _ => shared_error(.Io, "the script could not be started")
+    }
+}
+
+/// The last line of what osascript complained; the ones before it are notes of the system.
+priv fn app_said_no(out: Vec<u8>) -> plugin.HostReply {
+    let n: u64 = 0
+    while n < out.len() && out[n] != 0 { n += 1 }
+    let last = ""
+    for line in std.text.split(std.text.from_utf8_lossy(out.view_of()[0..n]), "\n") { if !std.text.trim(line).is_empty() { last = plugin.sanitize_text(line, false) } }
+    if last.ends_with("(-1743)") { return shared_error(.Denied, "macOS does not let Keystack control this app: System Settings, Privacy & Security, Automation") }
+    shared_error(.Io, if last.is_empty() { "the script failed" } else { last })
+}

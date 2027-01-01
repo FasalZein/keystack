@@ -1,0 +1,137 @@
+/// Apple Shortcuts in the app: rows in Root, Return runs one, Copy gives what it handed back, and
+/// the main loop lists and reads the child through apple_shortcuts.blood. Demo and tests never
+/// start the tool.
+namespace switchblade
+
+/// How often the loop wakes to read a list or a run while the panel shows, in milliseconds.
+priv const APPLE_SHORTCUTS_WAKE_MS: u64 = 20
+/// With the panel hidden a slower beat, like the other pipes the loop reads (inside_files reads bgrep
+/// every 50 ms on Linux, screenshots poll every 100 ms): nobody waits to see the answer.
+priv const APPLE_SHORTCUTS_HIDDEN_WAKE_MS: u64 = 250
+
+priv fn inject_root_apple_shortcut_rows(mut rows: Vec<DisplayRow>, s: AppleShortcuts, platform: Platform, parts: PartStates, q: str, limit: u64) {
+    let hits = apple_shortcuts_rows(s, q, platform, parts)
+    for i: u64 in 0..hits.len() {
+        let rk = pack_rank_key(1, 12000, 9000, 0, 1000 - i)
+        res_insert_ranked(mut rows, DisplayRow { rank_key: rk, receipt: RankReceipt { rank_key: rk, stratum: 1 }, ..hits[i].clone() }, limit)
+    }
+}
+
+/// A new list shows at once in the Root results, not only on the next key (as inside_files does):
+/// the old shortcut rows go and the new ones take their ranked places.
+priv fn apple_shortcuts_publish(mut st: LauncherState) {
+    if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) { return () }
+    st.rows.retain(|row: DisplayRow| -> bool { !row.uri_key.starts_with(APPLE_SHORTCUT_KEY) })
+    inject_root_apple_shortcut_rows(mut st.rows, st.live.apple_shortcuts, st.platform, st.overrides.parts, st.query, MAX_RESULTS)
+    if st.selected >= st.rows.len() { st.selected = if st.rows.len() > 0 { st.rows.len() - 1 } else { 0 } }
+}
+
+/// The loop's wait: the base when nothing goes; short while a child runs and the panel shows.
+priv fn apple_shortcuts_wait_ms(st: LauncherState, base: u64) -> u64 {
+    if apple_shortcuts_at_rest(st.live.apple_shortcuts) { return base }
+    std.num.min(base, if st.visible { APPLE_SHORTCUTS_WAKE_MS } else { APPLE_SHORTCUTS_HIDDEN_WAKE_MS })
+}
+
+/// Each loop turn: lists while the panel shows (at most every five minutes), carries out what a row
+/// asked, reads both children without waiting and says how a list or a run ended. With the part
+/// switched off it ends both children and then does nothing.
+priv fn apple_shortcuts_frame(mut st: LauncherState, mut r: ShortcutsRunner, now_ns: u64) needs { std.sys.Process } {
+    if !st.is_live() || (apple_shortcuts_at_rest(st.live.apple_shortcuts) && !st.visible) { return () }
+    if !apple_shortcuts_offered(st.platform, st.overrides.parts) {
+        if apple_shortcuts_at_rest(st.live.apple_shortcuts) { return () }
+        st.live.apple_shortcuts.pending = []
+        let fx = apple_shortcuts_step(mut st.live.apple_shortcuts, ShortcutsInput.Off)
+        shortcuts_runner_apply(mut st.live.apple_shortcuts, mut r, fx, now_ns)
+        st.dirty = true
+        return ()
+    }
+    let was_list = st.live.apple_shortcuts.listing
+    let was_run = st.live.apple_shortcuts.run
+    if st.visible {
+        let fx = apple_shortcuts_step(mut st.live.apple_shortcuts, ShortcutsInput.Summon { now_ns })
+        shortcuts_runner_apply(mut st.live.apple_shortcuts, mut r, fx, now_ns)
+    }
+    if st.live.apple_shortcuts.pending.len() > 0 {
+        let fx = std.mem.take(mut st.live.apple_shortcuts.pending)
+        shortcuts_runner_apply(mut st.live.apple_shortcuts, mut r, fx, now_ns)
+    }
+    let _ = shortcuts_runner_pump(mut st.live.apple_shortcuts, mut r, now_ns)
+    let list_now = st.live.apple_shortcuts.listing
+    let run_now = st.live.apple_shortcuts.run
+    if list_now == was_list && run_now == was_run { return () }
+    st.dirty = true
+    if shortcuts_job_busy(was_list) && list_now == ShortcutsJob.Done { apple_shortcuts_publish(mut st) }
+    if shortcuts_job_busy(was_list) && list_now == ShortcutsJob.Failed && st.live.apple_shortcuts.list_failed.len() > 0 {
+        let why = st.live.apple_shortcuts.list_failed.clone()
+        app_fail_toast(mut st, why, now_ns)
+    }
+    if !shortcuts_job_busy(was_run) || shortcuts_job_busy(run_now) { return () }
+    let name = st.live.apple_shortcuts.ran.name.clone()
+    if was_run == ShortcutsJob.Stopping {
+        app_set_toast(mut st, "Stopped ${name}", now_ns)
+    } else if run_now == ShortcutsJob.Failed {
+        let why = st.live.apple_shortcuts.failed.clone()
+        app_fail_toast(mut st, why, now_ns)
+    } else if st.live.apple_shortcuts.output.len() > 0 {
+        app_set_toast(mut st, "${name} gave back text: Copy in the actions menu", now_ns)
+    } else {
+        app_set_toast(mut st, "Ran ${name}", now_ns)
+    }
+}
+
+/// Return runs the shortcut of the row; Copy copies what its last run gave back.
+/// False when the row is not one of them.
+priv fn app_apple_shortcut_row_action(mut st: LauncherState, host: HostHandle, row_idx: u64, action: RowActionKind, now_ns: u64) -> bool needs { Clipboard } {
+    let key = st.rows[row_idx].uri_key.clone()
+    if !std.text.starts_with(key, APPLE_SHORTCUT_KEY) { return false }
+    let pick = match apple_shortcut_of_key(st.live.apple_shortcuts, key) {
+        .Some(a) => a
+        .None => {
+            app_fail_toast(mut st, "That shortcut is gone from the Shortcuts app", now_ns)
+            return true
+        }
+    }
+    let is_last = apple_shortcut_key(st.live.apple_shortcuts.ran) == key
+    if action is .CopyResult | .CopyName {
+        if !shortcuts_job_busy(st.live.apple_shortcuts.run) && is_last && st.live.apple_shortcuts.output.len() > 0 {
+            let text = st.live.apple_shortcuts.output.clone()
+            app_copy_to_clipboard(mut st, host, text, "Copied what it gave back", now_ns)
+        } else {
+            app_set_toast(mut st, "Run it first: nothing to copy yet", now_ns)
+        }
+        return true
+    }
+    if action is .KillTerm {
+        let fx = if is_last { apple_shortcuts_step(mut st.live.apple_shortcuts, ShortcutsInput.Stop) } else { [] }
+        if fx.len() == 0 {
+            app_set_toast(mut st, "${pick.name} is not running", now_ns)
+            return true
+        }
+        for e in move fx { st.live.apple_shortcuts.pending.push(move e) }
+        app_set_toast(mut st, "Stopping ${pick.name}", now_ns)
+        return true
+    }
+    if !(action is .RunCommand | .Open) { return false }
+    if interactive_demo(st) || !st.is_live() {
+        app_set_toast(mut st, "Demo: would run ${pick.name}", now_ns)
+        return true
+    }
+    let fx = apple_shortcuts_step(mut st.live.apple_shortcuts, ShortcutsInput.Run { pick: pick.clone() })
+    if fx.len() == 0 {
+        let busy = st.live.apple_shortcuts.ran.name.clone()
+        app_fail_toast(mut st, "${busy} is still running: Stop Shortcut in the actions menu (⌘K) ends it", now_ns)
+        return true
+    }
+    for e in move fx { st.live.apple_shortcuts.pending.push(move e) }
+    app_set_toast(mut st, "Running ${pick.name}", now_ns)
+    true
+}
+
+/// Cmd+K on one of them: run it, stop it while it runs, or copy what its last run gave back.
+priv fn build_apple_shortcut_actions() -> Vec<RowAction> {
+    [
+        act_make(RowActionKind.RunCommand, "Run Shortcut", "play.fill", "↵"),
+        act_make(RowActionKind.KillTerm, "Stop Shortcut", "stop.fill", ""),
+        act_make(RowActionKind.CopyResult, "Copy What It Gave Back", "doc.on.doc", "⌘⇧C"),
+    ]
+}

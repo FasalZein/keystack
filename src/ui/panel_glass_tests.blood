@@ -1,0 +1,129 @@
+namespace switchblade
+
+test "the native panel draws only a flat transparent veil, independent of the saved preset" {
+    let vs = LauncherViewState.new()
+    view_begin_controls(mut vs)
+    for theme in [Theme.Dark, Theme.Light] {
+        vs.th = Palette { mode: theme }
+        for preset in [GlassPreset.Mist, GlassPreset.Dusk, GlassPreset.Solid] {
+            ui.FrameBuffers.clear(mut vs.buffers)
+            let g = GlassConfig.for_preset_in(preset, theme)
+            let before = std.perf.heap_allocs()
+            view_emit_ember_panel(mut vs, g, false, .MacOS, vt_full())
+            assert before == std.perf.heap_allocs()
+            assert vs.buffers.quads.len() == 1 && vs.buffers.clips.is_empty()
+            let q = vs.buffers.quads[0]
+            assert q.kind == ui.QUAD_RECT && vt_rect(q.rect) == vt_full()
+            let f = std.simd.f16x4.to_array(q.fill)
+            assert f[0] == f[1] && f[1] == f[2] && f[3] == SHEET_VEIL.to_f16()
+            if theme == .Light { assert f[0] == f[3] } else { assert f[0].to_f32() == 0.0 }
+            assert vt_same4(q.second_ink, uh_half4(0.0, 0.0, 0.0, 0.0))
+        }
+    }
+}
+
+test "paint and hit bounds agree above the floating controls; every keyboard stop stays clear" {
+    let vs = LauncherViewState.new()
+    view_begin_controls(mut vs)
+    let lists: Vec<ListViewport> = [root_list_viewport_ex(40, false), clip_list_viewport(40), snip_list_viewport(40), emoji_list_viewport_ex(400, false), menu_items_list_viewport(40)]
+    for lv in lists {
+        let budget = std.perf.heap_allocs()
+        let (first, end, clip) = view_panel_rows(vs, lv, 0.0)
+        assert first == 0 && end == lv.end_row(0.0)
+        assert clip.y == lv.top && clip.bottom() == lv.top + lv.h
+        assert clip.bottom() < FOOTER_CAP_Y && lv.hit(FOOTER_CAP_Y, 0.0) is .None
+        let y = 0.0f32
+        for index in 0..lv.count {
+            y = lv.reveal(y, index)
+            let bottom = lv.row_y(y, index) + lv.row_height(index) - lv.tail_gap
+            assert bottom <= LIST_BOTTOM - SCROLL_CRISP_PAD + 0.5
+        }
+        assert y == lv.max_scroll()
+        assert std.perf.heap_allocs() == budget
+    }
+    let short = root_list_viewport_ex(1, false)
+    let inset = ListViewport { top: LIST_TOP, h: 120.0, row_h: ROW_H, count: 40 }
+    for lv in [short, inset] {
+        let (_, end, clip) = view_panel_rows(vs, lv, 0.0)
+        assert end == lv.end_row(0.0) && clip == lv.clip(0.0, 0.0, PANEL_W)
+    }
+}
+
+test "Root clips at the footer and keys reveal the last result in full" {
+    provide { std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let st = test_launcher(.Root, true)
+        st.visible = true
+        for n: u64 in 0..24 { st.rows.push(vt_row("Demo $n", false)) }
+        let host = HostHandle { raw: 0 }
+        let lv = root_viewport(st)
+        for n: u64 in 0..24 {
+            if n > 0 { app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, SNAP_T0_NS + n) }
+            view_begin_controls(mut vs)
+            app_encode_frame(mut st, mut vs, SNAP_T0_NS + n)
+            assert st.selected == n
+            assert vt_find_run(vs, "Demo $n") is .Some(t) && vt_rect(t.rect).bottom() <= LIST_BOTTOM - SCROLL_CRISP_PAD
+            if n == 0 {
+                let last = lv.end_row(0.0) - 1
+                assert vt_find_run(vs, "Demo $last") is .Some(run) && vt_rect(run.clip).bottom() == LIST_BOTTOM
+                for q in vs.buffers.quads { assert q.flags != (LAYER_OV_FROST_DOWN | ui.QUAD_FROST) }
+            }
+        }
+        assert st.scroll_y == lv.max_scroll()
+        for q in vs.buffers.quads { assert q.flags != (LAYER_OV_FROST_DOWN | ui.QUAD_FROST) }
+        // The menu button is drawn after the hints, so look for its glass anywhere in the frame.
+        assert vs.buffers.quads.any(|q: ui.QuadInst| -> bool { q.kind == ui.QUAD_GRADIENT && (q.flags & ui.QUAD_FROST) != 0 && vt_rect(q.rect) == footer_menu_rect() })
+        assert smoke_test_rect(vs, 100.0).right() == (vt_find_footer_hit(vs, "Actions") ?? ui.Rect.zero()).right()
+    }
+}
+
+/// Conditional WCAG proof, not a measurement of AppKit. Bound the regular
+/// glass output on SDR black and white, then include the existing selection.
+test "sheet text and controls stay legible on both assumed wallpaper endpoints" {
+    for theme in [Theme.Dark, Theme.Light] {
+        let veil = sheet_veil(theme, SHEET_VEIL)
+        let plate = ember_color(theme, .Selection, false)
+        for wallpaper in [0.0f32, 1.0] {
+            let glass = if theme == .Dark { wallpaper * 0.16 } else { 0.52 + wallpaper * 0.48 }
+            let bare = glass * (1.0 - veil.a) + veil.r * veil.a
+            for y in [bare, bare * (1.0 - plate.a) + plate.r * plate.a] {
+                for accent in [AccentPreset.Copper, AccentPreset.Teal, AccentPreset.Sapphire, AccentPreset.Monochrome] {
+                    let vs = LauncherViewState.scratch()
+                    vs.native_controls = true
+                    vs.th = Palette { mode: theme, accent }
+                    for ink in [Ink.Title, Ink.Text, Ink.Quiet, Ink.Faint, Ink.Accent, Ink.AccentSoft, Ink.Link, Ink.Danger, Ink.Warn, Ink.Ok] {
+                        for state in [State.Rest, State.Selected] {
+                            let (r, g, b, a) = ember_glyph(vs, ink, state, TYPE_LABEL, 0)
+                            let luma = 0.2126 * srgb_u8_to_linear(r) + 0.7152 * srgb_u8_to_linear(g) + 0.0722 * srgb_u8_to_linear(b)
+                            assert a == 255 && tt_wcag(luma.to_f64(), y.to_f64()) >= 4.5
+                        }
+                    }
+                    let caret = sheet_caret(vs.th)
+                    let cy = 0.2289746 * caret.r + 0.6917385 * caret.g + 0.0792869 * caret.b
+                    assert tt_wcag(cy.to_f64(), y.to_f64()) >= 3.0
+                }
+            }
+        }
+    }
+}
+
+test "scrolling keeps a whole result, opening Actions leaves it in place and Home restores Pinned" {
+    provide { std.sys.Host, AppTest } {
+        let st = lit_test_root()
+        st.visible = true
+        let lv = root_viewport(st)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for dy in [-38.0f32, -150.0, -400.0, 92.0, 270.0] {
+            app_handle_scroll(mut st, mut vs, dy, SNAP_T0_NS)
+            let y = lv.row_y(st.scroll_y, st.selected)
+            assert y >= lv.top && y + lv.row_height(st.selected) <= LIST_BOTTOM - SCROLL_CRISP_PAD
+        }
+        let at = st.scroll_y
+        app_open_actions(mut st, host)
+        assert st.overlay.actions.open && st.scroll_y == at
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_handle_key(mut st, mut vs, host, KEY_UP, MOD_CMD, SNAP_T0_NS)
+        assert st.selected == 0 && st.scroll_y == 0.0 && lv.header_y(st.scroll_y, 0) == LIST_TOP
+    }
+}

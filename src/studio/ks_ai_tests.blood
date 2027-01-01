@@ -1,0 +1,255 @@
+namespace switchblade
+
+priv fn ks_ai_speech(k: KsWindow) -> str { k.win.a11y.speak(k.app.focus) }
+
+test "Ask AI picks a local assistant, shows the missing command and resets by keyboard" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            let k = kt_open(st)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let bare = ui.slab.Mods {}
+            for _ in 0..4u64 { kt_cmd(mut k, .NextItem) }
+            assert k.app.route.sub == "opencode" && ks_ai_focus(k.app)
+            assert ks_ai_speech(k).contains("OpenCode by address")
+            kt_reveal(mut k)
+            kt_key(mut k, .Enter, bare)
+            assert k.app.picker is .Assistant && k.app.editing
+            let choices = ks_menu_items(k.app)
+            assert choices.len() == 5 && choices[1].title == "OpenCode on demand"
+            assert choices.all(|it: KsAction| -> bool { !it.hint.is_empty() })
+            kt_key(mut k, .Down, bare)
+            kt_key(mut k, .Escape, bare)
+            assert k.app.wants.is_empty() && ks_ai_focus(k.app)
+            kt_key(mut k, .Enter, bare)
+            kt_type(mut k, "Claude")
+            assert ks_menu_items(k.app).len() == 1
+            kt_key(mut k, .Enter, bare)
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k)
+            assert ks_ai_speech(k).contains("Claude Code") && ks_ai_speech(k).contains("Install") && ks_ai_speech(k).contains("claude-agent-acp")
+            assert st.overrides.ai_assistant == "claude" && st.chat.agent.backend is .Some(.ClaudeCode)
+            assert st.chat.agent.ticket.is_empty() && st.chat.agent.prompt.is_empty()
+            kt_key(mut k, .Enter, bare)
+            assert k.app.overlay is .Actions { sel: 2 }
+            kt_type(mut k, "unmatched")
+            kt_key(mut k, .Enter, bare)
+            assert ks_menu_items(k.app).is_empty() && k.app.wants.is_empty()
+            kt_key(mut k, .Escape, bare)
+            kt_key(mut k, .Backspace, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 2)
+            kt_step(mut k)
+            assert st.overrides.ai_assistant == "opencode" && st.chat.agent.backend is .None
+            assert ks_ai_speech(k).contains("OpenCode by address")
+            assert !ks_ai_speech(k).contains("Install")
+        }
+    }
+}
+
+test "Settings finds the assistant by every name and respects the latest value" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        for query in ["assistant", "Claude", "Codex", "Pi", "OpenCode", "ai.assistant", "by address", "on demand", "opencode-acp", "acp"] {
+            let st = test_launcher(ViewMode.Root, true)
+            let k = kt_open(st)
+            kt_cmd(mut k, .Find)
+            kt_type(mut k, query)
+            kt_key(mut k, .Down, ui.slab.Mods {})
+            // "pi" is also inside a word of the keyboard layout row ("typing"): the start of a word comes first.
+            assert ks_ai_focus(k.app) && ks_ai_speech(k).contains("Assistant")
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            assert k.app.picker is .Assistant
+            let req = json_parse(cfg_test_set_req("ai.assistant", jstr("codex"))) ?? std.json.Value.Null
+            assert ctl_response_is_ok(ctl_config_dispatch_live(mut st, HostHandle { raw: 0 }, .ConfigSet, req, 1))
+            assert ks_sync_changed(mut k.app, st)
+            assert ks_menu_items(k.app)[3].symbol == "checkmark"
+            kt_key(mut k, .Escape, ui.slab.Mods {})
+            assert ks_ai_speech(k).contains("Codex")
+        }
+    }
+}
+
+test "Assistant saves to settings.toml, follows file edits and checks the program once per visit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ai-page")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Root, false)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            assert host_write_config_text(st.home, SETTINGS_FILE, "[ai]\nassistant = 'opencode'\n")
+            assert settings_file_poll(mut st, host, 1)
+            let k = kt_open(st)
+            ks_test_page(mut k, "opencode")
+            assert !ks_ai_probe_needed(k.app)
+            kt_reveal(mut k)
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            kt_key(mut k, .Down, ui.slab.Mods {})
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            assert ks_apply(mut k, mut st, mut vs, host, 2)
+            assert load_override_store(st.home).ai_assistant == "opencode-acp"
+            let saved = std.sys.Fs.read_text(settings_file_path(st.home))?
+            assert saved.contains("opencode-acp") && ks_ai_probe_needed(k.app)
+            k.app.pages.settings.ext.parts = test_parts_off([screen_part(.Chat).slot])
+            assert !ks_ai_probe_needed(k.app) && !ks_ai_visible(k.app)
+            k.app.pages.settings.ext.parts = PartStates {}
+            let dir = std.os.env("SB_PLUGIN_PROOF_DIR") ?? ""
+            if !dir.is_empty() {
+                let demo = sw_demo_state()
+                demo.overrides.parts = test_parts_off([screen_part(.Chat).slot])
+                provide { ui.WindowHost } {
+                    assert ks_window_render(mut demo, KsProof { path: "$dir/chat-off.png", route: KsRoute { page: "settings", sub: "opencode" }, audit: true })
+                }
+            }
+            ks_ai_refresh(mut k)
+            assert !ks_ai_probe_needed(k.app)
+            assert !ks_sync_changed(mut k.app, st)
+            ks_test_page(mut k, "general")
+            assert !ks_ai_probe_needed(k.app)
+            ks_test_page(mut k, "opencode")
+            assert ks_ai_probe_needed(k.app)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "[ai]\nassistant = 'pi'\n")
+            assert settings_file_poll(mut st, host, 3) && ks_sync_changed(mut k.app, st)
+            k.win.invalidate()
+            kt_step(mut k)
+            assert ks_ai_speech(k).contains("Pi") && ks_ai_probe_needed(k.app)
+            assert st.chat.agent.ticket.is_empty() && st.chat.agent.prompt.is_empty()
+            assert host_write_config_text(st.home, SETTINGS_FILE, "broken")
+            assert settings_file_poll(mut st, host, 4)
+            kt_key(mut k, .Backspace, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 5)
+            assert k.app.note.contains("save") && st.overrides.ai_assistant == "pi"
+            assert std.sys.Fs.read_text(settings_file_path(st.home))? == "broken"
+        }
+    }
+}
+
+test "The first presented AI frame has already checked the selected command" {
+    provide { std.sys.Host, std.os.Libc, AppTest, ui.WindowHost } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.overrides.ai_assistant = "claude"
+        let page = KsRoute { page: "settings", sub: "opencode" }
+        if ks_window_with(st, page, .Headless {}, 600.0, 480.0) is .Some(shell) {
+            defer shell.sh.close()
+            // Exercise the live lookup, without a real account, network or assistant.
+            shell.win.app.demo = false
+            shell.win.app.pages.settings.ai_notice = .None
+            assert ks_ai_probe_needed(shell.win.app)
+            ks_window_pump(mut shell)
+            assert shell.win.app.pages.settings.ai_notice is .Some
+            assert !ks_ai_probe_needed(shell.win.app) && ks_ai_speech(shell.win).contains("Claude Code")
+            if shell.win.app.pages.settings.ai_notice is .Some(note) && !note.is_empty() {
+                assert ks_ai_speech(shell.win).contains("Install")
+            }
+            shell.win.app.pages.settings.ai_notice = .Some("Cached result")
+            ks_window_pump(mut shell)
+            assert shell.win.app.pages.settings.ai_notice == .Some("Cached result")
+        } else { assert false }
+    }
+}
+
+test "Reset AI explains the defaults and warns only when a thread would be lost" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.overrides.ai_assistant = "pi"
+        let k = kt_open(st)
+        ks_test_page(mut k, "opencode")
+        let bare = ui.slab.Mods {}
+        for live in [false, true] {
+            st.chat.session_created = live
+            if live { assert ks_sync_changed(mut k.app, st) }
+            kt_cmd(mut k, .Actions)
+            kt_type(mut k, "defaults")
+            kt_key(mut k, .Enter, bare)
+            if k.app.overlay is .Ask { ask } {
+                assert ask.body.starts_with("This restores the default value.\nLists and shortcuts stay.")
+                assert ask.body.contains("chat") == live
+            } else { assert false }
+            kt_key(mut k, .Escape, bare)
+        }
+    }
+}
+
+test "Changing assistant cannot clear a current Ask AI thread on plain Return" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.chat.session_created = true
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ks_test_page(mut k, "opencode")
+        let bare = ui.slab.Mods {}
+        kt_reveal(mut k)
+        kt_key(mut k, .Enter, bare)
+        kt_type(mut k, "Pi")
+        kt_key(mut k, .Enter, bare)
+        assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 1)
+        kt_step(mut k)
+        assert k.app.overlay is .Ask { ask } && ask.yes == "Switch assistant"
+        kt_key(mut k, .Enter, bare)
+        assert k.app.wants.is_empty() && st.chat.session_created && st.overrides.ai_assistant == "opencode"
+        kt_key(mut k, .Enter, bare)
+        kt_type(mut k, "Pi")
+        kt_key(mut k, .Enter, bare)
+        assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 2)
+        kt_step(mut k)
+        kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+        assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 3)
+        assert st.overrides.ai_assistant == "pi" && !st.chat.session_created
+    }
+}
+
+test "Use OpenCode stands in the AI section, says what off means and resets" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            assert ks_section_rows(.OpenCode, platform).contains(SettingRow.OpenCodeEnabled)
+        }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ks_test_page(mut k, "opencode")
+        assert ks_ai_speech(k).contains("Needs OpenCode")
+        ut_do(mut k, mut st, mut vs, .Activate { row: .OpenCodeEnabled }, 1)
+        kt_step(mut k)
+        assert !st.overrides.opencode_enabled && !st.live.http.oc_enabled
+        assert ks_ai_speech(k).contains("OpenCode is off")
+        let req = json_parse(cfg_test_set_req("ai.assistant", jstr("pi"))) ?? std.json.Value.Null
+        assert ctl_response_is_ok(ctl_config_dispatch_live(mut st, HostHandle { raw: 0 }, .ConfigSet, req, 2))
+        assert ks_sync_changed(mut k.app, st)
+        let fresh = kt_open(st)
+        ks_test_page(mut fresh, "opencode")
+        assert ks_ai_speech(fresh).contains("Pi") && !ks_ai_speech(fresh).contains("OpenCode is off")
+        ut_do(mut k, mut st, mut vs, .Reset { row: .OpenCodeEnabled }, 3)
+        assert st.overrides.opencode_enabled && st.live.http.oc_enabled
+    }
+}
+
+test "the Background pop-up lists saved glass presets by their own names" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let saved = GlassSlots.add_preset(mut st.panel.glass_slots, "Night desk", GlassConfig.for_preset_in(.Dusk, .Dark))
+        assert saved is .Some((_, _))
+        let k = kt_open(st)
+        let titles = ks_choice_items(k.app, .Value { row: .Glass })
+        assert titles.len() == GLASS_BUILTIN_COUNT + 1
+        assert titles[GLASS_BUILTIN_COUNT].title == "Night desk"
+
+        // Another preset chosen here: a tweak saved in Glass Studio must not overwrite "Night desk".
+        let host = HostHandle { raw: 0 }
+        ks_select(mut st, host, .Glass, glass_preset_id(.Carbon), 1)
+        let tweaked = GlassConfig { preset: .Custom, fill_r: 99, ..st.panel.glass }
+        let made = GlassSlots.save_current(mut st.panel.glass_slots, tweaked)
+        assert made is .Some((_, _)) && st.panel.glass_slots.presets.len() == 2
+        assert st.panel.glass_slots.presets[0].config.fill_r != 99
+
+        // settings.toml knows only the built-in names: a saved preset turns its line into a comment.
+        let idx = config_find_idx("glass.preset") ?? 999
+        for id in [4u16, 17u16] {
+            let slug = jstr(cfg_glass_preset_slug(GlassPreset.Saved { id }))
+            let text = settings_edit("[glass]\npreset = \"mist\"\n", idx, slug, .MacOS)
+            assert text is .Ok(s) && s == "[glass]\n# preset = \"mist\"\n"
+        }
+    }
+}

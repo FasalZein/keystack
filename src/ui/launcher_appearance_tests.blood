@@ -1,0 +1,219 @@
+namespace switchblade
+
+test "Ctrl surfaces use native key names and modifier order in both launcher key sizes" {
+    provide { TextMeasure.Fixed } {
+        for mini in [true, false] {
+            let vs = LauncherViewState.new()
+            vs.linux_keys = true
+            for chord in ["⌥⌘↵", "⌘⌫", "⇥"] {
+                if mini { let _ = view_emit_mini_keycaps(mut vs, 400.0, 20.0, chord, vt_full(), LAYER_BASE, true) }
+                else { let _ = view_emit_root_keys(mut vs, 400.0, 20.0, chord, vt_full(), LAYER_BASE) }
+            }
+            for key in ["Ctrl", "Alt", "Enter", "Backspace", "Tab"] { assert vt_find_run(vs, key) is .Some }
+            assert vt_find_run(vs, "Ctrl") is .Some(ctrl) && vt_find_run(vs, "Alt") is .Some(alt) && vt_rect(ctrl.rect).x < vt_rect(alt.rect).x
+        }
+    }
+}
+
+priv fn appearance_lum(c: ui.Color) -> f64 {
+    0.2289746 * c.r.to_f64() + 0.6917385 * c.g.to_f64() + 0.0792869 * c.b.to_f64()
+}
+
+test "focus and invalid rings contrast with the light field in the linear framebuffer" {
+    let bg = appearance_lum(ember_color(.Light, .PanelOpaque, false)) * (1.0 - ember_color(.Light, .Field, false).a.to_f64())
+    for tone in [EmberTone.FocusRing, EmberTone.BadRing] {
+        let ring = ember_color(.Light, tone, false)
+        let y = appearance_lum(ring) * ring.a.to_f64() + bg * (1.0 - ring.a.to_f64())
+        assert tt_wcag(y, bg) >= 3.0
+    }
+}
+
+/// Draw the same demo through the application renderer on both key maps.
+priv fn appearance_scene(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, scene: str) needs { AppServices, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if scene.starts_with("controls") {
+        st.controls_gallery = controls_gallery_start(CliOptions { demo: true, headless: true, proof_controls: scene.clone() })
+    } else if scene.starts_with("fields") {
+        let gallery = fields_gallery_seed(mut st, scene)
+        st.overlay.fields_gallery = .Some(move gallery)
+    } else if scene.starts_with("snippets") {
+        st.mode = .Snippets
+        snip_proof(mut st, host, scene)
+    } else if scene == "clipboard" {
+        st.mode = .Clipboard
+        st.clipboard = ClipboardHistory.demo(now_epoch_s())
+    } else if scene.starts_with("ai-") {
+        st.mode = .Chat
+        ai_demo_seed(mut st, scene)
+    } else if scene.starts_with("ports") || scene == "activity" {
+        proc_panel_proof(mut st, mut vs, host, scene)
+    } else if scene == "root" || scene == "actions" || scene == "no-results" {
+        app_set_query_plain(mut st, if scene == "no-results" { "portz" } else { "port" })
+        app_refresh_results(mut st, mut vs, host)
+        if scene == "actions" {
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, SNAP_T0_NS)
+            assert st.overlay.actions.open
+        }
+    } else {
+        st.mode = .FileTools
+        file_proof(mut st, host, scene)
+    }
+    LauncherViewState.settle_motion(mut vs)
+}
+
+/// The text of a thing that is off has an ink of its own. A symbol on an orange check box uses the light
+/// theme's own OnAccent. Reject dark-theme title, key and metadata bytes.
+priv fn appearance_light_ink(vs: LauncherViewState, c: [u8; 4]) -> bool {
+    let surface = appearance_lum(ember_color(.Light, .PanelOpaque, false))
+    let ink = appearance_lum(color_from_srgb_u8(c[0], c[1], c[2], 1.0))
+    if tt_wcag(surface, ink) >= 4.5 { return true }
+    // What is off has one ink of its own, below the words that work.
+    let (off_r, off_g, off_b, _) = off_glyph_bytes(true, vs.more_contrast)
+    if c[0] == off_r && c[1] == off_g && c[2] == off_b { return true }
+    for state in [State.Selected, State.Rest] {
+        let (r, g, b, _) = vs.th.glyph_rgba(.OnAccent, state)
+        if c[0] == r && c[1] == g && c[2] == b { return true }
+    }
+    false
+}
+
+priv fn appearance_check(vs: LauncherViewState, light: bool) {
+    assert vs.buffers.runs.len() > 0 && vs.ember_panel
+    let txt = bytes_into_str(vs.text)
+    for run in vs.buffers.runs {
+        if light { assert appearance_light_ink(vs, run.rgba) }
+        if vs.linux_keys {
+            let s = txt[run.byte_off.to_u64()..(run.byte_off.to_u64() + run.byte_len.to_u64())]
+            for key in ["↵", "⌘", "⌥", "⌫", "⇥", "⇧"] { assert !s.contains(key) }
+        }
+    }
+    if light {
+        for tone in [EmberTone.Panel, EmberTone.PanelOpaque, EmberTone.Menu, EmberTone.Dialog, EmberTone.BadFill, EmberTone.TokenChip] {
+            let c = ember_color(.Dark, tone, vs.more_contrast)
+            let dark = uh_premul(c, 1.0)
+            for q in vs.buffers.quads { assert !vt_same4(q.fill, dark) }
+        }
+        let panel = std.simd.f16x4.to_array(vs.buffers.quads[0].fill)
+        assert panel[0] > 0.8 && panel[1] > 0.8 && panel[2] > 0.8
+        for icon in vs.icons {
+            if (icon.kind & 127) == ui.ICON_SYMBOL && (icon.weight & ui.ICON_MULTICOLOR) == 0 { assert appearance_light_ink(vs, icon.rgba) }
+        }
+    }
+}
+
+/// Pair the un-antialiased sRGB ink bytes with a second render of the same
+/// frame without glyphs, for sampling each run's real, composited backdrop.
+priv fn appearance_capture(host: HostHandle, mut vs: LauncherViewState, path: str) needs { Panel, std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let txt = bytes_into_str(vs.text)
+    for run in vs.buffers.runs {
+        let s = txt[run.byte_off.to_u64()..(run.byte_off.to_u64() + run.byte_len.to_u64())]
+        let c = run.rgba
+        buf.push_str("text\t${ui_rect_json(vt_rect(run.rect))}\t${c[0]},${c[1]},${c[2]},${c[3]}\t${run.align}\t${jstr(s)}\n")
+    }
+    for icon in vs.icons {
+        if (icon.kind & 127) != ui.ICON_SYMBOL || (icon.weight & ui.ICON_MULTICOLOR) != 0 { continue }
+        let s = txt[icon.byte_off.to_u64()..(icon.byte_off.to_u64() + icon.byte_len.to_u64())]
+        let c = icon.rgba
+        buf.push_str("icon\t${ui_rect_json(vt_rect(icon.rect))}\t${c[0]},${c[1]},${c[2]},${c[3]}\t${icon.kind}\t${jstr(s)}\n")
+    }
+    for q in vs.buffers.quads {
+        for tone in [EmberTone.FocusRing, EmberTone.BadRing] {
+            if !vt_same4(q.second_ink, uh_premul(form_color(vs, tone), 1.0)) { continue }
+            let kind = if tone == EmberTone.FocusRing { "focus" } else { "invalid" }
+            buf.push_str("$kind\t${ui_rect_json(vt_rect(q.rect))}\n")
+        }
+    }
+    for tile in vs.buffers.images {
+        if tile.image.to_u64() < EMBER_FIRST { continue }
+        if tile.image.to_u64() >= EMBER_FIRST + 4 { continue }
+        let uv = std.simd.f32x4.to_array(tile.uv)
+        let column = (uv[0] * EMBER_COLUMNS.to_f32()).round().to_u64()
+        let row = (uv[1] * ember_rows(0).to_f32()).round().to_u64()
+        let i = row * EMBER_COLUMNS + column
+        if i < EMBER_NAMES.len() { buf.push_str("image\t${ui_rect_json(vt_rect(tile.rect))}\t${EMBER_NAMES[i]}\n") }
+    }
+    assert (try std.sys.Fs.write("$path.tsv", std.bytes.of_str(bytes_into_str(buf)))).is_ok()
+    assert host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, "$path.png")
+    vs.buffers.runs.clear()
+    vs.icons.clear()
+    assert host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, "$path-bg.png")
+}
+
+priv fn appearance_matrix(host: HostHandle, ready: bool, dir: str) needs { AppServices, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let warnings = std.text.with_capacity(1024)
+    for platform in [Platform.MacOS, Platform.Linux] {
+        for scene in [
+            "root", "no-results", "actions", "ports", "ports-naming", "ports-stop", "activity",
+            "snippets-list", "snippets-editor", "snippets-conflict", "ai-permission", "running", "find", "disk", "clipboard",
+            "controls", "fields", "fields-choices", "fields-error", "fields-worst", "empty", "error", "missing",
+            "controls-worst", "controls-empty", "controls-one", "controls-huge", "fields-disabled", "fields-tags", "fields-dropdown",
+        ] {
+            let st = snap_demo_state()
+            st.platform = platform
+            st.catalog.cmds = builtin_commands_for(platform)
+            st.catalog.cat = CatalogIndex.demo_for(platform)
+            st.overrides = OverrideStore.demo_for(platform)
+            let vs = LauncherViewState.new()
+            vs.ember_ready = ready
+            vs.linux_keys = !platform.is_macos()
+            appearance_scene(mut st, mut vs, host, scene)
+            for style in ["dark", "light", "contrast", "light-contrast"] {
+                let light = style.starts_with("light")
+                st.panel.glass = GlassConfig.for_preset_in(.Dusk, if light { .Light } else { .Dark })
+                st.overrides.more_contrast = if style.ends_with("contrast") { .On } else { .Off }
+                app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+                let snap = build_ui_snapshot(st, vs)
+                assert vs.more_contrast == style.ends_with("contrast") && (vs.th.mode == Theme.Light) == light
+                if snap.audit_warnings.len() > 0 { warnings.push("$scene-$style: ${ui_warnings_json(snap.audit_warnings)}\n") }
+                appearance_check(vs, light)
+                if platform.is_linux() && !vs.more_contrast {
+                    let q = vs.buffers.quads[0]
+                    assert q.kind == ui.QUAD_RECT && vt_same4(q.fill, uh_premul(form_color(vs, .PanelOpaque), 1.0))
+                    assert std.simd.f16x4.to_array(q.border)[0] == 1.0
+                }
+                if dir.len() > 0 {
+                    let key = if platform.is_macos() { "mac" } else { "ctrl" }
+                    let path = "$dir/$style-$key-$scene"
+                    assert (try std.sys.Fs.write("$path.json", std.bytes.of_str(ui_snapshot_json(snap)))).is_ok()
+                    appearance_capture(host, mut vs, path)
+                }
+            }
+        }
+    }
+    assert warnings == ""
+}
+
+/// The optional proof directory must already exist. No profile or live data.
+test "launcher appearances draw native shortcuts, light ink roles and clean layouts across commands" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let dir = std.os.env("KS_APPEARANCE_PROOF_DIR") ?? ""
+        if dir.len() > 0 {
+            provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } {
+                let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+                defer { host_close(panel) }
+                appearance_matrix(panel, ember_install(panel.raw, PANEL_W), dir)
+            }
+        } else {
+            provide { TextMeasure.Proportional } { appearance_matrix(HostHandle { raw: 0 }, false, "") }
+        }
+    }
+}
+
+test "control menu has its own column and Activity fits every shortcut tooltip" {
+    provide { AppTest, std.sys.Host } { provide { TextMeasure.Proportional } {
+        let g = controls_gallery(0)
+        for pc in [true, false] {
+            let els: Vec<UiElement> = []
+            controls_gallery_elements(g, pc, mut els)
+            for el in els {
+                if el.ref_id == "controls:menu" { assert el.rect.x >= gallery_table_rect().right() + ROOT_GAP }
+            }
+            let st = snap_demo_state()
+            let vs = LauncherViewState.new()
+            vs.linux_keys = pc
+            appearance_scene(mut st, mut vs, HostHandle { raw: 0 }, "activity")
+            app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+            assert vt_find_run(vs, "Sort by CPU") is .Some(t) && vt_rect(t.rect).w >= view_text_w("Sort by CPU", TYPE_BODY, 0)
+        }
+    } }
+}

@@ -1,0 +1,228 @@
+/// Records random runs of the real sign-in engine for the model check account-sign-in-verify: two copies on one
+/// made-up home, a made-up service, a disk that refuses and a file that cannot be read. Each line is one action
+/// of AccountSignIn.tla with the state read from the sessions and the file. The lines go to
+/// .build/account-sign-in-trace/ of the checkout; `trace.sh` of that skill checks them against the model.
+namespace switchblade
+
+/// The token request of one copy, as the service sees it.
+@derive(Copy)
+priv struct KstAsk {
+    /// 0 none, 1 the browser's code, 2 a renewal.
+    kind: u64 = 0
+    /// 0 out, 1 new tokens, 2 invalid_grant, 3 busy.
+    said: u64 = 0
+    refresh: u64 = 0
+    token: u64 = 0
+}
+
+priv struct KstTrace {
+    lines: str = ""
+    /// The sign-in of each token, and the valid token of each sign-in.
+    own: Vec<u64> = []
+    cur: Vec<u64> = []
+    asks: Vec<KstAsk> = [KstAsk {}, KstAsk {}]
+    sent: Vec<bool> = [false, false]
+    blind: bool = false
+    /// The file as it was last readable.
+    file: str = ""
+}
+
+priv fn kst_number(t: KstTrace, kind: str, mark: AccountMark) -> u64 {
+    for n: u64 in 1..(t.own.len() + 1) { if account_mark("demo-$kind-$n") == mark { return n } }
+    0
+}
+
+priv fn kst_person(who: str) -> u64 { if who.starts_with("person-") { std.num.parse_u64(who[7..who.len()]) ?? 0 } else { 0 } }
+
+priv fn kst_session(t: KstTrace, c: u64, x: LauncherState) -> str {
+    if x.live.http.accounts.is_empty() { return "{\"live\":false,\"...\":0}" }
+    let s = x.live.http.accounts[0]
+    let held: u64 = if s.held is .Some(g) { kst_number(t, "access", account_mark(g.access)) } else { 0 }
+    let asked: u64 = if s.who_req != 0 { kst_number(t, "access", s.who_with) } else { 0 }
+    let kind = ["no", "code", "renew"][t.asks[c].kind]
+    "{\"live\":true,\"in\":${s.tokens.signed_in},\"u\":{\"a\":${kst_number(t, "access", s.uses.access)},\"r\":${kst_number(t, "refresh", s.uses.refresh)}},\"rn\":${s.tokens.renewing},\"fr\":${s.tokens.fresh},\"first\":${s.first},\"wait\":${s.listener is .Some(_)},\"und\":${s.undeleted},\"pz\":${s.retry_at != 0},\"due\":${s.who_due},\"wq\":$asked,\"who\":${kst_person(s.who)},\"ov\":${s.over is .Some(_)},\"held\":{\"a\":$held,\"...\":0},\"req\":{\"k\":\"$kind\",\"...\":0},\"...\":0}"
+}
+
+priv fn kst_line(mut t: KstTrace, action: str, c: u64, a: LauncherState, b: LauncherState) needs { Store } {
+    let kv = plugin_load_kv(plugin_secrets_path(a.home, "demo"))
+    if !t.blind {
+        let held = account_uses(kv, "open", "login")
+        t.file = "{\"a\":${kst_number(t, "access", held.access)},\"r\":${kst_number(t, "refresh", held.refresh)},\"n\":${kst_person(account_kept_who(kv, "open", "login"))}}"
+    }
+    let named = if action.is_empty() { "" } else if action.starts_with("File") { "\"action\":\"$action\"," } else { "\"action\":\"$action\",\"params\":[${c + 1}]," }
+    t.lines.push("{$named\"state\":{\"F\":${t.file},\"blind\":${kv.is_corrupt()},\"s\":[${kst_session(t, 0, a)},${kst_session(t, 1, b)}]}}\n")
+}
+
+/// One random step of copy c; gives its name in the model, "" when it cannot be taken now.
+priv fn kst_step(mut t: KstTrace, c: u64, mut x: LauncherState, host: HostHandle, op: u64, luck: u64) -> str needs { Http, Store, Extensions, SignInLock, std.os.Libc, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let now = account_now_ms()
+    let kv = plugin_load_kv(plugin_secrets_path(x.home, "demo"))
+    let kept = account_is_kept(kv, "open", "login")
+    let live = !x.live.http.accounts.is_empty()
+    let s = if live { x.live.http.accounts[0].clone() } else { AccountSession { slug: "", command: "", name: "", spec: AccountSpec { sign_in: "", tokens: "", scopes: "", client: "", port: 0, sites: [] } } }
+    let listens = s.listener is .Some(_)
+    let holds = s.held is .Some(_)
+    let ask = t.asks[c]
+    let dir = host_data_dir(x.home)
+    match op {
+        0 => {
+            if t.blind || kept || holds || live && account_pending(s) { return "" }
+            if app_account_sign_in(mut x, "demo", "login", now) is .Ok(_) { "SignIn" } else { "" }
+        }
+        1 => {
+            if !live || !account_pending(s) || luck > 0 { return "" }
+            account_cancel(mut x, host, "demo", "login")
+            "CancelOrLeave"
+        }
+        2 => {
+            if !listens || ksa_browser(mut x, host) == 0 { return "" }
+            t.asks[c] = KstAsk { kind: 1 }
+            "BrowserCode"
+        }
+        3 => {
+            if !listens || luck > 0 { return "" }
+            app_accounts_step(mut x, host, now + 301_000)
+            "BrowserEnds"
+        }
+        4 => {
+            if ask.kind == 0 || ask.said != 0 { return "" }
+            let next = ask
+            let n = t.own.len() + 1
+            if luck < 2 { next.said = 3 }
+            else if ask.kind == 1 { next.said = 1; next.token = n; t.cur.push(n); t.own.push(t.cur.len()) }
+            else {
+                let who = t.own[ask.refresh - 1]
+                if t.cur[who - 1] == ask.refresh { next.said = 1; next.token = n; t.own.push(who); t.cur[who - 1] = n } else { next.said = 2 }
+            }
+            t.asks[c] = next
+            if ask.kind == 1 { "ServiceCode" } else { "ServiceRenews" }
+        }
+        5 => {
+            if ask.kind == 0 || ask.said == 0 { return "" }
+            let body = "{\"access_token\":\"demo-access-${ask.token}\",\"refresh_token\":\"demo-refresh-${ask.token}\",\"expires_in\":3600}"
+            let reply = if ask.said == 1 { asn_reply(s.req, 200, body) } else if ask.said == 2 { asn_reply(s.req, 400, KSF_OVER) } else { asn_reply(s.req, 503, "busy") }
+            t.asks[c] = KstAsk {}
+            let refuse = luck < 3 && ask.said != 3
+            // Two sign-ins never have the same time.
+            if ask.kind == 1 { std.sys.Clock.sleep(std.time.millis(2)) }
+            if refuse { assert shell_exec_ok("/bin/chmod", ["0500", dir.clone()]) }
+            app_account_on_http(mut x, s.req, reply, now)
+            if refuse { assert shell_exec_ok("/bin/chmod", ["0700", dir.clone()]) }
+            if ask.kind == 1 { "CodeAnswer" } else { "RenewAnswer" }
+        }
+        6 => {
+            if t.blind || t.sent[c] || !kept { return "" }
+            t.sent[c] = true
+            asn_send(mut x, 7, "https://api.example.test/me")
+            "Request"
+        }
+        7 => {
+            if !t.sent[c] { return "" }
+            t.sent[c] = false
+            asn_answer(mut x, host, 7, 200)
+            "AnswerGood"
+        }
+        8 => {
+            if !t.sent[c] { return "" }
+            t.sent[c] = false
+            // The service ends no sign-in here: a token refused before anybody used it is past its end.
+            if live { x.live.http.accounts[0].tokens.fresh_at = 0 }
+            asn_answer(mut x, host, 7, 401)
+            "Answer401"
+        }
+        9 => {
+            if s.retry_at == 0 { return "" }
+            x.live.http.accounts[0].retry_at = 0
+            "PauseOver"
+        }
+        10 => {
+            if live && account_pending(s) || !(kept || t.blind || holds) || luck > 0 { return "" }
+            let _ = app_account_sign_out(mut x, "demo", "login", .Some(if holds { s.uses } else { account_uses(kv, "open", "login") }))
+            "SignOut"
+        }
+        11 => {
+            // What the disk does not have yet is waited for first (accounts_at_quit).
+            if !live || luck > 0 || account_owes(s) { return "" }
+            account_drop_slug(mut x, host, "demo")
+            app_accounts_step(mut x, host, now)
+            t.sent[c] = false
+            "Stop"
+        }
+        12 => {
+            if !holds { return "" }
+            if luck < 3 { assert shell_exec_ok("/bin/chmod", ["0500", dir.clone()]) }
+            app_accounts_step(mut x, host, s.held_at)
+            if luck < 3 { assert shell_exec_ok("/bin/chmod", ["0700", dir.clone()]) }
+            "HoldTry"
+        }
+        13 => {
+            if !s.who_due || listens || holds { return "" }
+            app_accounts_step(mut x, host, now)
+            "AskWho"
+        }
+        14 => {
+            if s.who_req == 0 { return "" }
+            if luck < 2 { app_account_on_http(mut x, s.who_req, asn_reply(s.who_req, 500, ""), now); return "NameFails" }
+            let asked = kst_number(t, "access", s.who_with)
+            app_account_on_http(mut x, s.who_req, asn_reply(s.who_req, 200, "{\"login\":\"person-${t.own[asked - 1]}\"}"), now)
+            "NameArrives"
+        }
+        15 => {
+            if !s.tokens.signed_in || s.tokens.renewing || listens || holds || s.who_due || s.req != 0 || s.retry_at != 0 { return "" }
+            app_accounts_step(mut x, host, now + 3_590_000)
+            let after = x.live.http.accounts[0].clone()
+            if after.req != 0 || after.turn != s.turn { "RenewBefore" } else { "" }
+        }
+        16 => {
+            let path = plugin_secrets_path(x.home, "demo")
+            if t.blind { t.blind = false; assert shell_exec_ok("/bin/chmod", ["0600", path]); return "FileReadable" }
+            if !kept || luck > 0 { return "" }
+            t.blind = true
+            assert shell_exec_ok("/bin/chmod", ["0000", path])
+            "FileUnreadable"
+        }
+        _ => ""
+    }
+}
+
+/// What the step left of the token request: a renewal it sent, or nothing when the session let it go.
+priv fn kst_follow(mut t: KstTrace, c: u64, x: LauncherState) {
+    if x.live.http.accounts.is_empty() || x.live.http.accounts[0].req == 0 { t.asks[c] = KstAsk {}; return () }
+    if t.asks[c].kind == 0 { t.asks[c] = KstAsk { kind: 2, refresh: kst_number(t, "refresh", x.live.http.accounts[0].uses.refresh) } }
+}
+
+test "account trace: random runs of two copies, written for the model" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let out = ".build/account-sign-in-trace"
+            let _ = std.sys.Fs.make_dir_all(out) ?? ()
+            let host = HostHandle { raw: 1 }
+            for run: u64 in 1..9 {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-trace")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                assert ksa_fixture(mut st, tmp)
+                let other = ksc_copy(st)
+                let t = KstTrace {}
+                let rng = std.rand.seeded(20270101 + run)
+                kst_line(mut t, "", 0, st, other)
+                let steps: u64 = 0
+                for _ in 0..3000 {
+                    if steps == 150 || t.own.len() == 60 { break }
+                    let c: u64 = rng.below(2)
+                    let op: u64 = rng.below(17)
+                    let luck: u64 = rng.below(10)
+                    let action = if c == 0 { kst_step(mut t, c, mut st, host, op, luck) } else { kst_step(mut t, c, mut other, host, op, luck) }
+                    if action.is_empty() { continue }
+                    if c == 0 { kst_follow(mut t, c, st) } else { kst_follow(mut t, c, other) }
+                    steps += 1
+                    kst_line(mut t, action, c, st, other)
+                }
+                assert steps > 100
+                assert (try std.sys.write_text("$out/run-$run.jsonl", t.lines)).is_ok()
+            }
+        }
+    }
+}

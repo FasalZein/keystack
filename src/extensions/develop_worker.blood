@@ -1,0 +1,201 @@
+/// The CLI engine reads only the named project. No launcher or desktop services
+/// cross the scoped fork. Refuse devices, links, growing files and oversized data.
+namespace switchblade
+
+priv fn develop_read(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) ?? return std.bytes.Bytes.new()
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? return std.bytes.Bytes.new()
+    if !(meta.kind is .File) || meta.len == 0 || meta.len > limit { return std.bytes.Bytes.new() }
+    let buf = std.bytes.Bytes.with_capacity(meta.len + 1)
+    let n = std.sys.Fs.read_at(fd, 0, meta.len + 1, mut buf) ?? return std.bytes.Bytes.new()
+    if n != meta.len { return std.bytes.Bytes.new() }
+    move buf
+}
+
+priv layer DevelopFiles: Extensions needs { std.sys.Fs } {
+    fn read_manifest(path: str) -> str { develop_read(path, 262_144).to_str() ?? "" }
+    fn read_wasm(path: str) -> Vec<u8> {
+        if ext_script_path(path) { return develop_read(path, 65_536).into_vec() }
+        if !std.text.lower(path).ends_with(".wasm") { return [] }
+        develop_read(path, EXT_MAX_WASM_BYTES).into_vec()
+    }
+    fn stamp(_path: str) -> Option<std.sys.Stat> { .None }
+    fn approval_matches(_path: str, _expected: str) -> bool { false }
+    fn publish(_home: str, _change: PluginPublication) -> plugin.host.SaveResult { .Failed }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn program_digest(_path: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(_path: str) -> str { "" }
+    fn approved_programs(_path: str) -> Vec<str> { [] }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(_path: str) -> bool { false }
+    fn resolve_exec(_bin: str, _path: str) -> str { "" }
+    fn run_argv(_host: HostHandle, _tag: str, _argv: Vec<str>, _mode: u64, _ctx: ExtRunContext) -> bool { false }
+    fn open_url(_url: str) -> bool { false }
+    fn scan_scripts_raw(_dir: str, _cap: u64) -> str { "" }
+    fn run_script(_host: HostHandle, _path: str, _mode: u64, _ctx: ScriptRunContext) -> bool { false }
+    fn script_read(_host: HostHandle) -> str { "" }
+}
+
+priv struct DevelopCheck {
+    title: str
+    label: str = ""
+    ok: bool = true
+    build: bool = false
+    time: str = ""
+    expected: str = ""
+    got: str = ""
+    source: str = "switchblade.toml"
+    usage: plugin.host.ExerciseUsage = plugin.host.ExerciseUsage {}
+    fuel_limit: u64 = 0
+    memory_mb: u64 = 0
+}
+
+priv struct DevelopReport {
+    created: bool = false
+    download: Option<Result<ExtPackage, str>> = .None
+    slug: str = ""
+    title: str = ""
+    checks: Vec<DevelopCheck> = []
+    build: Vec<DevelopCheck> = []
+    error: str = ""
+}
+
+priv fn develop_tool_error(script: bool, raw: str) -> str {
+    if script && (raw.is_empty() || raw.contains("tsc: command not found")) {
+        return "tsc was not found. Install TypeScript and put tsc on PATH."
+    }
+    if raw.contains("wasm-ld") || raw.contains("LLD") {
+        return "wasm-ld is missing or incompatible. Install LLVM 22 or newer and set BLOOD_WASM_LD to the path of wasm-ld."
+    }
+    if !script && (raw.is_empty() || raw.contains("bootstrap.sh") || raw.contains("missing compiler")) {
+        return "Blood was not found. Run scripts/bootstrap.sh in the Keystack checkout to install the pinned compiler."
+    }
+    raw.clone()
+}
+
+/// ext dev's private process group, plus a cancellable tsc check. The child is
+/// always reaped before its staging directory is released.
+priv fn develop_compile(cmd: std.sys.Command, script: bool, cancelled: std.sync.WaitFlag) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
+    if cancelled.is_set() { return .Err("Cancelled") }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let pipe = ChildPipe.new()
+    defer child_pipe_close(move pipe)
+    if child_pipe_spawn(mut pipe, cmd, opts) is .None { return .Err(develop_tool_error(script, "")) }
+    let deadline = std.sys.Clock.now() + if script { EXT_SCRIPT_CHECK_LIMIT_NS } else { EXT_BUILD_LIMIT_NS }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < deadline {
+        if cancelled.is_set() { return .Err("Cancelled") }
+        let out = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let (status, eof) = child_pipe_read(mut pipe, 4_000_000, mut out, mut err)
+        if buf.len() + out.len() <= 65_536 { buf.push_bytes(out.view_of()) }
+        if status is .Some(code) {
+            if code == 0 { return .Ok(()) }
+            let msg = (try buf.to_str()).ok() ?? "Compiler output was not valid UTF-8."
+            return .Err(develop_tool_error(script, std.text.trim(msg)))
+        }
+        if eof { std.sys.Clock.sleep(std.time.millis(4)) }
+    }
+    .Err("The compiler timed out.")
+}
+
+priv fn develop_time(start: u64) -> str needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    if ms == 0 { "<1 ms" } else { "$ms ms" }
+}
+
+priv fn develop_check(p: ExtProject, c: ExtCommandSpec, wasm: [u8], root: std.json.Value) -> DevelopCheck needs { std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let fixture: Option<ExtFixture> = match json_get(root, c.name) {
+        .Some(value) => ext_fixture(value)
+        .None => .Some(ExtFixture {})
+    }
+    let check_row = DevelopCheck { title: c.title.clone(), label: c.name.clone(), expected: "A valid command and fixture" }
+    let .Some(f) = fixture else {
+        check_row.ok = false
+        check_row.got = "Invalid fixture or event"
+        check_row.source = "fixtures.json"
+        return check_row
+    }
+    let trace = ExtObservation {}
+    if !wasm.is_empty() {
+        check_row.source = "plugin.blood"
+        check_row.fuel_limit = (plugin.host.Config {}).event_fuel
+        check_row.memory_mb = p.manifest.wasm_grants.memory_mb.to_u64()
+        check_row.expected = "Launch, replay and draw without errors"
+    } else { check_row.expected = f.expect.clone() ?? "A valid expanded target" }
+    match ext_observe(p.manifest, c, wasm, f, mut trace) {
+        .Ok(r) => check_row.got = if r.turns == 0 { trace.expanded.clone() } else { "${r.turns} turns, ${r.actions} actions, ${r.effects} effects" }
+        .Err(reason) => {
+            check_row.ok = false
+            check_row.got = if trace.expanded.is_empty() { reason.clone() } else { trace.expanded.clone() }
+        }
+    }
+    check_row.usage = move trace.usage
+    check_row.time = develop_time(start)
+    move check_row
+}
+
+priv fn develop_run(req: DevelopRequest, tmp: str, sdk: str, build: Option<std.sys.Command>, cancelled: std.sync.WaitFlag, mut report: DevelopReport) -> Result<(), str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Extensions } {
+    if cancelled.is_set() { return .Err("Cancelled") }
+    if !develop_absolute(req.folder) { return .Err("Enter the full path to an extension folder.") }
+    if req.create {
+        if req.kind < 3 && !ext_blood_ready(sdk) { return .Err(EXT_BLOOD_NEEDS) }
+        develop_create(req, sdk)?
+        report.created = true
+    }
+    let p = ext_project(req.folder)?
+    report.slug = p.manifest.slug.clone()
+    report.title = p.manifest.title.clone()
+    report.build.push(DevelopCheck { title: "switchblade.toml is valid", build: true, expected: "A valid extension manifest", got: "Schema ${p.manifest.schema}, version ${p.manifest.version}" })
+    let start = std.sys.Clock.now()
+    if p.build {
+        if !develop_absolute(sdk) { return .Err("Blood needs the SDK and compiler. Set KEYSTACK_SDK or choose Open a link, Run a program, Ask AI or TypeScript.") }
+        let cmd = build ?? return .Err(EXT_BLOOD_NEEDS)
+        develop_compile(cmd, false, cancelled)?
+    }
+    let bytes = ext_project_module(p, tmp)?
+    if !p.manifest.script.is_empty() {
+        let file = p.manifest.script
+        if !sdk.is_empty() {
+            let tools = req.tools ?? return .Err("TypeScript tools unavailable. Check your SDK installation.")
+            develop_compile(ext_script_cmd(p.folder, file, tools), true, cancelled)?
+        }
+        if cancelled.is_set() { return .Err("Cancelled") }
+        ext_script_trial(req.worker, file, bytes.view_of())?
+        if Extensions.read_wasm("${p.folder}/$file").view_of() != bytes.view_of() { return .Err("Script changed during validation. Run again.") }
+        report.checks.push(DevelopCheck { title: "Offline script launch", label: file.clone(), time: develop_time(start), source: file.clone(), expected: "A valid view", got: "Returned a view with no rights. Not a type check." })
+        return .Ok(())
+    }
+    if !bytes.is_empty() {
+        let size = (bytes.len() + 1023) / 1024
+        report.build.push(DevelopCheck { title: "${p.manifest.wasm} · $size KB", build: true, time: develop_time(start), expected: "Valid WebAssembly", got: "Validated ${bytes.len()} bytes", source: "plugin.blood" })
+    }
+    let path = "${p.folder}/fixtures.json"
+    let raw = if (try std.sys.Fs.stat(path)).ok() is .Some { host_ext_read_manifest(path) } else { "{}" }
+    let root = ext_fixture_root(p.manifest, raw)?
+    for c in p.manifest.commands {
+        if cancelled.is_set() { return .Err("Cancelled") }
+        report.checks.push(develop_check(p, c, bytes.view_of(), root))
+    }
+    .Ok(())
+}
+
+priv fn develop_work(req: DevelopRequest, tmp: str, sdk: str, compiler: Option<std.sys.Command>, cancelled: std.sync.WaitFlag) -> DevelopReport
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if req.fetch is .Some(fetch) {
+        let tool = req.curl ?? return DevelopReport { download: .Some(.Err("Cannot locate system curl")) }
+        return DevelopReport { download: .Some(delivery_fetch(fetch.source, tmp, tool, cancelled)) }
+    }
+    let report = DevelopReport {}
+    provide { DevelopFiles } {
+        if develop_run(req, tmp, sdk, compiler, cancelled, mut report) is .Err(reason) { report.error = reason.clone() }
+    }
+    let build = std.mem.replace(mut report.build, [])
+    for row in move build { report.checks.push(move row) }
+    move report
+}

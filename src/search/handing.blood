@@ -1,0 +1,346 @@
+/// Which commands can take the value of a row, best fit first.
+// Use In (⌘U): hand the value of the selected Root row to another command. This file is the pure
+// model: what a row holds, whether it may leave the row, which commands take it and in which order,
+// and the Root list that Esc returns to. Ideas after Bloodcast 0.1.5 `search/handing.blood` (MIT).
+namespace switchblade
+
+/// What kind of thing a row holds. Takers that fit the kind come first.
+@derive(Eq, Copy)
+pub enum HeldKind { Word, Text, Link, File, Emoji, Answer, Contact }
+
+pub struct Held {
+    pub text: str = ""
+    pub kind: HeldKind = HeldKind.Word
+}
+
+/// What the row cannot tell by itself about its clip: concealed by the copying app, or copied from a
+/// password manager. Either one keeps the value in the row.
+@derive(Copy)
+pub struct HeldGuard {
+    pub concealed: bool = false
+    pub password_manager: bool = false
+}
+
+/// Who takes the value. `Extension` stands for extension commands: none take one today.
+@derive(Eq, Copy)
+pub enum TakerKind { Quicklink, Script, Snippet, AskAi, Translate, PasteAs, SaveSnippet, SaveNote, SaveQuicklink, SearchFiles, WebSearch, Extension }
+
+pub struct Taker {
+    pub kind: TakerKind
+    pub title: str
+    /// Usage key, `use-in:<kind>:<id>`.
+    pub key: str
+    pub symbol: str = ""
+    /// Quicklink id, snippet id or script index in the sources.
+    pub id: u32 = 0
+    pub fits: bool = false
+    /// The Paste As transform this taker runs.
+    pub act: Option<RowActionKind> = .None
+}
+
+pub struct TakerUse { pub key: str, pub at_s: i64 }
+
+/// A script command that takes one argument.
+pub struct HandScript { pub title: str, pub key: str, pub symbol: str = "terminal", pub id: u32 = 0 }
+
+pub struct TakerSources {
+    pub quicklinks: Vec<Quicklink> = []
+    pub snippets: Vec<Snippet> = []
+    pub scripts: Vec<HandScript> = []
+    pub used: Vec<TakerUse> = []
+    /// Takers whose part is switched off.
+    pub off: Vec<TakerKind> = []
+}
+
+/// The Root list as it was when Use In opened; Esc puts it back.
+pub struct UseInReturn {
+    pub query: str = ""
+    pub selected: u64 = 0
+    pub scroll_y: f32 = 0.0
+    pub rows: Vec<DisplayRow> = []
+}
+
+/// A Use In list as it was before ⌘U handed on one of its outputs; Shift+Tab puts it back.
+pub struct UseInStep {
+    pub held: Held = Held {}
+    pub takers: Vec<Taker> = []
+    pub query: str = ""
+    pub selected: u64 = 0
+    pub scroll_y: f32 = 0.0
+}
+
+pub struct UseInState {
+    pub open: bool = false
+    /// The lists before this one, oldest first, at most USE_IN_MAX_STEPS.
+    pub steps: Vec<UseInStep> = []
+    pub held: Held = Held {}
+    pub takers: Vec<Taker> = []
+    pub back: UseInReturn = UseInReturn {}
+    /// Speak the list once after it opens.
+    pub announce: bool = false
+}
+
+const USE_IN_MAX_BYTES: u64 = 65536
+const USE_IN_MAX_STEPS: u64 = 20
+const USE_IN_WORD_CHARS: u64 = 40
+/// The quicklink the Search Web row opens.
+const USE_IN_WEB_KEYWORD: str = "g"
+
+/// The value a row can hand on, before the secret checks. "" for rows that hold nothing.
+priv fn use_in_row_text(row: DisplayRow) -> str {
+    match row.kind {
+        DisplayRowKind.Clipboard | DisplayRowKind.Entry | DisplayRowKind.Contact | DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Dictionary | DisplayRowKind.DateTime | DisplayRowKind.Color => row.copy_text.clone()
+        DisplayRowKind.Emoji => if row.emoji_glyph.len() > 0 { row.emoji_glyph.clone() } else { row.copy_text.clone() }
+        DisplayRowKind.Bookmark | DisplayRowKind.BrowserTab => if row.url.len() > 0 { row.url.clone() } else { row.copy_text.clone() }
+        DisplayRowKind.Snippet => if row.copy_text.len() > 0 { row.copy_text.clone() } else { row.snippet_preview.clone() }
+        DisplayRowKind.Command => if row.uri_key == NOTE_URI { row.copy_text.clone() } else { "" }
+        _ => ""
+    }
+}
+
+priv fn use_in_is_link(t: str) -> bool { (t.starts_with("https://") || t.starts_with("http://")) && !t.contains(" ") && !t.contains("\n") }
+
+priv fn use_in_kind(row: DisplayRow, t: str) -> HeldKind {
+    match row.kind {
+        DisplayRowKind.Entry => return HeldKind.File
+        DisplayRowKind.Emoji => return HeldKind.Emoji
+        DisplayRowKind.Contact => return HeldKind.Contact
+        DisplayRowKind.Calc | DisplayRowKind.Convert | DisplayRowKind.Dictionary | DisplayRowKind.DateTime | DisplayRowKind.Color => return HeldKind.Answer
+        _ => ()
+    }
+    if use_in_is_link(t) { return HeldKind.Link }
+    if t.contains("\n") || std.text.char_count(t) > USE_IN_WORD_CHARS || t.split(" ").len() > 3 { HeldKind.Text } else { HeldKind.Word }
+}
+
+/// What `row` can hand on, or `None`: nothing held, a sensitive row, a concealed or password-manager
+/// clip, or a text with a key or token in it.
+pub fn use_in_held(row: DisplayRow, guard: HeldGuard) -> Option<Held> {
+    if row.sensitive || guard.concealed || guard.password_manager { return .None }
+    let text = use_in_row_text(row)
+    let t = std.text.trim(text)
+    if t.len() == 0 || text.len() > USE_IN_MAX_BYTES || text.contains("\0") || clip_contains_secret(text) { return .None }
+    .Some(Held { text: if row.kind is DisplayRowKind.Clipboard { text.clone() } else { t.clone() }, kind: use_in_kind(row, t) })
+}
+
+priv fn use_in_taker(kind: TakerKind, title: str, id: str, symbol: str, fits: bool) -> Taker {
+    Taker { kind, title: title.clone(), key: "use-in:${use_in_kind_name(kind)}:$id", symbol: symbol.clone(), fits }
+}
+
+priv fn use_in_kind_name(k: TakerKind) -> str {
+    match k {
+        .Quicklink => "quicklink"
+        .Script => "script"
+        .Snippet => "snippet"
+        .AskAi => "ask-ai"
+        .Translate => "translate"
+        .PasteAs => "paste-as"
+        .SaveSnippet => "save-snippet"
+        .SaveNote => "save-note"
+        .SaveQuicklink => "save-quicklink"
+        .SearchFiles => "search-files"
+        .WebSearch => "web-search"
+        .Extension => "extension"
+    }
+}
+
+/// Extension commands that take a value: none today.
+priv fn use_in_extension_takers(h: Held) -> Vec<Taker> {
+    let _ = h
+    []
+}
+
+priv fn use_in_used_at(used: Vec<TakerUse>, key: str) -> i64 {
+    for u in used { if u.key == key { return u.at_s } }
+    0
+}
+
+/// Every command that can take `h`: those that fit its kind first, then the ones used last, then in
+/// catalog order.
+pub fn use_in_takers(h: Held, src: TakerSources) -> Vec<Taker> {
+    let k = h.kind
+    let one_line = !h.text.contains("\n")
+    let all: Vec<Taker> = []
+    if one_line && !(k is HeldKind.File | HeldKind.Link) {
+        for q in src.quicklinks {
+            // The web search row already opens the default search quicklink.
+            if quicklink_takes_query(q) && q.keyword != USE_IN_WEB_KEYWORD { all.push(use_in_taker(.Quicklink, q.name, q.keyword, q.symbol, k is HeldKind.Word | HeldKind.Contact)) ; all[all.len() - 1].id = q.id.raw }
+        }
+        for s in src.scripts {
+            all.push(use_in_taker(.Script, s.title, s.key, s.symbol, false))
+            all[all.len() - 1].id = s.id
+        }
+    }
+    if !(k is HeldKind.File) {
+        for n in src.snippets {
+            if n.content.contains("{clipboard}") || n.content.contains("{selection}") {
+                all.push(use_in_taker(.Snippet, n.name, snippet_key(n), n.symbol, false))
+                all[all.len() - 1].id = n.id.raw
+            }
+        }
+    }
+    let words = k is HeldKind.Word | HeldKind.Text
+    if !(k is HeldKind.File) { all.push(use_in_taker(.AskAi, "Ask AI", "ask", "ember.ai", k is HeldKind.Text | HeldKind.Answer)) }
+    if words || k is HeldKind.Answer { all.push(use_in_taker(.Translate, "Translate", "translate", "character.bubble", words || k is HeldKind.Answer)) }
+    if words || k is HeldKind.Link {
+        let menu: Vec<RowAction> = []
+        paste_as_rows(mut menu, h.text, false)
+        for i in 0..menu.len() {
+            if !use_in_paste_changes(menu[i].kind, h) { continue }
+            // Save as Quicklink owns the link icon in this list.
+            all.push(use_in_taker(.PasteAs, menu[i].title, menu[i].title, if menu[i].symbol == "link" { "percent" } else { menu[i].symbol.clone() }, k is HeldKind.Text))
+            all[all.len() - 1].act = .Some(menu[i].kind)
+        }
+    }
+    if k is HeldKind.Link { all.push(use_in_taker(.SaveQuicklink, "Save as Quicklink", "quicklink", "link", true)) }
+    if !(k is HeldKind.File) {
+        all.push(use_in_taker(.SaveSnippet, "Save as Snippet", "snippet", "text.badge.plus", k is HeldKind.Text | HeldKind.Emoji | HeldKind.Link))
+        all.push(use_in_taker(.SaveNote, "Save as Note", "note", "note.text", k is HeldKind.Text | HeldKind.Link))
+    }
+    if one_line && (k is HeldKind.Word | HeldKind.File) { all.push(use_in_taker(.SearchFiles, "Search Files", "files", "doc.text.magnifyingglass", k is HeldKind.File)) }
+    if one_line && !(k is HeldKind.File | HeldKind.Link) { all.push(use_in_taker(.WebSearch, "Search Web", "web", "magnifyingglass", k is HeldKind.Word | HeldKind.Answer)) }
+    for t in use_in_extension_takers(h) { all.push(t.clone()) }
+    all = [t.clone() for t in all if !src.off.contains(t.kind)]
+    let used: Vec<i64> = [use_in_used_at(src.used, t.key) for t in all]
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by { a, b => if all[a].fits != all[b].fits { all[b].fits.cmp(all[a].fits) } else if used[a] != used[b] { used[b].cmp(used[a]) } else if use_in_own(all[a].kind) != use_in_own(all[b].kind) { use_in_own(all[b].kind).cmp(use_in_own(all[a].kind)) } else { a.cmp(b) } }
+    [all[i].clone() for i in order]
+}
+
+/// Keystack's own takers come before the user's links, scripts and snippets when fit and use are equal.
+priv fn use_in_own(k: TakerKind) -> bool { !(k is TakerKind.Quicklink | TakerKind.Script | TakerKind.Snippet | TakerKind.Extension) }
+
+/// The quicklink URL that Return opens for `t` with the held value.
+pub fn use_in_quicklink_url(links: Vec<Quicklink>, t: Taker, h: Held) -> str {
+    for q in links { if q.id.raw == t.id { return quicklink_url_for(q, h.text) } }
+    ""
+}
+
+/// The search field's placeholder: the value's whole first line as plain text, `Use “kyoto” in…`.
+/// The field fits it to its width.
+priv fn use_in_prompt(h: Held) -> str {
+    let first = use_in_first_line(h)
+    if first.len() == 0 { return "Use in…" }
+    "Use “$first${if use_in_more_lines(h) { "…" } else { "" }}” in…"
+}
+
+/// The held value's first non-blank line, trimmed; "" when every line is blank.
+pub fn use_in_first_line(h: Held) -> str {
+    for line in h.text.split("\n") { if std.text.trim(line).len() > 0 { return std.text.trim(line).clone() } }
+    ""
+}
+
+/// True when a non-blank line follows the first one, so the prompt shows that more follows.
+pub fn use_in_more_lines(h: Held) -> bool {
+    let seen: u64 = 0
+    for line in h.text.split("\n") { if std.text.trim(line).len() > 0 { seen += 1 } }
+    seen > 1
+}
+
+/// A Paste As transform is offered only when it changes the value, and never one that breaks a
+/// link (case changes, Base64).
+priv fn use_in_paste_changes(act: RowActionKind, h: Held) -> bool {
+    if h.kind is HeldKind.Link && act is RowActionKind.ClipTitleCase | RowActionKind.ClipUpper | RowActionKind.ClipLower | RowActionKind.PasteAs { format: .Base64 } | RowActionKind.PasteAs { format: .Unbase64 } { return false }
+    match paste_as_value(act, h.text) {
+        .Some(v) => v != h.text
+        .None => false
+    }
+}
+
+/// A link, a path or one long token (an encoded link, Base64) differs at its end: the field keeps
+/// both ends and cuts the middle.
+pub fn use_in_prompt_keeps_ends(h: Held) -> bool { h.kind is HeldKind.Link | HeldKind.File || !std.text.trim(h.text).contains(" ") }
+
+priv fn use_in_row(t: Taker) -> DisplayRow {
+    let label = match t.kind {
+        .Quicklink => "Quicklink"
+        .Script => "Script"
+        .Snippet => "Snippet"
+        .Extension => "Extension"
+        _ => "Command"
+    }
+    DisplayRow { kind: DisplayRowKind.Command, title: t.title.clone(), subtitle: "", kind_label: label, copy_text: "", uri_key: t.key.clone(), sf_symbol: t.symbol.clone(), run_label: "Use" }
+}
+
+/// The takers the Use In list shows for what is typed in it.
+pub fn use_in_matching(u: UseInState, query: str) -> Vec<Taker> {
+    let q = std.text.lower(std.text.trim(query))
+    [t.clone() for t in u.takers if q.len() == 0 || std.text.lower(t.title).contains(q)]
+}
+
+/// The rows the Use In list shows for what is typed in it.
+pub fn use_in_rows(u: UseInState, query: str) -> Vec<DisplayRow> { [use_in_row(t) for t in use_in_matching(u, query)] }
+
+/// The value a taker gives back inside Keystack, which ⌘U can hand on again: today the Paste As
+/// transforms. `None` for takers whose output leaves Keystack or comes later.
+pub fn use_in_output(t: Taker, h: Held) -> Option<str> {
+    if !(t.kind is TakerKind.PasteAs) { return .None }
+    let act = t.act ?? return .None
+    paste_as_value(act, h.text)
+}
+
+/// ⌘U in the Use In list: the selected taker's output becomes the held value of a new list, and this
+/// list becomes a step Shift+Tab goes back to. False, and nothing changes, when the taker gives
+/// nothing back or its output may not leave (a key or token in it).
+pub fn use_in_chain(mut st: LauncherState, src: TakerSources) -> bool {
+    if !st.use_in.open { return false }
+    let shown = use_in_matching(st.use_in, st.query)
+    if st.selected >= shown.len() { return false }
+    let out = use_in_output(shown[st.selected], st.use_in.held) ?? return false
+    let t = std.text.trim(out)
+    if t.len() == 0 || out.len() > USE_IN_MAX_BYTES || out.contains("\0") || clip_contains_secret(out) || out == st.use_in.held.text { return false }
+    let kind = if use_in_is_link(t) { HeldKind.Link } else if t.contains("\n") || std.text.char_count(t) > USE_IN_WORD_CHARS || t.split(" ").len() > 3 { HeldKind.Text } else { HeldKind.Word }
+    let next = Held { text: out.clone(), kind }
+    st.use_in.steps.push(UseInStep { held: st.use_in.held.clone(), takers: st.use_in.takers.clone(), query: st.query.clone(), selected: st.selected, scroll_y: st.scroll_y })
+    if st.use_in.steps.len() > USE_IN_MAX_STEPS { let _ = (try st.use_in.steps.remove(0)).ok() }
+    st.use_in.takers = use_in_takers(next, src)
+    st.use_in.held = next
+    st.query = ""
+    st.selected = 0
+    st.scroll_y = 0.0
+    st.rows = use_in_rows(st.use_in, "")
+    true
+}
+
+/// Shift+Tab: the list before this one as it was, or the Root list after the first step. False when
+/// Use In is not open.
+pub fn use_in_step_back(mut st: LauncherState) -> bool {
+    if !st.use_in.open { return false }
+    let step = st.use_in.steps.pop() ?? return use_in_back(mut st)
+    st.use_in.held = step.held.clone()
+    st.use_in.takers = step.takers.clone()
+    st.query = step.query.clone()
+    st.selected = step.selected
+    st.scroll_y = step.scroll_y
+    st.rows = use_in_rows(st.use_in, st.query)
+    // The screen reader names the list he is back on.
+    st.use_in.announce = true
+    true
+}
+
+/// Open the Use In list for the selected row. False, and nothing changes, when the row holds nothing
+/// that may be handed on.
+pub fn use_in_open(mut st: LauncherState, guard: HeldGuard, src: TakerSources) -> bool {
+    if st.use_in.open || st.selected >= st.rows.len() { return false }
+    let .Some(h) = use_in_held(st.rows[st.selected], guard) else { return false }
+    let back = UseInReturn { query: st.query.clone(), selected: st.selected, scroll_y: st.scroll_y, rows: st.rows.clone() }
+    let takers = use_in_takers(h, src)
+    st.use_in = UseInState { open: true, held: h, takers, back }
+    st.query = ""
+    st.selected = 0
+    st.scroll_y = 0.0
+    st.rows = use_in_rows(st.use_in, "")
+    true
+}
+
+/// Esc: the Root list as it was, query and selection included. False when Use In is not open.
+pub fn use_in_back(mut st: LauncherState) -> bool {
+    if !st.use_in.open { return false }
+    let back = st.use_in.back.clone()
+    st.query = back.query.clone()
+    st.selected = back.selected
+    st.scroll_y = back.scroll_y
+    st.rows = back.rows.clone()
+    st.use_in = UseInState {}
+    true
+}
+

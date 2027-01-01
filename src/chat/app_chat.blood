@@ -1,0 +1,800 @@
+/// Chat (OpenCode) actions: Root Tab routing, submit, retry, paste-back, attach, graduate, new thread,
+/// live session adoption / Quick-Steer, and the idle reset.
+namespace switchblade
+
+priv const OC_SESSIONS_COOLDOWN_NS: u64 = 3_000_000_000
+
+/// Throttled (>= 3 s cooldown) background OpenCode session list refresh.
+priv fn app_oc_refresh_sessions(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if screen_off(st.overrides.parts, .Chat) { return () }
+    if part_off(st.overrides.parts, PART_SESSIONS) && !(part_strip_on(st) && st.live.widgets_cfg.is_enabled(.OpenCode)) && !(st.mode is .Chat) { return () }
+    if !app_oc_can_send(st) { return () }
+    if st.live.oc_sessions_fetched_ns == 0 || now_ns >= st.live.oc_sessions_fetched_ns + OC_SESSIONS_COOLDOWN_NS {
+        if app_oc_list_sessions(mut st, host) {
+            st.live.oc_sessions_fetched_ns = now_ns
+        }
+    }
+}
+
+priv fn chat_dir_basename(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end = end - 1 }
+    if end == 0 || (end == 1 && path.byte(0) == '/') { return "" }
+    let start: u64 = 0
+    for i in 0..end {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    path[start..end].clone()
+}
+
+priv fn chat_next_graduated_ms(sessions: Vec<OpenCodeSession>) -> i64 {
+    let top: i64 = 1
+    for s in sessions {
+        if s.updated_ms >= top { top = s.updated_ms + 1 }
+    }
+    top
+}
+
+/// Adopt an existing OpenCode session into Chat for instant Quick-Steer (`status_code` bridges `DisplayRow.oc_status`).
+priv fn app_adopt_oc_session(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    sid: str,
+    title: str,
+    dir_name: str,
+    status_code: u8,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if sid.len() == 0 || screen_refused(mut st, .Chat) { return () }
+    UsageStore.record_launch(mut st.catalog.usage, "oc:$sid", st.query, now_epoch_s())
+    save_usage_store(st.home, st.catalog.usage)
+    if !ChatState.is_adopted(st.chat) {
+        app_chat_stop(mut st, host, now_ns)
+        if chat_uses_oc(st.chat) && (st.chat.turns.len() > 0 || st.chat.session_created) {
+            let old_sid = ChatState.session_id(st.chat)
+            app_oc_delete(mut st, host, old_sid)
+            if st.chat.run_sid.len() == 0 {
+                st.chat.gen = st.chat.gen + 1
+                app_save_chat_gen(st, st.chat.gen)
+            }
+        }
+    }
+    ChatState.adopt(mut st.chat, sid, title, dir_name)
+    st.chat.last_activity_ns = now_ns
+    st.chat.adopted_status = OcStatus.from_code(status_code)
+    let (pid, tool) = ai_session_question(st, sid)
+    st.chat.pending_perm_id = pid
+    st.chat.pending_perm_action = tool
+    st.chat.pending_since_ns = now_ns
+    if oc_sessions_find(st.live.oc_sessions, sid) is .Some(cached) {
+        if cached.question.id == st.chat.pending_perm_id { st.chat.question = cached.question.clone() }
+        st.chat.queued_perms = cached.queued_perms
+        if cached.model.len() > 0 { st.chat.model = .Some(cached.model) }
+    }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+}
+
+/// Activate the OpenCode Root strip widget: adopt the highest-priority active session when Chat is idle.
+priv fn app_activate_oc_widget(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled { app_set_toast(mut st, OC_DISABLED_TOAST, now_ns); return () }
+    if st.chat.turns.len() == 0 && !ChatState.is_live(st.chat) && !ChatState.is_adopted(st.chat) {
+        if oc_primary_active_session(st.live.oc_sessions) is .Some(s) {
+            app_adopt_oc_session(mut st, mut vs, host, s.id, s.title, s.dir_name, s.status.code(), now_ns)
+            return ()
+        }
+    }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+}
+
+@derive(Eq, Copy)
+pub enum RootTabTarget {
+    QuicklinkSubmit,
+    QuicklinkExit,
+    QuicklinkEnterArg { id: u64 },
+    ScriptSubmit,
+    ScriptExit,
+    ScriptEnterArg { id: u64 },
+    ExtSubmit,
+    ExtExit,
+    ExtEnterArg { id: u64 },
+    PluginComplete,
+    PathComplete,
+    CreateEventEdit,
+    CreateEventExit,
+    CreateEventEnter,
+    DictionaryEnter { tab: DictTab },
+    DevInspect,
+    BrowseFolder,
+    AskStage,
+    AskSubmit,
+    None,
+}
+
+@derive(Copy)
+pub struct RootTabOptions {
+    pub in_files_scope: bool = false
+    pub is_path_query: bool = false
+    pub sel_has_path_completion: bool = false
+    pub has_active_ql: bool = false
+    pub has_active_script: bool = false
+    pub has_active_ext: bool = false
+    pub has_rows: bool = false
+    pub keyword_ql_id: Option<u64> = Option<u64>.None
+    pub sel_ql_takes_arg: bool = false
+    pub sel_ql_id: u64 = 0
+    pub sel_script_takes_arg: bool = false
+    pub sel_script_id: u64 = 0
+    pub sel_ext_takes_arg: bool = false
+    pub sel_ext_id: u64 = 0
+    pub sel_plugin_has_completion: bool = false
+    pub has_active_create_event: bool = false
+    pub sel_is_create_event_cmd: bool = false
+    pub sel_is_dict_cmd: bool = false
+    pub sel_is_inspectable: bool = false
+    pub ask_on: bool = true
+}
+
+/// A bare question mark shows examples. A prompt after it still asks directly.
+priv fn chat_has_ask_prefix(q: str) -> bool {
+    q.len() > 1 && q.byte(0) == '?' && std.text.trim(q).len() > 1
+}
+
+priv fn chat_strip_ask_prefix(q: str) -> str {
+    if q.starts_with("?") { std.text.trim(q[1..q.len()]) } else { std.text.trim(q) }
+}
+
+/// The one Tab decision shared by the root footer hint and the Tab handler, so they never drift.
+priv fn chat_root_tab_target(query: str, options: RootTabOptions) -> RootTabTarget {
+    let trimmed_len: u64 = std.text.trim(query).len()
+    let dict_tab: Option<DictTab> = match dict_parse_tab_keyword(query) {
+        .Some(tab) => Option<DictTab>.Some(tab)
+        .None => if options.sel_is_dict_cmd { Option<DictTab>.Some(DictTab.Definitions) } else { Option<DictTab>.None }
+    }
+    if options.in_files_scope {
+        if options.sel_has_path_completion { RootTabTarget.PathComplete } else { RootTabTarget.None }
+    } else if options.has_active_create_event {
+        if query.len() > 0 { RootTabTarget.CreateEventEdit } else { RootTabTarget.CreateEventExit }
+    } else if options.ask_on && query.starts_with("?") {
+        if chat_strip_ask_prefix(query).len() > 0 { RootTabTarget.AskSubmit } else { RootTabTarget.AskStage }
+    } else if options.has_active_ql {
+        if trimmed_len > 0 && options.has_rows { RootTabTarget.QuicklinkSubmit } else { RootTabTarget.QuicklinkExit }
+    } else if options.has_active_script {
+        if trimmed_len > 0 && options.has_rows { RootTabTarget.ScriptSubmit } else { RootTabTarget.ScriptExit }
+    } else if options.has_active_ext {
+        if trimmed_len > 0 && options.has_rows { RootTabTarget.ExtSubmit } else { RootTabTarget.ExtExit }
+    } else if options.keyword_ql_id is .Some(id) {
+        RootTabTarget.QuicklinkEnterArg { id }
+    } else if dict_tab is .Some(tab) {
+        RootTabTarget.DictionaryEnter { tab }
+    } else if options.sel_is_inspectable {
+        RootTabTarget.DevInspect
+    } else if options.sel_is_create_event_cmd {
+        RootTabTarget.CreateEventEnter
+    } else if options.sel_ql_takes_arg {
+        RootTabTarget.QuicklinkEnterArg { id: options.sel_ql_id }
+    } else if options.sel_script_takes_arg {
+        RootTabTarget.ScriptEnterArg { id: options.sel_script_id }
+    } else if options.sel_ext_takes_arg {
+        RootTabTarget.ExtEnterArg { id: options.sel_ext_id }
+    } else if options.sel_plugin_has_completion {
+        RootTabTarget.PluginComplete
+    } else if options.sel_has_path_completion {
+        RootTabTarget.PathComplete
+    } else if options.is_path_query || !options.ask_on {
+        RootTabTarget.None
+    } else if trimmed_len > 0 {
+        RootTabTarget.AskSubmit
+    } else {
+        RootTabTarget.AskStage
+    }
+}
+
+/// Path completion for the currently selected indexed file row, if any.
+priv fn app_root_path_completion(st: LauncherState) -> Option<str> {
+    if st.screenshots.active || !(st.live.strip_sel is .None) { return .None }
+    if st.selected >= root_visible_count(st) { return .None }
+    let row = st.rows[st.selected]
+    if !(row.kind is DisplayRowKind.Entry) { return .None }
+    let slot = row.entry_id.raw.to_u64()
+    if slot >= st.idx.entries.len() { return .None }
+    file_path_completion(st.query, SearchIndex.entry(st.idx, row.entry_id), st_user_home(st))
+}
+
+/// Single shared Tab-target decision for both Root footer hint and app_handle_tab.
+priv fn app_root_tab_target(st: LauncherState) -> RootTabTarget {
+    if st.use_in.open { return .None }
+    if st.selected < st.rows.len() && st.rows[st.selected].find is .Folder | .File | .Loading | .Status { return .BrowseFolder }
+    let in_files_scope: bool = st.scope is SearchScope.Files
+    let is_path_query: bool = !in_files_scope && is_explicit_path_query(st.query)
+    let sel_has_path_completion: bool = (in_files_scope || is_path_query) && (app_root_path_completion(st) is .Some)
+    let kw_id: Option<u64> = if in_files_scope {
+        Option<u64>.None
+    } else {
+        match match_quicklink_keyword(st.catalog.quicklinks, st.query) {
+            .Some(ql) => if OverrideStore.is_hidden(st.overrides, quicklink_key(ql)) { .None } else { .Some(ql.id.raw.to_u64()) }
+            .None => Option<u64>.None
+        }
+    }
+    let has_sel: bool = st.live.strip_sel is .None && st.selected < root_visible_count(st)
+    let sel_takes: bool = has_sel && st.rows[st.selected].quicklink_takes_arg
+    let sel_ql_id: u64 = if sel_takes { st.rows[st.selected].quicklink_id.raw.to_u64() } else { 0 }
+    let sel_sc_takes: bool = has_sel && (st.rows[st.selected].kind is DisplayRowKind.Script) && st.rows[st.selected].script_takes_arg
+    let sel_sc_id: u64 = if sel_sc_takes { st.rows[st.selected].script_id.raw.to_u64() } else { 0 }
+    let sel_ext_takes: bool = has_sel && (st.rows[st.selected].kind is DisplayRowKind.Extension) && st.rows[st.selected].ext_takes_arg
+    let sel_ext_id: u64 = if sel_ext_takes { st.rows[st.selected].ext_id.raw.to_u64() } else { 0 }
+    let sel_plugin_has_completion: bool = has_sel && (st.rows[st.selected].kind is DisplayRowKind.PluginInline) && st.rows[st.selected].plugin_completion.len() > 0
+    let sel_is_dict_cmd: bool = has_sel && (st.rows[st.selected].kind is DisplayRowKind.Command) && st.rows[st.selected].uri_key == "cmd:dictionary"
+    let sel_is_create_event_cmd: bool = has_sel && (st.rows[st.selected].kind is DisplayRowKind.CalendarCreate || st.rows[st.selected].uri_key == "cmd:create_event")
+    let sel_is_ans: bool = has_sel && (st.live.strip_sel is .None) && (st.scope is SearchScope.Root) && row_is_answer(st.rows[st.selected])
+    let sel_is_inspectable: bool = st.overlay.dev_inspect.open || (sel_is_ans && (dev_inspect_build(st.query, app_dev_inspect_now_s(st)) is .Some))
+    chat_root_tab_target(
+        st.query,
+        RootTabOptions {
+            in_files_scope,
+            is_path_query,
+            sel_has_path_completion,
+            has_active_ql: root_has_staged_ql(st),
+            has_active_script: root_has_staged_script(st),
+            has_active_ext: root_has_staged_ext(st),
+            has_active_create_event: root_has_staged_create_event(st),
+            has_rows: st.rows.len() > 0,
+            keyword_ql_id: kw_id,
+            sel_ql_takes_arg: sel_takes,
+            sel_ql_id,
+            sel_script_takes_arg: sel_sc_takes,
+            sel_script_id: sel_sc_id,
+            sel_ext_takes_arg: sel_ext_takes,
+            sel_ext_id,
+            sel_plugin_has_completion,
+            sel_is_create_event_cmd,
+            sel_is_dict_cmd,
+            sel_is_inspectable,
+            ask_on: !chat_off(st.overrides),
+        },
+    )
+}
+
+/// Derive a concise <= 40-char session title from the first turn's user prompt for Cmd+J graduation.
+priv fn app_chat_title_from(turns: Vec<ChatTurn>) -> str {
+    if turns.len() == 0 {
+        "Keystack Chat"
+    } else {
+        let raw: str = std.text.trim(turns[0].user_prompt)
+        let end: u64 = raw.len()
+        for i: u64 in 0..raw.len() {
+            if raw.byte(i) == '\n' || raw.byte(i) == '\r' { end = i; break () }
+        }
+        let line: str = std.text.trim(raw[0..end])
+        if line.len() == 0 {
+            "Keystack Chat"
+        } else if line.len() <= 40 {
+            line
+        } else {
+            std.text.trim(line[0..utf8_floor(line, 40)])
+        }
+    }
+}
+
+priv fn app_chat_reset_state(st: LauncherState, gen: u64) -> ChatState {
+    let next = ChatState.new(gen)
+    next.agent.backend = agent_backend(st.overrides.ai_assistant)
+    next.gen_read_failed = st.chat.gen_read_failed
+    next.server = st.chat.server.clone()
+    next.configured_model = st.overrides.ai_model.clone()
+    next
+}
+
+priv fn app_save_chat_gen(st: LauncherState, gen: u64) needs { Store } {
+    if !st.chat.gen_read_failed { save_chat_gen(st.home, gen) }
+}
+
+priv fn app_chat_dispatch_ask(mut st: LauncherState, host: HostHandle, sid: str, prompt: str, files: Vec<ChatAttachment>) needs { Http } {
+    app_ai_cancel_paste(mut st, host)
+    if chat_is_direct(st.chat) { return direct_ask(mut st, host, prompt) }
+    if st.chat.agent.backend is .Some {
+        st.chat.agent.prompt = prompt.clone()
+        st.chat.agent.tool_ids = []
+        return ()
+    }
+    if st.is_live() {
+        if st.chat.session_created {
+            app_chat_flush_queued_model(mut st, host, 0)
+        } else if std.mem.take(mut st.chat.queued_model) is .Some(qm) {
+            st.chat.model = .Some(qm)
+            st.chat.pending_model_title = ""
+        }
+        let dir: str = ContextAttachment.workspace_dir(st.chat.ctx, st_user_home(st))
+        st.chat.configured_model = st.overrides.ai_model.clone()
+        let model = if ChatState.is_adopted(st.chat) { "" } else { ChatState.active_model(st.chat) }
+        if !app_oc_ask(mut st, host, OcPrompt { sid: sid.clone(), dir, prompt: prompt.clone(), model, files: files.clone() }) {
+            st.chat.phase = ChatPhase.Failed
+            st.chat.error_msg = oc_conn_error_msg(st.live.http.oc.status.conn, "OpenCode server isn't reachable")
+        }
+    }
+}
+
+priv fn app_chat_submit(mut st: LauncherState, host: HostHandle, prompt: str, now_ns: u64) needs { Http, Store } {
+    if screen_off(st.overrides.parts, .Chat) { return app_set_toast(mut st, "Chat is turned off", now_ns) }
+    if ai_command_staged(st.chat) { return () }
+    if chat_blocked(st) { return app_set_toast(mut st, OC_DISABLED_TOAST, now_ns) }
+    let trimmed: str = std.text.trim(prompt)
+    if trimmed.len() > 0 || st.chat.attachments.len() > 0 {
+        if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, now_ns) }
+        app_agent_select(mut st, host, now_ns)
+        if st.chat.ctx.attached && st.chat.ctx.file is .Some(.Png(_)) && !(st.chat.agent.backend is .Some(AcpBackendId.Pi)) {
+            return app_set_toast(mut st, "Choose Pi to send this PNG, or detach it.", now_ns)
+        }
+        if !st.chat.attachments.is_empty() && !chat_uses_oc(st.chat) {
+            return app_set_toast(mut st, "Choose OpenCode to send attachments, or remove them.", now_ns)
+        }
+        st.chat.file_picker = ChatFilePicker {}
+        app_set_query_plain(mut st, "")
+        st.input.query_w = 0.0
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+        app_clear_toast(mut st)
+        st.chat.copied_fence_idx = Option<u32>.None
+        let adopted = ChatState.is_adopted(st.chat)
+        let first_quick_turn = !adopted && st.chat.run_sid.len() == 0 && st.chat.turns.len() == 0 && !st.chat.session_created
+        if adopted {
+            ChatState.finalize_for_steer(mut st.chat, now_ns)
+        } else {
+            app_chat_stop(mut st, host, now_ns)
+        }
+        let pending_quote = std.mem.replace(mut st.chat.quote, ChatPendingQuote {})
+        let expanded = chat_expand_pending_quote(pending_quote, trimmed)
+        let sent: str = ChatState.begin_turn(mut st.chat, expanded, now_ns)
+        ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+        let sid: str = ChatState.session_id(st.chat)
+        if adopted {
+            let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Busy)
+        } else if chat_uses_oc(st.chat) && st.is_live() && first_quick_turn {
+            // Reserve the next slot on disk before creating this one so a restart never reuses it.
+            app_save_chat_gen(st, st.chat.gen + 1)
+        }
+        let files = ChatState.last_turn_attachments(st.chat)
+        app_chat_dispatch_ask(mut st, host, sid, sent, files)
+        st.dirty = true
+    }
+}
+
+/// Stop a live turn on the server and finalize it locally, so its late deltas never fold into the next one.
+priv fn app_chat_stop(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if ChatState.is_live(st.chat) {
+        if chat_is_direct(st.chat) {
+            direct_cancel(mut st, host)
+            ChatState.interrupt(mut st.chat, now_ns)
+            st.dirty = true
+            return ()
+        }
+        if st.chat.agent.backend is .Some {
+            agent_detach(mut st.chat, now_ns)
+            st.dirty = true
+            return ()
+        }
+        let sid = ChatState.session_id(st.chat)
+        if ChatState.is_adopted(st.chat) && st.is_live() {
+            app_interrupt_oc_session_ex(mut st, host, sid, "session", true, now_ns)
+            st.chat.defer_stop_toast = true
+            st.dirty = true
+            return ()
+        }
+        app_oc_interrupt(mut st, host, sid)
+        if ChatState.is_adopted(st.chat) {
+            st.chat.adopted_status = OcStatus.Idle
+            let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Idle)
+        }
+        ChatState.interrupt(mut st.chat, now_ns)
+        st.dirty = true
+    }
+}
+
+/// Stop a live Chat-owned turn on the server, leaving an adopted external session running untouched.
+priv fn app_chat_stop_owned(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if !ChatState.is_adopted(st.chat) {
+        app_chat_stop(mut st, host, now_ns)
+    }
+}
+
+priv fn app_chat_retry(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http } {
+    if chat_blocked(st) { app_set_toast(mut st, OC_DISABLED_TOAST, now_ns); return () }
+    if ChatState.retry_last_turn(mut st.chat, now_ns) is .Some(prompt) {
+        ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now_ns, !st.headless && !st.panel.reduced_motion)
+        let sid = ChatState.session_id(st.chat)
+        let retry_key = if st.chat.run_sid.len() > 0 { st.chat.run_sid.clone() } else { sid.clone() }
+        if AiRunState.retry_prompt(st.live.ai, retry_key, st.chat.turns.len()) is .Some(full) {
+            app_ai_retry(mut st, host, sid, full)
+        } else {
+            let files = ChatState.last_turn_attachments(st.chat)
+            app_chat_dispatch_ask(mut st, host, sid, prompt, files)
+        }
+        st.dirty = true
+    }
+}
+
+priv fn app_chat_paste_back(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let txt: str = ChatState.last_assistant_text(st.chat)
+    if app_ai_result_open(st) {
+        app_ai_paste_result(mut st, host, now_ns)
+    } else if txt.len() == 0 {
+        app_set_toast(mut st, "No answer to paste", now_ns)
+    } else {
+        app_paste_back_text(mut st, host, txt, "answer", false, now_ns)
+        if !st.visible { st.panel.reset_to_root_on_show = true }
+    }
+}
+
+priv fn app_chat_copy_fence(mut st: LauncherState, host: HostHandle, idx: u32, now_ns: u64) needs { Clipboard } {
+    let code = ChatState.fence_code(st.chat, idx)
+    if code.len() == 0 { return () }
+    if !host_write_clipboard(host, code) { return app_fail_toast(mut st, "Couldn’t copy to clipboard", now_ns) }
+    st.chat.copied_fence_idx = .Some(idx)
+    app_say(mut st, "Copied code", now_ns)
+}
+
+priv fn app_chat_copy_or_attach(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
+    if st.query.len() == 0 && st.chat.turns.len() == 0 && st.chat.phase == ChatPhase.Staged && !ChatState.is_adopted(st.chat) {
+        if st.chat.ctx.attached && st.chat.ctx.from_clipboard {
+            st.chat.ctx = ContextAttachment.empty()
+            st.live.chat_ctx_dismissed = false
+            app_set_toast(mut st, "Detached clipboard", now_ns)
+        } else {
+            let clip: str = host_read_clipboard_context(host)
+            if clip.len() > 0 {
+                st.chat.ctx = ContextAttachment.from_clipboard_text(clip)
+                st.live.chat_ctx_dismissed = false
+                app_set_toast(mut st, "Attached clipboard", now_ns)
+            } else {
+                app_set_toast(mut st, "No clipboard text available", now_ns)
+            }
+        }
+    } else {
+        let answer = ChatState.last_assistant_text(st.chat)
+        let txt = if app_ai_result_open(st) { ai_clean_answer(answer, st.chat.ctx.selected_text) } else { answer }
+        if txt.len() > 0 {
+            app_copy_to_clipboard(mut st, host, txt, "Copied answer", now_ns)
+        } else {
+            app_say(mut st, "No answer to copy", now_ns)
+        }
+    }
+}
+
+priv fn app_chat_finish_graduate(mut st: LauncherState, host: HostHandle, sid: str, title: str, dir_base: str) needs { AppServices, std.sys.Clock } {
+    let upd_ms = chat_next_graduated_ms(st.live.oc_sessions)
+    let _ = oc_sessions_upsert_graduated(mut st.live.oc_sessions, sid, title, dir_base, upd_ms)
+    let cur_sid = ChatState.session_id(st.chat)
+    if cur_sid == sid || occ_resolve_sid(st.live.http.oc, cur_sid) == sid {
+        let next_gen: u64 = st.chat.gen + 1
+        app_save_chat_gen(st, next_gen)
+        st.chat = app_chat_reset_state(st, next_gen)
+        app_set_query_plain(mut st, "")
+        st.input.query_w = 0.0
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+    }
+}
+
+priv fn app_chat_graduate(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    if !chat_uses_oc(st.chat) || ai_command_staged(st.chat) { return () }
+    if app_ai_result_open(st) { app_ai_continue_in_chat(mut st, host, 0) }
+    let sid: str = ChatState.session_id(st.chat)
+    if ChatState.is_adopted(st.chat) {
+        if st.is_live() {
+            if !app_oc_graduate(mut st, host, sid, "", "") {
+                app_fail_toast(mut st, "Couldn’t open session in OpenCode", now_ns)
+                return ()
+            }
+            if !app_oc_flush_launches(mut st, host, now_ns) {
+                return ()
+            }
+        }
+        st.chat = app_chat_reset_state(st, st.chat.gen)
+        app_set_query_plain(mut st, "")
+        st.input.query_w = 0.0
+        st.input.query_caret_x = 0.0
+        st.input.query_sel_x0 = 0.0
+        st.input.query_sel_x1 = 0.0
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+        return ()
+    }
+    if st.chat.turns.len() == 0 && !st.chat.session_created {
+        app_set_toast(mut st, "Send a message first to open in OpenCode", now_ns)
+        return ()
+    }
+    if st.is_live() && !st.chat.session_created {
+        app_set_toast(mut st, "No OpenCode session to open yet", now_ns)
+        return ()
+    }
+    let derived: str = app_chat_title_from(st.chat.turns)
+    let dir: str = ContextAttachment.workspace_dir(st.chat.ctx, st_user_home(st))
+    let dir_base: str = chat_dir_basename(dir)
+    let title: str = if !oc_quick_default_title(derived) {
+        derived
+    } else if dir_base.len() > 0 {
+        dir_base.clone()
+    } else {
+        "OpenCode Chat"
+    }
+    if st.is_live() {
+        // Wait for PATCH/move to succeed (OcEvent.Graduated) before clearing or hiding Chat.
+        if !app_oc_graduate(mut st, host, sid, title, dir) {
+            app_fail_toast(mut st, "Couldn’t open session in OpenCode", now_ns)
+        }
+        return ()
+    }
+    app_chat_finish_graduate(mut st, host, sid, title, dir_base)
+}
+
+/// Primary Return action on an empty Chat when OpenCode needs setup or isn't running.
+priv fn app_chat_setup_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !st.overrides.opencode_enabled || !chat_uses_oc(st.chat) || st.chat.turns.len() > 0 || ChatState.is_adopted(st.chat) { return false }
+    match st.chat.server.conn {
+        OcConnState.OfflineInstalled => {
+            st.live.http.oc_pending_start = true
+            app_say(mut st, "Starting OpenCode…", now_ns)
+            st.dirty = true
+            true
+        }
+        OcConnState.OfflineMissing => {
+            open_url(OPENCODE_DOWNLOAD_URL)
+            app_hide(mut st, host)
+            true
+        }
+        OcConnState.AuthRequired => {
+            app_return_to_settings(mut st, mut vs, host, SettingRow.OpenCodePassword)
+            app_open_oc_password_page(mut st)
+            true
+        }
+        OcConnState.NoModels => {
+            if st.chat.server.install is OcInstallKind.App { .. } {
+                st.live.http.oc_pending_start = true
+                app_say(mut st, "Opening OpenCode…", now_ns)
+            } else {
+                open_url(OPENCODE_DOWNLOAD_URL)
+                app_hide(mut st, host)
+            }
+            true
+        }
+        OcConnState.Unknown | OcConnState.Connected => false
+    }
+}
+
+/// Apply a confirmed permission reply locally and show the outcome toast.
+priv fn app_finish_oc_permission(
+    mut st: LauncherState,
+    sid: str,
+    req_id: str,
+    label: str,
+    approve: bool,
+    now_ns: u64,
+    always: bool = false,
+) {
+    let _ = oc_sessions_resolve_permission(mut st.live.oc_sessions, sid, req_id)
+    if ChatState.session_id(st.chat) == sid {
+        ChatState.resolve_permission(mut st.chat, req_id, approve, now_ns)
+    }
+    ai_tell_answer(mut st, label, if always { "Always allowed" } else if approve { "Allowed once" } else { "Denied" }, now_ns)
+}
+
+/// Reply (`once` on approve, `reject` on deny) to a pending OpenCode tool permission request.
+/// Live runs wait for the server's 2xx (`OcEvent.PermReplied`) before clearing the prompt or toasting success.
+priv fn app_reply_oc_permission(
+    mut st: LauncherState,
+    vs: LauncherViewState,
+    host: HostHandle,
+    sid: str,
+    label: str,
+    approve: bool,
+    now_ns: u64,
+) needs { Http, TextMeasure } {
+    if !ai_menu_current(st) { return () }
+    ai_menu_answer(mut st, vs, host, sid, label, approve, now_ns)
+}
+
+/// Allow once or Deny in the menu of Ask AI.
+priv fn app_chat_menu_answer(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, allow: bool, now_ns: u64) needs { Http, TextMeasure } {
+    let sid = ChatState.session_id(st.chat)
+    let label = if st.chat.adopted_title.len() > 0 { st.chat.adopted_title.clone() } else { st.chat.pending_perm_action.clone() }
+    app_reply_oc_permission(mut st, vs, host, sid, label, allow, now_ns)
+}
+
+/// Apply a confirmed stop of a session locally and show the outcome toast.
+priv fn app_finish_oc_interrupt(mut st: LauncherState, sid: str, label: str, from_stop: bool, now_ns: u64) {
+    if ChatState.session_id(st.chat) == sid {
+        ChatState.interrupt(mut st.chat, now_ns)
+        if ChatState.is_adopted(st.chat) { st.chat.adopted_status = OcStatus.Idle }
+    }
+    let _ = oc_sessions_set_status(mut st.live.oc_sessions, sid, OcStatus.Idle)
+    st.chat.defer_stop_toast = false
+    if from_stop {
+        app_set_toast(mut st, "Stopped", now_ns)
+    } else {
+        let target = if label.len() > 0 { label.clone() } else { "session" }
+        app_set_toast(mut st, "Stopped $target", now_ns)
+    }
+    st.dirty = true
+}
+
+/// Interrupt an OpenCode session on explicit user action, waiting for the server in live runs.
+priv fn app_interrupt_oc_session(mut st: LauncherState, host: HostHandle, sid: str, label: str, now_ns: u64) needs { Http } {
+    app_interrupt_oc_session_ex(mut st, host, sid, label, false, now_ns)
+}
+
+priv fn app_interrupt_oc_session_ex(mut st: LauncherState, host: HostHandle, sid: str, label: str, from_stop: bool, now_ns: u64) needs { Http } {
+    if sid.len() == 0 { return () }
+    if !st.is_live() {
+        app_finish_oc_interrupt(mut st, sid, label, from_stop, now_ns)
+        return ()
+    }
+    let sent = if host.raw == 0 || !app_oc_can_send(st) {
+        false
+    } else {
+        let env = app_oc_env_for(st)
+        let effs = oc_net_interrupt_session(mut st.live.http.oc, sid, label, from_stop, env)
+        effs.len() > 0 && app_oc_run_effects(mut st.live.http, host, move effs)
+    }
+    if !sent {
+        app_fail_toast(mut st, "Couldn’t stop session: it is still running. Try again, or stop it in OpenCode.", now_ns)
+    }
+}
+
+priv fn app_chat_clear_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    let adopted = ChatState.is_adopted(st.chat)
+    let gen: u64 = st.chat.gen
+    if chat_is_direct(st.chat) { direct_cancel(mut st, host) }
+    if !adopted && chat_uses_oc(st.chat) {
+        app_chat_stop(mut st, host, now_ns)
+        if st.chat.turns.len() > 0 || st.chat.session_created {
+            let old_sid = ChatState.session_id(st.chat)
+            app_oc_delete(mut st, host, old_sid)
+            if st.chat.run_sid.len() == 0 {
+                gen = gen + 1
+                app_save_chat_gen(st, gen)
+            }
+        }
+    }
+    let ctx = st.chat.ctx.clone()
+    st.chat = app_chat_reset_state(st, gen)
+    st.chat.ctx = ctx
+}
+
+priv fn app_chat_new_thread(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+    pi_remember(mut st)
+    app_chat_clear_thread(mut st, host, now_ns)
+    app_set_query_plain(mut st, "")
+    st.input.query_w = 0.0
+    st.input.query_caret_x = 0.0
+    st.input.query_sel_x0 = 0.0
+    st.input.query_sel_x1 = 0.0
+    app_say(mut st, "New thread", now_ns)
+}
+
+/// True when Chat is a blank composer with no thread, live turn, draft, AI result, or adopted session.
+priv fn app_chat_is_empty(st: LauncherState) -> bool {
+    st.chat.turns.len() == 0
+        && !ChatState.is_live(st.chat)
+        && st.query.len() == 0
+        && st.chat.attachments.len() == 0 && st.chat.ctx.file is .None
+        && !app_ai_result_open(st)
+        && !ChatState.is_adopted(st.chat)
+}
+
+/// True when the Chat composer holds unsent text or attachments.
+priv fn app_chat_has_draft(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Chat && st.query.len() > 0) || st.chat.attachments.len() > 0
+}
+
+priv fn app_chat_check_idle_reset(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store } {
+    if screen_off(st.overrides.parts, .Chat) || chat_blocked(st) { return () }
+    let visibly_open: bool = st.catalog.notes.own.chat_open || (st.visible && (st.mode is ViewMode.Chat))
+    let idle_since: u64 = if app_chat_has_draft(st) && st.panel.last_hidden_ns > st.chat.last_activity_ns {
+        st.panel.last_hidden_ns
+    } else {
+        st.chat.last_activity_ns
+    }
+    if (st.chat.session_created || app_ai_result_open(st)) && !ChatState.is_live(st.chat) && !visibly_open && st.chat.last_activity_ns > 0
+        && now_ns > idle_since && now_ns - idle_since > CHAT_IDLE_RESET_NS {
+        if app_ai_result_open(st) {
+            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+            if st.mode is ViewMode.Chat { st.panel.reset_to_root_on_show = true }
+            return ()
+        }
+        let gen: u64 = st.chat.gen
+        if chat_uses_oc(st.chat) && !ChatState.is_adopted(st.chat) {
+            let old_sid = ChatState.session_id(st.chat)
+            app_oc_delete(mut st, host, old_sid)
+            if st.chat.run_sid.len() == 0 {
+                gen = gen + 1
+                app_save_chat_gen(st, gen)
+            }
+        }
+        let ctx = st.chat.ctx.clone()
+        st.chat = app_chat_reset_state(st, gen)
+        st.chat.ctx = ctx
+        if st.mode is ViewMode.Chat {
+            st.panel.reset_to_root_on_show = true
+            st.dirty = true
+        }
+    }
+}
+
+priv fn app_exec_chat_action(mut st: LauncherState, host: HostHandle, act_kind: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match act_kind {
+        .OwnWindow => own_request(mut st, now_ns)
+        RowActionKind.ChatCopySelection => app_chat_copy_selection(mut st, host, now_ns)
+        RowActionKind.ChatQuoteSelection => app_chat_quote_selection(mut st, host)
+        RowActionKind.ChatPasteAnswer => app_chat_paste_back(mut st, host, now_ns)
+        RowActionKind.ChatCopyAnswer => app_chat_copy_or_attach(mut st, host, now_ns)
+        RowActionKind.ChatOpenInOpenCode | RowActionKind.OcOpenInOpenCode => app_chat_graduate(mut st, host)
+        RowActionKind.ChatSwitchModel => app_chat_picker_open(mut st)
+        RowActionKind.ChatAttachScreenRegion => app_chat_start_screen_capture(mut st, host, ChatCaptureKind.Region, now_ns)
+        RowActionKind.ChatAttachActiveWindow => app_chat_start_screen_capture(mut st, host, ChatCaptureKind.Window, now_ns)
+        RowActionKind.ChatClearAttachments => {
+            let n = ChatState.clear_attachments(mut st.chat)
+            if n > 0 {
+                app_set_toast(mut st, if n == 1 { "Removed attachment" } else { "Removed $n attachments" }, now_ns)
+                st.dirty = true
+            }
+        }
+        RowActionKind.ChatNewThread => app_chat_new_thread(mut st, host, now_ns)
+        RowActionKind.AiContinueInChat => app_ai_continue_in_chat(mut st, host, now_ns)
+        RowActionKind.OcInterruptSession => {
+            if !chat_uses_oc(st.chat) { return app_chat_stop(mut st, host, now_ns) }
+            let sid = ChatState.session_id(st.chat)
+            app_interrupt_oc_session_ex(mut st, host, sid, "session", true, now_ns)
+        }
+        RowActionKind.OcCopySessionId => {
+            let sid = ChatState.session_id(st.chat)
+            app_copy_to_clipboard(mut st, host, sid, "Copied $sid", now_ns)
+        }
+        _ => ()
+    }
+}
+
+/// A fixed --demo conversation: a Brave selection, a rich answer with inline code and an
+/// Objective-C fence. Synthetic content only.
+pub fn ChatState.demo() -> ChatState {
+    let st = ChatState.new(1)
+    st.session_created = true
+    st.ctx = ContextAttachment {
+        status: AxStatus.Ready,
+        app_name: "Brave",
+        bundle_id: "com.brave.Browser",
+        window_title: "Crash on window close - Developer Forums",
+        doc_path: "",
+        selected_text: "Thread 1: EXC_BAD_ACCESS (code=1, address=0x10) in -[AppDelegate tick:] right after the main window closes and the repeating timer fires.",
+        attached: true,
+        from_clipboard: false,
+    }
+    let _sent: str = ChatState.begin_turn(mut st, "Why does this crash when the window closes?", 1000000000)
+    let md: str = "The crash is a **use-after-free**: `NSWindow` tears down its controller on close, but the repeating `NSTimer` still targets it and calls `-tick:`.\n\n## Fix\n\n- Invalidate the timer in `windowWillClose:` before the window goes away.\n- Capture `self` weakly in block-based timers so the run loop never retains it.\n\n```objc\n- (void)windowWillClose:(NSNotification *)note {\n    [self.timer invalidate];\n    self.timer = nil;\n}\n```\n\nRe-run with **Zombies** enabled in Instruments to confirm no messages reach deallocated instances."
+    st.server.conn = OcConnState.Connected
+    let _r: bool = ChatState.apply_event(mut st, OcEvent.Reasoning, 1412000000)
+    let demo_tools: Vec<OcEvent> = [
+        OcEvent.Tool { state: ToolState.Running, call_id: "c1", name: "bash" },
+        OcEvent.Tool { state: ToolState.Done, call_id: "c1", name: "bash" },
+        OcEvent.Tool { state: ToolState.Running, call_id: "c2", name: "websearch" },
+        OcEvent.Tool { state: ToolState.Done, call_id: "c2", name: "websearch" },
+        OcEvent.Tool { state: ToolState.Running, call_id: "c3", name: "websearch" },
+        OcEvent.Tool { state: ToolState.Done, call_id: "c3", name: "websearch" },
+    ]
+    for ev in demo_tools { let _t: bool = ChatState.apply_event(mut st, ev, 1500000000) }
+    let _f: bool = ChatState.apply_event(mut st, OcEvent.TextEnded { msg_id: "msg_demo", ordinal: 0, text: md }, 2600000000)
+    let _e: bool = ChatState.apply_event(mut st, OcEvent.Idle, 2610000000)
+    st.ctx.attached = true
+    chat_relayout(mut st)
+    st
+}

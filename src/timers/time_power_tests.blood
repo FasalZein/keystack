@@ -1,0 +1,145 @@
+namespace switchblade
+
+test "Keep Awake until: every local hour rolls forward across midnight including year boundaries" {
+    for day: i64 in -2..3 {
+        for h: i64 in 0..24 {
+            let now = day * DT_DAY_S + h * 3600 + 17
+            for hour: i64 in 0..24 {
+                let req = awake_request("keep awake until ${fmt_pad2(hour.to_u64())}:00", now) ?? AwakeRequest.Invalid
+                if req is .At(at) {
+                    assert at > now && at <= now + DT_DAY_S
+                    assert at - dt_floor_div(at, DT_DAY_S) * DT_DAY_S == hour * 3600
+                } else { assert false }
+            }
+        }
+    }
+}
+
+test "Keep Awake resolves the requested local hour through spring and autumn transitions" {
+    provide { CfNewYork2024Clock } {
+        for spring in [true, false] {
+            let day = if spring { days_from_civil(2024, 3, 10) } else { days_from_civil(2024, 11, 3) }
+            let zone: i64 = if spring { -18000 } else { -14400 }
+            let now = day * DT_DAY_S - 1 - zone
+            for hour: i64 in 0..24 {
+                let req = awake_request("keep awake until ${fmt_pad2(hour.to_u64())}:15", now + zone) ?? AwakeRequest.Invalid
+                let answer = awake_resolve(req, now, zone, 5)
+                if spring && hour == 2 { assert answer is .None }
+                else {
+                    let target_zone = if spring && hour >= 3 { -14400 } else if !spring && hour >= 2 { -18000 } else { zone }
+                    assert answer == .Some(Awake.Until { end_s: day * DT_DAY_S + hour * 3600 + 900 - target_zone, offset_s: target_zone, hold_ms: 0 })
+                }
+            }
+        }
+    }
+}
+
+test "Stopwatch keeps elapsed time through hiding and wall jumps; lap, copy, pause, resume and reset by keyboard" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = sys_test_launcher(CatalogIndex.new())
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            app_set_query_plain(mut st, "stopwatch")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].title == "Stopwatch" && st.rows[0].run_label == "Start"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000000000)
+            app_handle_key(mut st, mut vs, host, 'l', MOD_CMD, 3520000000)
+            assert st.rows[0].subtitle.contains("Lap 1: 00:02.52")
+            app_handle_key(mut st, mut vs, host, 'l', MOD_CMD, 4520000000)
+            assert st.rows[0].subtitle.contains("Lap 2: 00:01.00")
+            app_hide(mut st, host)
+            app_tick_clocks(mut st, host, 999999, 9000000000)
+            st.visible = true
+            app_set_query_plain(mut st, "")
+            app_refresh_results(mut st, mut vs, host)
+            app_tick_clocks(mut st, host, 1000, 11000000000)
+            assert st.live.root_widgets[0].title == "Stopwatch" && st.live.root_widgets[0].badge == "00:10"
+            app_set_query_plain(mut st, "stopwatch")
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 11500000000)
+            assert st.rows[0].run_label == "Resume"
+            app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 20000000000)
+            assert st.overlay.toast == "Copied 00:10.50"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 21000000000)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 22000000000)
+            assert st.rows[0].title == "Stopwatch · 00:11.50"
+            app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 23000000000)
+            assert st.rows[0].title == "Stopwatch" && st.rows[0].run_label == "Start"
+        }
+    }
+}
+
+test "Keep Awake: replace deadline, cancel, expire after sleep and quit without disturbing countdowns" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = sys_test_launcher(CatalogIndex.new())
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let now = now_epoch_s()
+            let _ = timers_start_span(mut st.live.timers, 80000, "Work", now)
+            for q in ["keep awake for 45 min", "keep awake for 1 hour", "keep awake until 6pm", "Stop Keeping Awake", "keep awake for 45 min"] {
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                assert st.rows[0].command_words is .Awake
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000000000)
+                if q == "Stop Keeping Awake" {
+                    assert st.live.sys_cmds.keep_awake is .Off && !st.live.menu_bar_title.contains("Awake")
+                } else {
+                    assert st.live.menu_bar_title.contains(" · Awake until ")
+                    assert sys_test_find(st.catalog.cmds, .KeepAwake).subtitle.contains("Awake until ")
+                    if q == "keep awake until 6pm" { assert st.live.menu_bar_title.contains("6:00 PM") }
+                }
+            }
+            // A duration ignores the wall clock being set forward or back.
+            app_tick_clocks(mut st, host, now + 9000, 2000000000)
+            assert st.live.sys_cmds.keep_awake is .Until
+            app_hide(mut st, host)
+            app_tick_clocks(mut st, host, now - 9000, 2701000000000)
+            assert st.live.sys_cmds.keep_awake is .Off && !st.live.menu_bar_title.contains("Awake")
+            assert TimersState.has_live(st.live.timers)
+            app_run_system_action(mut st, mut vs, host, .KeepAwake, 4000000000)
+            assert st.live.sys_cmds.keep_awake is .On
+            app_system_shutdown(mut st)
+            assert st.live.sys_cmds.keep_awake is .Off
+        }
+    }
+}
+
+test "Wi-Fi: first Return only asks, fresh confirm sets off idempotently and on needs no question" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = sys_test_launcher(CatalogIndex.new())
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            app_system_boot_sync(mut st)
+            for q in ["turn off wifi", "turn wifi off"] {
+                app_set_query_plain(mut st, q)
+                app_refresh_results(mut st, mut vs, host)
+                assert st.rows[0].title == "Turn Off Wi-Fi"
+                let before = st.live.sys_cmds.demo_wifi_on
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2000)
+                assert st.overlay.confirm_slug is .Some && st.live.sys_cmds.demo_wifi_on == before
+                app_encode_frame(mut st, mut vs, 3000)
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 500003000)
+                assert !st.live.sys_cmds.demo_wifi_on && st.overlay.confirm_slug is .None
+                if !before { assert st.overlay.toast == "Wi-Fi is already off" }
+            }
+            app_set_query_plain(mut st, "turn on wifi")
+            app_refresh_results(mut st, mut vs, host)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 600000000)
+            assert st.live.sys_cmds.demo_wifi_on && st.overlay.confirm_slug is .None
+            for p in [Platform.Linux, Platform.Windows] {
+                st.platform = p
+                st.catalog.cmds = builtin_commands_for(p)
+                app_system_boot_sync(mut st)
+                app_set_query_plain(mut st, "turn off wifi")
+                app_refresh_results(mut st, mut vs, host)
+                assert st.rows[0].title == "Open Wi-Fi Settings"
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 700000000)
+                assert st.live.sys_cmds.demo_wifi_on && st.overlay.toast == "Opened Wi-Fi Settings"
+            }
+        }
+    }
+}

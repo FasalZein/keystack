@@ -1,0 +1,158 @@
+/// A scoped worker owns one ChildPipe. The frame thread never touches a pipe
+/// or waits for JavaScript. Transfer only typed events through JsPhase.
+namespace switchblade
+
+priv enum RayPhase {
+    Rendering { gesture: bool, queued: Option<plugin.Event>, checkpoint: bool }
+    Showing { next_tick: u64 }
+}
+
+priv struct RaySession {
+    phase: RayPhase = .Rendering { gesture: false, queued: .None, checkpoint: true }
+    last_input: u64
+    approved_at: u64
+}
+
+priv fn ray_active(st: LauncherState, auth: PluginAuthority) -> bool {
+    st.visible && !st.should_quit && (st.mode is .Plugin || (st.live.plugin.no_view && st.mode is .Root)) && st.live.plugin.instance_id == auth.instance_id && script_active(st.live.plugin)
+}
+
+/// Consume at most one reply per frame. The most recent query replaces an
+/// earlier one, but cannot change the authority of a turn already in flight.
+priv fn ray_step(mut state: RaySession, host: HostHandle, mut st: LauncherState, run: JsRun, mut broker: JsBroker,
+    auth: PluginAuthority, mut out: plugin.host.TurnOutcome) -> Result<(), str> needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if now - state.last_input >= RAY_IDLE { return .Err("Extension idle. Reopen to continue.") }
+    if now - state.approved_at >= RAY_APPROVAL_CHECK_NS {
+        if script_refused(mut st, auth) { return .Err("Extension approval changed") }
+        state.approved_at = now
+    }
+    let input: Option<plugin.Event> = match st.live.plugin.script { .Queued(e) | .QueuedReply { input: e, .. } => .Some(e.clone()), _ => .None }
+    if input.is_some() {
+        state.last_input = now
+        script_step(mut st.live.plugin, .Begin)
+    }
+    match state.phase.clone() {
+        .Rendering { gesture, queued, checkpoint } => {
+            let pending = if input.is_some() { input.clone() } else { queued.clone() }
+            if input.is_some() { state.phase = .Rendering { gesture, queued: pending.clone(), checkpoint } }
+            if st.live.plugin.script is .Reply(.HttpDone { id, result }) {
+                let _ = js_http_done(run, mut broker, id, result)
+                script_step(mut st.live.plugin, .Resume)
+            } else if script_call_pending(run) {
+                if script_refused(mut st, auth) { return .Err("Extension approval changed") }
+                // A Raycast extension has no folders, so nothing is counted from call to call.
+                let spent = PluginMessages {}
+                if !(script_dispatch(mut st, host, run, mut broker, auth, mut out, gesture, mut spent) is .Saved) { return .Err("Extension data was not saved") }
+            }
+            if js_step(run, .Show) is .Some(.Painted { view, tick }) {
+                if script_refused(mut st, auth) { return .Err("Extension approval changed") }
+                if st.live.plugin.no_view && !tick {
+                    if view is .Detail(d) && d.title == "Extension unavailable" { app_plugin_toast(mut st, host, d.markdown, now) }
+                    app_plugin_close(mut st, host)
+                    return .Ok(())
+                }
+                script_step(mut st.live.plugin, .Finish)
+                if pending is .Some(next) { script_step(mut st.live.plugin, .Event(next.clone())) }
+                else {
+                    let selected = plugin_selected_id(st.live.plugin, st.selected)
+                    plugin_present_view(mut st, view.clone(), selected)
+                }
+                state.phase = .Showing { next_tick: if tick { now + RAY_TICK_NS } else { 0 } }
+            }
+        }
+        .Showing { next_tick } => {
+            let event = if input is .Some(next) { next.clone() }
+                else if next_tick > 0 && now >= next_tick { plugin.Event.Continue }
+                else { return .Ok(()) }
+            if script_refused(mut st, auth) { return .Err("Extension approval changed") }
+            let gesture = event is .Action | .Submit
+            let checkpoint = !(event is .Continue)
+            if !checkpoint { script_step(mut st.live.plugin, .Continue) }
+            if js_step(run, .Send { event, query: st.query.clone() }) is .None { return .Err("Extension disconnected") }
+            state.phase = .Rendering { gesture, queued: .None, checkpoint }
+        }
+    }
+    .Ok(())
+}
+
+/// A session is the only writer of its in-memory revision. Hold the installer
+/// lock across approval, generation check and atomic rename, never across UI work.
+/// It runs beside the loop, so it waits for both locks together as long as any save.
+priv fn ray_publish(home: str, auth: PluginAuthority, previous: u64, kv: plugin.host.PluginKv) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let slug = auth.pack.slug
+    if !auth.pack.wasm_grants.store || !ext_slug_valid(slug) || kv.is_corrupt() || kv.rev() <= previous { return false }
+    let until = std.sys.Clock.now() + PLUGIN_LOCK_WAIT_NS
+    let lock = plugin_take_lock_until(home, "extensions", .SharedNonBlocking, until).ok() ?? return false
+    defer std.sys.Fs.close_quiet(move lock)
+    let own = plugin_take_lock_until(home, plugin_kind_file(slug, .Values), .ExclusiveNonBlocking, until).ok() ?? return false
+    defer std.sys.Fs.close_quiet(move own)
+    if !(ext_approval_matches(ext_approval_path(home, slug), ext_approval_record(auth.review)) ?? false) || !ray_may_write(home, plugin_pack_package(auth.pack), slug) { return false }
+    ray_values_save_locked(home, slug, previous, kv) is .Saved
+}
+
+priv fn ray_flush(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8],
+    auth: PluginAuthority, previous: u64, kv: plugin.host.PluginKv) -> bool
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if previous == kv.rev() { return true }
+    if !script_approved(st, auth) { return false }
+    let home = st.home.clone()
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            let saved = provide { std.sys.SystemFs } { ray_publish(home, auth, previous, kv) }
+            done.notify_all()
+            saved
+        }
+        join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    joined is .Ok(true)
+}
+
+priv fn ray_session(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8],
+    move run: JsRun, mut broker: JsBroker, auth: PluginAuthority)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let out = script_empty_outcome()
+    let now = std.sys.Clock.now()
+    let state = RaySession { last_input: now, approved_at: now, phase: .Rendering { gesture: run.gesture, queued: .None, checkpoint: true } }
+    let failure = ""
+    let durable = broker.host.kv.rev()
+    scope {
+        let task = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+        while ray_active(st, auth) && !js_finished(run) {
+            let checkpoint = state.phase is .Rendering { checkpoint: true, .. }
+            if ray_step(mut state, host, mut st, run, mut broker, auth, mut out) is .Err(reason) {
+                failure = reason.clone()
+                break
+            }
+            if checkpoint && state.phase is .Showing { .. } {
+                if !ray_flush(host, mut st, mut vs, mut events, mut clip, auth, durable, broker.host.kv) {
+                    failure = "Extension data was not saved"
+                    break
+                }
+                durable = broker.host.kv.rev()
+            }
+            if !ray_active(st, auth) { break }
+            let wait: u64 = if state.phase is .Rendering { .. } || st.live.plugin.script is .Queued(_) { 4 } else { 32 }
+            app_pump_frame(host, mut st, mut vs, std.num.min<u64>(app_next_wait_ms(st, vs), wait), mut events, mut clip)
+        }
+        if !js_finished(run) {
+            js_abort(run, mut broker, mut out)
+            std.tasks.Task.cancel(move task)
+        } else { let _ = std.tasks.Task.join(move task) }
+    }
+    let result = js_finish(move run, mut broker, mut out)
+    // Timers accumulate in memory until real input paints or the session closes.
+    // A worker that exits mid-turn must not replace the last whole save.
+    let normal_close = !ray_active(st, auth) && failure.is_empty()
+    if (normal_close || failure.starts_with("Extension idle")) && !ray_flush(host, mut st, mut vs, mut events, mut clip, auth, durable, broker.host.kv) {
+        failure = "Extension data was not saved"
+        app_plugin_toast(mut st, host, failure, std.sys.Clock.now())
+    }
+    if st.live.plugin.instance_id != auth.instance_id { return () }
+    app_plugin_cancel_all_http(mut st, host)
+    if !ray_active(st, auth) { return () }
+    if failure.is_empty() && result is .Err(reason) { failure = reason.clone() }
+    script_error(mut st, host, if failure.is_empty() { "Extension disconnected" } else { failure })
+}

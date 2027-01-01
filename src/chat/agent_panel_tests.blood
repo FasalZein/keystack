@@ -1,0 +1,231 @@
+/// Keyboard -> Ask AI -> real pipes -> fake process -> transcript. Inject only the
+/// launch spec: even a configuration error must never look up an installed agent.
+namespace switchblade
+
+priv fn agent_test_start(mut st: LauncherState, mut vs: LauncherViewState, mut slot: Vec<AcpSession>, pi: bool, scenario: str)
+    needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+    st.mode = ViewMode.Chat
+    st.overrides.ai_assistant = if pi { "pi" } else { "codex" }
+    app_agent_select(mut st, HostHandle { raw: 1 }, std.sys.Clock.now())
+    assert slot.is_empty_linear() && st.chat.agent.prompt.len() == 0
+    app_set_query_plain(mut st, "First question")
+    ai_test_key(mut st, mut vs, KEY_RETURN, 0, std.sys.Clock.now())
+    assert st.chat.agent.prompt == "First question"
+    if scenario == "missing" {
+        let missing = acp_decide(acp_backend(AcpBackendId.Pi), .None, .None)
+        agent_start(mut st, mut slot, agent_launch("", AcpBackendId.Pi, missing))
+        return ()
+    }
+    let root = std.sys.Env.var("PWD") ?? "."
+    let fake = if pi { "tools/pi_fake_rpc.blood" } else { "tools/acp_fake_agent.blood" }
+    let launch = acp_launch_of(acpe_blood(root), ["run", fake, "--", scenario.clone()], [(ACP_PI_GUARD_NONCE_ENV, "demo")], root)
+    if pi { launch.proto = AcpProto.PiRpc; launch.guard_nonce = "demo" }
+    agent_start(mut st, mut slot, .Ok(launch))
+    if scenario == "noguard" {
+        let _ = try {
+            let s = slot.pop_linear()?
+            s.start_timeout_ns = 1
+            slot.push_linear(move s)
+            true
+        } catch { NotFound {} => false }
+    }
+}
+
+priv fn agent_test_until(mut st: LauncherState, mut slot: Vec<AcpSession>, ask: bool) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000
+    while ChatState.is_live(st.chat) && std.sys.Clock.now() < deadline {
+        agent_pump(mut st, mut slot)
+        if ask && ai_panel(st.chat) == AiPanel.Permission { return () }
+    }
+}
+
+test "Pi selection command and follow-up stay with the guarded child rather than OpenCode" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.demo = false
+        st.headless = false
+        st.overrides.ai_assistant = "pi"
+        st.catalog.exts = ExtRegistry.demo()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/make-shorter") ?? { assert false; return }
+        let slot = Vec.new_linear<AcpSession>()
+        app_ai_start(mut st, mut vs, host, cmd, "", "Original text", "", std.sys.Clock.now())
+        assert app_ai_result_open(st) && st.chat.agent.backend == .Some(AcpBackendId.Pi)
+        // Pi is the configured default, not an unconfirmed address.
+        assert st.chat.phase == ChatPhase.WaitingFirstToken
+        assert st.chat.agent.prompt.contains("Original text") && st.chat.agent.prompt == st.live.ai.run_prompt
+        let root = std.sys.Env.var("PWD") ?? "."
+        let launch = acp_launch_of(acpe_blood(root), ["run", "tools/pi_fake_rpc.blood", "--", "stream"], [(ACP_PI_GUARD_NONCE_ENV, "demo")], root)
+        launch.proto = AcpProto.PiRpc
+        launch.guard_nonce = "demo"
+        agent_start(mut st, mut slot, .Ok(launch))
+        agent_test_until(mut st, mut slot, false)
+        assert st.chat.phase == ChatPhase.Complete && ChatState.last_assistant_text(st.chat) == "Hello"
+        let ticket = st.chat.agent.ticket.clone()
+        app_ai_continue_in_chat(mut st, host, std.sys.Clock.now())
+        app_ai_start(mut st, mut vs, host, cmd, "", "Another selection", "", std.sys.Clock.now())
+        agent_pump(mut st, mut slot)
+        app_ai_dismiss_result(mut st, host, .Dismissed)
+        assert !slot.is_empty_linear() && st.chat.agent.ticket == ticket
+        app_chat_submit(mut st, host, "Again", std.sys.Clock.now())
+        agent_test_until(mut st, mut slot, false)
+        assert ticket.len() > 0 && st.chat.agent.ticket == ticket && st.chat.turns.len() == 2
+        for s in move slot { let _ = acp_session_close(move s) }
+    }
+}
+
+test "ACP assistants disclose their own tools in the picker and before sending" {
+    provide { TextMeasure.Fixed } {
+        for name in ["claude", "codex", "opencode-acp"] {
+            let chat = ChatState.new(1)
+            let rows = chat_model_choices(chat, "")
+            assert rows.any(|r: OcModelChoice| -> bool { r.assistant == name && r.subtitle == "Tools may run without asking" })
+            chat.agent.backend = agent_backend(name)
+            let vs = LauncherViewState.new()
+            let _ = render_chat_view(mut vs, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+            assert vt_find_run(vs, "This assistant may use its own tools without asking in Keystack.") is .Some
+        }
+    }
+}
+
+test "assistant selection is per chat and Pi accepts a model and thinking level without enabling tools" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        st.overrides.ai_assistant = "codex"
+        let host = HostHandle { raw: 1 }
+        app_agent_select(mut st, host, 1)
+        ai_test_key(mut st, mut vs, 'm', MOD_CMD, 2)
+        assert st.chat.picker.open
+        app_chat_picker_set_query(mut st, "example/demo#high")
+        ai_test_key(mut st, mut vs, KEY_RETURN, 0, 3)
+        app_chat_submit(mut st, host, "Hello", 4)
+        assert st.chat.agent.backend == .Some(AcpBackendId.Pi) && st.chat.agent.prompt == "Hello"
+        assert st.chat.model == .Some("example/demo#high") && st.overrides.ai_assistant == "codex"
+        let spec = AcpLaunch { program: "pi", args: [], env: [], cwd: "", proto: AcpProto.PiRpc }
+        assert agent_configure(st.chat, .Ok(spec)) is .Ok(configured)
+            && configured.args == ["--no-tools", "--model", "example/demo", "--thinking", "high"]
+        agent_events(mut st, [AcpOutput.Ready { session_id: "fake", can_load: true, can_resume: true, modes: .Null, config: .Null }], 5)
+        assert st.chat.phase == ChatPhase.Failed && st.chat.agent.prompt.len() == 0
+        app_chat_new_thread(mut st, host, 6)
+        assert st.chat.agent.backend == .Some(AcpBackendId.Codex) && st.chat.model is .None
+    }
+}
+
+test "Ask AI local agent uses existing native states without layout warnings or OpenCode controls" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        for mode in AGENT_DEMO_MODES {
+            ai_demo_seed(mut st, mode)
+            let snap = snap_render(mut st, ViewMode.Chat)
+            assert snap.audit_warnings.len() == 0 && snap_find(snap, "ai:model") is .None
+            for action in build_chat_actions(st.chat) {
+                assert !(action.kind is RowActionKind.ChatSwitchModel) && !(action.kind is RowActionKind.ChatOpenInOpenCode)
+            }
+            if mode == "ai-agent-permission" || mode == "ai-agent-long" {
+                assert snap_find(snap, "ai:choice:1") is .Some(once) && once.disabled == (mode == "ai-agent-long")
+                assert snap_find(snap, "ai:choice:2") is .Some(always) && always.disabled
+            }
+        }
+    }
+}
+
+test "Ask AI keyboard: stream and follow-up reuse the same child; missing, sign-in, protocol and crash never fall back" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, AppTest } {
+        for scenario in ["stream", "crash", "signin", "garbage", "missing", "noguard"] {
+            let st = oct_launcher()
+            let vs = LauncherViewState.new()
+            let slot = Vec.new_linear<AcpSession>()
+            agent_test_start(mut st, mut vs, mut slot, scenario == "signin" || scenario == "missing" || scenario == "noguard", scenario)
+            agent_test_until(mut st, mut slot, false)
+            if scenario == "stream" {
+                assert st.chat.phase == ChatPhase.Complete && ChatState.last_assistant_text(st.chat) == "Hello world"
+                let ticket = st.chat.agent.ticket.clone()
+                app_set_query_plain(mut st, "Again")
+                ai_test_key(mut st, mut vs, KEY_RETURN, 0, std.sys.Clock.now())
+                agent_test_until(mut st, mut slot, false)
+                assert st.chat.turns.len() == 2 && ChatState.last_assistant_text(st.chat) == "Hello world"
+                assert ticket.len() > 0 && st.chat.agent.ticket == ticket
+            } else {
+                assert st.chat.phase == ChatPhase.Failed && slot.is_empty_linear()
+                if scenario == "signin" { assert st.chat.error_msg.contains("pi, then /login") }
+                if scenario == "missing" { assert st.chat.error_msg.contains("not installed") }
+                if scenario == "noguard" { assert st.chat.error_msg.contains("approval extension") && st.chat.error_msg.contains("60 seconds") }
+                if scenario == "garbage" { assert st.chat.error_msg.contains("protocol error") }
+                if scenario == "crash" {
+                    assert st.chat.error_msg.contains("unexpectedly") && ChatState.last_assistant_text(st.chat) == "partial"
+                }
+            }
+            for s in move slot { let _ = acp_session_close(move s) }
+        }
+    }
+}
+
+test "Ask AI keyboard: Return denies, primary Return allows once, updates the exact tool and refuses unoffered Always" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, AppTest } {
+        for pi in [true, false] {
+            for grant in [false, true] {
+                let st = oct_launcher()
+                let vs = LauncherViewState.new()
+                if pi { st.platform = Platform.Windows }
+                let slot = Vec.new_linear<AcpSession>()
+                agent_test_start(mut st, mut vs, mut slot, pi, "permit")
+                agent_test_until(mut st, mut slot, true)
+                assert ai_panel(st.chat) == AiPanel.Permission && st.chat.tools.len() == 1
+                assert ai_row_disabled(st.chat, AiPanel.Permission, 2, !st.platform.is_macos())
+                // A key already in the host queue cannot approve a request before it is drawn.
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, std.sys.Clock.now())
+                assert st.chat.agent.answer == ""
+                render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, std.sys.Clock.now() - 600_000_000)
+                assert build_ui_snapshot(st, vs).audit_warnings.len() == 0
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_REPEAT, std.sys.Clock.now())
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_SHIFT, std.sys.Clock.now())
+                assert st.chat.agent.answer == ""
+                ai_test_key(mut st, mut vs, KEY_RETURN, if grant { MOD_CMD } else { 0 }, std.sys.Clock.now())
+                agent_test_until(mut st, mut slot, false)
+                let expected = if pi { if grant { "tool:true" } else { "tool:false" } } else if grant { "ran" } else { "skipped:no" }
+                assert ChatState.last_assistant_text(st.chat) == expected && st.chat.phase == ChatPhase.Complete
+                assert !ChatState.needs_permission(st.chat) && st.chat.tools.len() == 1
+                let state = if grant { ToolState.Done } else { ToolState.Failed }
+                assert st.chat.tools[0].state == state
+                for s in move slot { let _ = acp_session_close(move s) }
+            }
+        }
+    }
+}
+
+test "Ask AI keyboard: stop, back, hide, quit and config switch invalidate an in-flight decision before the pump" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, std.os.Libc, AppTest } {
+        for action in ["stop", "switch", "escape", "hide", "quit"] {
+            let st = oct_launcher()
+            let vs = LauncherViewState.new()
+            let slot = Vec.new_linear<AcpSession>()
+            agent_test_start(mut st, mut vs, mut slot, false, "cancel")
+            agent_test_until(mut st, mut slot, true)
+            assert ChatState.last_assistant_text(st.chat) == "working"
+            render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, std.sys.Clock.now() - 600_000_000)
+            ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, std.sys.Clock.now())
+            assert st.chat.agent.answer == "once"
+            if action == "switch" {
+                let req = cfg_test_set_req("ai.assistant", jstr("pi"))
+                assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, req, std.sys.Clock.now()))
+                assert st.chat.agent.backend is .Some(AcpBackendId.Pi) && st.chat.turns.len() == 0
+            } else if action == "stop" { ai_test_key(mut st, mut vs, '.', MOD_CMD, std.sys.Clock.now()) }
+            else if action == "escape" { ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, std.sys.Clock.now()) }
+            else if action == "hide" { app_hide(mut st, HostHandle { raw: 1 }) }
+            else { st.should_quit = true }
+            agent_pump(mut st, mut slot)
+            assert st.chat.agent.answer == ""
+            if action == "escape" || action == "hide" {
+                assert !slot.is_empty_linear() && ChatState.is_live(st.chat) && ChatState.needs_permission(st.chat)
+                assert !ai_sight_holds(st, vs)
+            } else {
+                assert slot.is_empty_linear() && !ChatState.is_live(st.chat) && !ChatState.needs_permission(st.chat)
+                assert st.chat.agent.ticket == ""
+            }
+            for s in move slot { let _ = acp_session_close(move s) }
+        }
+    }
+}

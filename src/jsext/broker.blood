@@ -1,0 +1,170 @@
+/// Only the launcher owns these grants, this event origin and the scoped KV.
+/// Don't infer authority from a worker-supplied message or action identifier.
+namespace switchblade
+
+pub struct JsBroker {
+    pub host: plugin.host.ScriptHost
+    priv approved: plugin.Grants
+}
+
+pub fn JsBroker.new(requested: plugin.Grants, approved: plugin.Grants, kv: plugin.host.PluginKv, secrets: plugin.host.PluginKv, from: plugin.RunFrom = plugin.RunFrom {}) -> JsBroker {
+    // Check URL capabilities against both policies at use time: intersecting
+    // strings here loses the overlap of an exact name and a wildcard.
+    let grants = requested.clone()
+    grants.store = requested.store && approved.store
+    grants.notify = requested.notify && approved.notify
+    grants.secrets = requested.secrets && approved.secrets
+    if approved.clipboard is .None { grants.clipboard = .None }
+    if approved.clipboard is .Write && requested.clipboard is .ReadWrite { grants.clipboard = .Write }
+    JsBroker { host: plugin.host.ScriptHost.new(grants, kv, secrets, .None, from), approved: approved.clone() }
+}
+
+@derive(Copy)
+priv struct JsCallOptions { session: bool = false }
+
+/// A script answer: up to 1 MiB of body. Its reply (status and headers too) fits in the worker's buffer.
+pub const JS_MAX_ANSWER_BYTES: u64 = 1_048_576
+priv const JS_MAX_REPLY_BYTES: u64 = 1_114_112
+/// The view and a Raycast session answer stay at 64 KiB.
+priv const JS_MAX_SMALL_REPLY_BYTES: u64 = 65_536
+/// The body of such an answer: the rest of the reply is its status and headers.
+priv const JS_MAX_SMALL_ANSWER_BYTES: u64 = 65_000
+priv const JS_MAX_HTTP_HEADERS: u64 = 16
+priv const JS_MAX_HTTP_QUERY: u64 = 32
+priv const JS_MAX_HTTP_BODY_BYTES: u64 = 32_768
+priv const JS_MAX_HTTP_TIMEOUT_MS: u32 = 5000
+priv const JS_MAX_CLIP_BYTES: u64 = 32_768
+priv const JS_MAX_SCAN_KEYS: u64 = 64
+
+// The native client still checks the actual grants, header syntax and redirect policy.
+// Scripts and Raycast sessions: GET, HEAD, POST, PUT, PATCH, DELETE, 16 headers, 32 KiB body.
+// Authorization and Cookie only with a password placeholder, which the host fills in for the
+// password's own sites; the script never reads it.
+priv fn js_http_shape(r: plugin.HttpRequest, session: bool) -> bool {
+    if r.headers.len() > JS_MAX_HTTP_HEADERS || r.body.len() > JS_MAX_HTTP_BODY_BYTES { return false }
+    if if session { !r.query.is_empty() } else { r.query.len() > JS_MAX_HTTP_QUERY } { return false }
+    if r.method == "GET" || r.method == "HEAD" {
+        if !r.body.is_empty() { return false }
+    } else if r.method != "POST" && r.method != "PUT" && r.method != "PATCH" && r.method != "DELETE" { return false }
+    for header in r.headers {
+        let name = header.name
+        if !plugin.header_name_valid(name) || !plugin.header_value_valid(header.value) || plugin.header_is_reserved(name) { return false }
+        for i in 0..name.len() { if std.text.is_ascii_upper(name.byte(i)) { return false } }
+        if (name == "authorization" || name == "cookie") && !header.value.contains("{secret:") { return false }
+        if name == "upgrade" || name == "te" || name == "trailer" || name.starts_with("proxy-") { return false }
+    }
+    true
+}
+
+priv fn js_permitted(call: plugin.HostCall, approved: plugin.Grants, gesture: bool, options: JsCallOptions = JsCallOptions {}) -> bool {
+    let session = options.session
+    match call {
+        .Extension(request) => approved.allows(request.right()) && match request {
+            .Run { program, .. } => gesture && approved.runs(program)
+            .AskAi { .. } | .StartCommand { .. } | .SnippetAdd { .. } => gesture
+            .Notification { .. } | .SnippetRead { .. } => true
+            .FolderList { .. } | .FolderRead { .. } => !session && plugin.folder_refusal(approved, request) is .None
+            .FolderSave { .. } | .FolderChange { .. } => gesture && !session && plugin.folder_refusal(approved, request) is .None
+            .AppScript { app, script } => gesture && !session && plugin.app_refusal(approved, app, script) is .None
+            _ => false
+        }
+        .HttpSend(r) if r.method == plugin.TALK => !session && approved.talks(r.url)
+        .HttpSend(r) => js_http_shape(r, session) && r.sink is .Memory && r.timeout_ms <= JS_MAX_HTTP_TIMEOUT_MS && r.timeout_ms > 0
+            && r.secret_key.is_empty() && r.secret_prefix.is_empty()
+            && r.secret_header.is_empty() && plugin.url_host_allowed(r.url, approved.http)
+        .ShellOpenUrl { url } => gesture && plugin.url_scheme_allowed(url, approved.open_schemes)
+        .ClipRead { max_bytes } => gesture && max_bytes <= JS_MAX_CLIP_BYTES
+        .ClipWrite { clip, ttl_ms } => gesture && ttl_ms == 0 && clip.html.is_empty() && !clip.concealed
+        .ClipPaste { clip, hide } => gesture && hide && clip.html.is_empty() && !clip.concealed
+        .StoreCommit { ops, expect_rev } => ops.len() == 1 && ops[0].value.is_some() && expect_rev is .None
+        .StoreScan { prefix, limit, .. } => session && prefix == "local:" && limit <= JS_MAX_SCAN_KEYS
+        .StoreClearPrefix { prefix } => session && (prefix == "local:" || prefix.starts_with("cache:"))
+        .StoreGet { .. } | .NotifyToast { .. } => true
+        .SecretGet { .. } | .SecretSet { .. } | .SecretDelete { .. } => true
+        _ => false
+    }
+}
+
+priv fn js_answer(run: JsRun, reply: plugin.HostReply) -> bool {
+    let bytes = plugin.encode_host_reply(reply)
+    let limit = if run.file == "session.ray.js" { JS_MAX_SMALL_REPLY_BYTES } else { JS_MAX_REPLY_BYTES }
+    if bytes.len() > limit {
+        return js_step(run, .Answer(plugin.encode_host_reply(.Err(plugin.Error { kind: .Quota, detail: "Script reply too large" })))).is_some()
+    }
+    js_step(run, .Answer(move bytes)).is_some()
+}
+
+/// Main thread only. Deliver effects through the same launcher handlers as
+/// WASM. Return true when a call was consumed; an HTTP call suspends the guest.
+priv fn js_poll_connected(run: JsRun, mut broker: JsBroker, turn: plugin.host.TurnInput, mut out: plugin.host.TurnOutcome) -> bool needs { plugin.host.Entropy, plugin.host.Persistence, plugin.host.Broker } {
+    js_dispatch_connected(run, mut broker, turn, mut out, run.gesture)
+}
+
+priv fn js_dispatch_connected(run: JsRun, mut broker: JsBroker, turn: plugin.host.TurnInput, mut out: plugin.host.TurnOutcome, gesture: bool) -> bool needs { plugin.host.Entropy, plugin.host.Persistence, plugin.host.Broker } {
+    let .Some(.Call(call)) = js_step(run, .Dispatch) else { return false }
+    if !js_permitted(call, broker.approved, gesture, session: run.file == "session.ray.js") {
+        let refusal = plugin.HostReply.Err(plugin.Error { kind: .Denied, detail: "Script call not granted" })
+        plugin.host.note_use(mut out, broker.host.described, call, refusal)
+        return js_answer(run, refusal)
+    }
+    let origin: plugin.host.CallOrigin = if gesture { .User } else { .Automatic }
+    let reply = plugin.host.dispatch_connected(mut broker.host, call, turn, origin, 0, mut out)
+    if (call is .HttpSend(_) || call is .Extension(_)) && reply is .Req(id) {
+        if js_step(run, .Wait(id)) is .None && broker.host.finish_http(id) { out.effects.push(.HttpCancel(id)) }
+        return true
+    }
+    js_answer(run, reply)
+}
+
+priv fn js_pending_http(run: JsRun) -> Option<plugin.ReqId> {
+    std.sync.Shared.with_mutex<JsPhase, Option<plugin.ReqId>>(run.phase, |mut p: JsPhase| -> Option<plugin.ReqId> {
+        match p { .Http(id) => .Some(id), .Done { pending, .. } => pending, _ => .None }
+    })
+}
+
+/// The answer to a request the launcher carried out beside the loop (plugin_later.blood).
+pub fn js_answered(run: JsRun, mut broker: JsBroker, id: plugin.ReqId, reply: plugin.HostReply) -> bool {
+    if js_pending_http(run) != .Some(id) || !broker.host.finish_http(id) { return false }
+    // The script's side of the pipe holds no more than this.
+    if reply is .Bytes(data) && data.len() > JS_MAX_ANSWER_BYTES {
+        return js_answer(run, .Err(plugin.Error { kind: .Quota, detail: "a script reads files up to 1 MiB" }))
+    }
+    js_answer(run, reply)
+}
+
+pub fn js_http_done(run: JsRun, mut broker: JsBroker, id: plugin.ReqId, answer: Result<plugin.HttpResponse, plugin.Error>) -> bool {
+    // A script gets up to 1 MiB (a Raycast session 65 000 bytes). An answer to a request that may
+    // echo a password is searched on the main loop, so there it stays at 65 000 bytes too.
+    let session = run.file == "session.ray.js"
+    let small = session || broker.host.answer_has_forms(id)
+    let limit = if small { JS_MAX_SMALL_ANSWER_BYTES } else { JS_MAX_ANSWER_BYTES }
+    let too_large = answer is .Ok(r) && r.body.len() > limit
+    let capped = if too_large { Result<plugin.HttpResponse, plugin.Error>.Err(plugin.Error { kind: .Quota, detail: "HTTP body too large" }) } else { answer.clone() }
+    // Take every form of a filled-in password out before the script sees the answer.
+    let result = broker.host.scrub_result(id, capped)
+    if js_pending_http(run) != .Some(id) || !broker.host.finish_http(id) { return false }
+    match result {
+        .Ok(response) => {
+            if response.body.len() > limit { return js_answer(run, .Err(plugin.Error { kind: .Quota, detail: "HTTP body too large" })) }
+            if session {
+                let payload = plugin.cbor_encode(.Array([.Uint(response.status.to_u64()), .Bytes(response.body.clone())]))
+                return js_answer(run, .Bytes(move payload))
+            }
+            let headers: Vec<plugin.Cbor> = []
+            for h in response.headers { headers.push(.Array([.Text(h.name.clone()), .Text(h.value.clone())])) }
+            let payload = plugin.cbor_encode(.Array([.Uint(response.status.to_u64()), .Array(move headers), .Bytes(response.body.clone())]))
+            js_answer(run, .Bytes(move payload))
+        }
+        .Err(err) => js_answer(run, .Err(err.clone()))
+    }
+}
+
+priv fn js_retire_http(run: JsRun, mut broker: JsBroker, mut out: plugin.host.TurnOutcome) {
+    if js_pending_http(run) is .Some(id) && broker.host.finish_http(id) { out.effects.push(.HttpCancel(id)) }
+}
+
+/// On supersession cancel the launcher's HTTP request too, if any.
+pub fn js_abort(run: JsRun, mut broker: JsBroker, mut out: plugin.host.TurnOutcome) {
+    js_retire_http(run, mut broker, mut out)
+    let _ = js_step(run, .Cancel)
+}

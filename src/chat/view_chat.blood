@@ -1,0 +1,719 @@
+/// Native macOS 26 Liquid Glass Agent Chat view as a calm editorial transcript on the glass: a
+/// borderless Context Chip, viewport-culled single-line Markdown (<= 80 B spans for 100% CoreText
+/// line-cache hits), a quiet tonal wash behind each prompt, assistant prose as pure type, borderless
+/// recessed code fences, one quiet status line per turn (`chat_status.blood`), a 2 pt danger bar for
+/// errors, and the floating scroll-to-latest control. Text sits on the text line, washes on the plate line.
+namespace switchblade
+
+/// Every transcript glyph (prompt, prose, headings, code, chip icon, status line) starts on the
+/// shared text line; every wash (prompt, code block) starts PAD_INNER outside it, on the plate
+/// line, exactly like a launcher row pill around its icon. The chip is a control in a strip, so its
+/// box starts on the text line like the other views' chips and tabs.
+priv const CHAT_PAD_X: f32 = SPINE_X
+priv const CHAT_WASH_X: f32 = INSET_OUTER
+priv const CHAT_WASH_W: f32 = PANEL_W - INSET_OUTER * 2.0
+priv const CHAT_CHIP_TEXT_X: f32 = 26.0
+priv const CHAT_CHIP_Y: f32 = LIST_TOP
+priv const CHAT_CHIP_H: f32 = STRIP_H
+priv const CHAT_VP_TOP_CHIP: f32 = STRIP_LIST_TOP
+/// SF Symbol for Chat's footer and empty state: two speech bubbles, a conversation.
+priv const CHAT_SYMBOL: str = "bubble.left.and.text.bubble.right"
+/// Transcript bottom: the shared `LIST_BOTTOM` clip edge, where the bottom fade ends.
+priv const CHAT_VP_BOTTOM: f32 = LIST_BOTTOM
+
+/// Where the parts of a transcript stop: the panel's edge, or the lower edge of a chat window, which can be taller.
+@budget(max_heap_allocs: 0)
+priv fn chat_end_y(clip: ui.Rect) -> f32 { std.num.max(CHAT_VP_BOTTOM, clip.bottom()) }
+
+/// How wide the plates of a transcript are: the panel's width, or that of a wider chat window. The
+/// layout breaks tables and code at the same width.
+@budget(max_heap_allocs: 0)
+priv fn chat_wash_w(clip: ui.Rect) -> f32 { std.num.max(CHAT_WASH_W, clip.right() - INSET_OUTER - CHAT_WASH_X) }
+
+/// The first wash stands on the viewport's top, as the first row of a list does.
+priv const CHAT_VP_PAD_TOP: f32 = 0.0
+/// Keeps the newest line clear of the 34 pt bottom fade.
+priv const CHAT_VP_PAD_BOT: f32 = 24.0
+priv const CHAT_LATEST_X: f32 = 335.0
+priv const CHAT_LATEST_Y: f32 = 382.0
+priv const CHAT_LATEST_W: f32 = 80.0
+priv const CHAT_LATEST_H: f32 = 22.0
+priv const CHAT_FENCE_COPY_W: f32 = 52.0
+priv const CHAT_FENCE_COPY_H: f32 = 20.0
+/// Code, commands and paths, in the mono face.
+priv const TYPE_CODE: f32 = 12.0
+priv const CHAT_PILL_INSET: f32 = 4.0
+priv const CHAT_PILL_TAIL: f32 = 5.0
+
+/// Header: back button, composer, and a compact status pill only when something needs attention
+/// (failed) or while steering; live progress lives in the quiet status line instead.
+priv fn chat_emit_header(
+    mut vs: LauncherViewState,
+    chat: ChatState,
+    query: str,
+    query_w_pt: f32,
+    opts: FrameOptions,
+    actions_open: bool,
+    full_clip: ui.Rect,
+) needs { TextMeasure } {
+    let is_live: bool = ChatState.is_live(chat)
+    let adopted_busy: bool = chat.adopted_status is OcStatus.Busy
+    let adopted: bool = ChatState.is_adopted(chat)
+    let status_lbl: str = chat_status_pill_label(chat)
+    let show_pill: bool = status_lbl.len() > 0
+    let is_fail: bool = status_lbl == "Failed"
+    let pill_r = header_pill_rect(if show_pill { header_pill_lead_w(status_lbl) } else { 0.0 })
+    let model_lbl: str = chat_model_pill_label(chat)
+    let model_r = if model_lbl.len() > 0 { chat_model_pill_rect(chat) } else { ui.Rect.zero() }
+    let reserve_w = if show_pill && model_r.w > 0.0 {
+        pill_r.w + 8.0 + model_r.w
+    } else if model_r.w > 0.0 {
+        model_r.w
+    } else {
+        pill_r.w
+    }
+    let ph: str = if adopted {
+        if chat.turns.len() == 0 { "Steer session…" } else { "Steer follow-up…" }
+    } else {
+        if ai_command_staged(chat) { command_label(chat) } else if chat.turns.len() == 0 { "Ask anything…" } else { "Ask a follow-up…" }
+    }
+    view_emit_mode_header(mut vs, query, query_w_pt, ph, reserve_w, SearchInputOptions { fixed: ai_command_staged(chat), sel_all: opts.query_sel_all, hide_caret: actions_open || chat.picker.open }, full_clip)
+    if model_r.w > 0.0 {
+        view_emit_header_pill(mut vs, model_r, HeaderPill {
+            label: view_fit_text(model_lbl, model_r.w - 16.0, TYPE_CHIP, 1),
+            fill: if chat.picker.open { GlassTone.ControlLit } else { GlassTone.Card },
+            ink: Ink.Quiet,
+        }, full_clip)
+    }
+    if show_pill {
+        let busy: bool = adopted_busy || is_live || ChatState.needs_permission(chat)
+        let sig = if is_fail { Signal.Danger }
+            else if busy { Signal.Ok }
+            else { Signal.Halo }
+        let ink = if is_fail { Ink.Quiet }
+            else if busy { Ink.Ok }
+            else { Ink.Quiet }
+        view_emit_header_pill(mut vs, pill_r, HeaderPill {
+            label: status_lbl,
+            lead: PillLead.Dot { signal: sig },
+            fill: GlassTone.Card,
+            ink,
+        }, full_clip)
+    }
+}
+
+priv fn chat_emit_context_chip(mut vs: LauncherViewState, chat: ChatState, full_clip: ui.Rect) {
+    let adopted: bool = ChatState.is_adopted(chat)
+    let lbl: str = chat_clamp_80(chat_active_chip_label(chat))
+    let r = chat_chip_rect(chat)
+    let dismissible: bool = chat_chip_is_dismissible(chat)
+    let is_secure: bool = !adopted && chat.ctx.status == AxStatus.ExcludedSecure && !dismissible
+    view_fill(mut vs, r, full_clip, CHAT_CHIP_H * 0.5, view_glass_themed(vs.th, if is_secure { GlassTone.Card } else { GlassTone.ChipActive }))
+    let sym: str = if adopted {
+        chat.adopted_status.symbol()
+    } else if is_secure {
+        "lock.shield"
+    } else if chat.ctx.file is .Some {
+        "doc"
+    } else if chat.ctx.from_clipboard {
+        "doc.on.clipboard"
+    } else {
+        "text.quote"
+    }
+    let sym_ink: Ink = if adopted {
+        match chat.adopted_status {
+            OcStatus.Permission => Ink.Warn
+            OcStatus.Busy => Ink.Ok
+            OcStatus.Idle => Ink.AccentSoft
+        }
+    } else if is_secure {
+        Ink.Faint
+    } else {
+        Ink.AccentSoft
+    }
+    view_emit_icon(
+        mut vs, r.offset(PAD_INNER, 6.0).with_w(12.0).with_h(12.0),
+        full_clip, sym, ICON_SF_SYMBOL, 1, 10.5,
+        IconTint.Role { ink: sym_ink, state: State.Rest },
+    )
+    let tail: f32 = if dismissible { 30.0 } else { 12.0 }
+    view_ink_text(
+        mut vs, r.offset(CHAT_CHIP_TEXT_X, 2.0).with_w(r.w - CHAT_CHIP_TEXT_X - tail + 6.0).with_h(20.0),
+        full_clip, lbl, TYPE_CHIP, 1, 0,
+        if is_secure { Ink.Faint } else { Ink.Quiet },
+        if is_secure { State.Rest } else { State.Selected },
+    )
+    if dismissible {
+        let dr = chat_chip_dismiss_rect(chat)
+        view_emit_icon(
+            mut vs, dr.inset(7.0).with_w(10.0).with_h(10.0),
+            full_clip, "xmark", ICON_SF_SYMBOL, 2, 9.0,
+            IconTint.Role { ink: Ink.Faint, state: State.Selected },
+        )
+    }
+}
+
+/// Entry settle for a newly arrived block at progress `p`: its opacity (0.45 → 1) and how far below its
+/// resting place it still sits (3 pt → 0), both on a cubic ease-out.
+@budget(max_heap_allocs: 0)
+priv fn chat_entry_fx(p: f32) -> (f32, f32) {
+    let e = chat_ease_out(p)
+    (0.45 + 0.55 * e, 3.0 * (1.0 - e))
+}
+
+/// Entry progress of the line or wash spanning `y`: the newest prompt settles from `user_born_ns`, the
+/// answer under it from `resp_born_ns`; everything older is at rest.
+@budget(max_heap_allocs: 0)
+priv fn chat_entry_p(chat: ChatState, y: f32, clock: ChatClock) -> f32 {
+    let n = chat.cards.len()
+    if n == 0 || !clock.motion { return 1.0 }
+    let newest = chat.cards[n - 1]
+    if y >= newest.bot_y {
+        chat_anim_p(chat.motion.resp_born_ns, CHAT_ENTRY_NS, clock)
+    } else if y >= newest.top_y {
+        chat_anim_p(chat.motion.user_born_ns, CHAT_ENTRY_NS, clock)
+    } else {
+        1.0
+    }
+}
+
+/// One quiet borderless tonal wash per turn behind the user's prompt; the newest settles in with its prompt.
+priv fn chat_emit_cards(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, vp_clip: ui.Rect, scroll_y: f32, clock: ChatClock) {
+    let sy = snap_scroll_y(scroll_y)
+    let base_fade = vs.fade
+    for card in chat.cards {
+        let (a, dy) = chat_entry_fx(chat_entry_p(chat, card.top_y, clock))
+        let top: f32 = vp_top + CHAT_VP_PAD_TOP + card.top_y - sy + dy
+        let bot: f32 = vp_top + CHAT_VP_PAD_TOP + card.bot_y - sy + dy
+        if bot >= vp_top && top <= chat_end_y(vp_clip) {
+            vs.fade = base_fade * a
+            view_fill(mut vs, ui.Rect { x: CHAT_WASH_X, y: top, w: chat_wash_w(vp_clip), h: bot - top }, vp_clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Card))
+        }
+    }
+    vs.fade = base_fade
+}
+
+/// Borderless recessed code containers: a 28 pt header row (language tag, Copy pill) one quiet
+/// luminance step above the code body, with no rim and no rule between them.
+priv fn chat_emit_fences(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, vp_clip: ui.Rect, scroll_y: f32, clock: ChatClock) {
+    let sy = snap_scroll_y(scroll_y)
+    let base_fade = vs.fade
+    for fence in chat.fences {
+        let (a, dy) = chat_entry_fx(chat_entry_p(chat, fence.top_y, clock))
+        let fy_top: f32 = vp_top + CHAT_VP_PAD_TOP + fence.top_y - sy + dy
+        let fy_bot: f32 = vp_top + CHAT_VP_PAD_TOP + fence.bot_y - sy + dy
+        if fy_bot >= vp_top && fy_top <= chat_end_y(vp_clip) {
+            vs.fade = base_fade * a
+            let fence_r = ui.Rect { x: CHAT_WASH_X, y: fy_top, w: chat_wash_w(vp_clip), h: fy_bot - fy_top }
+            view_fill(mut vs, fence_r, vp_clip, RADIUS_INNER, vs.th.surface_row(Surface.Sunken, State.Rest).with_alpha(0.62))
+            let (hdr, _) = fence_r.split_top(CHAT_FENCE_HDR_H, 0.0)
+            let hdr_y0 = std.num.max(hdr.y, vp_clip.y)
+            let hdr_y1 = std.num.min(hdr.bottom(), vp_clip.bottom())
+            if hdr_y1 > hdr_y0 {
+                let hdr_clip = ui.Rect { x: vp_clip.x, y: hdr_y0, w: vp_clip.w, h: hdr_y1 - hdr_y0 }
+                view_fill(mut vs, fence_r, hdr_clip, RADIUS_INNER, view_glass_themed(vs.th, GlassTone.Card))
+            }
+            view_box(mut vs, fence_r, vp_clip, RADIUS_INNER, RULE_W, ui.Color.clear(), vs.th.ember(.CardRing, vs.more_contrast))
+            let is_copied: bool = chat.copied_fence_idx is .Some(ci) && ci == fence.idx
+            let cr = chat_fence_copy_rect(fence, vp_top, scroll_y).offset(chat_wash_w(vp_clip) - CHAT_WASH_W, dy)
+            let copy_hov = view_track_hover(mut vs, cr)
+            view_fill(mut vs, cr, vp_clip, 6.0, view_glass_themed(vs.th, if is_copied { GlassTone.AccentFill } else if copy_hov { GlassTone.ControlLit } else { GlassTone.ChipActive }))
+            view_ink_text(
+                mut vs, cr, vp_clip, if is_copied { "Copied" } else { "Copy" }, TYPE_CHIP, 1, 1,
+                if is_copied { Ink.AccentSoft } else { Ink.Text }, State.Rest,
+            )
+        }
+    }
+    vs.fade = base_fade
+}
+
+/// Font size per line kind: 12 pt fence tag, SF Mono code and chips, heading scale, or 13.5 pt prose.
+priv fn chat_span_size(line: ChatLine, sp: ChatSpan) -> f32 {
+    if line.is_fence_header || line.in_fence || sp.is_code_chip { TYPE_CODE }
+    else if line.heading_level > 0 { chat_heading_size(line.heading_level) }
+    else { CHAT_BODY_PT }
+}
+
+/// Layout indent the view takes back so prompt and code text land on the spine: `chat_md` insets
+/// them inside a wash that started on the spine, and the washes now start PAD_INNER outside it.
+priv fn chat_line_outdent(line: ChatLine) -> f32 {
+    if line.is_user_header { CHAT_CARD_PAD_X }
+    else if line.in_fence || line.is_fence_header { CHAT_FENCE_PAD_X }
+    else { 0.0 }
+}
+
+/// The marker is a separate rail, not a directional fragment. Measure the
+/// visual runs for the mirrored right edge using the same faces as paint.
+priv fn chat_rtl_width(line: ChatLine) -> f32 needs { TextMeasure } {
+    let w: f32 = 0.0
+    for i in 0..line.paint.len() {
+        let part = line.paint[i]
+        let sp = line.spans[part.style]
+        let size = chat_span_size(line, sp)
+        let advance = if part.emoji { chat_emoji_w(size) } else { view_text_w(part.text, size, sp.weight.to_u64()) }
+        w = w + advance
+        if part.leading_spaces > 0 { w = w + part.leading_spaces.to_f32() * view_text_w(" ", size, sp.weight.to_u64()) }
+        if sp.is_code_chip && (i == 0 || line.paint[i - 1].style != part.style) {
+            w = w + CHAT_PILL_TAIL + CHAT_PILL_INSET
+        }
+    }
+    w
+}
+
+/// Draw the visible lines. Multi-span lines advance by real CoreText widths so bold runs and
+/// inline-code pills sit flush; the first span (and the body after a list marker) keeps its
+/// layout x so hanging indents stay on their spines.
+priv fn chat_emit_lines(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, vp_clip: ui.Rect, scroll_y: f32, clock: ChatClock) needs { TextMeasure } {
+    let sy = snap_scroll_y(scroll_y)
+    let base_fade = vs.fade
+    let search_y = std.num.max(sy - CHAT_VP_PAD_TOP, 0.0)
+    let first: u64 = chat_first_visible_line(chat.lines, search_y)
+    let n: u64 = chat.lines.len()
+    for i: u64 in first..n {
+        let line = chat.lines[i]
+        let (fx_a, fx_dy) = chat_entry_fx(chat_entry_p(chat, line.y_pt, clock))
+        let ly: f32 = vp_top + CHAT_VP_PAD_TOP + line.y_pt - sy + fx_dy
+        if ly > chat_end_y(vp_clip) { break () }
+        vs.fade = base_fade * fx_a
+        if ly + line.h_pt >= vp_top {
+            if chat_emit_line_chrome(mut vs, line, ly, vp_clip) { continue }
+            if chat_sel_non_empty(chat.sel) && chat.sel.anchor.line < n && chat.lines[chat.sel.anchor.line].column == line.column { chat_emit_line_selection(mut vs, chat.sel, i, line, ly, vp_clip) }
+            let painted = line.paint.len() > 0
+            let rail = CHAT_PAD_X - chat_line_outdent(line)
+            let first: u64 = if line.spans.len() > 0 && line.spans[0].is_marker { 1 } else { 0 }
+            if first == 1 {
+                let marker = line.spans[0]
+                let left = rail + marker.x_pt
+                let marker_w = if marker.text == "•" { CHAT_BULLET_W } else { std.num.max(marker.w_pt + CHAT_LIST_NUM_GAP, CHAT_LIST_NUM_W) }
+                let x = if line.rtl { PANEL_W - left - marker_w } else { left }
+                let r = ui.Rect.new(x, ly, marker_w, line.h_pt)
+                view_ink_text(mut vs, r, vp_clip, marker.text, chat_span_size(line, marker), marker.weight,
+                    if line.rtl { 2 } else { 0 }, marker.ink, State.Rest)
+            }
+            if first >= line.spans.len() { continue }
+            let ns = if painted { line.paint.len() } else { line.spans.len() - first }
+            let start = rail + line.spans[first].x_pt
+            let sx = if line.rtl { std.num.max(rail, PANEL_W - start - chat_rtl_width(line)) } else { start }
+            let chip_x: f32 = 0.0
+            for si: u64 in 0..ns {
+                let idx = if painted { line.paint[si].style } else { first + si }
+                let sp = line.spans[idx]
+                let emoji = painted && line.paint[si].emoji
+                let text = if painted { line.paint[si].text } else { sp.text }
+                let fsz: f32 = chat_span_size(line, sp)
+                let wt: u8 = sp.weight
+                let at_line_start: bool = si == 0
+                let chip_start = !painted || at_line_start || line.paint[si - 1].style != idx
+                let chip_end = !painted || si + 1 == ns || line.paint[si + 1].style != idx
+                if sp.is_code_chip && chip_start {
+                    if line.rtl { sx = sx + CHAT_PILL_TAIL }
+                    else if !at_line_start { sx = sx + CHAT_PILL_INSET }
+                    chip_x = sx - CHAT_PILL_INSET
+                }
+                if painted && line.paint[si].leading_spaces > 0 {
+                    sx = sx + line.paint[si].leading_spaces.to_f32() * view_text_w(" ", fsz, wt.to_u64())
+                }
+                let need_w = si + 1 < ns || sp.is_code_chip || painted || sp.is_strike || sp.url.len() > 0
+                let w_pt = if emoji { chat_emoji_w(fsz) }
+                    else if need_w { view_text_w(text, fsz, wt.to_u64()) } else { sp.w_pt }
+                if sp.is_code_chip && chip_end {
+                    let chip = ui.Rect.new(chip_x, ly + (line.h_pt - 18.0) * 0.5, sx + w_pt + CHAT_PILL_INSET - chip_x, 18.0)
+                    view_fill(mut vs, chip, vp_clip, 5.0, view_glass_themed(vs.th, GlassTone.ChipActive))
+                }
+                let draw_y: f32 = if line.is_fence_header { ly + 4.0 }
+                    else if sp.is_code_chip || line.in_fence { ly + 0.5 }
+                    else { ly }
+                let draw_h: f32 = if line.is_fence_header { 20.0 } else { line.h_pt }
+                let box_w = std.num.max(PANEL_W - sx, w_pt + 12.0)
+                if emoji {
+                    // The atlas includes a transparent margin around the glyph.
+                    let side = fsz * 1.4
+                    let slot = ui.Rect.new(sx + (w_pt - side) * 0.5, draw_y + (draw_h - side) * 0.5 - 0.5, side, side)
+                    view_emit_icon(mut vs, slot, vp_clip, text, ICON_EMOJI, 0, side, IconTint.Native)
+                } else {
+                    chat_emit_styled_span(mut vs, sp, text, sx, draw_y, draw_h, w_pt, box_w, fsz, !sp.is_code_chip && si + 1 == ns, vp_clip,
+                        if line.is_user_header { State.Selected } else { State.Rest })
+                }
+                sx = sx + w_pt
+                if sp.is_code_chip && chip_end { sx = sx + (if line.rtl { CHAT_PILL_INSET } else { CHAT_PILL_TAIL }) }
+            }
+        }
+    }
+    vs.fade = base_fade
+}
+
+/// The failure notice as wrapped type on the glass beside a 2 pt danger bar: no card, no red frame.
+/// Positioned strictly below the transcript (accounted for by `ChatState.error_h`) so it never overlaps.
+priv fn chat_emit_error_card(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, vp_clip: ui.Rect, scroll_y: f32) {
+    let msg_w: f32 = CHAT_CONTENT_W - 54.0
+    let lines = chat_wrap_error_lines(chat.error_msg, msg_w)
+    let n = std.num.max(lines.len(), 1)
+    let body_h: f32 = n.to_f32() * CHAT_ERR_LINE_H
+    let bar_h: f32 = body_h + 23.0
+    let base_y: f32 = if chat.turns.len() == 0 {
+        vp_top + (CHAT_VP_BOTTOM - vp_top) * 0.5 - (bar_h + 8.0) * 0.5
+    } else {
+        vp_top + CHAT_VP_PAD_TOP + chat.total_h - snap_scroll_y(scroll_y) + chat_error_lead(chat)
+    }
+    if base_y > chat_end_y(vp_clip) || base_y + bar_h + 8.0 < vp_top { return () }
+    view_emit_icon(
+        mut vs, ui.Rect { x: ICON_CENTER_X - 8.0, y: base_y + 8.0, w: 16.0, h: 16.0 },
+        vp_clip, "exclamationmark.triangle.fill", ICON_SF_SYMBOL, 1, 13.5,
+        IconTint.Role { ink: Ink.Danger, state: State.Rest },
+    )
+    let msg_r = ui.Rect { x: ROW_TEXT_X, y: base_y + 6.0, w: msg_w, h: 20.0 }
+    for i: u64 in 0..lines.len() {
+        view_ink_text(
+            mut vs, msg_r.offset(0.0, i.to_f32() * CHAT_ERR_LINE_H),
+            vp_clip, lines[i], TYPE_BODY, 1, 0, Ink.Text, State.Rest,
+        )
+    }
+}
+
+priv fn chat_emit_scrollbar(mut vs: LauncherViewState, chat: ChatState, vp_top: f32, full_clip: ui.Rect, scroll_y: f32) {
+    let vp_h: f32 = chat_viewport_h(chat)
+    let max_s: f32 = ChatState.max_scroll(chat, vp_h)
+    let content_h: f32 = ChatState.content_h(chat, vp_h)
+    let frac: f32 = if content_h > 0.0 { vp_h / content_h } else { 1.0 }
+    let track_x: f32 = PANEL_W - SCROLLBAR_X_INSET
+    let span: f32 = CHAT_VP_BOTTOM - vp_top
+    view_scroll_ink(mut vs, chat_scroll_clip(vp_top), scroll_y, max_s)
+    view_emit_overlay_scrollbar(mut vs, track_x, vp_top + 4.0, span - 8.0, scroll_y, max_s, frac, vs.sb_alpha, full_clip)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_scroll_clip(top: f32) -> ui.Rect {
+    ui.Rect.new(0.0, top, PANEL_W, CHAT_VP_BOTTOM - top)
+}
+
+priv fn chat_setup_action_label(conn: OcConnState) -> str {
+    match conn {
+        OcConnState.OfflineInstalled => "Start OpenCode"
+        OcConnState.OfflineMissing => "Get OpenCode"
+        OcConnState.AuthRequired => "Enter Password"
+        OcConnState.NoModels => "Open OpenCode"
+        OcConnState.Unknown | OcConnState.Connected => ""
+    }
+}
+
+priv fn chat_emit_empty_state(mut vs: LauncherViewState, chat: ChatState, vp_clip: ui.Rect) needs { TextMeasure } {
+    let enter = if std.os.windows() { "Enter" } else { "↵" }
+    if ChatState.is_adopted(chat) {
+        let msg = if chat.adopted_dir.len() > 0 {
+            "${chat.adopted_dir} · Type a message and press $enter to steer"
+        } else {
+            "Type a message and press $enter to steer"
+        }
+        view_emit_empty_state(mut vs, EmptyState { fixed: true, symbol: "terminal.fill", headline: chat_clamp_80(chat.adopted_title), message: msg, hint_label: "Open in OpenCode", hint_keys: "⌘J" }, vp_clip)
+        return ()
+    }
+    if !chat_uses_oc(chat) {
+        view_emit_empty_state(mut vs, EmptyState { fixed: true, symbol: "terminal.fill", headline: "Ask ${agent_label(chat)}", message: if chat.agent.backend is .Some(id) && id != AcpBackendId.Pi { "This assistant may use its own tools without asking in Keystack." } else { "Type a message and press $enter to send" } }, vp_clip)
+        return ()
+    }
+    match chat.server.conn {
+        OcConnState.NoModels => view_emit_empty_state(mut vs, EmptyState {
+            symbol: "cpu",
+            headline: "No models available",
+            message: "Open OpenCode to add a provider or enable a model",
+            hint_label: "Open OpenCode",
+            hint_keys: "↵",
+        }, vp_clip)
+        OcConnState.AuthRequired => view_emit_empty_state(mut vs, EmptyState {
+            symbol: "key",
+            headline: "Password required",
+            message: "Enter your OpenCode server password in Settings",
+            hint_label: "Enter Password",
+            hint_keys: "↵",
+        }, vp_clip)
+        OcConnState.OfflineInstalled => view_emit_empty_state(mut vs, EmptyState {
+            symbol: "bolt.slash",
+            headline: "OpenCode isn’t running",
+            message: "Start OpenCode to chat and run AI commands",
+            hint_label: "Start OpenCode",
+            hint_keys: "↵",
+        }, vp_clip)
+        OcConnState.OfflineMissing => view_emit_empty_state(mut vs, EmptyState {
+            symbol: CHAT_SYMBOL,
+            headline: "Ask AI needs a helper program",
+            message: "OpenCode is free and includes AI models. Everything else works without it.",
+            hint_label: "Get OpenCode",
+            hint_keys: "↵",
+        }, vp_clip)
+        OcConnState.Unknown | OcConnState.Connected => view_emit_empty_state(mut vs, EmptyState {
+            symbol: CHAT_SYMBOL,
+            headline: "Ask OpenCode",
+            message: "Type a question above and press $enter",
+        }, vp_clip)
+    }
+}
+
+priv fn chat_emit_model_picker(mut vs: LauncherViewState, chat: ChatState, full_clip: ui.Rect) needs { TextMeasure } {
+    let p = chat.picker
+    let (start, shown) = oc_picker_window(p.items.len(), p.sel, OC_MODEL_PICKER_ROWS)
+    let box_r = chat_picker_rect(shown)
+    // The list stands over the page: closed ground, with the shadow of the other menus.
+    encode_quad(
+        mut vs.buffers, box_r, full_clip, 0, 5, 12.0, RULE_W, vs.th.surface_row(Surface.Popover, State.Rest).with_alpha(1.0), view_glass_themed(vs.th, GlassTone.ChipRim),
+        16.0, 6.0, glass_sheet(vs.th, true).shadow_a * 0.75, vs.fade,
+    )
+    let in_r = ui.Rect { x: box_r.x + 10.0, y: box_r.y + 10.0, w: box_r.w - 20.0, h: 32.0 }
+    view_layer_box(mut vs, in_r, full_clip, LAYER_OV, RADIUS_CONTROL, if vs.more_contrast { ember_focus_w(vs.th.mode, true) } else { 1.0 }, view_glass_themed(vs.th, GlassTone.Control), if vs.more_contrast { form_field_edge(vs) } else { form_color(vs, .FieldRing) })
+    let show_q = p.query.len() > 0
+    view_ink_text(
+        mut vs, in_r.inset_xy(10.0, (in_r.h - 20.0) * 0.5),
+        full_clip, if show_q { p.query.clone() } else if chat_can_pick_assistant(chat) { "Assistant or Pi provider/model#level" } else { "Filter models or variants…" },
+        TYPE_LABEL, 0, RUN_OV, if show_q { Ink.Title } else { Ink.Faint }, State.Rest,
+    )
+    if shown == 0 {
+        let msg = if p.query == "history" || p.query.starts_with("history ") { "No saved or recent Pi chats match." }
+            else if chat.server.conn is OcConnState.OfflineInstalled && chat.server.models.len() == 0 { "Start OpenCode to load models." }
+            else if chat.server.models_loaded { "No matching models" } else { "Loading models from OpenCode…" }
+        let empty_r = chat_picker_row_rect(0)
+        view_ink_text(mut vs, empty_r.inset_xy(0.0, (empty_r.h - 20.0) * 0.5), full_clip, msg, TYPE_LABEL, 0, RUN_OV | 1, Ink.Faint, State.Rest)
+        return ()
+    }
+    for vi in 0..shown {
+        let idx = start + vi
+        let c = p.items[idx]
+        view_emit_model_choice_row(mut vs, chat_picker_row_rect(vi), c, idx == p.sel, chat_choice_selected(chat, c), full_clip, RUN_OV, if archive_history(p) { CHOICE_LEAD_PLAIN } else { CHOICE_LEAD_MARK })
+    }
+}
+
+/// What a question of the assistant adds to the footer that stands there already.
+@derive(Copy)
+priv struct FooterAsk {
+    on: bool = false
+    /// The whole answer is open: Back goes to the question.
+    full: bool = false
+}
+
+/// A word with its keys, without a pane. Returns where it ends.
+priv fn chat_left_hint(mut vs: LauncherViewState, x: f32, hint: FooterHint, clip: ui.Rect, y: f32 = FOOTER_CAP_Y, also: str = "") -> f32 needs { TextMeasure } {
+    let word = if hint.caption.is_empty() { texts_page(vs, hint.label) } else { hint.caption.clone() }
+    let keys_x = x + view_text_w(word, TYPE_LABEL, 0) + GAP_PART
+    let end = keys_x - GAP_KEY
+    // On the page it lies under the menu and the lists that open over it.
+    let over = y == FOOTER_CAP_Y
+    for i: u64 in 0..hint.keys.len() {
+        let key = view_key_label(vs.linux_keys, hint.keys[i])
+        let w = root_keycap_w(key)
+        view_emit_root_key(mut vs, end + GAP_KEY, y, w, key, clip, if over { LAYER_OV_ROUND } else { LAYER_BASE })
+        end += GAP_KEY + w
+    }
+    if !also.is_empty() {
+        // A second key that does the same.
+        let key = view_key_label(vs.linux_keys, also)
+        let w = root_keycap_w(key)
+        view_emit_root_key(mut vs, end + GAP_ITEM, y, w, key, clip, LAYER_OV_ROUND)
+        end += GAP_ITEM + w
+    }
+    let hit = ui.Rect.new(x - 6.0, y - 3.0, end - x + 12.0, 26.0)
+    let lit = view_track_hover(mut vs, hit)
+    let ink = if lit { Ink.Title } else if hint.primary { Ink.Text } else { Ink.Faint }
+    view_text(mut vs, ui.Rect.new(x, y, keys_x - x, 20.0), clip, word, size: TYPE_LABEL, align: if over { RUN_OV } else { 0 }, ink: ink, state: if hint.primary && !lit { State.Rest } else { State.Selected })
+    let speech = if word == hint.label { Option<(u32, u32, u64)>.None } else { footer_speech(mut vs, word) }
+    vs.footer_hits.push(FooterHit { rect: hit, label: hint.label.clone(), key: hint.keys[0].clone(), speech })
+    end
+}
+
+/// The way to what the page of a question cuts, at the cut: its keys end on the line of the other keys of the page.
+/// In English, as the question. Returns where it starts.
+priv fn chat_cut_hint(mut vs: LauncherViewState, y: f32, hint: FooterHint, clip: ui.Rect) -> f32 needs { TextMeasure } {
+    let was = vs.asks
+    vs.asks = true
+    let x = chat_cut_x(vs, hint)
+    let _ = chat_left_hint(mut vs, x, hint, clip, y)
+    vs.asks = was
+    x
+}
+
+priv fn chat_cut_x(vs: LauncherViewState, hint: FooterHint) -> f32 needs { TextMeasure } { ROOT_PILL_X + ROOT_PILL_W - PAD_INNER - footer_hint_w(vs, hint) }
+
+priv const CHAT_SAID_H: f32 = 28.0
+
+/// The part of the page the transcript is drawn in: while a message stands on its plate, whole lines above it.
+priv fn chat_page_clip(chat: ChatState, top: f32, sy: f32, words: str, latest: bool) -> ui.Rect needs { TextMeasure } {
+    let full = chat_scroll_clip(top)
+    if words.is_empty() { return full }
+    let most = chat_said_rect(words, latest).y - GAP_PART
+    let end = most
+    for line in chat.lines {
+        let y = top + CHAT_VP_PAD_TOP + line.y_pt - sy
+        if y < most && y + line.h_pt > most { end = std.num.min(end, y) }
+    }
+    full.with_h(std.num.max(end - top, 0.0))
+}
+
+/// Where a message stands while Stop is in the footer: on the line of "↓ Latest", or above it when that is there.
+priv fn chat_said_rect(words: str, latest: bool) -> ui.Rect needs { TextMeasure } {
+    let w = std.num.min(view_text_w(words, TYPE_LABEL, 1).ceil() + 2.0 * GAP_ITEM, PANEL_W - 2.0 * FOOTER_START)
+    let end = if latest { CHAT_LATEST_Y - GAP_PART } else { CHAT_LATEST_Y + CHAT_LATEST_H }
+    ui.Rect.new((PANEL_W - w) * 0.5, end - CHAT_SAID_H, w, CHAT_SAID_H)
+}
+
+/// A message while an answer is at work, or on the full answer of a question: on the plate of "↓ Latest", over the
+/// page. The footer keeps every word.
+priv fn chat_emit_said(mut vs: LauncherViewState, words: str, latest: bool, clip: ui.Rect) needs { TextMeasure } {
+    if words.is_empty() { return () }
+    let r = chat_said_rect(words, latest)
+    view_layer_box(mut vs, r, clip, 5, CHAT_SAID_H * 0.5, RULE_W, vs.th.surface_row(Surface.Popover, State.Rest).with_alpha(1.0), view_glass_themed(vs.th, GlassTone.ChipRim))
+    let line = r.inset_xy(GAP_ITEM, 4.0)
+    view_text(mut vs, line, clip, view_fit_text(words, line.w, TYPE_LABEL, 1), size: TYPE_LABEL, weight: 1, align: 1 | RUN_OV, ink: Ink.Title, state: State.Selected)
+}
+
+/// "↓ Latest" stands on the page.
+priv fn chat_latest_on(chat: ChatState) -> bool {
+    !chat.auto_scroll && ChatState.max_scroll(chat, chat_viewport_h(chat)) > 0.0
+}
+
+/// Footer: OpenCode (or Stop, or the toast) on the left spine; Send (primary), Open in OpenCode and Actions on the
+/// right spine. Paste and Save chat come with a finished answer and an empty field (`empty`): with words in it the
+/// same hints stand at the same places before and after the end, so a click aimed at Send never pastes.
+/// While the assistant asks they stay where they are, and Send is dimmed: Return answers the question. Back stands
+/// after Stop. A message never takes their place: it stands at Deny (ai_rows) or on the page (chat_emit_said).
+priv fn chat_emit_footer(mut vs: LauncherViewState, chat: ChatState, toast: str, empty: bool, full_clip: ui.Rect, ask: FooterAsk = FooterAsk {}) needs { TextMeasure } {
+    let send_lbl = if empty && chat.phase is .Failed && chat.turns.len() > 0 && chat.attachments.is_empty() { "Retry" } else if ChatState.is_adopted(chat) { "Steer" } else { "Send" }
+    let is_result = chat.result_title.len() > 0
+    let is_empty_setup = chat_uses_oc(chat) && !is_result && !ChatState.is_adopted(chat) && chat.turns.len() == 0 && oc_conn_needs_setup(chat.server.conn)
+    let hints: Vec<FooterHint> = []
+    if archive_history(chat.picker) {
+        hints = archive_hints(chat.picker)
+    } else if chat.picker.open && chat.picker.items.len() > 0 {
+        // The list takes every key: say what Return does in it.
+        hints = [FooterHint { label: "Choose", keys: ["↵"], primary: true }, FooterHint { label: "Back", keys: ["Esc"] }]
+    } else if ai_command_staged(chat) {
+        if chat.agent.backend is .None || chat.agent.backend is .Some(AcpBackendId.Pi) {
+            hints.push(FooterHint { label: "Send command", caption: "Send to ${agent_label(chat)}", keys: ["⌘", "↵"], primary: true })
+        }
+        hints.push(FooterHint { label: "Assistant", keys: ["⌘", "M"] })
+    } else if chat_file_picker_visible(chat) && chat.file_picker.items.len() > 0 {
+        hints.push(FooterHint { label: "Attach", keys: ["↵"], primary: true })
+        hints.push(FooterHint { label: "Dismiss", keys: ["Esc"] })
+    } else if !ask.on && chat_sel_non_empty(chat.sel) {
+        hints.push(FooterHint { label: "Copy Selection", keys: ["⌘", "C"], primary: true })
+        hints.push(FooterHint { label: "Quote", keys: ["⌘", "⇧", "R"] })
+    } else if is_result && empty {
+        if !ask.on && chat.phase == ChatPhase.Complete && ChatState.has_assistant_text(chat) {
+            hints.push(FooterHint { label: "Paste", keys: ["⌘", "↵"], primary: true })
+            if chat.review_original.len() > 0 { hints.push(FooterHint { label: "Insert below", keys: ["⌘", "⇧", "↵"] }) }
+            hints.push(FooterHint { label: "Copy", keys: ["⌘", "⇧", "C"] })
+        } else if chat.phase == ChatPhase.Failed && chat.turns.len() > 0 {
+            hints.push(FooterHint { label: "Retry", keys: ["⌘", "R"], primary: true })
+        }
+        hints.push(FooterHint { label: "Continue in Chat", keys: ["⇥"] })
+    } else if is_empty_setup {
+        hints.push(FooterHint { label: chat_setup_action_label(chat.server.conn), keys: ["↵"], primary: true })
+        if !(chat.server.conn is OcConnState.AuthRequired) {
+            hints.push(FooterHint { label: "Open Settings", keys: ["⌘", ","] })
+        }
+    } else {
+        // With an empty field Return sends nothing, at work and after an answer. A new chat still says what it is for.
+        if !empty || (!ask.on && (send_lbl == "Retry" || (!ChatState.is_live(chat) && chat.turns.len() == 0))) { hints.push(FooterHint { label: send_lbl, keys: ["↵"], primary: true }) }
+        if chat_can_pick_assistant(chat) {
+            hints.push(FooterHint { label: "Assistant", keys: ["⌘", "M"] })
+            // Once an answer is there its own actions need the room; these keys keep working.
+            if chat.turns.len() == 0 {
+                hints.push(FooterHint { label: "Attach path", keys: ["⌘", "⇧", "F"] })
+                hints.push(FooterHint { label: "History", keys: ["⌘", "⇧", "J"] })
+            }
+        }
+        if empty && !ask.on && !ChatState.is_live(chat) && ChatState.has_assistant_text(chat) { hints.push(FooterHint { label: "Paste", keys: ["⌘", "↵"], primary: true }) }
+        // OpenCode keeps its own sessions, and its footer has no room left for a toast.
+        if empty && !ask.on && !chat_uses_oc(chat) && chat.phase == ChatPhase.Complete && ChatState.has_assistant_text(chat) {
+            hints.push(FooterHint { label: "Save chat", keys: ["⌘", "S"] })
+        }
+        if chat_uses_oc(chat) && (ChatState.is_adopted(chat) || chat.turns.len() > 0 || chat.session_created) {
+            hints.push(FooterHint { label: "Open in OpenCode", keys: ["⌘", "J"] })
+        }
+    }
+    if !archive_history(chat.picker) { hints.push(footer_actions_hint()) }
+    view_root_footer_bar(mut vs, full_clip)
+    // The question is in English on purpose, and the whole footer under it is too.
+    if ask.on || ChatState.needs_permission(chat) { vs.asks = true }
+    let words = ask.on || ChatState.is_live(chat)
+    if words {
+        let end = chat_left_hint(mut vs, FOOTER_TEXT_X, FooterHint { label: "Stop", keys: ["⌘", "."], primary: true }, full_clip, FOOTER_CAP_Y, if ask.on { "" } else { "Esc" })
+        // Esc stops it too, until a question comes: then Esc goes back.
+        if ask.on && !chat.picker.open {
+            let back = FooterHint { label: "Back", caption: if ask.full { "Back to question" } else { "" }, keys: ["Esc"] }
+            let free = PANEL_W - SPINE_X + GAP_GROUP
+            for hint in hints { free -= footer_hint_w(vs, hint) + GAP_GROUP }
+            if end + GAP_GROUP + footer_hint_w(vs, back) + FOOTER_CLEAR > free { back.caption = "" }
+            let _ = chat_left_hint(mut vs, end + GAP_GROUP, back, full_clip)
+        }
+    }
+    if ask.on && !chat.picker.open {
+        for hint in mut hints { if hint.keys.contains("↵") { hint.off = true } }
+    }
+    let hints_l = view_emit_footer_hints(mut vs, hints, full_clip)
+    if !words {
+        let foot_lbl = if chat.result_title.len() > 0 {
+            chat.result_title.clone()
+        } else if ChatState.is_adopted(chat) && chat.adopted_dir.len() > 0 {
+            "OpenCode · ${chat.adopted_dir}"
+        } else {
+            agent_label(chat)
+        }
+        view_emit_footer_left(mut vs, FooterLeft { symbol: CHAT_SYMBOL, label: foot_lbl, symbol_pt: 13.0, accent: true }, toast, hints_l, full_clip)
+    }
+}
+
+/// Render the full 750x460 Liquid Glass Chat view at `clock`; true while Chat still animates (a live turn,
+/// the send glide, or an entry or completion fade), so a Chat at rest asks for no frames.
+priv fn render_chat_view(
+    mut vs: LauncherViewState,
+    chat: ChatState,
+    query: str,
+    query_w_pt: f32,
+    options: FrameOptions,
+    actions: ActionsMenuState,
+    toast: str,
+    clock: ChatClock,
+    full_clip: ui.Rect,
+) -> bool needs { TextMeasure } {
+    vs.chat_links.clear()
+    let sy: f32 = ChatState.shown_scroll_y(chat, clock.t_ns)
+    chat_emit_header(mut vs, chat, query, query_w_pt, options, actions.open, full_clip)
+    if chat_has_context_bar(chat) {
+        chat_emit_context_chip(mut vs, chat, full_clip)
+    }
+    if chat.attachments.len() > 0 {
+        chat_emit_attachment_chips(mut vs, chat, full_clip)
+    }
+    let vp_top: f32 = chat_viewport_top(chat)
+    // A message that came while the answer was at work stays where it is when the answer ends.
+    if toast.is_empty() || (!ChatState.is_live(chat) && toast != vs.ai_plate) { vs.ai_plate = "" } else { vs.ai_plate = toast.clone() }
+    let plate = vs.ai_plate.clone()
+    let vp_clip = chat_page_clip(chat, vp_top, sy, plate, chat_latest_on(chat))
+    if chat.turns.len() == 0 && chat.phase == ChatPhase.Staged {
+        // An open list stands in the place of the page's own words.
+        if !chat.picker.open { chat_emit_empty_state(mut vs, chat, vp_clip) }
+    } else {
+        chat_emit_cards(mut vs, chat, vp_top, vp_clip, sy, clock)
+        chat_emit_fences(mut vs, chat, vp_top, vp_clip, sy, clock)
+        chat_emit_tables(mut vs, chat, vp_top, vp_clip, sy, clock)
+        chat_emit_lines(mut vs, chat, vp_top, vp_clip, sy, clock)
+        chat_emit_statuses(mut vs, chat, vp_top, vp_clip, sy, clock)
+    }
+    if chat.phase == ChatPhase.Failed && chat.error_msg.len() > 0 {
+        chat_emit_error_card(mut vs, chat, vp_top, vp_clip, sy)
+    }
+    chat_emit_scrollbar(mut vs, chat, vp_top, full_clip, sy)
+    if chat_latest_on(chat) {
+        let latest = ui.Rect { x: CHAT_LATEST_X, y: CHAT_LATEST_Y, w: CHAT_LATEST_W, h: CHAT_LATEST_H }
+        view_layer_box(mut vs, latest, full_clip, 5, 11.0, RULE_W, vs.th.surface_row(Surface.Popover, State.Rest).with_alpha(0.95), view_glass_themed(vs.th, GlassTone.ChipRim))
+        view_ink_text(
+            mut vs, latest.offset(0.0, 1.0).with_h(20.0),
+            full_clip, "↓ Latest", TYPE_CHIP, 1, 129, Ink.Title, State.Selected,
+        )
+    }
+    chat_emit_said(mut vs, plate, chat_latest_on(chat), full_clip)
+    if chat.picker.open {
+        chat_emit_model_picker(mut vs, chat, full_clip)
+    } else if chat.file_picker.open && !actions.open {
+        chat_emit_file_picker(mut vs, chat, full_clip)
+    }
+    chat_emit_footer(mut vs, chat, if plate.is_empty() { toast } else { "" }, std.text.trim(query).is_empty() && chat.attachments.is_empty(), full_clip)
+    chat_moving(chat, clock)
+}

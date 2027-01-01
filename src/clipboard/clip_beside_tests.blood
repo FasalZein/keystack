@@ -1,0 +1,167 @@
+/// A clipboard.tsv that cannot be read stays as it is; new copies are saved beside it and join later.
+namespace switchblade
+
+priv const BT_BAD: [u8; 4] = [0xff, 0xfe, 0x01, '\n']
+
+priv fn bt_text(home: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(host_data_path(home, name)) ?? "" }
+priv fn bt_has(home: str, name: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(host_data_path(home, name)) ?? false }
+priv fn bt_count(h: ClipboardHistory, text: str) -> u64 {
+    let n: u64 = 0
+    for e in h.items { if e.text == text { n += 1 } }
+    n
+}
+priv fn bt_copy(mut st: LauncherState, text: str, at: i64) -> bool needs { AppServices, std.sys.Clock } {
+    ClipboardHistory.record(mut st.clipboard, text, at) && app_clip_save_or_tell(mut st)
+}
+
+test "an unreadable history stays untouched, new copies are saved beside it, told once, and join when it can be read" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for running in [false, true] {
+                let td = std.r#test.TempDir.with_prefix("sb-clip-beside")?
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                let home = resolve_store_home("/unused", td.path().clone())
+                let main = host_data_path(home, "clipboard.tsv")
+                let good = "SWITCHBLADE_CLIP_V2\n1\t900\t0\t0\t0\t\tshared words\n0\t800\t0\t0\t0\t\told clip\n"
+                let pic = host_data_path(home, "clip-images/clip-1.png")
+                assert save_clipboard_tsv_raw(home, good)
+                assert Store.write_private_bytes(pic, std.bytes.of_str("made-up picture").view_of())
+                std.sys.Fs.write(main, BT_BAD.to_vec())?
+
+                let st = cb_start(home)
+                assert !st.clipboard.read_failed && st.clipboard.recording && st.clipboard.beside == "clipboard-new.tsv"
+                st.visible = true
+                clip_beside_frame(mut st)
+                assert st.overlay.toast == CLIP_BESIDE_TOLD
+                app_clear_toast(mut st)
+                clip_beside_frame(mut st)
+                assert st.overlay.toast.is_empty()
+                assert bt_copy(mut st, "new clip", 1000) && bt_copy(mut st, "shared words", 1001) && bt_copy(mut st, "deleted clip", 1002)
+                // A delete beside it stays one, and takes no picture the unreadable file may name.
+                app_unlink_clip_paths(st, [pic.clone()])
+                assert bt_has(home, "clip-images/clip-1.png")
+                st.clipboard.items.retain(|e: ClipEntry| -> bool { e.text != "deleted clip" })
+                assert app_save_clipboard(mut st)
+                assert std.sys.Fs.read(main)? == BT_BAD.to_vec()
+                assert app_set_clip_encrypt(mut st, true) is .Err(_)
+
+                // A second start with the file still unreadable shows what was saved beside it.
+                let again = cb_start(home)
+                assert again.clipboard.items.len() == 2 && again.clipboard.beside == "clipboard-new.tsv"
+                assert std.sys.Fs.read(main)? == BT_BAD.to_vec()
+
+                std.sys.Fs.write(main, std.bytes.of_str(good))?
+                if running {
+                    again.visible = true
+                    again.mode = .Clipboard
+                    clip_beside_frame(mut again)
+                } else { again = cb_start(home) }
+                assert again.clipboard.beside.is_empty() && !bt_has(home, "clipboard-new.tsv")
+                assert again.clipboard.items.len() == 3 && bt_count(again.clipboard, "deleted clip") == 0
+                assert bt_count(again.clipboard, "new clip") == 1 && bt_count(again.clipboard, "old clip") == 1
+                let i = clip_find_text(again.clipboard.items, "shared words") ?? return
+                assert again.clipboard.items[i].pinned && again.clipboard.items[i].copied_at_s == 1001
+                let last = cb_start(home)
+                assert last.clipboard.items.len() == 3 && last.clipboard.beside.is_empty()
+            }
+        }
+    }
+}
+
+test "a save that fails during the join loses nothing, and a file beside that cannot be read is left alone" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-beside2")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, "SWITCHBLADE_CLIP_V2\n0\t800\t0\t0\t0\t\told clip\n")
+            assert host_write_private_data(home, "clipboard-new.tsv", "SWITCHBLADE_CLIP_V2\n0\t900\t0\t0\t0\t\tnew clip\n")
+            std.sys.Fs.write(host_data_path(home, "clipboard-new-2.tsv"), BT_BAD.to_vec())?
+            // The join alone, then a crash: both files are still there, and the next start joins once.
+            let (h, _) = load_clipboard_history_with_key(home, false)
+            clip_beside_start(home, false, mut h)
+            assert h.items.len() == 2 && !clip_sweep_allowed(h)
+            let st = cb_start(home)
+            assert st.clipboard.items.len() == 2 && !bt_has(home, "clipboard-new.tsv")
+            assert bt_text(home, "clipboard.tsv").contains("new clip") && bt_has(home, "clipboard-new-2.tsv")
+            // A crash after the save and before the removal: joined again, added once.
+            assert host_write_private_data(home, "clipboard-new.tsv", "SWITCHBLADE_CLIP_V2\n0\t900\t0\t0\t0\t\tnew clip\n")
+            assert cb_start(home).clipboard.items.len() == 2
+            // Both unreadable: the next free name.
+            std.sys.Fs.write(host_data_path(home, "clipboard.tsv"), BT_BAD.to_vec())?
+            std.sys.Fs.write(host_data_path(home, "clipboard-new.tsv"), BT_BAD.to_vec())?
+            let third = cb_start(home)
+            assert third.clipboard.beside == "clipboard-new-3.tsv" && bt_copy(mut third, "third", 1000)
+            assert std.sys.Fs.read(host_data_path(home, "clipboard-new.tsv"))? == BT_BAD.to_vec()
+            assert std.sys.Fs.read(host_data_path(home, "clipboard-new-2.tsv"))? == BT_BAD.to_vec()
+        }
+    }
+}
+
+test "of two copies beside an unreadable file, one joins it and the other follows without bringing a deleted clip back" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-beside3")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            let main = host_data_path(home, "clipboard.tsv")
+            assert save_clipboard_tsv_raw(home, "")
+            std.sys.Fs.write(main, BT_BAD.to_vec())?
+            let a = cb_start(home)
+            assert bt_copy(mut a, "one", 1000) && bt_copy(mut a, "two", 1001)
+            let b = cb_start(home)
+            assert bt_copy(mut b, "three", 1002) && b.clipboard.items.len() == 3
+            std.sys.Fs.write(main, std.bytes.of_str("SWITCHBLADE_CLIP_V2\n0\t800\t0\t0\t0\t\told clip\n"))?
+            a = cb_start(home)
+            assert a.clipboard.items.len() == 4
+            a.clipboard.items.retain(|e: ClipEntry| -> bool { e.text != "one" })
+            assert app_save_clipboard(mut a)
+            assert bt_copy(mut b, "four", 1003)
+            assert b.clipboard.beside.is_empty() && !bt_has(home, "clipboard-new.tsv")
+            let end = cb_start(home)
+            assert end.clipboard.items.len() == 4 && bt_count(end.clipboard, "one") == 0 && bt_count(end.clipboard, "old clip") == 1
+        }
+    }
+}
+
+test "Settings says how many clips stand past the limit, and deletes them after its question" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-saved")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, ch_raw(801, 0))
+            let st = ch_start(home, .FiveHundred)
+            let host = HostHandle { raw: 0 }
+            clip_held_keep(mut st)
+            assert clip_saved_label(st.clipboard) == "801 clips, 301 past the limit"
+            st.mode = .Settings
+            app_clip_change(mut st, host, .Held, 10)
+            assert clip_review_open(st)
+            assert clip_review_key(mut st, host, KEY_RETURN, MOD_CMD, 20)
+            assert st.clipboard.items.len() == 801
+            undo_run_due(mut st, host, 30 + CH_WAIT)
+            assert st.clipboard.items.len() == 500 && ch_rows(home) == 500 && clip_saved_label(st.clipboard) == "500 clips"
+        }
+    }
+}
+
+test "the count Settings shows is what the question names, for mixed pinned, session and large clips" {
+    provide { std.sys.Host, AppTest } {
+        for seed: u64 in 1..60 {
+            let h = ClipboardHistory.new()
+            h.max_items = .FiveHundred
+            h.max_bytes = .Mb512
+            let x = seed * 7919
+            for i: u64 in 0..(300 + seed * 15) {
+                x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+                let e = clip_make_image_entry(clip_next_id(mut h), "/demo/$i.png", 1, 1, if seed % 2 == 0 { (x / 64) % 3_000_000 } else { 10 }, 1000)
+                e.pinned = (x / 1024) % 5 == 0
+                e.temporary = (x / 4096) % 3 == 0
+                h.items.push(e)
+            }
+            let (_, _, past) = clip_saved_count(h)
+            assert past == clip_past_rows(h).len()
+        }
+    }
+}

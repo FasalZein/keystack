@@ -1,0 +1,128 @@
+/// Blood 0.0.26's Windows write_some waits for IOCP completion, draining the
+/// same stdout/stderr port as read and try_wait. One worker owns all three.
+namespace switchblade
+
+priv struct AcpWork {
+    pipe: ChildPipe,
+    requests: std.sync.Channel<AcpRequestIo>,
+    replies: std.sync.Sink<AcpReplyIo>,
+    stop: std.tasks.CancelSource,
+}
+
+priv struct AcpRequestIo { data: std.bytes.Bytes, wait_ns: u64 }
+priv struct AcpReplyIo { out: std.bytes.Bytes, err: std.bytes.Bytes, lost: bool }
+
+priv struct AcpWorker {
+    pid: u32,
+    thread: std.sys.Thread<()>,
+    requests: std.sync.Sink<AcpRequestIo>,
+    replies: std.sync.Channel<AcpReplyIo>,
+    stop: std.tasks.CancelSource,
+}
+
+/// At most one request unacknowledged. Its bytes count toward ACP_OUTQ_MAX
+/// even after ownership transfers from the channel to the writer.
+@derive(Copy)
+priv enum AcpExchange { Idle, Sent { bytes: u64, since: u64 } }
+
+priv fn acp_worker_write(mut pipe: ChildPipe, data: std.bytes.Bytes) -> bool {
+    if data.len() == 0 { return true }
+    try {
+        let c = pipe.slot.pop_linear()?
+        let ok = (try std.sys.IoChild.write_all(mut c, data.view_of())).ok() is .Some
+        pipe.slot.push_linear(move c)
+        ok
+    } catch { NotFound {} => false }
+}
+
+priv fn acp_worker_drop(move work: AcpWork) needs { std.sys.Process } {
+    child_pipe_close(move work.pipe)
+    std.sync.Channel.release(move work.requests)
+    std.sync.Sink.release(move work.replies)
+    std.tasks.CancelSource.close(move work.stop)
+}
+
+priv fn acp_worker_run(move work: AcpWork) needs { std.tasks.Tasks, std.sys.Process } {
+    // A dedicated thread can park between pumps. Relay cancellation into its
+    // lexical scope so write_all calls CancelIoEx even if stdin is full.
+    let AcpWork { pipe, requests, replies, stop } = move work
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { stop.token().wait(); token.cancel() }
+        while !stop.is_cancelled() {
+            let req = requests.recv() ?? break
+            if !acp_worker_write(mut pipe, req.data) { break }
+            let out = std.bytes.Bytes.new()
+            let err = std.bytes.Bytes.new()
+            let (exit, broken) = child_pipe_read(mut pipe, req.wait_ns, mut out, mut err)
+            let lost = exit is .Some || broken
+            if replies.try_send(AcpReplyIo { out, err, lost }) is .Err || lost { break }
+        }
+        stop.cancel()
+        let _ = std.tasks.Task.join(move watcher)
+    }
+    acp_worker_drop(AcpWork { pipe: move pipe, requests: move requests, replies: move replies, stop: move stop })
+}
+
+priv fn acp_worker_start(mut s: AcpSession, cmd: std.sys.Command) -> bool needs { std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    let pipe = ChildPipe.new()
+    let .Some(pid) = child_pipe_spawn(mut pipe, cmd, std.sys.SpawnOptions.piped()) else {
+        child_pipe_close(move pipe)
+        return false
+    }
+    let requests = std.sync.Channel.new<AcpRequestIo>(1)
+    let replies = std.sync.Channel.new<AcpReplyIo>(1)
+    let sender = requests.sink()
+    let stop = std.tasks.CancelSource.new()
+    let work = AcpWork { pipe: move pipe, requests: move requests, replies: replies.sink(), stop: stop.share() }
+    match std.sys.Thread.spawn(move work, acp_worker_run) {
+        .Ok(thread) => {
+            s.worker.push_linear(AcpWorker { pid, thread: move thread, requests: move sender, replies: move replies, stop: move stop })
+            true
+        }
+        .Err(e) => {
+            acp_worker_drop(move e.arg)
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move replies)
+            std.tasks.CancelSource.close(move stop)
+            false
+        }
+    }
+}
+
+priv fn acp_worker_close(move worker: AcpWorker) {
+    worker.stop.cancel()
+    std.sync.Sink.release(move worker.requests)
+    std.sys.Thread.join(move worker.thread)
+    std.sync.Channel.release(move worker.replies)
+    std.tasks.CancelSource.close(move worker.stop)
+}
+
+priv fn acp_worker_kill(mut s: AcpSession) {
+    let workers = std.mem.replace(mut s.worker, Vec.new_linear<AcpWorker>())
+    for w in move workers { acp_worker_close(move w) }
+    s.exchange = .Idle
+    s.outq.clear()
+}
+
+priv fn acp_worker_poll(mut s: AcpSession, now: u64) -> Option<AcpReplyIo> {
+    let worker = s.worker.view_linear()
+    let lost = AcpReplyIo { out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), lost: true }
+    if s.exchange is .Sent { since, .. } {
+        let result = worker[0].replies.try_recv()
+        match result {
+            .Ok(r) => { s.exchange = .Idle; return .Some(r.clone()) }
+            .Err(.Empty) => {
+                // Don't let a wedged write pin cancellation or rejection forever.
+                if now - since >= 5_000_000_000 { return .Some(lost) }
+                return .None
+            }
+            .Err(.Closed) => return .Some(lost)
+        }
+    }
+    let bytes = s.outq.len()
+    let data = std.mem.replace(mut s.outq, std.bytes.Bytes.new())
+    if worker[0].requests.try_send(AcpRequestIo { data, wait_ns: s.pump_wait_ns }) is .Err { return .Some(lost) }
+    s.exchange = .Sent { bytes, since: now }
+    .None
+}

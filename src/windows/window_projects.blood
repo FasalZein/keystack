@@ -1,0 +1,142 @@
+/// A project remembers exact live windows, never titles or a guess by app name.
+/// Active -> Parked commits before the first hide. Restore is idempotent: a
+/// missing window is retired, a refused operation leaves the journal for retry.
+namespace switchblade
+
+@derive(Copy)
+pub struct ProjectWindow {
+    pub id: WinId
+    pub stamp: u64
+}
+
+pub enum WindowProject {
+    None,
+    Active { members: Vec<ProjectWindow> },
+    Parked { members: Vec<ProjectWindow> },
+}
+
+priv fn win_project_members(project: WindowProject) -> Vec<ProjectWindow> {
+    match project {
+        WindowProject.Active { members } => members.clone()
+        WindowProject.Parked { members } => members.clone()
+        WindowProject.None => []
+    }
+}
+
+priv fn win_project_encode(mut buf: std.bytes.Bytes, lay: SavedWindowLayout) {
+    let rows = win_project_members(lay.project)
+    buf.push_str("PROJECT_V1\t")
+    tsv_push_escaped(mut buf, lay.name)
+    buf.push_str(if lay.project is WindowProject.Parked { .. } { "\tparked\t" } else { "\tactive\t" })
+    for i: u64 in 0..rows.len() {
+        if i > 0 { buf.push_byte(' ') }
+        let r = rows[i]
+        buf.push_str("${r.id.pid}:${r.id.wid}:${r.stamp}")
+    }
+    buf.push_byte('\n')
+}
+
+priv fn win_project_decode(fields: Vec<str>) -> Option<SavedWindowLayout> {
+    if fields.len() != 4 || (fields[2] != "parked" && fields[2] != "active") { return .None }
+    let rows: Vec<ProjectWindow> = []
+    for part in std.text.split(fields[3], " ") {
+        let f = std.text.split(part, ":")
+        if f.len() != 3 || rows.len() >= WIN_LAYOUT_MAX_WINDOWS { return .None }
+        let pid = std.num.parse_u64(f[0]) ?? return .None
+        let wid = std.num.parse_u64(f[1]) ?? return .None
+        let stamp = std.num.parse_u64(f[2]) ?? return .None
+        let id = WinId { pid, wid }
+        if stamp == 0 || !win_id_valid(id) { return .None }
+        for prior in rows { if prior.id == id { return .None } }
+        rows.push(ProjectWindow { id, stamp })
+    }
+    if rows.len() == 0 { return .None }
+    let project: WindowProject = if fields[2] == "parked" { .Parked { members: rows } } else { .Active { members: rows } }
+    .Some(SavedWindowLayout { name: tsv_unescape(fields[1]), project })
+}
+
+priv fn app_project_capture(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if app_win_layout_needs_ax(mut st) { return }
+    let snap = app_win_layout_read_snap(st, host) ?? WinLayoutSnapshot {}
+    let members: Vec<ProjectWindow> = []
+    let apps: Vec<str> = []
+    for w in snap.windows {
+        let id = WinId { pid: w.pid, wid: w.wid }
+        if !wl_is_active_std(w) || !w.ax_matched || !win_id_valid(id) { continue }
+        if members.len() >= WIN_LAYOUT_MAX_WINDOWS { break }
+        let stamp = if st.is_live() { Windows.project(host, id, now_ns, 0) } else { w.pid }
+        if stamp == 0 { continue }
+        members.push(ProjectWindow { id, stamp })
+        apps.push(w.app.clone())
+    }
+    if members.len() == 0 {
+        let why = if snap.displays.len() == 0 { win_layout_snapshot_error(st) } else { "No windows available to park" }
+        app_set_toast(mut st, why, now_ns)
+        return
+    }
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.live.windows.layout_ed = WinLayoutEditorState {
+        open: true, step: .Project { members }, project_apps: apps,
+    }
+    st.dirty = true
+}
+
+priv fn app_project_update(mut st: LauncherState, idx: u64, project: WindowProject) -> bool needs { Store, std.sys.Fs } {
+    let next = st.live.win_layout.saved.clone()
+    next.items[idx].project = project.clone()
+    if st.is_live() && !save_window_files_locked(st.home, mut next) {
+        st.live.win_layout.saved.newer = next.newer
+        st.live.win_layout.saved.loaded = false
+        return false
+    }
+    st.live.win_layout.saved = next
+    true
+}
+
+priv fn app_project_toggle(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if !st.is_live() { return app_project_steps(mut st, host, idx, now_ns) }
+    let .Some(lock) = host_try_commit_lock(st.home, WIN_LAYOUTS_FILE) else {
+        return app_notify_hud(mut st, host, "Projects busy. Try again.", AUDIO_TOAST_TTL_MS, now_ns)
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    app_project_steps(mut st, host, idx, now_ns)
+}
+
+/// Keep the lock through the last hide or the final restore save. The inner
+/// writer compares both source texts but must not reacquire the same lock.
+priv fn app_project_steps(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let project = st.live.win_layout.saved.items[idx].project.clone()
+    let members = win_project_members(project)
+    let restoring = project is WindowProject.Parked { .. }
+    if !restoring {
+        // Never take ownership of a window someone already minimized.
+        if st.is_live() {
+            for row in members {
+                if Windows.project(host, row.id, row.stamp, 1) == 0 {
+                    app_notify_hud(mut st, host, "Unminimize project windows before parking", AUDIO_TOAST_TTL_MS, now_ns)
+                    return
+                }
+            }
+        }
+        if !app_project_update(mut st, idx, .Parked { members: members.clone() }) {
+            let error = if st.live.win_layout.saved.newer { SAVED_NEWER } else { "Couldn't save the project. No windows hidden." }
+            app_notify_hud(mut st, host, error, AUDIO_TOAST_TTL_MS, now_ns)
+            return
+        }
+    }
+    let ok: u64 = 0
+    let failed: u64 = 0
+    let op: u64 = if restoring { 3 } else { 2 }
+    for row in members {
+        let result: u64 = if st.is_live() { Windows.project(host, row.id, row.stamp, op) } else { 1 }
+        if result == 1 { ok = ok + 1 } else if result == 0 { failed = failed + 1 }
+    }
+    let missing = members.len() - ok - failed
+    let saved = !restoring || failed > 0 || app_project_update(mut st, idx, .Active { members })
+    let verb = if restoring { "Restore" } else { "Park" }
+    let msg = if st.live.win_layout.saved.newer { SAVED_NEWER }
+        else if !saved { "Couldn't save. Restore again to finish." }
+        else if failed > 0 { "$verb: $ok requested, $failed failed. Use Restore to recover." }
+        else { "$verb: $ok requested, $missing missing" }
+    app_notify_hud(mut st, host, msg, AUDIO_TOAST_TTL_MS, now_ns)
+}

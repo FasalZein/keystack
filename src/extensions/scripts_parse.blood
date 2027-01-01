@@ -1,0 +1,400 @@
+/// Reading a script: its comment headers, its arguments and their argv, and the folders of `$PATH`.
+namespace switchblade
+
+priv struct ScriptHeaderKv {
+    key: str
+    value: str
+}
+
+/// `silent`, `fullOutput` (`full`), and `paste` by name, any case; anything else is Compact.
+priv fn script_mode_parse(v: str) -> ScriptMode {
+    let low = std.text.lower(std.text.trim(v))
+    if low == "silent" {
+        ScriptMode.Silent
+    } else if low == "fulloutput" || low == "full" {
+        ScriptMode.FullOutput
+    } else if low == "paste" {
+        ScriptMode.Paste
+    } else if low == "inline" {
+        ScriptMode.Inline
+    } else {
+        ScriptMode.Compact
+    }
+}
+
+priv fn script_input_parse(v: str) -> ScriptInput {
+    let low = std.text.lower(std.text.trim(v))
+    if low == "selection" {
+        ScriptInput.Selection
+    } else if low == "clipboard" {
+        ScriptInput.Clipboard
+    } else {
+        ScriptInput.None
+    }
+}
+
+priv fn script_unquote(raw: str) -> str {
+    let t = std.text.trim(raw)
+    if t.len() >= 2 && ((t.byte(0) == '"' && t.byte(t.len() - 1) == '"') || (t.byte(0) == '\'' && t.byte(t.len() - 1) == '\'')) {
+        std.text.trim(t[1..(t.len() - 1)])
+    } else {
+        t
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_arg_slot(key: str) -> Option<u8> {
+    if key == "argument1" { .Some(0) }
+    else if key == "argument2" { .Some(1) }
+    else if key == "argument3" { .Some(2) }
+    else { .None }
+}
+
+/// Parse Raycast `@raycast.argument1`..`argument3` JSON (`text`, `password` or `dropdown` with its `data`) or plain text.
+priv fn script_parse_raycast_arg(raw: str, slot: u8) -> Option<ScriptArg> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0 {
+        .None
+    } else if trimmed.byte(0) == '{' {
+        let obj = json_parse(trimmed) ?? return .None
+        if !(obj is std.json.Value.Object { .. }) { return .None }
+        let ty = std.text.lower(json_trimmed(obj, "type"))
+        if ty.len() > 0 && ty != "text" && ty != "password" && ty != "dropdown" { return .None }
+        let choices = if ty == "dropdown" { script_dropdown_choices(obj) } else { [] }
+        if ty == "dropdown" && choices.len() == 0 { return .None }
+        let ph = json_trimmed(obj, "placeholder")
+        .Some(ScriptArg {
+            slot,
+            placeholder: if ph.len() > 0 { ph } else { "Argument" },
+            optional: json_bool(obj, "optional", false),
+            password: ty == "password",
+            percent_encoded: json_bool(obj, "percentEncoded", false),
+            choices,
+        })
+    } else {
+        let plain = script_unquote(trimmed)
+        .Some(ScriptArg { slot, placeholder: if plain.len() > 0 { plain } else { "Argument" } })
+    }
+}
+
+/// The `data` entries of a dropdown; an entry without a value passes its title. At most 64.
+priv fn script_dropdown_choices(obj: std.json.Value) -> Vec<ScriptChoice> {
+    let out: Vec<ScriptChoice> = []
+    if json_get(obj, "data") is .Some(std.json.Value.List { items }) {
+        for i in 0..std.num.min(items.len(), 64) {
+            let title = json_trimmed(items.get(i), "title")
+            let value = json_str(items.get(i), "value")
+            if title.len() == 0 && value.len() == 0 { continue }
+            let shown = if title.len() > 0 { title.clone() } else { value.clone() }
+            out.push(ScriptChoice { title: shown, value: if value.len() > 0 { value } else { title } })
+        }
+    }
+    out
+}
+
+/// A typed dropdown title (any case) passes its value; anything else passes as typed.
+priv fn script_choice_value(spec: ScriptArg, typed: str) -> str {
+    for c in spec.choices {
+        if c.title.eq_ignore_ascii_case(typed) || c.value == typed { return c.value.clone() }
+    }
+    typed.clone()
+}
+
+/// True when `sc` needs the multi-field form instead of the single inline Root argument chip.
+@budget(max_heap_allocs: 0)
+priv fn script_uses_arg_form(sc: ScriptCmd) -> bool {
+    sc.args.len() > 1 || (sc.args.len() == 1 && (sc.args[0].password || sc.args[0].optional || sc.args[0].slot > 0))
+}
+
+/// Build direct positional `argv` (`$1`..`$3`) from form `values` aligned with `sc.args`.
+/// Preserves empty slots before a later filled slot and drops trailing empty slots.
+priv fn script_build_argv(sc: ScriptCmd, values: Vec<str>) -> Vec<str> {
+    let slots: Vec<str> = ["", "", ""]
+    let n = std.num.min(sc.args.len(), values.len())
+    for i: u64 in 0..n {
+        let spec = sc.args[i]
+        let idx = spec.slot.to_u64()
+        if idx >= SCRIPT_MAX_ARGS { continue }
+        let raw = if spec.password { values[i].clone() } else { script_choice_value(spec, std.text.trim(values[i])) }
+        slots[idx] = if spec.percent_encoded && raw.len() > 0 { quicklink_percent_encode(raw) } else { raw }
+    }
+    let keep: u64 = SCRIPT_MAX_ARGS
+    while keep > 0 && slots[keep - 1].len() == 0 { keep = keep - 1 }
+    let out: Vec<str> = []
+    for i: u64 in 0..keep { out.push(slots[i].clone()) }
+    out
+}
+
+/// Encode `ctx` into the `run_script` `arg` byte slice and effective `mode_code`.
+/// Multi-arg runs (or a leading empty slot) use NUL-terminated entries with `SCRIPT_ARGV_NUL_BIT`.
+priv fn script_encode_run_args(mode_code: u64, ctx: ScriptRunContext) -> (Vec<u8>, u64) {
+    if ctx.args.len() > 1 || (ctx.args.len() == 1 && ctx.args[0].len() == 0) {
+        let bounded: Vec<str> = []
+        let n = std.num.min(ctx.args.len(), SCRIPT_MAX_ARGS)
+        for i: u64 in 0..n { bounded.push(ctx.args[i].clone()) }
+        (ext_encode_argv_nul(bounded), mode_code | SCRIPT_ARGV_NUL_BIT)
+    } else if ctx.args.len() == 1 {
+        (std.bytes.of_str(ctx.args[0]), mode_code)
+    } else {
+        (std.bytes.of_str(ctx.arg), mode_code)
+    }
+}
+
+/// Expand a leading `~` or `~/...` in `cwd` against `home`; empty stays empty (script directory).
+priv fn script_expand_cwd(cwd: str, home: str) -> str {
+    let raw = std.text.trim(cwd)
+    if raw.len() == 0 || home.len() == 0 {
+        raw
+    } else {
+        let h_end: u64 = if home.len() > 1 && home.byte(home.len() - 1) == '/' { home.len() - 1 } else { home.len() }
+        let base = home[0..h_end].clone()
+        if raw == "~" {
+            base
+        } else if raw.starts_with("~/") {
+            "$base/${raw[2..raw.len()]}"
+        } else {
+            raw
+        }
+    }
+}
+
+/// The last path component of `path`.
+priv fn script_file_name(path: str) -> str {
+    let start: u64 = path.len()
+    while start > 0 && path.byte(start - 1) != '/' {
+        if std.os.windows() && path.byte(start - 1) == '\\' { break () }
+        start = start - 1
+    }
+    path[start..path.len()].clone()
+}
+
+/// A file name without its extension, dashes and underscores read as spaces: `flush-dns.sh` → `flush dns`.
+priv fn script_pretty_title(file_name: str) -> str {
+    let end: u64 = file_name.len()
+    let dot: u64 = file_name.len()
+    while dot > 1 {
+        dot = dot - 1
+        if file_name.byte(dot) == '.' { end = dot; break () }
+    }
+    let buf = std.bytes.Bytes.with_capacity(end)
+    for i: u64 in 0..end {
+        let b = file_name.byte(i)
+        buf.push_byte(if b == '-' || b == '_' { ' ' } else { b })
+    }
+    let out = std.text.trim(bytes_into_str(buf))
+    if out.len() > 0 { out } else { file_name.clone() }
+}
+
+/// An SF Symbol name: ASCII letters, digits and dots, starting with a letter. Emoji and image paths are not.
+@budget(max_heap_allocs: 0)
+priv fn script_symbol_ok(v: str) -> bool {
+    if v.len() == 0 || v.len() > 64 || !std.text.is_ascii_alpha(v.byte(0)) {
+        false
+    } else {
+        for i: u64 in 0..v.len() {
+            let b = v.byte(i)
+            if !(std.text.is_ascii_alnum(b) || b == '.') { break false }
+        } else {
+            true
+        }
+    }
+}
+
+
+/// `# @switchblade.title Flush DNS` (or `// @raycast.title …` in a JS or TS script) as key `title` and its value.
+priv fn script_header_kv(line: str) -> Option<ScriptHeaderKv> {
+    let t: str = std.text.trim(line)
+    let skip: u64 = if t.starts_with("//") { 2 } else if t.starts_with("#") { 1 } else { t.len() }
+    let b: str = std.text.trim(t[skip..t.len()])
+    let tag: u64 = if b.starts_with("@switchblade.") { 13 } else if b.starts_with("@raycast.") { 9 } else if b.starts_with("@knife.") { 7 } else { b.len() }
+    let rest: str = b[tag..b.len()].clone()
+    let k_end: u64 = 0
+    while k_end < rest.len() && rest.byte(k_end) != ' ' && rest.byte(k_end) != '\t' { k_end = k_end + 1 }
+    let key: str = std.text.lower(rest[0..k_end])
+    let tail: str = rest[k_end..rest.len()].clone()
+    let value: str = std.text.trim(tail)
+    if k_end == 0 { Option<ScriptHeaderKv>.None } else { Option<ScriptHeaderKv>.Some(ScriptHeaderKv { key, value }) }
+}
+
+/// A script command from its path and the first lines of its text: `title`, `mode`, `input`, `arg` /
+/// `argument1`, `cwd` / `currentDirectoryPath`, `icon`, `iconDark` or `symbol`, `description` or
+/// `subtitle`, and `alias`, `keywords` and `packageName` from the first 30 lines' `@switchblade.*`
+/// or `@raycast.*` headers.
+priv fn parse_script_metadata(id: ScriptId, path: str, head_text: str) -> ScriptCmd {
+    parse_script_metadata_for(id, path, head_text, "", Platform.detect())
+}
+
+priv fn parse_script_metadata_for(id: ScriptId, path: str, head_text: str, home: str, platform: Platform) -> ScriptCmd {
+    let file = script_file_name(path)
+    let title: str = ""
+    let subtitle: str = ""
+    let symbol: str = ""
+    let icon_path: str = ""
+    let icon_dark_path: str = ""
+    let mode = ScriptMode.Compact
+    let input = ScriptInput.None
+    let needs_confirmation = false
+    let refresh_raw: str = ""
+    let arg_slots: Vec<Option<ScriptArg>> = [.None, .None, .None]
+    let cwd: str = ""
+    let kws: str = ""
+    let n: u64 = 0
+    for line in std.text.split(head_text, "\n") {
+        if n >= SCRIPT_HEAD_LINES { break () }
+        n = n + 1
+        if script_header_kv(line) is .Some(kv) {
+            if kv.key == "arg" {
+                let ph = script_unquote(kv.value)
+                arg_slots[0] = .Some(ScriptArg { slot: 0, placeholder: if ph.len() > 0 { ph } else { "Argument" } })
+                continue
+            }
+            if kv.value.len() == 0 { continue }
+            if kv.key == "title" { title = kv.value.clone() }
+            else if kv.key == "mode" { mode = script_mode_parse(kv.value) }
+            else if kv.key == "input" { input = script_input_parse(kv.value) }
+            else if kv.key == "refreshtime" { refresh_raw = kv.value.clone() }
+            else if kv.key == "needsconfirmation" { needs_confirmation = std.text.lower(script_unquote(kv.value)) == "true" }
+            else if script_arg_slot(kv.key) is .Some(slot) {
+                if script_parse_raycast_arg(kv.value, slot) is .Some(spec) {
+                    arg_slots[slot.to_u64()] = .Some(spec)
+                }
+            }
+            else if kv.key == "cwd" || kv.key == "currentdirectorypath" { cwd = script_unquote(kv.value) }
+            else if kv.key == "symbol" && script_symbol_ok(kv.value) { symbol = kv.value.clone() }
+            else if kv.key == "icon" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 {
+                    icon_path = img
+                } else {
+                    let raw = script_unquote(kv.value)
+                    let ext_low = script_icon_ext_lower(raw, std.path.PathFlavor.Posix)
+                    if !script_is_image_ext(ext_low) && script_symbol_ok(raw) {
+                        symbol = raw
+                        icon_path = ""
+                    }
+                }
+            }
+            else if kv.key == "icondark" {
+                let img = script_resolve_icon_path_for(kv.value, path, home, platform)
+                if img.len() > 0 { icon_dark_path = img }
+            }
+            else if kv.key == "description" || kv.key == "subtitle" { subtitle = kv.value.clone() }
+            else if kv.key == "alias" || kv.key == "keywords" || kv.key == "packagename" {
+                if kws.len() > 0 { kws.push(" ") }
+                kws.push(kv.value)
+            }
+        }
+    }
+    let ttl: str = if title.len() > 0 { title } else { script_pretty_title(file) }
+    let kw_low = idx_lower(kws)
+    let kw_terms = split_query_terms(std.text.replace(kw_low, ",", " "))
+    let ws: Vec<u64> = []
+    for kw in kw_terms { ws.push(compute_word_starts(kw)) }
+    let args: Vec<ScriptArg> = []
+    for s in arg_slots { if s is .Some(a) { args.push(a.clone()) } }
+    let takes_arg = args.len() > 0
+    let arg_placeholder = if takes_arg { args[0].placeholder.clone() } else { "" }
+    let slug = std.text.lower(file)
+    let title_lower = idx_lower(ttl)
+    let title_ws = compute_word_starts_for(ttl, title_lower)
+    ScriptCmd {
+        id,
+        uri_key: "script:$slug",
+        slug,
+        path: path.clone(),
+        title_lower,
+        ws_mask: title_ws,
+        title: ttl,
+        subtitle: if subtitle.len() > 0 { subtitle } else { file },
+        symbol: if symbol.len() > 0 { symbol } else { SCRIPT_DEFAULT_SYMBOL },
+        icon_path,
+        icon_dark_path,
+        // Inline runs by itself only with a valid refresh time; without one it runs on Return as Compact.
+        mode: if mode is .Inline && script_refresh_s(refresh_raw) == 0 { .Compact } else { mode },
+        inline_every_s: script_refresh_s(refresh_raw),
+        inline_line: script_refresh_note(mode, refresh_raw),
+        input,
+        needs_confirmation,
+        takes_arg,
+        arg_placeholder,
+        args,
+        cwd,
+        keywords_lower: kw_low,
+        kws_lower: kw_terms,
+        kws_ws: ws,
+    }
+}
+
+/// Construct a fast detached `ScriptCmd` for an executable discovered on `$PATH` (zero file reads).
+priv fn new_path_script_cmd(id: ScriptId, path: str, subtitle: str) -> ScriptCmd {
+    let file = script_file_name(path)
+    let slug = std.text.lower(file)
+    let title_lower = idx_lower(file)
+    let ws = compute_word_starts_for(file, title_lower)
+    let sub = if subtitle.len() > 0 { subtitle.clone() } else { file.clone() }
+    ScriptCmd {
+        id,
+        uri_key: "script:$slug",
+        slug,
+        path: path.clone(),
+        title: file,
+        title_lower,
+        ws_mask: ws,
+        subtitle: sub,
+        symbol: SCRIPT_DEFAULT_SYMBOL,
+        mode: ScriptMode.Silent,
+        is_path_cmd: true,
+        keywords_lower: "",
+        kws_lower: [],
+        kws_ws: [],
+    }
+}
+
+priv fn script_norm_abs_dir(raw: str) -> str {
+    if raw.len() <= 1 || raw.byte(0) != '/' { return "" }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\r' || b == '\n' { return "" }
+    }
+    let segs: Vec<str> = []
+    for seg in std.text.split(raw, "/") {
+        if seg.len() == 0 { continue }
+        if seg == "." || seg == ".." { return "" }
+        segs.push(seg.clone())
+    }
+    if segs.len() == 0 { return "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for seg in segs {
+        out.push_byte('/')
+        out.push_str(seg)
+    }
+    bytes_into_str(out)
+}
+
+/// Parse `$PATH` into normalized, deduplicated absolute directories in precedence order:
+/// expands leading `~/`, skips empty or relative entries (preventing `.` cwd hijacking),
+/// and omits `~/.config/switchblade/scripts` (already scanned first with top precedence).
+priv fn script_path_dirs(path_env: str, home: str) -> Vec<str> {
+    if path_env.len() == 0 { return [] }
+    let clean_home = trim_trailing_slash(home)
+    let has_home = clean_home.len() > 1 && clean_home.byte(0) == '/'
+    let scripts_dir = if has_home { "$clean_home/.config/switchblade/scripts" } else { "" }
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for raw_seg in std.text.split(path_env, ":") {
+        if raw_seg.len() == 0 { continue }
+        let dir: str = if raw_seg == "~" {
+            if has_home { script_norm_abs_dir(clean_home) } else { "" }
+        } else if raw_seg.starts_with("~/") {
+            if has_home { script_norm_abs_dir("$clean_home/${raw_seg[2..raw_seg.len()]}") } else { "" }
+        } else {
+            script_norm_abs_dir(raw_seg)
+        }
+        if dir.len() == 0 || (scripts_dir.len() > 0 && dir == scripts_dir) { continue }
+        if !seen.contains(dir) {
+            seen.insert(dir.clone(), true)
+            out.push(dir)
+        }
+    }
+    out
+}

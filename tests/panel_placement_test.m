@@ -1,0 +1,149 @@
+// Exercise the actual desktop host geometry without creating a window.
+#include "panel_placement.h"
+#include <assert.h>
+
+#include "../panel_places.h"
+
+// Same atomic writer boundary as the desktops, without touching a profile.
+static unsigned writes;
+static uint8_t saved[1024];
+static size_t saved_len;
+uint64_t switchblade_mac_write_private_file(const uint8_t *path, uint64_t len, const uint8_t *data, uint64_t n) {
+    assert(len == 4 && !memcmp(path, "test", 4) && n <= sizeof saved);
+    memcpy(saved, data, n);
+    saved_len = n;
+    writes++;
+    return 1;
+}
+
+static void test_places(void) {
+    PanelPlaces p = {0};
+    PanelSpace a = { .key = 5, .free_x = 600, .free_y = 300 };
+    int x, y;
+    assert(!panel_restore(&p, a, &x, &y));
+    assert(panel_remember(&p, a, 150, 225));
+    assert(!writes); // demo is memory-only
+    assert(panel_restore(&p, a, &x, &y) && x == 150 && y == 225);
+    assert(panel_load(&p, (const uint8_t *)"test", 4, NULL, 0));
+    assert(panel_remember(&p, a, 150, 225) && writes == 1);
+    assert(panel_load(&p, (const uint8_t *)"test", 4, saved, saved_len));
+    for (int i = 0; i < 3; i++) {
+        PanelSpace next = { .key = 5, .free_x = 400 * i, .free_y = 200 * i };
+        assert(panel_restore(&p, next, &x, &y) && x == 100 * i && y == 150 * i);
+        next.key++;
+        assert(!panel_restore(&p, next, &x, &y)); // different/removed display
+    }
+    // A drop within 12 pt forgets just that display; the next launch starts
+    // there automatically, even when standard placement changes with scale.
+    PanelSpace b = { .key = 9, .free_x = 1000, .free_y = 800 };
+    assert(panel_remember(&p, b, 400, 500));
+    assert(panel_finish(&p, a, 325, 120, 300, 120, 2.0));
+    assert(panel_restore(&p, a, &x, &y) && x == 325 && y == 120);
+    assert(panel_finish(&p, a, 324, 120, 300, 120, 2.0));
+    assert(!panel_restore(&p, a, &x, &y));
+    assert(panel_load(&p, (const uint8_t *)"test", 4, saved, saved_len));
+    assert(!panel_restore(&p, a, &x, &y));
+    assert(panel_restore(&p, b, &x, &y) && x == 400 && y == 500);
+    assert(panel_forget(&p, b.key) && !panel_restore(&p, b, &x, &y));
+    assert(panel_remember(&p, a, -55, 400));
+    assert(panel_restore(&p, a, &x, &y) && x == 0 && y == 300);
+    for (size_t n = 0; n < saved_len; n++) {
+        assert(panel_load(&p, NULL, 0, saved, n));
+        assert(!panel_restore(&p, a, &x, &y));
+    }
+    const char *bad[] = { "v0\n5\t1\t1\n", "v1\n5\t1000001\t0\n", "v1\n5\t2\t-1\n", "v1\n5\t1\t1\n5\t2\t2\n" };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        assert(panel_load(&p, NULL, 0, (const uint8_t *)bad[i], strlen(bad[i])));
+        assert(!panel_restore(&p, a, &x, &y));
+    }
+}
+
+int main(void) {
+    test_places();
+    NSSize full = NSMakeSize(750, 460);
+    NSSize compact = NSMakeSize(750, 56);
+    NSRect work = NSMakeRect(0, 0, 1280, 800);
+    NSRect automatic = NSZeroRect;
+    NSRect frame = panel_placement(work, full, 1, NSZeroRect, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(265, 204, 750, 460))); // 136 above, 204 below
+    frame = panel_placement(work, compact, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(265, 608, 750, 56)));
+
+    // Expanding in place keeps the search bar fixed. A changed work area must
+    // still re-center it on the next summon, not mistake the resize for a drag.
+    frame = NSMakeRect(265, 204, 750, 460);
+    work = NSMakeRect(0, 0, 1440, 900);
+    frame = panel_placement(work, full, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    frame = panel_placement(work, full, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+
+    // Deliberate origins survive content changes and clamp at the work-area edges.
+    frame = panel_placement(work, full, 1, NSMakeRect(100, 500, 750, 56), &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(100, 96, 750, 460)));
+    frame = panel_placement(work, compact, 1, NSMakeRect(750, 0, 750, 460), &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(690, 404, 750, 56)));
+
+    // The next display is left of and below the main display. Scale the panel
+    // in points, not backing pixels. Both heights share a top edge of 620.
+    work = NSMakeRect(-1440, -150, 1440, 900);
+    frame = panel_placement(work, full, 1.25, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(-1189, 45, 938, 575)));
+    frame = panel_placement(work, compact, 1.25, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(-1189, 550, 938, 70)));
+
+    work = NSMakeRect(20, 42, 1920, 1440);
+    frame = panel_placement(work, full, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(605, 705, 750, 460))); // capped at 317 above
+    work = NSMakeRect(20, 42, 800, 500);
+    frame = panel_placement(work, full, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(45, 66, 750, 460)));
+    frame = panel_placement(work, compact, 1.5, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(20, 458, 1125, 84))); // oversized: keep search reachable
+
+    // Resetting clears a dragged origin immediately and restores the default anchor
+    // across subsequent resizes and summons, while still allowing a later drag.
+    work = NSMakeRect(0, 0, 1440, 900);
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, full, 1, NSZeroRect, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    NSRect dragged = NSMakeRect(120, 180, 750, 460);
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, dragged));
+    panel_placement_reset(&automatic);
+    assert(NSIsEmptyRect(automatic));
+    frame = panel_placement(work, full, 1, dragged, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 264, 750, 460)));
+    frame = panel_placement(work, compact, 1, frame, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
+    // Resetting while compact keeps the shared top edge (724) and forgets the drag.
+    NSRect dragged_compact = NSMakeRect(60, 520, 750, 56);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, dragged_compact));
+    panel_placement_reset(&automatic);
+    frame = panel_placement(work, compact, 1, dragged_compact, &automatic);
+    assert(NSEqualRects(frame, NSMakeRect(345, 668, 750, 56)));
+
+    // Pointer-to-screen matching (#851): unflipped AppKit screen coordinates place the
+    // top row at y == NSMaxY(frame), which must belong to that display rather than falling
+    // back to the focused display or spilling onto a display stacked above it.
+    NSRect main_a = NSMakeRect(0, 0, 1440, 900);
+    NSRect side_b = NSMakeRect(1440, -180, 1920, 1080); // tops aligned at y = 900
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, 900), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1500, 900), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, 899), side_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(1500, -179), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1500, -180), side_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(1440, 900), side_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(1440, 900), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(0, 900), main_a));
+    assert(!panel_screen_contains_mouse(NSMakePoint(3360, 900), side_b));
+
+    NSRect above_b = NSMakeRect(0, 900, 1920, 1080); // stacked above main_a
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 1980), above_b));
+    assert(!panel_screen_contains_mouse(NSMakePoint(100, 1980), main_a));
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 900), main_a));
+    assert(!panel_screen_contains_mouse(NSMakePoint(100, 900), above_b));
+    assert(panel_screen_contains_mouse(NSMakePoint(100, 1), main_a));
+    return 0;
+}

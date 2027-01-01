@@ -1,0 +1,126 @@
+/// The saved clipboard file keeps its form: what Keystack wrote before clips were stored compactly in
+/// memory loads whole and is written back byte for byte, and search finds the same clips.
+/// CLIP_BASE_FILE and the CBF_BASE numbers were checked by running this file on that version.
+namespace switchblade
+
+/// One row of every kind the file can hold, newest first, as that version writes them.
+priv const CLIP_BASE_FILE: str = "SWITCHBLADE_CLIP_V2\n0\t900\t0\t0\t0\t\tplain text\n1\t890\t0\t0\t0\t\ttab\\there \\\\back\\nnew\\r\\nÉCOLE İstanbul\tcom.example.notes\tDemo\\tNotes\n0\t880\t1\t0\t0\tLP1:3\u{1f}777\u{1f}GitHub\u{1f}Fix the parser\u{1f}demo/repo\u{1f}Body text\u{1f}Dana\u{1f}@dana\u{1f}#42\u{1f}Merged\u{1f}1\u{1f}+4\u{1f}-2\u{1f}3 files\u{1f}Dec 30\u{1f}1\u{1f}/demo/cache/thumb.png\u{1f}/demo/cache/face.png\thttps://github.com/demo/repo/pull/42\tcom.example.browser\tDemo Browser\n0\t870\t1\t0\t0\t\thttps://example.com/Some-Page\n0\t860\t2\t0\t0\t\tfn main() {\\n}\n0\t850\t3\t0\t0\t\t#2E3440\n1\t840\t4\t640\t480\t/demo/clip-images/a.png\tOCR1:Invoice\\tTotal ÉTÉ\tcom.example.shot\tShots\t123456\t\t\tMy invoice\n0\t830\t4\t20\t10\t/demo/clip-images/b.png\tOCR1:\n0\t820\t4\t30\t40\t/demo/clip-images/c.png\t\n0\t810\t0\t0\t0\tFILES1\t/demo/Report A.pdf\\n/demo/Fotos/Straße.png\tcom.example.files\tFiles\n0\t800\t0\t0\t0\t\trich words\tcom.example.word\tWord\t\t{\\\\rtf1\\\\b rich}\t<b>rich</b>\\n\n1\t790\t0\t0\t0\t\tsecret plan\t\t\t\t\t\tPlan für Q1\n#keep\tpinned\n#cleared\t100\t200\n#deleted\t150\t77\n0\tnot-a-time\t0\t0\t0\t\tdamaged row stays\n0\t5\t9\t0\t0\t\ta kind from later\n"
+
+test "a clipboard file of the build before loads whole and is written back the same" {
+    for raw: str in [CLIP_BASE_FILE.clone(), CLIP_BASE_FILE.replace("\n", "\r\n"), CLIP_BASE_FILE[0..CLIP_BASE_FILE.len() - 1].clone()] {
+        let h = ClipboardHistory.decode_tsv(raw)
+        assert h.items.len() == 12 && h.skipped_rows == 2 && h.kept_rows.len() == 2
+        assert h.pinned_view && h.cleared.len() == 1 && h.deleted.len() == 1 && h.marks_seen.len() == 2
+        assert ClipboardHistory.encode_tsv(h) == CLIP_BASE_FILE
+        // A second start on what the first one wrote changes nothing either.
+        assert ClipboardHistory.encode_tsv(ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))) == CLIP_BASE_FILE
+    }
+    let h = ClipboardHistory.decode_tsv(CLIP_BASE_FILE)
+    let t = h.items[1]
+    assert t.text == "tab\there \\back\nnew\r\nÉCOLE İstanbul" && t.pinned && t.copied_at_s == 890
+    assert t.src_bundle == "com.example.notes" && t.src_name == "Demo\tNotes"
+    let art: Vec<str> = []
+    clip_queue_entry_files(mut art, h.items[2])
+    assert h.items[2].kind is .Link && art == ["/demo/cache/thumb.png", "/demo/cache/face.png"]
+    assert h.items[4].kind is .Code && h.items[5].kind is .Color
+    let shot = h.items[6]
+    assert shot.kind is .Image && shot.image_path == "/demo/clip-images/a.png" && shot.img_w == 640 && shot.img_h == 480
+    assert shot.image_bytes == 123456 && shot.ocr_done && shot.ocr_text == "Invoice\tTotal ÉTÉ" && shot.name == "My invoice" && shot.pinned
+    assert h.items[7].ocr_done && h.items[7].ocr_text == "" && !h.items[8].ocr_done
+    assert h.items[9].files && h.items[9].text == "/demo/Report A.pdf\n/demo/Fotos/Straße.png"
+    assert h.items[10].rtf == "{\\rtf1\\b rich}" && h.items[10].html == "<b>rich</b>\n"
+    assert h.items[11].name == "Plan für Q1" && h.items[11].pinned
+    // Text, name, page title, text in an image and a file name are all still found, whatever the case.
+    let wants: Vec<(str, u64)> = [("école", 1), ("istanbul", 1), ("\"FIX THE\"", 2), ("some page", 3), ("total été", 6), ("my inv", 6), ("straße.PNG", 9), ("FÜR q1", 11)]
+    for want in wants {
+        let got = ClipboardHistory.filter_by(h, want.0, ClipFilter.All)
+        assert got.len() > 0 && got[0] == want.1
+    }
+}
+
+@overflow(wrap)
+priv fn cbf_next(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+/// Made-up rows of every kind, some damaged, some twice, some over 4096 bytes, some with CRLF.
+priv fn cbf_file(rows: u64, seed: u64) -> str {
+    let words: Vec<str> = [
+        "Invoice", "total", "École", "ÉTÉ", "İzmir", "straße", "ΟΔΟΣ", "οδός", "e\u{301}cran", "\u{212a}elvin", "東京", "🚀 Launch",
+        "fn go() {", "C:\\\\Users\\\\Dana", "a\\tb", "one\\ntwo", "https", "password-less", "README.md", "x", "Q4", "“quoted”", "don’t", "ﬁle",
+    ]
+    let links: Vec<str> = ["https://example.com/Some-Page", "https://github.com/demo/repo/pull/", "https://de.wikipedia.org/wiki/Stra%C3%9Fe", "http://127.0.0.1:5173/"]
+    let out = "SWITCHBLADE_CLIP_V2\n"
+    let s = seed
+    for i: u64 in 0..rows {
+        let r = cbf_next(mut s)
+        let text = ""
+        let n = if r % 97 == 0 { 900 } else { 1 + r % 9 }
+        for _k: u64 in 0..n {
+            let w = cbf_next(mut s) % words.len()
+            text.push(words[w])
+            text.push(" ")
+        }
+        let pin = if r % 11 == 0 { "1" } else { "0" }
+        let eol = if r % 13 == 0 { "\r\n" } else { "\n" }
+        let kind = (r >> 8) % 12
+        let at = 1_000_000 - i * 60
+        let link = links[(r >> 20) % links.len()].clone()
+        let word = words[r % words.len()].clone()
+        if kind == 0 { out.push("$pin\t$at\t1\t0\t0\t\t$link$i$eol") }
+        else if kind == 1 { out.push("$pin\t$at\t4\t${1 + r % 900}\t7\t/demo/$i.png\tOCR1:$text\t\t\t${r % 100000}$eol") }
+        else if kind == 2 { out.push("$pin\t$at\t1\t0\t0\tLP1:0\u{1f}5\u{1f}Site\u{1f}$text\u{1f}Sub $i\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}0\u{1f}\u{1f}\u{1f}\u{1f}\u{1f}0\u{1f}/demo/t$i.png\u{1f}\thttps://example.com/p$i$eol") }
+        else if kind == 3 { out.push("$pin\t$at\t0\t0\t0\t\t$text\tcom.example.a\tApp $i\t\t{\\\\rtf1 $i}\t<i>$text</i>\tName $i $word$eol") }
+        else if kind == 4 { out.push("$pin\t$at\t0\t0\t0\t\trepeated ${r % 5}$eol") }
+        else if kind == 5 && r % 3 == 0 { out.push("$pin\tbad\t0\t0\t0\t\t$text$eol") }
+        else if kind == 6 { out.push("$pin\t$at\t0\t0\t0\tFILES1\t/demo/$i/$word.pdf\\n/demo/b.txt$eol") }
+        else { out.push("$pin\t$at\t${r % 4}\t0\t0\t\t$text$eol") }
+    }
+    out
+}
+
+/// What the made-up file shows, as four numbers: the file written back, the found clips, the Root rows, and
+/// the count and bytes the limits see.
+priv fn cbf_marks() -> str {
+    let h = ClipboardHistory.decode_tsv(cbf_file(600, 0x9e37_79b9))
+    let file = std.hash.fnv1a(ClipboardHistory.encode_tsv(h))
+    let found = std.hash.fnv1a("found")
+    let root = std.hash.fnv1a("root")
+    let n_found: u64 = 0
+    let n_root: u64 = 0
+    let queries: Vec<str> = [
+        "invoice", "TOTAL", "école", "ECOLE", "été", "izmir", "İzmir", "strasse", "STRAßE", "οδοσ", "οδός", "écran", "kelvin", "東京", "launch",
+        "go() {", "c:\\users", "a\tb", "two", "http", "password", "readme.md", "x", "q4", "“quoted”", "don’t", "file", "ﬁle", "some page",
+        "github pull", "name 1", "sub 3", "type:link example", "type:image total", "invoice total q4", "repeated", "/demo/", "nothing here",
+        "x q4", "less", "wiki", "launch 東京", "e", "ss",
+    ]
+    for q in queries {
+        for i in ClipboardHistory.filter_by(h, q, ClipFilter.All) { found = std.hash.fnv1a_from(found, "$q:$i;"); n_found += 1 }
+        let rows: Vec<DisplayRow> = []
+        inject_root_clipboard_hits(mut rows, h, true, q, 1_000_100, 50)
+        for r in rows { root = std.hash.fnv1a_from(root, "$q|${r.title}|${r.subtitle}|${r.url}|${r.uri_key}|${r.copy_text}"); n_root += 1 }
+    }
+    let (n, bytes) = clip_pool_stats(h.items, false)
+    "file $file, found $n_found $found, root $n_root $root, limits $n $bytes, kept ${h.kept_rows.len()}"
+}
+
+priv const CBF_BASE_MARKS: str = "file 11130760227490416681, found 3937 3998465651360347420, root 70 7535900174177827440, limits 473 1797502, kept 20"
+
+test "600 made-up rows are written back, found and counted as the build before did" {
+    let marks = cbf_marks()
+    assert marks == CBF_BASE_MARKS
+}
+
+test "a file of the build before with more than 20,000 clips shows all of them and is written back the same" {
+    let marks = CLIP_BASE_FILE.find("1\t890") ?? 0
+    let raw = CLIP_BASE_FILE[0..marks].clone()
+    for i: u64 in 0..CLIP_DECODE_MAX_ROWS { raw.push("0\t${40_000 - i}\t0\t0\t0\t\tclip $i\n") }
+    raw.push(CLIP_BASE_FILE[marks..CLIP_BASE_FILE.len()])
+    let h = ClipboardHistory.decode_tsv(raw)
+    assert h.items.len() == CLIP_DECODE_MAX_ROWS + 12 && h.skipped_rows == 2 && h.kept_rows.len() == 2
+    assert ClipboardHistory.filter_by(h, "rich words", ClipFilter.All) == [CLIP_DECODE_MAX_ROWS + 10]
+    assert ClipboardHistory.encode_tsv(h) == raw
+}

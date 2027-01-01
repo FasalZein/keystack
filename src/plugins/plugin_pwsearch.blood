@@ -1,0 +1,298 @@
+/// The search for passwords in a large answer runs on a worker, off the main loop, for every kind
+/// of instance: the open extension, background runs, Root/inline providers and plugin widgets. HTTP answers wait
+/// in one queue behind it, so each instance gets its own in order and only after the search; an
+/// instance that was closed, replaced or lost its right gets nothing.
+///
+/// Order rule: only HTTP events wait. Keys, query changes and timers that come during the search
+/// go out at once, before the held answer, as if the answer came later from the network: an
+/// extension cannot tell the two apart. An extension that withdraws the request on such a key
+/// never gets its answer (the host drops answers to cancelled requests). Tested in
+/// plugin_pwproof_tests.blood.
+namespace switchblade
+
+/// Smaller answers are searched where they are: under 8 ms on hostile input (secrets_tests.blood,
+/// on an M-series Mac: 4.5 ms at 32 KiB, 9.8 ms at 64 KiB).
+priv const PW_SEARCH_INLINE_BYTES: u64 = 32_768
+
+/// A search that is out this long hangs: its extension is told, and so is each one behind it, as the folder lane does.
+priv const PW_LIMIT_NS: u64 = 15_000_000_000
+
+@derive(Copy, Eq)
+priv enum PwTarget { Active, Background, Inline, Widget, Run }
+
+priv struct PwHeld {
+    instance_id: u64
+    event: plugin.Event
+    search: bool
+    target: PwTarget = .Active
+    /// Inline providers: redraw after a terminal event, as app_plugin_inline_send_event does.
+    rerender: bool = true
+}
+
+/// True when `event` is a large answer that `inst` must search before its extension sees it.
+priv fn pw_search_wanted(inst: plugin.host.PluginInstance, event: plugin.Event) -> bool {
+    let .HttpDone { id, result: .Ok(r) } = event else { return false }
+    r.body.len() > PW_SEARCH_INLINE_BYTES && inst.answer_has_forms(id)
+}
+
+/// Hold an HTTP event when it needs a search, or when one runs or waits already (so answers keep
+/// their order). True when held: the frame job delivers it.
+priv fn plugin_pw_hold_for(mut st: LauncherState, target: PwTarget, instance_id: u64, search: bool, event: plugin.Event, rerender: bool) -> bool {
+    let root = st.live.plugin_root
+    if !search && !root.pw_busy && root.pw_queue.is_empty() { return false }
+    st.live.plugin_root.pw_queue.push(PwHeld { instance_id, event: event.clone(), search, target, rerender })
+    true
+}
+
+/// The open extension (WebAssembly only: scripts refuse large answers before the search).
+priv fn plugin_pw_hold(mut st: LauncherState, event: plugin.Event) -> bool {
+    if script_active(st.live.plugin) { return false }
+    let search = match st.live.plugin.inst { .Some(inst) => pw_search_wanted(inst, event), .None => return false }
+    plugin_pw_hold_for(mut st, .Active, st.live.plugin.instance_id, search, event, true)
+}
+
+/// The open extension closes: its held answers go nowhere; other instances keep theirs.
+priv fn plugin_pw_drop(mut root: PluginRootState) {
+    pw_drop_active(mut root.pw_queue)
+    pw_drop_active(mut root.pw_batch)
+}
+
+priv fn pw_drop_active(mut held: Vec<PwHeld>) {
+    if !held.any(|h: PwHeld| -> bool { h.target is .Active }) { return () }
+    let kept: Vec<PwHeld> = []
+    for h in held { if !(h.target is .Active) { kept.push(h.clone()) } }
+    held = move kept
+}
+
+/// Held answers of one instance, so a no-view extension is not closed while they wait.
+priv fn plugin_pw_holds(root: PluginRootState, instance_id: u64) -> bool {
+    root.pw_queue.any(|h: PwHeld| -> bool { h.instance_id == instance_id }) || root.pw_batch.any(|h: PwHeld| -> bool { h.instance_id == instance_id })
+}
+
+priv fn plugin_pw_background_index(st: LauncherState, instance_id: u64) -> Option<u64> {
+    for i in 0..st.live.plugin_root.background.len() { if st.live.plugin_root.background[i].ctx.instance_id == instance_id { return .Some(i) } }
+    .None
+}
+
+priv fn plugin_pw_widget_index(st: LauncherState, instance_id: u64) -> Option<u64> {
+    for i in 0..st.live.plugin_root.plugin_widgets.len() { if st.live.plugin_root.plugin_widgets[i].instance_id == instance_id { return .Some(i) } }
+    .None
+}
+
+priv fn plugin_pw_inline_index(st: LauncherState, instance_id: u64) -> Option<u64> {
+    for i in 0..st.live.plugin_root.inline_providers.len() { if st.live.plugin_root.inline_providers[i].instance_id == instance_id { return .Some(i) } }
+    .None
+}
+
+/// The instance is still there, still allowed, its talk was not ended meanwhile, and the app does not quit.
+priv fn plugin_pw_current(st: LauncherState, held: PwHeld) -> bool needs { Extensions } {
+    if held.target is .Active && held.event is .HttpDone { id, .. } && plugin_talk_is_over(st.live.plugin, id.raw) { return false }
+    plugin_pw_alive(st, held.instance_id, held.target)
+}
+
+priv fn plugin_pw_alive(st: LauncherState, instance_id: u64, target: PwTarget) -> bool needs { Extensions } {
+    if st.should_quit || !plugin_pw_present(st, instance_id, target) { return false }
+    match target {
+        .Active => plugin_still_allowed(st, st.live.plugin.slug),
+        .Background => {
+            let i = plugin_pw_background_index(st, instance_id) ?? return false
+            let auth = st.live.plugin_root.background[i].authority
+            plugin_background_enabled(st, auth.pack.slug, auth.command) && plugin_authorized(st.home, auth, .Background)
+        },
+        .Inline => plugin_still_allowed(st, st.live.plugin_root.inline_providers[plugin_pw_inline_index(st, instance_id) ?? return false].slug),
+        .Widget => plugin_still_allowed(st, st.live.plugin_root.plugin_widgets[plugin_pw_widget_index(st, instance_id) ?? return false].slug),
+        .Run => plugin_run_allowed(st, instance_id),
+    }
+}
+
+/// The instance is still there, without reading a file (the approval check reads the disk): cheap enough for every
+/// loop turn while a search is out.
+priv fn plugin_pw_present(st: LauncherState, instance_id: u64, target: PwTarget) -> bool {
+    if instance_id == 0 { return false }
+    match target {
+        .Active => st.live.plugin.instance_id == instance_id && st.live.plugin.inst is .Some,
+        .Background => {
+            let i = plugin_pw_background_index(st, instance_id) ?? return false
+            st.live.plugin_root.background[i].inst is .Some
+        },
+        .Inline => {
+            let i = plugin_pw_inline_index(st, instance_id) ?? return false
+            st.live.plugin_root.inline_providers[i].inst is .Some
+        },
+        .Widget => {
+            let i = plugin_pw_widget_index(st, instance_id) ?? return false
+            st.live.plugin_root.plugin_widgets[i].inst is .Some
+        },
+        .Run => {
+            let i = plugin_bg_index(st.live.plugin_root, instance_id) ?? return false
+            st.live.plugin_root.bg_plugins[i].inst is .Some
+        },
+    }
+}
+
+priv fn pw_take_forms(mut slot: Option<plugin.host.PluginInstance>, id: plugin.ReqId) -> Option<Vec<str>> {
+    let taken = std.mem.replace(mut slot, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return .None }
+    let forms = inst.take_answer_forms(id)
+    slot = .Some(move inst)
+    forms
+}
+
+/// Take the forms to search for from the held answer's instance; it is not searched again there.
+priv fn plugin_pw_take_forms(mut st: LauncherState, held: PwHeld, id: plugin.ReqId) -> Option<Vec<str>> {
+    match held.target {
+        .Active => pw_take_forms(mut st.live.plugin.inst, id),
+        .Background => {
+            let i = plugin_pw_background_index(st, held.instance_id) ?? return .None
+            pw_take_forms(mut st.live.plugin_root.background[i].inst, id)
+        },
+        .Inline => {
+            let i = plugin_pw_inline_index(st, held.instance_id) ?? return .None
+            pw_take_forms(mut st.live.plugin_root.inline_providers[i].inst, id)
+        },
+        .Widget => {
+            let i = plugin_pw_widget_index(st, held.instance_id) ?? return .None
+            pw_take_forms(mut st.live.plugin_root.plugin_widgets[i].inst, id)
+        },
+        .Run => {
+            let i = plugin_bg_index(st.live.plugin_root, held.instance_id) ?? return .None
+            pw_take_forms(mut st.live.plugin_root.bg_plugins[i].inst, id)
+        },
+    }
+}
+
+priv fn plugin_pw_deliver(mut st: LauncherState, host: HostHandle, held: PwHeld, event: plugin.Event) needs { AppServices, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match held.target {
+        .Active => {
+            if event is .HttpDone { id, .. } { plugin_talk_done(mut st.live.plugin, id.raw) }
+            app_plugin_send_event(mut st, host, event, now)
+            if !script_active(st.live.plugin) && st.live.plugin.inst is .Some && app_plugin_no_view_idle(st) { app_plugin_close(mut st, host) }
+        },
+        .Background => { if plugin_pw_background_index(st, held.instance_id) is .Some(i) { plugin_background_deliver(mut st, host, i, event, now) } },
+        .Inline => { if plugin_pw_inline_index(st, held.instance_id) is .Some(i) { app_plugin_inline_send_event(mut st, host, i, event, now, held.rerender) } },
+        .Widget => { if plugin_pw_widget_index(st, held.instance_id) is .Some(i) { app_plugin_widget_deliver(mut st, host, i, event, now) } },
+        .Run => plugin_bg_deliver(mut st, host, held.instance_id, event, now),
+    }
+}
+
+/// The answer whose search is out on the reader mailbox: where it goes and which request, never its body.
+@derive(Copy)
+priv struct PwOut { instance_id: u64, target: PwTarget, rerender: bool, id: plugin.ReqId }
+
+priv fn pw_out_held(out: PwOut, event: plugin.Event) -> PwHeld {
+    PwHeld { instance_id: out.instance_id, event: event.clone(), search: false, target: out.target, rerender: out.rerender }
+}
+
+priv fn pw_unsearched() -> plugin.Error {
+    plugin.Error { kind: .Denied, detail: "the answer could not be searched for passwords" }
+}
+
+priv fn pw_late() -> plugin.Error {
+    plugin.Error { kind: .Timeout, detail: "the search of the answer for passwords took too long: the answer was dropped" }
+}
+
+/// Removed while its search runs: dropped at once (switched off or no longer approved is checked when it lands, as
+/// that reads the disk). An ask that still waits goes with its passwords; the answer of one that runs is dropped by
+/// its ticket.
+priv fn plugin_pw_forget_gone(st: LauncherState, mut reads: ReadMailboxes) {
+    let out = reads.pw_out ?? return ()
+    if plugin_pw_present(st, out.instance_id, out.target) { return () }
+    reads.pw_out = .None
+    read_mailbox_forget(mut reads.pw)
+}
+
+/// The next held answer in order: a batch waits in pw_batch, last first, so an instance that ends when nothing is
+/// pending (a background run) still sees the answers behind the one it gets.
+priv fn plugin_pw_next(mut root: PluginRootState) -> Option<PwHeld> {
+    if root.pw_batch.is_empty() {
+        if root.pw_queue.is_empty() { return .None }
+        let batch = std.mem.replace(mut root.pw_queue, Vec<PwHeld>.new())
+        batch.reverse()
+        root.pw_batch = move batch
+    }
+    let held = root.pw_batch.pop() ?? return .None
+    .Some(held)
+}
+
+/// Lands the answer of the search that was out, when its instance is still there, allowed and the app goes on.
+priv fn plugin_pw_land(host: HostHandle, mut st: LauncherState, mut reads: ReadMailboxes, move clean: Result<plugin.HttpResponse, plugin.Error>) needs { AppServices, std.sys.Clock } {
+    let out = std.mem.replace(mut reads.pw_out, Option<PwOut>.None) ?? return ()
+    let held = pw_out_held(out, .HttpDone { id: out.id, result: move clean })
+    if plugin_pw_current(st, held) { plugin_pw_deliver(mut st, host, held, held.event) }
+}
+
+/// Frame job of app_run, once per loop turn; never waits. Land: the answer of the search that is out. Ask: the next
+/// held answer that needs a search goes to the password-search reader (src/app/read_mailbox.blood), the ones before
+/// it are delivered in order. A slow search holds no frame and no Quit; answers behind it wait, past PW_LIMIT_NS they
+/// fail. While Quit is asked every answer stays where it is: a Quit that is called off loses none, and the end of
+/// the loop drops them all.
+priv fn app_plugin_pw_mail_frame(host: HostHandle, mut st: LauncherState, mut reads: ReadMailboxes, now: u64) needs { AppServices, std.sys.Threads, std.sys.Clock } {
+    if st.should_quit { plugin_pw_forget_gone(st, mut reads); return () }
+    match move read_mailbox_poll(mut reads.pw, now) {
+        .Answer(.PwSearch(clean)) => plugin_pw_land(host, mut st, mut reads, move clean),
+        .Lost => plugin_pw_land(host, mut st, mut reads, .Err(pw_unsearched())),
+        _ => (),
+    }
+    plugin_pw_forget_gone(st, mut reads)
+    let hangs = read_mailbox_past(reads.pw, now, PW_LIMIT_NS)
+    if hangs && reads.pw_out is .Some {
+        read_mailbox_forget(mut reads.pw)
+        plugin_pw_land(host, mut st, mut reads, .Err(pw_late()))
+    }
+    if reads.pw_out is .Some { return () }
+    while plugin_pw_next(mut st.live.plugin_root) is .Some(held) {
+        if !plugin_pw_current(st, held) { continue }
+        let .HttpDone { id, result } = held.event else { plugin_pw_deliver(mut st, host, held, held.event); continue }
+        let wanted = if held.search { plugin_pw_take_forms(mut st, held, id) } else { Option<Vec<str>>.None }
+        let forms = wanted ?? { plugin_pw_deliver(mut st, host, held, held.event); continue }
+        if hangs || !read_start_pw(mut reads.pw) {
+            plugin_pw_deliver(mut st, host, held, .HttpDone { id, result: .Err(if hangs { pw_late() } else { pw_unsearched() }) })
+            continue
+        }
+        reads.pw_out = .Some(PwOut { instance_id: held.instance_id, target: held.target, rerender: held.rerender, id })
+        st.live.plugin_root.pw_busy = true
+        let _ = read_mailbox_ask(mut reads.pw, .PwSearch { forms: move forms, result: result.clone() }, now)
+        return ()
+    }
+    st.live.plugin_root.pw_busy = false
+}
+
+/// Frame job of the dev adapter (app_step_frame, no reader mailboxes): search held answers on a worker while the
+/// loop keeps pumping, then deliver them.
+priv fn app_plugin_run_pw_search(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if st.live.plugin_root.pw_busy { return () }
+    st.live.plugin_root.pw_busy = true
+    // Answers that arrive while a batch runs are held (pw_busy) and go out after it, in order.
+    while plugin_pw_next(mut st.live.plugin_root) is .Some(held) {
+        // A stopped or revoked instance gets nothing; a newer one keeps its own answers.
+        if !plugin_pw_current(st, held) { continue }
+        let event: Option<plugin.Event> = if held.search { plugin_pw_searched(host, mut st, mut vs, mut events, mut clip, held) } else { .Some(held.event.clone()) }
+        let ready = event ?? continue
+        // A close, revoke or quit while the search ran: the answer goes nowhere.
+        if !plugin_pw_current(st, held) { continue }
+        plugin_pw_deliver(mut st, host, held, ready)
+    }
+    st.live.plugin_root.pw_busy = false
+}
+
+priv fn plugin_pw_searched(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], held: PwHeld) -> Option<plugin.Event>
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let .HttpDone { id, result } = held.event else { return .Some(held.event.clone()) }
+    let wanted = plugin_pw_take_forms(mut st, held, id) ?? return .Some(held.event.clone())
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            let clean = plugin.host.search_answer(wanted, result)
+            done.notify_all()
+            clean
+        }
+        join_pumping_reader(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    match joined {
+        .Ok(clean) => .Some(.HttpDone { id, result: clean }),
+        .Err => .Some(.HttpDone { id, result: .Err(plugin.Error { kind: .Denied, detail: "the answer could not be searched for passwords" }) }),
+    }
+}

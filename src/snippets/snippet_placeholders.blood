@@ -1,0 +1,406 @@
+/// Snippet placeholder parsing: one generic grammar for every Raycast-style dynamic placeholder,
+/// `{name attr=value ... | modifier | modifier}`. Unknown names, attributes or modifiers keep the
+/// token literal, so text that only looks like a placeholder is never rewritten.
+namespace switchblade
+
+/// Highest accepted `{clipboard offset=N}`; larger values stay literal.
+priv const SNIP_MAX_CLIP_OFFSET: u64 = 9999
+
+@budget(max_heap_allocs: 0)
+priv fn snip_head_byte(b: u8) -> bool {
+    std.text.is_ascii_lower(b) || b == '-'
+}
+
+priv fn snip_kind_for(head: str) -> Option<SnippetTokenKind> {
+    match head {
+        "date" => .Some(SnippetTokenKind.Date),
+        "time" => .Some(SnippetTokenKind.Time),
+        "day" => .Some(SnippetTokenKind.Day),
+        "datetime" => .Some(SnippetTokenKind.DateTime),
+        "clipboard" => .Some(SnippetTokenKind.Clipboard),
+        "selection" => .Some(SnippetTokenKind.Selection),
+        "cursor" => .Some(SnippetTokenKind.Cursor),
+        "uuid" => .Some(SnippetTokenKind.Uuid),
+        "snippet" => .Some(SnippetTokenKind.Snippet),
+        "calculator" => .Some(SnippetTokenKind.Calculator),
+        _ => Option<SnippetTokenKind>.None,
+    }
+}
+
+priv fn snip_modifier_for(name: str) -> Option<SnippetModifier> {
+    match name {
+        "uppercase" => .Some(SnippetModifier.Upper),
+        "lowercase" => .Some(SnippetModifier.Lower),
+        "trim" => .Some(SnippetModifier.Trim),
+        "percent-encode" => .Some(SnippetModifier.Percent),
+        "json-stringify" => .Some(SnippetModifier.Json),
+        "raw" => .Some(SnippetModifier.Raw),
+        _ => Option<SnippetModifier>.None,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snip_is_dated(kind: SnippetTokenKind) -> bool {
+    match kind {
+        SnippetTokenKind.Date | SnippetTokenKind.Time | SnippetTokenKind.Day | SnippetTokenKind.DateTime => true,
+        _ => false,
+    }
+}
+
+/// Read ` | name | name }` starting at the first `|`; returns the byte of the closing brace.
+priv fn snip_parse_modifiers(content: str, at: u64, mut out: Vec<SnippetModifier>) -> Option<u64> {
+    let i = at
+    loop {
+        if i >= content.len() || content.byte(i) != '|' { return .None }
+        i = snip_skip_hspace(content, i + 1)
+        let start = i
+        while i < content.len() && snip_head_byte(content.byte(i)) { i = i + 1 }
+        if i == start { return .None }
+        let m = snip_modifier_for(content[start..i]) ?? return .None
+        out.push(m)
+        i = snip_skip_hspace(content, i)
+        if i >= content.len() { return .None }
+        if content.byte(i) == '}' { return .Some(i) }
+    }
+}
+
+/// One or more space-separated offsets inside quotes (`"+2y +5M"`) or a single bare offset.
+/// Returns summed seconds, summed months and the byte past the value.
+priv fn snip_parse_offsets(content: str, at: u64) -> Option<(i64, i64, u64)> {
+    if at < content.len() && content.byte(at) == '"' {
+        let i = at + 1
+        let secs: i64 = 0
+        let months: i64 = 0
+        let count: u64 = 0
+        loop {
+            i = snip_skip_hspace(content, i)
+            if i >= content.len() { return .None }
+            if content.byte(i) == '"' { break }
+            let (s, m, next) = snip_offset_value(content, i) ?? return .None
+            secs = secs + s
+            months = months + m
+            count = count + 1
+            if count > 8 { return .None }
+            i = next
+            if i < content.len() && content.byte(i) != '"' && !snip_hspace(content.byte(i)) { return .None }
+        }
+        if count == 0 { return .None }
+        .Some((secs, months, i + 1))
+    } else {
+        snip_offset_value(content, at)
+    }
+}
+
+/// `offset=N` or `offset="N"` with 1..4 ASCII digits, for `{clipboard}`.
+priv fn snip_parse_clip_offset(content: str, at: u64) -> Option<(u64, u64)> {
+    let quoted = at < content.len() && content.byte(at) == '"'
+    let i = if quoted { at + 1 } else { at }
+    let start = i
+    let n: u64 = 0
+    while i < content.len() && std.text.is_ascii_digit(content.byte(i)) {
+        if i - start >= 4 { return .None }
+        n = n * 10 + (content.byte(i) - '0').to_u64()
+        i = i + 1
+    }
+    if i == start || n > SNIP_MAX_CLIP_OFFSET { return .None }
+    if quoted {
+        if i >= content.len() || content.byte(i) != '"' { return .None }
+        i = i + 1
+    }
+    .Some((n, i))
+}
+
+/// A quoted non-blank attribute value, trimmed; returns it and the byte past the closing quote.
+priv fn snip_parse_name_value(content: str, at: u64) -> Option<(str, u64)> {
+    if at >= content.len() || content.byte(at) != '"' { return .None }
+    let (raw, next) = snip_quoted(content, at) ?? return .None
+    let t = std.text.trim(raw)
+    if t.len() == 0 { return .None }
+    .Some((t.clone(), next))
+}
+
+/// End of the literal form at byte `at`: `{\date}` or `{\argument name="x"}`, a backslash just inside the
+/// brace before a placeholder this version knows. It pastes without that backslash ([[snip_literal_text]]).
+/// A backslash before a brace is no escape, so `C:\logs\{date}` fills in the date. None for anything else.
+priv fn snip_literal_end(content: str, at: u64) -> Option<u64> {
+    if at + 2 >= content.len() || content.byte(at) != '{' || content.byte(at + 1) != '\\' { return .None }
+    let after = content.byte(at + 2)
+    if !std.text.is_ascii_lower(after) { return .None }
+    let plain = "{${content[(at + 2)..content.len()]}"
+    if snippet_parse_placeholder(plain, 0) is .Some(p) { return .Some(at + 1 + p.end) }
+    if tpl_parse_arg(plain, 0) is .Some(a) { return .Some(at + 1 + a.end) }
+    .None
+}
+
+/// What the literal form at `at` up to `end` pastes: the token without its backslash.
+priv fn snip_literal_text(content: str, at: u64, end: u64) -> str {
+    "{${content[(at + 2)..end]}"
+}
+
+/// Parse the placeholder starting at byte `at` (where `content.byte(at) == '{'`); None keeps it literal.
+priv fn snippet_parse_placeholder(content: str, at: u64) -> Option<SnippetPlaceholder> {
+    if at >= content.len() || content.byte(at) != '{' { return .None }
+    let i = at + 1
+    while i < content.len() && snip_head_byte(content.byte(i)) { i = i + 1 }
+    if i == at + 1 || i >= content.len() { return .None }
+    let kind = snip_kind_for(content[(at + 1)..i]) ?? return .None
+    // The tag name must end at once: {dateformat="yyyy"} and {clipboard:1} stay literal.
+    let sep = content.byte(i)
+    if sep != '}' && sep != '|' && !snip_hspace(sep) { return .None }
+    let p = SnippetPlaceholder { kind }
+    let has_offset = false
+    let has_name = false
+    loop {
+        i = snip_skip_hspace(content, i)
+        if i >= content.len() { return .None }
+        let b = content.byte(i)
+        if b == '}' { break }
+        if b == '|' {
+            i = snip_parse_modifiers(content, i, mut p.modifiers) ?? return .None
+            break
+        }
+        let ident_at = i
+        while i < content.len() && std.text.is_ascii_lower(content.byte(i)) { i = i + 1 }
+        if i == ident_at || i >= content.len() || content.byte(i) != '=' { return .None }
+        let ident = content[ident_at..i]
+        i = i + 1
+        let dated = snip_is_dated(kind)
+        if ident == "format" && dated {
+            if p.has_format || i >= content.len() || content.byte(i) != '"' { return .None }
+            let (pv, p_next) = snip_quoted(content, i) ?? return .None
+            if pv.len() == 0 { return .None }
+            p.format = pv
+            p.has_format = true
+            i = p_next
+        } else if ident == "offset" && dated {
+            if has_offset { return .None }
+            has_offset = true
+            let (shift_s, shift_m, shift_end) = snip_parse_offsets(content, i) ?? return .None
+            p.offset_secs = shift_s
+            p.offset_months = shift_m
+            i = shift_end
+        } else if ident == "locale" && dated {
+            if p.locale is .Some { return .None }
+            let (tag, next) = snip_parse_name_value(content, i) ?? return .None
+            p.locale = .Some(snip_locale_parse(tag) ?? return .None)
+            i = next
+        } else if ident == "offset" && kind is SnippetTokenKind.Clipboard {
+            if has_offset { return .None }
+            has_offset = true
+            let (n, next) = snip_parse_clip_offset(content, i) ?? return .None
+            p.clip_offset = n
+            i = next
+        } else if (ident == "name" && kind is SnippetTokenKind.Snippet) || (ident == "expression" && kind is SnippetTokenKind.Calculator) {
+            if has_name { return .None }
+            has_name = true
+            let (v, next) = snip_parse_name_value(content, i) ?? return .None
+            p.ref_name = v
+            i = next
+        } else {
+            return .None
+        }
+        if i < content.len() && content.byte(i) != '}' && content.byte(i) != '|' && !snip_hspace(content.byte(i)) { return .None }
+    }
+    // A custom format already fixes the output, so it cannot be combined with a locale.
+    if p.has_format && p.locale is .Some { return .None }
+    if (kind is SnippetTokenKind.Snippet || kind is SnippetTokenKind.Calculator) && !has_name { return .None }
+    if kind is SnippetTokenKind.Cursor && p.modifiers.len() > 0 { return .None }
+    p.end = i + 1
+    .Some(p)
+}
+
+/// JSON string literal for `s`: quotes, backslashes and control bytes escaped.
+priv fn snip_json_stringify(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2)
+    buf.push_byte('"')
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            buf.push_str("\\\"")
+        } else if b == '\\' {
+            buf.push_str("\\\\")
+        } else if b == '\n' {
+            buf.push_str("\\n")
+        } else if b == '\r' {
+            buf.push_str("\\r")
+        } else if b == '\t' {
+            buf.push_str("\\t")
+        } else if b < 0x20 {
+            buf.push_str("\\u00")
+            buf.push_byte(snip_hex_upper(b >> 4))
+            buf.push_byte(snip_hex_upper(b & 0xf))
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte('"')
+    bytes_into_str(buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snip_hex_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+/// Apply modifiers left to right; `raw` is a no-op because snippets add no default formatting.
+priv fn snip_apply_modifiers(value: str, mods: Vec<SnippetModifier>) -> str {
+    let out: str = value.clone()
+    for m in mods {
+        if out.len() > SNIP_REF_BYTES { return out }
+        out = match m {
+            SnippetModifier.Upper => std.text.upper(out),
+            SnippetModifier.Lower => std.text.lower(out),
+            SnippetModifier.Trim => std.text.trim(out).clone(),
+            SnippetModifier.Percent => quicklink_percent_encode(out),
+            SnippetModifier.Json => snip_json_stringify(out),
+            SnippetModifier.Raw => out.clone(),
+        }
+    }
+    out
+}
+
+/// SplitMix64 step, used to stretch the context's OS-random seed into per-placeholder UUIDs.
+@budget(max_heap_allocs: 0)
+priv fn snip_splitmix(x: u64) -> u64 {
+    let z: u64 = x.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+/// The `n`-th RFC 4122 version 4 UUID of one expansion, uppercase like Raycast.
+priv fn snip_uuid(seed_a: u64, seed_b: u64, n: u64) -> str {
+    let hi: u64 = snip_splitmix(seed_a ^ snip_splitmix(n * 2 + 1))
+    let lo: u64 = snip_splitmix(seed_b ^ snip_splitmix(n * 2 + 2))
+    hi = (hi & 0xffff_ffff_ffff_0fff) | 0x4000
+    lo = (lo & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let buf = std.bytes.Bytes.with_capacity(36)
+    for k: u64 in 0..32 {
+        if k == 8 || k == 12 || k == 16 || k == 20 { buf.push_byte('-') }
+        let word: u64 = if k < 16 { hi } else { lo }
+        let shift: u64 = (15 - (k % 16)) * 4
+        buf.push_byte(snip_hex_upper(((word >> shift) & 0xf).to_u8()))
+    }
+    bytes_into_str(buf)
+}
+
+/// A reference must be insertable as a whole. Check before requesting private context or
+/// displaying fields. Repeated siblings are fine, a back edge on this path is not.
+priv const SNIP_REF_LIMIT: u64 = 256
+priv const SNIP_REF_BYTES: u64 = 1_048_576
+priv struct SnipRefWalk {
+    path: Vec<u64> = []
+    exhausted: bool = false
+    visits: u64 = 0
+    bytes: u64 = 0
+}
+
+priv fn snip_ref_insertable(content: str) -> bool { !content.contains(FILL_PREFIX) }
+
+priv fn snip_ref_allowed(k: u64, snippets: Vec<Snippet>, mut walk: SnipRefWalk) -> bool {
+    if walk.path.len() >= 8 || walk.visits >= SNIP_REF_LIMIT { walk.exhausted = true; return false }
+    for ancestor in walk.path { if ancestor == k { return false } }
+    walk.visits += 1
+    let content = snippets[k].content
+    walk.bytes += content.len()
+    if walk.bytes > SNIP_REF_BYTES { walk.exhausted = true; return false }
+    if !snip_ref_insertable(content) { return false }
+    walk.path.push(k)
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' {
+            if snippet_parse_placeholder(content, i) is .Some(p) {
+                if p.kind is SnippetTokenKind.Snippet {
+                    if snip_find_by_name(snippets, p.ref_name) is .Some(child) {
+                        if !snip_ref_allowed(child, snippets, mut walk) {
+                            let _ = walk.path.pop() ?? 0
+                            return false
+                        }
+                    }
+                }
+                i = p.end
+                continue
+            }
+        }
+        i += 1
+    }
+    let _ = walk.path.pop() ?? 0
+    true
+}
+
+/// Collect argument definitions, not expanded values. Values are never parsed as templates.
+priv fn snip_fields(content: str, snippets: Vec<Snippet>) -> TemplateSpec {
+    if !content.contains("{snippet") { return tpl_collect_fields(content) }
+    let needs = snippet_ctx_needs(content, snippets)
+    let all = content.clone()
+    for k in needs.refs {
+        all.push("\n")
+        all.push(snippets[k].content)
+    }
+    tpl_collect_fields(all)
+}
+
+/// What expanding one template can read, so callers copy, read or draw only that: the current
+/// clipboard, history entries up to the largest `{clipboard offset=N}`, the selection, OS randomness
+/// for `{uuid}`, and the indices of the snippets it can insert (each listed once).
+pub struct SnippetCtxNeeds {
+    pub exhausted: bool = false
+    pub clipboard: bool = false
+    /// Largest history offset used; 0 when the template reads no older entry.
+    pub history_upto: u64 = 0
+    pub selection: bool = false
+    pub uuid: bool = false
+    pub refs: Vec<u64> = []
+}
+
+priv fn snip_needs_scan(content: str, snippets: Vec<Snippet>, nested: bool, mut walk: SnipRefWalk, mut needs: SnippetCtxNeeds) {
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) == '{' {
+            if snippet_parse_placeholder(content, i) is .Some(p) {
+                match p.kind {
+                    SnippetTokenKind.Clipboard => {
+                        if p.clip_offset == 0 { needs.clipboard = true } else if p.clip_offset > needs.history_upto { needs.history_upto = p.clip_offset }
+                    }
+                    SnippetTokenKind.Selection => needs.selection = true,
+                    SnippetTokenKind.Uuid => needs.uuid = true,
+                    SnippetTokenKind.Snippet => {
+                        if !walk.exhausted {
+                            if snip_find_by_name(snippets, p.ref_name) is .Some(k) {
+                                let seen = for r in needs.refs { if r == k { break true } } else { false }
+                                if (nested || snip_ref_allowed(k, snippets, mut walk)) && !seen {
+                                    needs.refs.push(k)
+                                    snip_needs_scan(snippets[k].content, snippets, true, mut walk, mut needs)
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                i = p.end
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// The context `content` needs, following valid paths through the snippets it can insert.
+priv fn snippet_ctx_needs(content: str, snippets: Vec<Snippet>) -> SnippetCtxNeeds {
+    let needs = SnippetCtxNeeds {}
+    let walk = SnipRefWalk {}
+    snip_needs_scan(content, snippets, false, mut walk, mut needs)
+    if walk.exhausted { return SnippetCtxNeeds { exhausted: true } }
+    needs
+}
+
+/// Only the snippets `needs` lists, in store order (so name lookup picks the same snippet as on the
+/// full list), for `SnippetExpandContext.snippets`.
+priv fn snippet_ctx_refs(snippets: Vec<Snippet>, needs: SnippetCtxNeeds) -> Vec<Snippet> {
+    let out: Vec<Snippet> = []
+    for k: u64 in 0..snippets.len() {
+        let used = for r in needs.refs { if r == k { break true } } else { false }
+        if used { out.push(snippets[k].clone()) }
+    }
+    out
+}

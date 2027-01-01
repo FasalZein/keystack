@@ -1,0 +1,160 @@
+/// Never put a clip or a draft in the launcher query, recents or command parameters.
+namespace switchblade
+
+pub struct ClipEdit {
+    id: ClipId
+    editor: ControlEditor
+    /// Editing the clip's name (Rename Clip), not its text.
+    rename: bool = false
+}
+
+priv fn clip_edit_open(st: LauncherState) -> bool {
+    st.mode is .Clipboard && st.clipboard.edit is .Some
+}
+
+priv fn app_clip_edit_open(mut st: LauncherState, ci: u64, now_ns: u64) {
+    if ci >= st.clipboard.items.len() || st.clipboard.items[ci].kind is .Image || st.overlay.paste_deck.open { return }
+    if screen_off(st.overrides.parts, .Clipboard) || row_actions_off(st) { return }
+    let e = st.clipboard.items[ci]
+    if clip_should_skip_source(st.overrides, e.src_bundle, e.src_name) || clip_should_skip_text(st.overrides, e.text) {
+        return app_set_toast(mut st, "This clip is excluded by your history settings", now_ns)
+    }
+    st.clipboard.edit = .Some(ClipEdit { id: e.id, editor: ControlEditor.new(e.text.clone()) })
+    ActionsMenuState.close(mut st.overlay.actions)
+    app_clear_toast(mut st)
+    st.dirty = true
+}
+
+/// Compare against the entire old V2 snapshot, not the file as it happens to look
+/// after editing. Refuse to overwrite unreadable, truncated or externally changed history.
+priv fn clip_edit_store(mut st: LauncherState, id: ClipId, text: str) -> str needs { Store, KeyStore, crypto.Crypto } {
+    if screen_off(st.overrides.parts, .Clipboard) || row_actions_off(st) { return "Clipboard editing is turned off" }
+    let i = clip_find_id(st.clipboard.items, id) ?? return "This clip is no longer in history"
+    let old = st.clipboard.items[i]
+    if old.kind is .Image || clip_is_blank(text) || text.len() > CLIP_MAX_BYTES { return "Enter text up to 256 KB" }
+    if clip_should_skip_source(st.overrides, old.src_bundle, old.src_name) || clip_should_skip_text(st.overrides, text) {
+        return "Not saved · Excluded by your history settings"
+    }
+    if old.text == text { return "" }
+    if clip_find_text(st.clipboard.items, text) is .Some { return "That text is already in history" }
+    // Kept rows are written back unchanged by every save, so they do not block an edit.
+    if st.clipboard.read_failed || !clip_unlock_allows_write(st.clipboard.unlock) { return "Can’t safely replace incomplete history" }
+    let next = clip_make_entry(id, text, old.copied_at_s)
+    next.src_bundle = old.src_bundle.clone()
+    next.src_name = old.src_name.clone()
+    next.pinned = old.pinned
+    next.name = old.name.clone()
+    next.temporary = old.temporary
+    next.expires_s = old.expires_s
+    // Do not evict a neighbour to make room for an edit.
+    let cap = st.clipboard.max_bytes.cap()
+    if !old.pinned && cap > 0 && clip_entry_bytes(next) > clip_entry_bytes(old) {
+        let (_, used) = clip_pool_stats(st.clipboard.items, old.temporary)
+        if clip_sat_add(used, clip_entry_bytes(next) - clip_entry_bytes(old)) > cap { return "Not enough room in history" }
+    }
+    let live = st.is_live()
+    if live && clip_encrypt_active(st) { return clip_edit_store_encrypted(mut st, i, move next) }
+    let keep = clip_keep_now(mut st)
+    let expected = if live { clip_file_tsv(st.clipboard, keep) } else { "" }
+    if live && clip_persisted(st.clipboard) is .Some(known) && clip_text_mark(expected) != known {
+        // An earlier save failed, or loading tidied a row. If the file is still the one we know, this
+        // save also writes what is waiting in memory, as every other save does.
+        if Store.read_history_bytes(host_data_path(st.home, clip_file_name(st.clipboard))) is .Data { bytes } && (try std.text.from_utf8(bytes)) is .Ok(disk) && clip_text_mark(disk) == known { expected = disk }
+    }
+    let prior = std.mem.replace(mut st.clipboard.items[i], move next)
+    if live {
+        let marks = st.clipboard.gone.len()
+        // The old words may also stand in the history that cannot be read.
+        if st.clipboard.beside.len() > 0 { clip_gone_note(mut st.clipboard, prior, true) }
+        let raw = clip_file_tsv(st.clipboard, keep)
+        if !replace_clipboard_tsv(st.home, clip_file_name(st.clipboard), st.platform, raw, expected) {
+            st.clipboard.items[i] = move prior
+            if st.clipboard.gone.len() > marks { let _ = st.clipboard.gone.remove(marks) ?? "" }
+            return "Couldn’t update history · Draft kept"
+        }
+        clip_mark_persisted(mut st.clipboard, raw)
+    }
+    if st.clipboard.paste_stack.contains(id) { st.clipboard.stack_revision += 1 }
+    ""
+}
+
+/// The encrypted file cannot be compared as text: compare the hash of its decrypted text with the
+/// history as last loaded or saved, then write it sealed again.
+priv fn clip_edit_store_encrypted(mut st: LauncherState, i: u64, move next: ClipEntry) -> str needs { Store, KeyStore, crypto.Crypto } {
+    let id = next.id
+    let known = clip_persisted(st.clipboard) ?? return "Couldn’t update history · Draft kept"
+    if clip_enc_disk_hash(st.home, st.rt.clip_enc_key.view_of()) != .Some(known) { return "Couldn’t update history · Draft kept" }
+    let keep = clip_keep_now(mut st)
+    let prior = std.mem.replace(mut st.clipboard.items[i], move next)
+    let raw = clip_keep_tsv(st.clipboard, keep)
+    if !save_clipboard_tsv(st.home, raw, true, st.rt.clip_enc_key.view_of()) {
+        st.clipboard.items[i] = move prior
+        return "Couldn’t update history · Draft kept"
+    }
+    clip_mark_persisted(mut st.clipboard, raw)
+    if st.clipboard.paste_stack.contains(id) { st.clipboard.stack_revision += 1 }
+    ""
+}
+
+priv fn app_clip_edit_commit(mut st: LauncherState, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let draft = std.mem.replace(mut st.clipboard.edit, .None) ?? return ()
+    let id = draft.id
+    let rename = draft.rename
+    // An edit takes the old words away: no file beside may bring them back.
+    if !rename && !clip_beside_first(mut st, now_ns) { st.clipboard.edit = .Some(move draft); return () }
+    let error = if rename { clip_rename_store(mut st, id, note_editor_body(draft.editor)) } else { clip_edit_store(mut st, id, note_editor_body(draft.editor)) }
+    if !error.is_empty() {
+        st.clipboard.edit = .Some(move draft)
+        return app_set_toast(mut st, error, now_ns)
+    }
+    if st.mode is .Clipboard { app_refresh_clip_keep(mut st, .Some(id)) }
+    if st.live.widgets_cfg.is_enabled(.Clipboard) { app_sync_live_widgets(mut st, now_epoch_s()) }
+    app_set_toast(mut st, if rename { "Name saved" } else { "Clip saved" }, now_ns)
+}
+
+/// Leaving without Escape saves the draft, as Notes does. One that cannot be saved stays open in
+/// Clipboard, and the reason shows even when the launcher is already going away.
+priv fn app_clip_edit_leave(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Store, KeyStore, crypto.Crypto, Notify, std.sys.Clock } {
+    let same = match st.clipboard.edit {
+        .Some(draft) => clip_find_id(st.clipboard.items, draft.id) is .Some(i) && (if draft.rename { st.clipboard.items[i].name == clip_name_clean(note_editor_body(draft.editor)) } else { st.clipboard.items[i].text == note_editor_body(draft.editor) })
+        .None => return true
+    }
+    if same {
+        st.clipboard.edit = .None
+        return true
+    }
+    app_clip_edit_commit(mut st, now_ns)
+    if st.clipboard.edit is .None { return true }
+    host_ai_toast(host, st.overlay.toast, 3000)
+    false
+}
+
+priv fn clip_edit_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) needs { Clipboard, Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    st.dirty = true
+    if key == KEY_ESCAPE { st.clipboard.edit = .None; app_clear_toast(mut st); return () }
+    let rename = st.clipboard.edit is .Some(d) && d.rename
+    if key == KEY_RETURN && (confirm_mods(st.platform, m) || rename) { return app_clip_edit_commit(mut st, now_ns) }
+    let draft = std.mem.replace(mut st.clipboard.edit, .None) ?? return ()
+    match draft.editor.key(snip_event(key, m), .Focus) {
+        .Copy | .Cut => {
+            let s = draft.editor.selected()
+            if s.len() > 0 && host_write_clipboard_as(host, s, .Standard) && key == 'x' { let _ = draft.editor.cut() }
+        }
+        .Paste => {
+            let (value, truncated) = Clipboard.read_context_checked(host)
+            if truncated { app_set_toast(mut st, "Cannot paste more than 256 KB", now_ns) }
+            else { let _ = draft.editor.commit(value) }
+        }
+        _ => ()
+    }
+    st.clipboard.edit = .Some(move draft)
+}
+
+priv fn clip_edit_text(mut st: LauncherState, ch: i32) -> bool {
+    if !clip_edit_open(st) { return false }
+    let draft = std.mem.replace(mut st.clipboard.edit, .None) ?? return false
+    let _ = draft.editor.commit(std.text.from_scalar(ch.to_u32()))
+    st.clipboard.edit = .Some(move draft)
+    st.dirty = true
+    true
+}

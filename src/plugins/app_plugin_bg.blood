@@ -1,0 +1,268 @@
+/// Detached runner for `mode = "no-view"` WebAssembly commands that a person starts while an extension
+/// view is open or suspended: the view stays. Each run is a registered copy (plugin_slot.blood), so its
+/// authority, its store and its answers follow the same rules as every other copy.
+namespace switchblade
+
+priv const PLUGIN_BG_MAX: u64 = 4
+/// Pictures one run may have waiting.
+priv const PLUGIN_RUN_CLIPS_MAX: u64 = 4
+priv const PLUGIN_RUN_STOPPED: str = "Stopped. The extension was switched off, changed or needs approval."
+
+/// True when `st.live.plugin` holds an active, starting, suspended or displayed view that a
+/// `no-view` command must not close or overwrite.
+@budget(max_heap_allocs: 0)
+priv fn plugin_has_open_view(st: LauncherState) -> bool {
+    !st.live.plugin.no_view
+        && (st.live.plugin.inst is .Some || st.live.plugin.instance_id != 0 || (st.mode is ViewMode.Plugin && st.live.plugin.slug.len() > 0))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_bg_index(root: PluginRootState, id: u64) -> Option<u64> {
+    if id == 0 { return .None }
+    for i: u64 in 0..root.bg_plugins.len() { if root.bg_plugins[i].instance_id == id { return .Some(i) } }
+    .None
+}
+
+/// The one gate of a run, asked right before each turn, each effect and each step of a waiting picture: its command
+/// is switched on, and the files and the approval on disk are still those it started with.
+priv fn plugin_run_allowed(st: LauncherState, id: u64) -> bool needs { Extensions } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return false
+    let run = st.live.plugin_root.bg_plugins[i]
+    if part_off(st.overrides.parts, PART_EXTENSIONS) || !OverrideStore.ext_allows(st.overrides, plugin_run_key(run)) { return false }
+    if !ext_gate_on(st) { return true }
+    for pack in st.catalog.exts.packs {
+        if pack.slug != run.slug || pack.wasm_grants != run.grants { continue }
+        if run.started is .Some(auth) { return plugin_snapshot_current(st.home, auth) }
+        return pack.source is .Bundled | .AppBundle | .Demo
+    }
+    false
+}
+
+priv fn plugin_run_key(run: PluginBgEntry) -> str {
+    let pack_key = ext_pack_key(run.slug)
+    if run.command.len() > 0 { "$pack_key/${run.command}" } else { pack_key }
+}
+
+/// What the gate compares with later: the package and its approval for exactly these bytes.
+priv fn plugin_run_started(st: LauncherState, meta: PluginLaunchMeta, bytes: [u8], id: u64) -> Option<PluginAuthority> needs { Extensions } {
+    if !ext_gate_on(st) { return .None }
+    for pack in st.catalog.exts.packs {
+        if pack.slug != meta.slug || pack.wasm_grants != meta.grants { continue }
+        if pack.source is .Bundled | .AppBundle | .Demo { return .None }
+        let review = ext_review_bytes(st.home, pack, bytes) ?? return .None
+        return .Some(PluginAuthority { pack: pack.clone(), review: move review, command: meta.command.clone(), instance_id: id, inline: false })
+    }
+    .None
+}
+
+/// End a run that may not go on, and say so.
+priv fn plugin_run_refuse(mut st: LauncherState, host: HostHandle, id: u64, now_ns: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return ()
+    let title = st.live.plugin_root.bg_plugins[i].title.clone()
+    let slug = st.live.plugin_root.bg_plugins[i].slug.clone()
+    plugin_bg_close(mut st, host, id)
+    plugin_root_toast(mut st, host, title, slug, PLUGIN_RUN_STOPPED, now_ns)
+}
+
+priv fn plugin_bg_close(mut st: LauncherState, host: HostHandle, id: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return ()
+    let run = (try st.live.plugin_root.bg_plugins.remove(i)).ok() ?? return ()
+    plugin_cancel_req_map(mut st.live.http, host, mut run.req_map)
+    for pc in run.clips { plugin_image_cancel_req(mut st.live.http, host, pc.req_id) }
+    if !run.clips.is_empty() && !st.should_quit {
+        plugin_clip_fail_toast(mut st, host, run.title, run.slug, true, if run.clips[0].is_paste { "Couldn’t paste image" } else { "Couldn’t copy image" }, std.sys.Clock.now())
+    }
+    plugin_finish_saves(mut st, host, id)
+    let taken = std.mem.replace(mut run.inst, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        if !plugin_is_older(st, run.slug, id) { plugin_flush_logs(st, run.slug, inst) }
+        inst.close()
+    }
+}
+
+/// Close the runs of `slug`, or ("") all of them.
+priv fn plugin_bg_stop(mut st: LauncherState, host: HostHandle, slug: str) needs { Http, Store, Notify, std.sys.Clock } {
+    let i = st.live.plugin_root.bg_plugins.len()
+    while i > 0 {
+        i -= 1
+        let id = st.live.plugin_root.bg_plugins[i].instance_id
+        if slug.is_empty() || st.live.plugin_root.bg_plugins[i].slug == slug { plugin_bg_close(mut st, host, id) }
+    }
+}
+
+priv fn plugin_bg_idle(root: PluginRootState, run: PluginBgEntry) -> bool {
+    let waiting = match run.inst { .Some(inst) => inst.in_flight_count(), .None => 0 }
+    waiting == 0 && run.clips.is_empty() && !run.yield_pending && run.next_timer_ms is .None && !plugin_pw_holds(root, run.instance_id)
+}
+
+/// Close the run when nothing of it is pending any more.
+priv fn plugin_bg_settle(mut st: LauncherState, host: HostHandle, id: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return ()
+    if plugin_bg_idle(st.live.plugin_root, st.live.plugin_root.bg_plugins[i]) { plugin_bg_close(mut st, host, id) }
+}
+
+/// Carry out what a turn asked for, then keep the run only while something is pending.
+priv fn plugin_bg_finish(mut st: LauncherState, host: HostHandle, id: u64, move inst: plugin.host.PluginInstance,
+    out: plugin.host.TurnOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? { inst.close(); return () }
+    let run = st.live.plugin_root.bg_plugins[i]
+    let ctx = PluginRootEffectContext { slug: run.slug.clone(), title: run.title.clone(), instance_id: id, grants: run.grants.clone(), run: true }
+    let reqs = std.mem.replace(mut st.live.plugin_root.bg_plugins[i].req_map, [])
+    let (ok, want_hide, want_yield) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut reqs, out, now_ns, 0)
+    let j = plugin_bg_index(st.live.plugin_root, id) ?? {
+        plugin_cancel_req_map(mut st.live.http, host, mut reqs)
+        inst.close()
+        return ()
+    }
+    st.live.plugin_root.bg_plugins[j].next_timer_ms = inst.next_timer_ms()
+    st.live.plugin_root.bg_plugins[j].req_map = move reqs
+    st.live.plugin_root.bg_plugins[j].inst = .Some(move inst)
+    if want_yield { st.live.plugin_root.bg_plugins[j].yield_pending = true }
+    if !ok || plugin_bg_idle(st.live.plugin_root, st.live.plugin_root.bg_plugins[j]) { plugin_bg_close(mut st, host, id) }
+    if want_hide && st.visible { app_hide(mut st, host) }
+}
+
+/// Start a `no-view` command beside the open or suspended view. The caller checked the approval.
+priv fn app_plugin_bg_spawn(
+    mut st: LauncherState,
+    host: HostHandle,
+    meta: PluginLaunchMeta,
+    wasm_bytes: [u8],
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.bg_plugins.len() >= PLUGIN_BG_MAX {
+        let oldest = st.live.plugin_root.bg_plugins[0].instance_id
+        plugin_bg_close(mut st, host, oldest)
+    }
+    let grants = meta.grants.clone()
+    let kv = if grants.store { plugin_initial_store(mut st, meta.slug, false) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_initial_store(mut st, meta.slug, true) } else { plugin.host.PluginKv.new() }
+    let sel: Option<str> = if grants.selection {
+        let s = match meta.selection_override {
+            .Some(explicit) => explicit.clone()
+            .None => app_script_selection(st)
+        }
+        if s.len() > 0 { .Some(s) } else { .None }
+    } else {
+        .None
+    }
+    let id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    // Registered before it starts: its authority and its requests need an owner from the first turn on.
+    st.live.plugin_root.bg_plugins.push(PluginBgEntry {
+        slug: meta.slug.clone(),
+        title: meta.title.clone(),
+        command: meta.command.clone(),
+        started: plugin_run_started(st, meta, wasm_bytes, id),
+        grants: grants.clone(),
+        instance_id: id,
+    })
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    let init_ctx = plugin.InitContext {
+        trigger: .Command { name: meta.command.clone(), arg: meta.arg.clone() },
+        arguments: meta.arguments.clone(),
+        plugin: plugin.Info { slug: meta.slug.clone(), version: meta.version.clone() },
+        selection: sel,
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms,
+        mono_ms: turn.mono_ms,
+        last_trap: .None,
+    }
+    match plugin_launcher_spawn(mut st, host, id, wasm_bytes, grants, kv, secrets, init_ctx, turn) {
+        .Ok((inst, outcome)) => {
+            inst.keep_sent(plugin_typed_sent(st.live.plugin_root, meta.slug))
+            plugin_bg_finish(mut st, host, id, move inst, outcome, now_ns)
+        }
+        .Err(trap) => {
+            plugin_bg_close(mut st, host, id)
+            plugin_root_toast(mut st, host, meta.title, meta.slug, trap.reason, now_ns)
+        }
+    }
+}
+
+/// Deliver one event to a run; a trap ends it.
+priv fn plugin_bg_deliver(mut st: LauncherState, host: HostHandle, id: u64, event: plugin.Event, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !plugin_run_allowed(st, id) { return plugin_run_refuse(mut st, host, id, now_ns) }
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return ()
+    let inst = std.mem.replace(mut st.live.plugin_root.bg_plugins[i].inst, .None) ?? return ()
+    let slug = st.live.plugin_root.bg_plugins[i].slug.clone()
+    let title = st.live.plugin_root.bg_plugins[i].title.clone()
+    let grants = st.live.plugin_root.bg_plugins[i].grants.clone()
+    plugin_prepare_stores(mut st, slug, mut inst)
+    let turn = plugin_root_make_turn(st, host, grants, now_ns)
+    match plugin_launcher_event(mut st, host, id, slug, grants, mut inst, event, turn) {
+        .Ok(out) => plugin_bg_finish(mut st, host, id, move inst, out, now_ns)
+        .Err(trap) => {
+            match plugin_bg_index(st.live.plugin_root, id) {
+                .Some(j) => st.live.plugin_root.bg_plugins[j].inst = .Some(move inst)
+                .None => inst.close()
+            }
+            plugin_bg_close(mut st, host, id)
+            plugin_root_toast(mut st, host, title, slug, trap.reason, now_ns)
+        }
+    }
+}
+
+/// Route an `HttpEvent` to the run that asked; true when one matched.
+priv fn plugin_bg_http(mut st: LauncherState, host: HostHandle, id: u64, req: u64, ev: HttpEvent, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let i = plugin_bg_index(st.live.plugin_root, id) ?? return false
+    if !(ev.kind is .Headers | .Chunk) { let _ = plugin_remove_req(mut st.live.plugin_root.bg_plugins[i].req_map, req) }
+    let msg = plugin_http_event_to_abi(req, ev)
+    // A large answer to a request with a password is searched off the loop first (plugin_pwsearch.blood).
+    let search = match st.live.plugin_root.bg_plugins[i].inst { .Some(inst) => pw_search_wanted(inst, msg), .None => return true }
+    if plugin_pw_hold_for(mut st, .Run, id, search, msg, true) { return true }
+    plugin_bg_deliver(mut st, host, id, msg, now_ns)
+    true
+}
+
+/// Pending yields and due timers of every run.
+priv fn app_plugin_bg_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.bg_plugins.is_empty() { return () }
+    let ids: Vec<u64> = []
+    for run in st.live.plugin_root.bg_plugins { ids.push(run.instance_id) }
+    let mono_ms = now_ns / 1_000_000
+    for id in ids {
+        if plugin_bg_index(st.live.plugin_root, id) is .Some(i) && st.live.plugin_root.bg_plugins[i].yield_pending {
+            st.live.plugin_root.bg_plugins[i].yield_pending = false
+            plugin_bg_deliver(mut st, host, id, .Continue, now_ns)
+        }
+        for _fired: u64 in 0..plugin.host.MAX_ACTIVE_TIMERS {
+            let .Some(i) = plugin_bg_index(st.live.plugin_root, id) else { break () }
+            let .Some(due_ms) = st.live.plugin_root.bg_plugins[i].next_timer_ms else { break () }
+            if mono_ms < due_ms { break () }
+            let (popped, next) = plugin_pop_due_timer(mut st.live.plugin_root.bg_plugins[i].inst, mono_ms)
+            st.live.plugin_root.bg_plugins[i].next_timer_ms = next
+            let .Some((timer, dt_ms)) = popped else { break () }
+            plugin_bg_deliver(mut st, host, id, .Tick { id: timer, now_ms: now_epoch_ms(), mono_ms, dt_ms }, now_ns)
+        }
+        plugin_bg_settle(mut st, host, id)
+    }
+}
+
+/// Earliest wakeup delay in milliseconds for the runs, or `.None`.
+@budget(max_heap_allocs: 0)
+priv fn plugin_bg_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let mono_ms = now_ns / 1_000_000
+    for i: u64 in 0..st.live.plugin_root.bg_plugins.len() {
+        let e = st.live.plugin_root.bg_plugins[i]
+        if e.inst is .None { continue }
+        if e.yield_pending { return .Some(1) }
+        if e.next_timer_ms is .Some(deadline_ms) {
+            let w = if mono_ms >= deadline_ms { 1 } else { deadline_ms - mono_ms }
+            best = plugin_min_wait_ms(best, .Some(w))
+        }
+    }
+    best
+}
+
+/// Close runs whose extension or command was switched off.
+priv fn app_plugin_bg_prune(mut st: LauncherState, host: HostHandle) needs { Http, Store, Notify, std.sys.Clock } {
+    let off = part_off(st.overrides.parts, PART_EXTENSIONS)
+    let i = st.live.plugin_root.bg_plugins.len()
+    while i > 0 {
+        i -= 1
+        let run = st.live.plugin_root.bg_plugins[i]
+        let id = run.instance_id
+        if off || !OverrideStore.ext_allows(st.overrides, plugin_run_key(run)) { plugin_bg_close(mut st, host, id) }
+    }
+}

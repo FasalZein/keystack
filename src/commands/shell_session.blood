@@ -1,0 +1,122 @@
+/// A running `> command`: one child over the agent part's ChildPipe (std.sys.spawn_io), in its own process
+/// group, stdin closed, polled each frame. Its lines go into a ShellRun (1 MB cap). The first stop asks the
+/// group to end (SIGTERM); a second stop, or SHELL_STOP_GRACE_NS after the first, ends it at once. The cap
+/// and closing the session (leaving, quitting) end the group at once. A program that moved itself into
+/// another process group (a daemon, a job after `set -m`) is not in the group and goes on.
+namespace switchblade
+
+/// How long a stopped command may take to clean up before the group is ended at once.
+priv const SHELL_STOP_GRACE_NS: u64 = 2_000_000_000
+
+pub struct ShellSession {
+    pub run: ShellRun,
+    pub pid: u32,
+    /// When the first stop asked the group to end; 0 while no stop is pending.
+    pub stop_at_ns: u64,
+    /// The group can be asked to end (POSIX); on Windows a stop ends the process at once.
+    pub can_term: bool,
+    priv child: ChildPipe,
+}
+
+/// A session with nothing running (demo, tests, or a failed start).
+priv fn shell_session_idle(cmd: str) -> ShellSession {
+    ShellSession { run: ShellRun { cmd: cmd.clone() }, pid: 0, stop_at_ns: 0, can_term: false, child: ChildPipe.new() }
+}
+
+/// SIGTERM to every process of the session's group (pgid == pid, own_group), through the kill
+/// built into /bin/sh (there on every POSIX system, unlike /bin/kill): std.sys.Process.kill
+/// refuses group ids. The pid is an argument, never part of the script text.
+priv fn shell_group_term(pid: u32) needs { std.sys.Process } {
+    if pid == 0 { return () }
+    let c = std.sys.command("/bin/sh")
+    for a in ["-c", "kill -TERM -\"$1\"", "sh", "${pid}"] { std.sys.arg(mut c, a) }
+    let _ = (try std.sys.Process.run_status(c)).ok()
+}
+
+/// Starts `launch` with `env` (the cleaned agent environment). A failed start is an exited run
+/// with the plain message as its only line.
+priv fn shell_session_start(cmd: str, launch: ShellLaunch, env: Vec<str>) -> ShellSession needs { std.sys.Process } {
+    let s = shell_session_idle(cmd)
+    let c = std.sys.command(launch.program)
+    for a in launch.argv { std.sys.arg(mut c, a) }
+    if launch.cwd.len() > 0 { std.sys.in_dir(mut c, launch.cwd) }
+    if env.len() > 0 { c.env = .Some(env.clone()) }
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: true }
+    match child_pipe_spawn(mut s.child, c, opts) {
+        .Some(pid) => {
+            s.pid = pid
+            s.can_term = !std.text.ends_with(launch.program, ".exe")
+        }
+        .None => {
+            s.run.lines.push("Could not start ${shell_base_name(launch.program)}")
+            shell_exited(mut s.run, 127)
+        }
+    }
+    s
+}
+
+/// One frame: read what the child wrote (stdout and stderr in arrival order per frame) and notice its
+/// exit. The cap ends the process group. True when the run changed.
+priv fn shell_session_pump(mut s: ShellSession, wait_ns: u64) -> bool needs { std.sys.Process } {
+    if s.child.slot.is_empty_linear() { return false }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let (exit, _) = child_pipe_read(mut s.child, wait_ns, mut out_buf, mut err_buf)
+    let changed = out_buf.len() > 0 || err_buf.len() > 0 || exit is .Some
+    for buf in [out_buf, err_buf] {
+        if buf.len() == 0 { continue }
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        if shell_feed(mut s.run, text) != .Nothing { child_pipe_kill(mut s.child) }
+    }
+    match exit {
+        .Some(code) => {
+            shell_exited(mut s.run, if code < 0 { 255 } else { code.to_u32() })
+            child_pipe_kill(mut s.child)
+        }
+        .None => ()
+    }
+    if s.run.cut && !(s.run.phase is .Exited) { shell_exited(mut s.run, 0) }
+    changed
+}
+
+/// Cmd+. : the first asks the group to end (SIGTERM) and the command may still print and clean up;
+/// a second press ends the group at once.
+priv fn shell_session_stop(mut s: ShellSession, now_ns: u64) needs { std.sys.Process } {
+    match shell_stop(mut s.run) {
+        .Stop => {
+            if !s.can_term { return shell_session_force(mut s) }
+            shell_group_term(s.pid)
+            s.stop_at_ns = if now_ns == 0 { 1 } else { now_ns }
+        }
+        .Force => shell_session_force(mut s)
+        .Nothing => ()
+    }
+}
+
+/// Each frame: a stop that waited SHELL_STOP_GRACE_NS ends the group at once.
+priv fn shell_session_tick(mut s: ShellSession, now_ns: u64) needs { std.sys.Process } {
+    if s.stop_at_ns == 0 || s.run.phase is .Exited { return () }
+    if now_ns >= s.stop_at_ns && now_ns - s.stop_at_ns >= SHELL_STOP_GRACE_NS {
+        let _ = shell_stop(mut s.run)
+        shell_session_force(mut s)
+    }
+}
+
+priv fn shell_session_force(mut s: ShellSession) needs { std.sys.Process } {
+    child_pipe_kill(mut s.child)
+    if !(s.run.phase is .Exited) { shell_exited(mut s.run, 130) }
+}
+
+/// Leaving the output or quitting the app: the group is asked to end and then ended at once, so
+/// quitting waits no longer than before. Processes that left the group are not reached.
+priv fn shell_session_close(move s: ShellSession) needs { std.sys.Process } {
+    if s.can_term && !(s.run.phase is .Exited) { shell_group_term(s.pid) }
+    child_pipe_close(move s.child)
+}
+
+/// Linux: $SHELL when it is an absolute path to an executable file, else /bin/sh.
+priv fn shell_linux_program(env_shell: str) -> str needs { std.sys.Fs } {
+    if env_shell.len() == 0 || env_shell.byte(0) != '/' { return "/bin/sh" }
+    let meta = (try std.sys.Fs.stat(env_shell)).ok() ?? return "/bin/sh"
+    if (meta.kind is std.sys.FileKind.File) && (meta.mode & 0o111) != 0 { env_shell.clone() } else { "/bin/sh" }
+}

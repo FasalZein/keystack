@@ -1,0 +1,102 @@
+/// Daily notes, pins, export and the links of a note.
+namespace switchblade
+
+priv fn note_daily(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let now = now_epoch_s()
+    let (y, m, d) = civil_from_days(sched_local_day(now, clip_local_offset_at(now, 0)))
+    let body = "Daily $y-${fmt_pad2(m)}-${fmt_pad2(d)}\n"
+    let file = note_filename(body, 0)
+    for item in st.catalog.notes.book.items {
+        if item.file == file || item.title == note_title(body) {
+            let old = item.clone()
+            return note_edit(mut st, old, old.text, false)
+        }
+    }
+    if st.catalog.notes.book.failed { return app_set_toast(mut st, "Reload notes before creating a daily note", now_ns) }
+    note_save(mut st, host, quick_note("", ""), body, now_ns)
+    if st.catalog.notes.editor is .None && note_selected(st) is .Some(i) {
+        let saved = st.catalog.notes.book.items[i].clone()
+        note_edit(mut st, saved, saved.text, false)
+    }
+}
+
+priv fn note_pinned(book: NoteBook, item: QuickNote) -> bool {
+    if book.pins.is_empty() { return false }
+    let key = std.hash.fnv1a(item.file)
+    book.pins.any(|n: u64| -> bool { n == key })
+}
+
+priv fn note_pin(mut st: LauncherState, host: HostHandle, item: QuickNote, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let key = std.hash.fnv1a(item.file)
+    let pins = st.catalog.notes.book.pins.clone()
+    if note_pinned(st.catalog.notes.book, item) { pins.retain(|n: u64| -> bool { n != key }) }
+    else { pins.push(key) }
+    let data = ""
+    for n in pins { data.push("$n\n") }
+    if st.is_live() && save_preferences(st.home, "note-pins.tsv", data) is .Some(msg) {
+        return app_set_toast(mut st, msg, now_ns)
+    }
+    st.catalog.notes.book.pins = move pins
+    note_list(mut st, host, item.file)
+}
+
+/// Never overwrite an earlier export, or put a copy into a synced folder by default.
+priv fn note_export_file(home: str, item: QuickNote) -> Option<str> needs { Store, std.sys.Fs } {
+    if home.len() == 0 { return .None }
+    let lock = host_try_commit_lock(home, "notes") ?? return .None
+    defer std.sys.Fs.close_quiet(move lock)
+    let dir = host_data_path(home, "note-exports")
+    if !note_ensure_dir(dir) { return .None }
+    for n: u64 in 0..NOTE_NAME_TRIES {
+        let path = "$dir/${note_filename(item.text, n)}"
+        if !note_path_free(path) { continue }
+        return if Store.write_private(path, item.text) { .Some(path) } else { .None }
+    }
+    .None
+}
+
+priv fn note_export(mut st: LauncherState, item: QuickNote, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if !st.is_live() { return app_set_toast(mut st, "Demo notes stay in memory", now_ns) }
+    let path = note_export_file(st.home, item) ?? return app_fail_toast(mut st, "Couldn’t save a Markdown copy", now_ns)
+    let msg = if open_path_ok(path, true) { "Exported Markdown copy" } else { "Saved in the note-exports folder" }
+    app_set_toast(mut st, msg, now_ns)
+}
+
+/// Balance parentheses in inline destinations. Only explicit public web links, never file or app schemes.
+priv fn note_link(text: str, at: u64) -> Option<str> {
+    if at >= text.len() || at < 2 || text.byte(at - 1) != '(' || text.byte(at - 2) != ']' { return .None }
+    let depth: u64 = 0
+    for i: u64 in at..std.num.min(text.len(), at + LINK_MAX_URL_BYTES + 1) {
+        let b = text.byte(i)
+        if b <= ' ' { return .None }
+        if b == '(' { depth += 1 }
+        if b == ')' {
+            if depth == 0 {
+                let url = text[at..i]
+                if lp_url_is_safe(url) { return .Some(url.clone()) }
+                return .None
+            }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// The action menu lists at most this many links of one note.
+priv const NOTE_LINK_ROWS: u64 = 32
+
+priv fn note_link_actions(mut actions: Vec<RowAction>, text: str) {
+    let i: u64 = 0
+    let count: u64 = 0
+    while i < text.len() && count < NOTE_LINK_ROWS {
+        let start = std.text.find_sub_in(text, i, text.len(), "[") ?? break ()
+        let end = std.text.find_sub_in(text, start, text.len(), "](") ?? break ()
+        i = end + 2
+        if start > 0 && text.byte(start - 1) == '!' { continue }
+        if note_link(text, i) is .Some(url) {
+            count += 1
+            let domain = lp_url_extract_host(url) ?? continue
+            actions.push(act_make(.NoteLink { at: i, key: std.hash.fnv1a(url) }, "Open Link $count · $domain", "link", ""))
+        }
+    }
+}

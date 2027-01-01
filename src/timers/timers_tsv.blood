@@ -1,0 +1,165 @@
+/// The timers.tsv row format, and the numbers new timers get.
+namespace switchblade
+
+/// The highest timer number older versions read back.
+priv const TIMER_ID_MAX: u64 = 4_000_000_000
+
+/// A number for a new timer. A copy that loaded the file draws it at random from 1 to
+/// `TIMER_ID_MAX`, so two copies that add timers between saves almost never pick the same one;
+/// without a seed (tests, demo) numbers count up. Either way the number is free in memory.
+priv fn timers_fresh_id(mut st: TimersState) -> u32 {
+    for _ in 0..1_000_000 {
+        let id: u32 = if st.id_seed == 0 {
+            st.next_id = st.next_id + 1
+            st.next_id - 1
+        } else {
+            st.id_seed = std.rand.splitmix_mix(st.id_seed) | 1
+            (st.id_seed % TIMER_ID_MAX + 1).to_u32()
+        }
+        if !timers_id_taken(st, id) { return id }
+    }
+    st.next_id
+}
+
+priv fn timers_id_taken(st: TimersState, id: u32) -> bool {
+    for it in st.items { if it.id == id { return true } }
+    false
+}
+
+/// A file from an older version or an editor can hold one number twice: every later timer with a
+/// number already seen gets the next free one, so both stay.
+priv fn timers_split_twins(mut st: TimersState) {
+    let seen = std.Map.new<u32, u64>()
+    for i: u64 in 0..st.items.len() {
+        if timers_at(seen, st.items[i].id) is .Some {
+            st.items[i].id = st.next_id
+            st.next_id = st.next_id + 1
+        }
+        seen.insert(st.items[i].id, i)
+    }
+}
+
+/// A random seed for `timers_fresh_id` (never zero).
+priv fn timers_id_seed() -> u64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(7) ?? return 0x2545_f491_4f6c_dd1d
+    let v: u64 = 0
+    for i: u64 in 0..std.num.min(bytes.len(), 7) { v = v * 256 + bytes[i].to_u64() }
+    v | 1
+}
+
+priv fn timer_kind_code_known(s: str) -> bool {
+    let t = std.text.trim(s)
+    t.is_empty() || t == "c" || t == "a" || t == "r" || t == "s"
+}
+
+/// The columns from the 9th on of a row that came with columns this version does not know. Those
+/// stay as they were; the kind, laps and repeat days this version keeps are written over theirs.
+priv fn timer_tail_cols(it: TimerItem) -> Vec<str> {
+    let cols = it.extra.clone()
+    let need: u64 = if it.kind.is_scheduled() && it.repeat.repeats() { 3 } else if it.kind != TimerKind.Countdown { 2 } else { 1 }
+    let ms = stopwatch_ms_col(it)
+    if !ms.is_empty() { need = 4 }
+    if cols.len() < need {
+        cols.reserve(need - cols.len())
+        while cols.len() < need { cols.push("") }
+    }
+    if it.kind != TimerKind.Countdown && timer_kind_code_known(cols[0]) { cols[0] = it.kind.code() }
+    if it.kind == TimerKind.Stopwatch {
+        cols[1] = stopwatch_encode_laps(it.laps)
+        if cols.len() >= 4 && (cols[3].is_empty() || cols[3].starts_with(STOPWATCH_MS_TAG)) { cols[3] = ms }
+    }
+    if it.kind.is_scheduled() && cols.len() >= 3 { cols[2] = if it.repeat.repeats() { alarm_repeat_encode(it.repeat) } else { "" } }
+    cols
+}
+
+/// A stored TSV integer field; anything unreadable reads as zero.
+priv fn timer_field_i64(s: str) -> i64 {
+    std.num.parse_i64(std.text.trim(s)) ?? 0
+}
+
+pub fn TimersState.encode_tsv(st: TimersState) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + st.items.len() * 96)
+    buf.push_str("$TIMERS_TSV_HEADER\nS\t${st.selected}\n")
+    for it in st.items {
+        let run_word: str = if it.run == TimerRun.Running { "0" } else if it.run == TimerRun.Paused { "1" } else { "2" }
+        let notif_word: str = if it.notified { "1" } else { "0" }
+        buf.push_str("${it.id}\t")
+        tsv_push_escaped(mut buf, it.label)
+        buf.push_str("\t${it.total_s}\t${it.started_s}\t${it.ends_s}\t${it.left_s}\t$run_word\t$notif_word")
+        if it.extra.len() > 0 {
+            for col in timer_tail_cols(it) { buf.push_str("\t$col") }
+        } else if it.kind != TimerKind.Countdown {
+            buf.push_str("\t${it.kind.code()}\t${stopwatch_encode_laps(it.laps)}")
+            let ms = stopwatch_ms_col(it)
+            if !ms.is_empty() { buf.push_str("\t\t$ms") }
+            if it.kind.is_scheduled() && it.repeat.repeats() { buf.push_str("\t${alarm_repeat_encode(it.repeat)}") }
+        }
+        buf.push_str("\n")
+    }
+    bytes_into_str(buf)
+}
+
+/// Missed alarms/reminders go to the startup summary. A countdown stays unnotified
+/// until the first tick, even when the file is saved before then. Stopwatches continue.
+pub fn TimersState.decode_tsv(raw: str, now_s: i64) -> TimersState {
+    let st = TimersState.new()
+    let max_id: u32 = 0
+    for line_raw in std.text.split(raw, "\n") {
+        let line = strip_cr(line_raw)
+        let trimmed = std.text.trim(line)
+        if trimmed.len() == 0 || trimmed.byte(0) == '#' || (trimmed == TIMERS_TSV_HEADER || trimmed == "KNIFE_TIMERS_V1") { continue }
+        let fields: Vec<str> = std.text.split(line, "\t")
+        if fields.len() >= 2 && std.text.trim(fields[0]) == "S" {
+            let sel: i64 = timer_field_i64(fields[1])
+            st.selected = if sel < 0 { 0 } else { sel.to_u64() }
+            continue
+        }
+        if fields.len() < 8 { continue }
+        let id_raw: i64 = timer_field_i64(fields[0])
+        let id: u32 = if id_raw < 1 { max_id + 1 } else { id_raw.to_u64().to_u32() }
+        let label = std.text.trim(tsv_unescape(fields[1]))
+        let total: i64 = timer_field_i64(fields[2])
+        let started: i64 = timer_field_i64(fields[3])
+        let ends: i64 = timer_field_i64(fields[4])
+        let saved_left: i64 = timer_field_i64(fields[5])
+        let run_code: i64 = timer_field_i64(fields[6])
+        let saved_notified: bool = timer_field_i64(fields[7]) != 0
+        let kind: TimerKind = if fields.len() >= 9 { timer_kind_from_code(fields[8]) } else { TimerKind.Countdown }
+        let laps: Vec<i64> = if kind == TimerKind.Stopwatch && fields.len() >= 10 { stopwatch_decode_laps(fields[9]) } else { [] }
+        let repeat = if kind.is_scheduled() && fields.len() >= 11 { alarm_repeat_decode(fields[10]) } else { AlarmRepeat {} }
+        let extra: Vec<str> = []
+        let ms_col = if kind == TimerKind.Stopwatch && fields.len() >= 12 { fields[11].clone() } else { "" }
+        let only_ms = fields.len() == 12 && ms_col.starts_with(STOPWATCH_MS_TAG) && std.text.trim(fields[10]).is_empty() && timer_kind_code_known(fields[8])
+        if (fields.len() > 11 && !only_ms) || (fields.len() > 8 && !timer_kind_code_known(fields[8])) {
+            for j: u64 in 8..fields.len() { extra.push(fields[j].clone()) }
+        }
+        let name = if label.len() > 0 { label } else { kind.default_label() }
+        let run: TimerRun = if run_code == 0 { TimerRun.Running } else if run_code == 1 { TimerRun.Paused } else { TimerRun.Done }
+        if kind == TimerKind.Stopwatch {
+            let sw_run = if run == TimerRun.Running { TimerRun.Running } else { TimerRun.Paused }
+            let item = TimerItem { id, label: name, total_s: 0, started_s: started, ends_s: 0, left_s: std.num.max(saved_left, 0), run: sw_run, notified: false, kind, laps, extra }
+            stopwatch_read_ms(mut item, ms_col)
+            st.items.push(move item)
+        } else {
+            if repeat.repeats() && run != TimerRun.Done {
+                st.items.push(TimerItem { id, label: name.clone(), total_s: std.num.max(total, 1), started_s: started, ends_s: ends, left_s: std.num.max(saved_left, 0), run, kind, repeat, extra })
+                timers_load_repeating(mut st, now_s, saved_notified)
+                if id > max_id { max_id = id }
+                continue
+            }
+            let stale: bool = run == TimerRun.Running && now_s >= ends
+            if stale && ends > 0 && !saved_notified && kind.is_scheduled() {
+                st.missed.push(TimerMissed { kind, label: name.clone(), ends_s: ends })
+            }
+            let final_run: TimerRun = if stale { TimerRun.Done } else { run }
+            let left = if stale { 0 } else if final_run == TimerRun.Running { std.num.max(ends - now_s, 0) } else { std.num.max(saved_left, 0) }
+            st.items.push(TimerItem { id, label: name, total_s: if total < 1 { 1 } else { total }, started_s: started, ends_s: ends, left_s: left, run: final_run, notified: saved_notified || ends <= 0 || (stale && kind.is_scheduled()), kind, extra })
+        }
+        if id > max_id { max_id = id }
+    }
+    st.next_id = max_id + 1
+    timers_split_twins(mut st)
+    if st.items.len() > 0 && st.selected >= st.items.len() { st.selected = st.items.len() - 1 }
+    st.last_timer = st.selected
+    st
+}

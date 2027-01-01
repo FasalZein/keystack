@@ -1,0 +1,131 @@
+/// Who Quit waits for. A reader only reads (the folder listing, the index walk, the process list, the password
+/// search): it holds no writer, so Quit waits for it only so long. Every other worker writes or deletes (usage, the
+/// cleaner, clipboard pictures, the clipboard key and its migration, plugin turns) and finishes its current step
+/// first: those join with `join_pumping`. Readers join with `join_pumping_reader`; this file is the one place that
+/// decides it. The reader mailboxes (src/app/read_mailbox.blood) are never waited for: `quit_close_readers`.
+///
+/// There is one way to quit. Quit asked while a reader runs waits up to `quit_reader_wait_ns` for it, pumping;
+/// a reader that ends in time returns to the loop, which quits the normal way. Only for a reader still busy after
+/// the wait does Quit go on from here, through the same steps in the same order: the questions, the Settings
+/// window's unsaved changes, settings.toml, `app_release`, then the end of the process.
+namespace switchblade
+
+priv const QUIT_UNSAVED_HUNG: str = "Settings has unsaved changes and a disk does not answer. Quit again to leave without them."
+
+@derive(Copy, Eq)
+priv enum QuitExit { Process, Record }
+
+/// `join_pumping` for a worker that only reads.
+priv fn join_pumping_reader<T, E>(move task: std.tasks.Task<T, E>, done: std.sync.WaitFlag, host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) -> Result<T, E>
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let stop = std.tasks.CancelSource.new()
+    let joined = join_pumping_reader_stop(move task, done, stop, host, mut st, mut vs, mut events, mut clip)
+    std.tasks.CancelSource.close(move stop)
+    joined
+}
+
+/// `join_pumping_reader` for a reader that looks at `stop` between steps: Quit sets it, so a healthy reader ends at once.
+priv fn join_pumping_reader_stop<T, E>(move task: std.tasks.Task<T, E>, done: std.sync.WaitFlag, stop: std.tasks.CancelSource, host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) -> Result<T, E>
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    // Set once Quit was called off for the Settings window's changes: the next Quit while this reader hangs leaves.
+    let warned = false
+    loop {
+        pump_until_done_or_quit(done, host, mut st, mut vs, mut events, mut clip)
+        if done.is_set() || !st.should_quit { break () }
+        stop.cancel()
+        if reader_quit_wait(done, host, mut st, mut vs, mut events, mut clip) { break () }
+        quit_past_reader(host, mut st, mut vs, mut warned)
+        if st.should_quit { break () }
+    }
+    std.tasks.Task.join(move task)
+}
+
+/// Pumps until the reader is done (true) or the wait ran out (false). Quit stays asked meanwhile.
+priv fn reader_quit_wait(done: std.sync.WaitFlag, host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) -> bool
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let until = std.sys.Clock.now() + st.rt.quit_reader_wait_ns
+    while !done.is_set() {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        app_pump_frame(host, mut st, mut vs, std.num.min<u64>((until - now) / 1_000_000 + 1, 8), mut events, mut clip)
+    }
+    true
+}
+
+/// The normal Quit's steps for a reader that did not end in the wait; each question may call Quit off.
+priv fn quit_past_reader(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut warned: bool) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    app_quit_request(host, mut st, mut vs)
+    if !st.should_quit { return () }
+    // The Settings window answers only to the loop, which this reader holds: warn once; a second Quit leaves without them.
+    if st.rt.settings_unsaved && !st.rt.quit_forced && !warned {
+        warned = true
+        st.should_quit = false
+        app_set_toast(mut st, QUIT_UNSAVED_HUNG, std.sys.Clock.now())
+        if !st.visible { st.visible = true; st.panel.pending_show = true }
+        return ()
+    }
+    quit_settings_flush(mut st)
+    app_release(host, mut st, vs, true)
+    st.rt.quit_left_ns = std.num.max<u64>(std.sys.Clock.now(), 1)
+    if st.rt.quit_exit is .Process { std.os.exit(0) }
+}
+
+/// settings.toml as the loop writes it at Quit. A demo writes through its own Store, which the loop swaps for the
+/// disk; the reader's pump cannot hold that layer, so a demo past a hung reader leaves its document as it was.
+priv fn quit_settings_flush(mut st: LauncherState) needs { Store, std.sys.Fs } {
+    if !st.settings_file.enabled { return () }
+    let saved = settings_file_flush(mut st, true)
+    if saved is .Err(e) { settings_file_report(mut st, e) }
+}
+
+/// At the end of the loop, after `app_shutdown` saved: the reader mailboxes close without joining a read that still
+/// hangs. Such a thread is left to the end of the process (`QuitExit.Record`, for tests, joins it instead).
+/// Returns how many reads were left behind.
+priv fn quit_close_readers(mut st: LauncherState, move reads: ReadMailboxes) -> u64 needs { std.os.Libc, std.sys.Clock } {
+    let ReadMailboxes { folder, procs, open_with, scripts, pw, icons, left, .. } = move reads
+    read_mailbox_close(move folder, mut left)
+    read_mailbox_close(move procs, mut left)
+    read_mailbox_close(move open_with, mut left)
+    read_mailbox_close(move scripts, mut left)
+    read_mailbox_close(move pw, mut left)
+    read_mailbox_close(move icons, mut left)
+    let hung = left.len()
+    if hung > 0 {
+        st.rt.quit_left_ns = std.num.max<u64>(std.sys.Clock.now(), 1)
+        if st.rt.quit_exit is .Process { std.os.exit(0) }
+    }
+    for t in move left { std.sys.Thread.join(move t) }
+    hung
+}
+
+/// What `app_shutdown` ends and saves, short of closing the native host (the process end closes it).
+pub fn app_release(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, std.os.Libc, std.sys.Clock } {
+    // First close the control socket: a second start then sees this copy leave and starts by itself.
+    if close_host && st.rt.ctl_started { ControlSocket.stop(host) }
+    usage_flush(mut st)
+    app_clip_save_retry(mut st)
+    undo_offer_end_now(mut st)
+    let _ = clip_keep_quit(mut st)
+    let _ = note_leave(mut st, host, .Quit, std.sys.Clock.now())
+    plugin_background_stop(mut st, host, "")
+    plugin_bg_stop(mut st, host, "")
+    plugin_finish_all_saves(mut st, host)
+    if st.mode is ViewMode.Translate { app_tr_leave(mut st, host) }
+    if st.mode is ViewMode.Scratchpad || st.live.scratchpad.dirty { app_scratchpad_leave(mut st, host) }
+    app_plugin_hooks_close_all(mut st, host)
+    app_gif_leave(mut st, host)
+    if !st.storage.cleanup.moving { app_storage_stop(mut st, host) }
+    app_dev_session_flush(mut st, vs, host)
+    app_watch_stop(mut st, host)
+    app_oc_shutdown(mut st, host)
+    if st.chat.session_created && !ChatState.is_adopted(st.chat) {
+        let sid = ChatState.session_id(st.chat)
+        app_oc_delete(mut st, host, sid)
+    }
+    app_flush_import_undo_unlinks(mut st)
+    app_clip_crypto_clear(mut st)
+    app_system_shutdown(mut st)
+    // Last: the steps above still run extensions (hooks that hear the panel close).
+    plugin_saves_at_quit(mut st, host)
+    plugin_used_at_quit(mut st)
+}

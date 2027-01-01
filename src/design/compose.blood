@@ -1,0 +1,135 @@
+/// Draws a designed part in the place of the built-in one.
+namespace switchblade
+
+priv fn design_native(mut vs: LauncherViewState, piece: DesignPiece, row: Option<u64>, slot: ui.Rect) {
+    for i in 0..vs.design.marks.len() {
+        let mark = vs.design.marks[i].clone()
+        if mark.piece == piece && (mark.row is .None || mark.row == row) {
+            piece_move(mut vs, mark, slot)
+            return
+        }
+    }
+}
+
+/// Hide what was drawn since `start` outside `rect`.
+priv fn design_clip(mut vs: LauncherViewState, start: PieceCursor, hits: u64, rect: ui.Rect) {
+    for i in start.q..vs.buffers.quads.len() { vs.buffers.quads[i].clip = piece_clip(vs.buffers.quads[i].clip, 0.0, 0.0, rect) }
+    for i in start.r..vs.buffers.runs.len() { vs.buffers.runs[i].clip = piece_clip(vs.buffers.runs[i].clip, 0.0, 0.0, rect) }
+    for i in start.i..vs.buffers.images.len() { vs.buffers.images[i].clip = piece_clip(vs.buffers.images[i].clip, 0.0, 0.0, rect) }
+    for i in start.icon..vs.icons.len() { vs.icons[i].clip = piece_clip(vs.icons[i].clip, 0.0, 0.0, rect) }
+    let kept: Vec<DesignHit> = []
+    for i in 0..vs.design.hits.len() {
+        let h = vs.design.hits[i].clone()
+        if i >= hits { h.rect = design_intersection(h.rect, rect); if h.rect.h <= 0.0 { continue } }
+        kept.push(h)
+    }
+    vs.design.hits = move kept
+}
+
+priv fn design_paint(mut vs: LauncherViewState, st: LauncherState, d: NativeDesign, i: u64, rect: ui.Rect, row: Option<u64>) needs { TextMeasure } {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return }
+    let index = row ?? st.selected
+    let n = d.nodes[i]
+    if !design_shown(st, n, index) { return }
+    match n.kind {
+        "row" | "column" | "layers" => {
+            if n.fill != "none" || n.line {
+                let tone: GlassTone = match n.fill { "chip" => GlassTone.ChipActive, "control" => .Control, "accent" => .ControlLit, _ => .Card }
+                let fill = if n.fill == "none" { ui.Color.clear() } else { view_glass_themed(vs.th, tone) }
+                view_box(mut vs, rect, rect, n.radius.to_f32(), if n.line { RULE_W } else { 0.0 }, fill, view_glass_themed(vs.th, .ControlRim))
+            }
+            let f = design_flow(st, d, i, rect, index)
+            let j = i + 1
+            while j < n.end {
+                if design_shown(st, d.nodes[j], index) {
+                    let child = design_take(mut f, d.nodes[j], n.align)
+                    design_paint(mut vs, st, d, j, child, row)
+                }
+                j = d.nodes[j].end
+            }
+        }
+        "list" => {
+            let count = design_count(st)
+            let gap = n.gap.to_f32()
+            let width = (rect.w + gap) / n.columns.to_f32() - gap
+            let height = n.height.to_f32()
+            let scroll = std.num.max(0.0, st.scroll_y)
+            let first = (scroll / (height + gap)).floor().to_u64() * n.columns
+            if first >= count || width < 1.0 { return }
+            for item in first..count {
+                let y = rect.y + (item / n.columns).to_f32() * (height + gap) - scroll
+                if y >= rect.bottom() { break }
+                let tile = ui.Rect.new(rect.x + (item % n.columns).to_f32() * (width + gap), y, width, height)
+                let r = design_intersection(rect, tile)
+                if r.h < TYPE_BODY { continue }
+                design_row_frame(mut vs, st, r, rect, item, true)
+                vs.design.hits.push(DesignHit { rect: r, label: design_value(st, "row.title", item), role: .Row, row: .Some(item) })
+                // A row cut by the edge keeps its layout; only what is outside is hidden.
+                let start = piece_cursor(vs)
+                let hits = vs.design.hits.len()
+                design_paint(mut vs, st, d, i + 1, tile, .Some(item))
+                if r.h < tile.h { design_clip(mut vs, start, hits, rect) }
+            }
+        }
+        "piece" => if n.piece is .Some(p) { design_native(mut vs, p, row, rect) }
+        "rule" => view_fill(mut vs, rect.with_h(std.num.min(RULE_W, rect.h)), rect, 0.0, view_glass_themed(vs.th, .Hairline))
+        "space" => ()
+        "menu" | "actions" => { let _ = design_control(mut vs, st, n.kind == "menu", .Some(rect)) }
+        _ => design_leaf(mut vs, st, n, rect, row)
+    }
+}
+
+/// The selection or the hover of a designed row, as the built-in rows show them. `own` is false where the
+/// screen draws the selection under its rows by itself; the file tools do so for the hover too.
+priv fn design_row_frame(mut vs: LauncherViewState, st: LauncherState, r: ui.Rect, clip: ui.Rect, row: u64, own: bool) {
+    if r.h <= 0.0 || r.w <= 0.0 { return }
+    if row == st.selected { if own { view_emit_selection_surface(mut vs, st.panel.glass, r, RADIUS_INNER, clip) } }
+    else if (own || !(st.mode is .FileTools)) && view_is_hovered(vs, row: row, actions_open: st.overlay.actions.open) { view_emit_hover_surface(mut vs, r, RADIUS_INNER, clip) }
+}
+
+priv fn design_compose(mut vs: LauncherViewState, st: LauncherState) needs { TextMeasure } {
+    vs.design.active = false
+    for i in 0..vs.design.marks.len() {
+        let m = vs.design.marks[i].clone()
+        if m.piece is .Footer && design_footer_ours(st) { continue }
+        if m.parent is .Some(parent) && vs.design.dead.any(|r: ui.Rect| -> bool { r == vs.design.marks[parent].rect }) { continue }
+        let rest = if m.piece is .List && design_moves_preview(st) { m.rect.with_w(PANEL_W) } else { m.rect }
+        if m.piece is .Row && m.parent is .Some(parent) {
+            rest = design_intersection(m.rect, vs.design.marks[parent].rect)
+        }
+        let changed = false
+        let replacement: Option<DesignRef> = .None
+        for offer in st.catalog.exts.designs {
+            let d = st.catalog.exts.packs[offer.pack].designs[offer.index]
+            if d.screen != vs.design.screen || d.piece != m.piece || d.nodes.is_empty() || !design_shown(st, d.nodes[0], m.row ?? st.selected) { continue }
+            if d.mode == "replace" { replacement = .Some(offer); continue }
+            changed = true
+            let height = std.num.min(rest.h, if d.nodes[0].height > 0 { d.nodes[0].height.to_f32() } else { TYPE_LABEL * 2.0 })
+            let before = d.mode == "before"
+            let r = if before { rest.with_h(height) } else { rest.offset(0.0, rest.h - height).with_h(height) }
+            design_paint(mut vs, st, d, 0, r, m.row)
+            rest = rest.offset(0.0, if before { height } else { 0.0 }).with_h(rest.h - height)
+        }
+        if replacement is .Some(offer) {
+            let d = st.catalog.exts.packs[offer.pack].designs[offer.index]
+            if !changed && d.nodes.len() == 1 && d.nodes[0].piece == .Some(m.piece) { continue }
+            if m.piece is .Footer {
+                if !design_footer(mut vs, st, d, m, rest, changed) { piece_move(mut vs, m, rest) }
+                continue
+            }
+            if m.row is .Some(row) && rest.h > 0.0 && !d.nodes.any(|node: DesignNode| -> bool { node.piece == .Some(m.piece) }) {
+                vs.design.hits.push(DesignHit { rect: rest, label: design_value(st, "row.title", row), role: .Row, row: m.row })
+            }
+            // A row cut by the edge of its list keeps its layout; only what is outside is hidden.
+            let full = if m.piece is .Row && !changed && rest.h > 0.0 { m.rect } else { rest }
+            let start = piece_cursor(vs)
+            let hits = vs.design.hits.len()
+            if m.piece is .Row && m.row is .Some(row) { design_row_frame(mut vs, st, full, rest, row, !(st.mode is .Root | .Clipboard | .FileTools)) }
+            design_paint(mut vs, st, d, 0, full, m.row)
+            if full != rest { design_clip(mut vs, start, hits, rest) }
+            if !vs.design.moves.any(|mv: PieceMove| -> bool { mv.from == m.rect }) {
+                piece_move(mut vs, m, ui.Rect.new(-8192.0, -8192.0, 0.0, 0.0))
+            }
+        } else if changed { piece_move(mut vs, m, rest) }
+    }
+}

@@ -1,0 +1,126 @@
+/// Decrypting pictures for the Clipboard view and the Paste Deck off the drawing thread.
+/// The frame job collects what the view shows, a worker reads and decrypts it, and the loop puts the
+/// plaintext into the in-memory store and marks the row; until then the row shows its place holder.
+namespace switchblade
+
+priv const CLIP_STAGE_MAX: u64 = 12
+
+/// Plaintext of one batch. The in-memory store holds 96 MiB: a page of big screenshots must not push its
+/// own first rows out before they are drawn. What is over the limit comes with the next frame job.
+priv const CLIP_STAGE_BATCH_BYTES: u64 = 64 * 1024 * 1024
+
+/// Visible, selected, Latest Clip widget and Paste Deck picture rows; rows already in the in-memory store are marked at once,
+/// rows no longer shown lose their mark.
+priv fn clip_stage_collect(mut st: LauncherState) -> Vec<str> needs { KeyStore } {
+    let out: Vec<str> = []
+    if !st.is_live() || !clip_encrypt_active(st) || st.rt.clip_enc_key.len() != CLIP_ENC_KEY_LEN { return out }
+    let want: Vec<u64> = []
+    if st.mode is ViewMode.Clipboard {
+        let cnt = st.input.clip_indices.len()
+        if cnt > 0 {
+            let lv = clip_list_viewport(cnt)
+            for ri: u64 in lv.first_row(st.scroll_y)..lv.end_row(st.scroll_y) {
+                if ri < cnt { want.push(st.input.clip_indices[ri]) }
+            }
+            if st.selected < cnt { want.push(st.input.clip_indices[st.selected]) }
+        }
+    }
+    if root_widgets_visible(st) {
+        for aw in st.live.root_widgets {
+            if !(aw.kind is WidgetKind.Clipboard) || aw.icon_kind != ICON_IMAGE_FILE || aw.symbol.is_empty() { continue }
+            for i: u64 in 0..st.clipboard.items.len() { if st.clipboard.items[i].image_path == aw.symbol { want.push(i); break } }
+        }
+    }
+    if st.overlay.paste_deck.open {
+        let n = std.num.min(st.clipboard.paste_stack.len(), 8)
+        for i: u64 in 0..n {
+            if clip_find_id(st.clipboard.items, st.clipboard.paste_stack[i]) is .Some(ci) { want.push(ci) }
+        }
+    }
+    // The in-memory store drops its oldest pictures, so a row that left the view is asked for again.
+    for i: u64 in 0..st.clipboard.items.len() {
+        if st.clipboard.items[i].staged && !want.contains(i) { st.clipboard.items[i].staged = false }
+    }
+    for ci in want {
+        if out.len() >= CLIP_STAGE_MAX { break }
+        if ci >= st.clipboard.items.len() { continue }
+        let e = st.clipboard.items[ci]
+        if !(e.kind is ClipKind.Image) || e.staged || e.image_path.len() == 0 { continue }
+        if KeyStore.blob_has(e.image_path) { st.clipboard.items[ci].staged = true; continue }
+        if !out.contains(e.image_path) { out.push(e.image_path.clone()) }
+    }
+    out
+}
+
+/// On summon: the host released the drawn previews when the panel hid, and the in-memory store may have dropped
+/// pictures since, so a row whose picture is gone is asked for again. One that is still there keeps its mark:
+/// without it the first frame would draw the place holder, and nothing would ask for the next frame.
+priv fn clip_stage_ask_again(mut st: LauncherState) needs { KeyStore } {
+    for i: u64 in 0..st.clipboard.items.len() {
+        if st.clipboard.items[i].staged && !KeyStore.blob_has(st.clipboard.items[i].image_path) { st.clipboard.items[i].staged = false }
+    }
+}
+
+/// The worker's part: reads and decrypts, touches no shared state. A picture that is not
+/// encrypted, unreadable or damaged comes back empty, and its row keeps the place holder.
+priv fn clip_stage_decrypt(key: [u8], paths: Vec<str>) -> Vec<Vec<u8>> needs { std.sys.Fs, crypto.Crypto } {
+    clip_stage_decrypt_to(key, paths, CLIP_STAGE_BATCH_BYTES)
+}
+
+priv fn clip_stage_decrypt_to(key: [u8], paths: Vec<str>, limit: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, crypto.Crypto } {
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    for path in paths {
+        if total >= limit { break () }
+        let raw = match store_read_private_bytes_checked(path) {
+            BytesRead.Data { bytes } => bytes
+            _ => { out.push([]); continue }
+        }
+        if !clip_has_encrypted_magic(raw.view_of()) { out.push([]); continue }
+        match clip_enc_open(key, CLIP_ENC_KIND_IMAGE, clip_enc_basename(path), raw.view_of()) {
+            .Ok(p) => { total += p.len(); out.push(p) }
+            .Err(_) => out.push([])
+        }
+    }
+    out
+}
+
+/// Back in the loop: store the plaintext in memory, wipe it, and mark every row of that path.
+/// A path that could not be decrypted is marked too, so it is not asked for every frame.
+priv fn clip_stage_finish(mut st: LauncherState, paths: Vec<str>, move plain: Vec<Vec<u8>>) needs { KeyStore } {
+    let bufs = plain
+    let keep = clip_encrypt_active(st) && st.rt.clip_enc_key.len() == CLIP_ENC_KEY_LEN
+    for i: u64 in 0..paths.len() {
+        if i >= bufs.len() { break }
+        if keep && bufs[i].len() > 0 { let _ = KeyStore.blob_put(paths[i], bufs[i].view_of()) }
+        std.crypto.Wipe.wipe_in_place(mut bufs[i])
+        if !keep { continue }
+        for k: u64 in 0..st.clipboard.items.len() {
+            if st.clipboard.items[k].image_path == paths[i] { st.clipboard.items[k].staged = true }
+        }
+    }
+}
+
+/// Frame job: decrypting runs in a worker; the loop keeps drawing place holders meanwhile.
+priv fn app_clip_stage_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let paths = clip_stage_collect(mut st)
+    if paths.is_empty() { return () }
+    let key = st.rt.clip_enc_key.clone()
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let job = fork {
+            let plain = provide { std.sys.SystemFs } { clip_stage_decrypt(key.view_of(), paths) }
+            done.notify_all()
+            plain
+        }
+        join_pumping(move job, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    std.crypto.Wipe.wipe_in_place(mut key)
+    match result {
+        .Ok(plain) => clip_stage_finish(mut st, paths, move plain)
+        .Err(_) => ()
+    }
+    st.dirty = true
+}

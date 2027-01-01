@@ -1,0 +1,486 @@
+/// Alarms and reminders that come again: `alarm 7:30 weekdays`, `remind me every monday at 9 to stretch`.
+/// The phrase reading follows the idea of Bloodcast 0.1.5 `src/views/repeats.blood` (MIT, Bloodcast authors).
+namespace switchblade
+
+/// Weekday bits, bit 0 = Sunday as in `weekday_index`.
+priv const REPEAT_EVERY_DAY: i64 = 127
+priv const REPEAT_WEEKDAYS: i64 = 62
+priv const REPEAT_WEEKENDS: i64 = 65
+/// Monday first, for labels.
+priv const REPEAT_ORDER: [u64; 7] = [1, 2, 3, 4, 5, 6, 0]
+priv const REPEAT_PLURAL: [str; 7] = ["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"]
+/// Morning and evening clocks for `every morning` / `every evening` without a time.
+priv const REPEAT_EVENING_MIN: i64 = 18 * 60
+/// `RepeatAsk.Unsupported` phrase for an `except` that leaves no day.
+priv const REPEAT_NO_DAY: str = "~no-day"
+
+/// When an alarm comes again: `days` as weekday bits (0 rings once), the local minute of the day it
+/// rings at, and the UTC offset its current ring was resolved with.
+@derive(Eq, Copy)
+pub struct AlarmRepeat {
+    pub days: i64 = 0
+    pub at_min: i64 = 0
+    pub tz_s: i64 = 0
+}
+
+/// What an alarm or reminder phrase says about coming again.
+pub enum RepeatAsk {
+    Once,
+    /// Rings on `days`; `half` is 1 for a morning, 2 for an evening; `rest` is the phrase without it.
+    Every { days: i64, half: i64, rest: str },
+    /// A rule no alarm here keeps, such as `every 2 weeks`: the words that ask for it.
+    Unsupported { phrase: str },
+}
+
+@budget(max_heap_allocs: 0)
+pub fn AlarmRepeat.repeats(r: AlarmRepeat) -> bool { r.days > 0 }
+
+priv fn repeat_day_bit(w: str) -> i64 {
+    match dt_weekday_from_name(w) {
+        .Some(i) => 1 << i
+        .None => 0
+    }
+}
+
+/// `mondays`, `weekdays`, `weekends`: a plural that repeats on its own.
+priv fn repeat_plural_bits(w: str) -> i64 {
+    if w == "weekdays" || w == "workdays" { return REPEAT_WEEKDAYS }
+    if w == "weekends" { return REPEAT_WEEKENDS }
+    if w.len() > 4 && std.text.ends_with(w, "s") { return repeat_day_bit(w[0..(w.len() - 1)]) }
+    0
+}
+
+/// Bits for the word after `every`/`each`.
+priv fn repeat_every_bits(w: str) -> i64 {
+    match w {
+        "day" | "morning" | "afternoon" | "evening" | "night" => REPEAT_EVERY_DAY
+        "weekday" | "workday" => REPEAT_WEEKDAYS
+        "weekend" => REPEAT_WEEKENDS
+        _ => repeat_day_bit(w)
+    }
+}
+
+priv fn repeat_half(w: str) -> i64 {
+    match w {
+        "morning" => 1
+        "afternoon" | "evening" | "night" => 2
+        _ => 0
+    }
+}
+
+priv fn repeat_is_span(w: str) -> bool {
+    match w {
+        "second" | "seconds" | "minute" | "minutes" | "min" | "mins" | "hour" | "hours" | "day" | "days"
+            | "week" | "weeks" | "fortnight" | "month" | "months" | "quarter" | "quarters" | "year" | "years" => true
+        _ => false
+    }
+}
+
+/// Whether `next` after `every` asks for a rule such as every 2 weeks or every other monday.
+priv fn repeat_is_unsupported(next: str) -> bool {
+    if repeat_is_span(next) { return true }
+    match next {
+        "other" | "second" | "half" | "few" | "two" | "three" | "four" | "first" | "third" | "fourth" | "last" => return true
+        _ => ()
+    }
+    for i: u64 in 0..next.len() {
+        if std.text.is_ascii_digit(next.byte(i)) { return true }
+    }
+    false
+}
+
+/// Words before `daily` that make it a name (`the daily`), not a rule.
+priv fn repeat_daily_is_name(before: str) -> bool {
+    match before {
+        "the" | "my" | "a" | "our" | "your" | "for" | "to" | "about" | "this" | "do" | "at" => true
+        _ => false
+    }
+}
+
+/// A clock word next to which a plural day word is a rule: `7:30`, `9am`, `pm`, `noon`.
+priv fn repeat_is_clock(w: str) -> bool {
+    if w.len() > 0 && std.text.is_ascii_digit(w.byte(0)) { return true }
+    match w {
+        "am" | "pm" | "a.m." | "p.m." | "noon" | "midnight" => true
+        _ => false
+    }
+}
+
+/// Words that take days out of a rule: `except`, `excluding`, `without`, `but not`. How many words.
+priv fn repeat_except_len(lows: Vec<str>, i: u64) -> u64 {
+    let w = lows[i].clone()
+    if w == "except" || w == "excluding" || w == "without" { return 1 }
+    if w == "but" && i + 1 < lows.len() && lows[i + 1] == "not" { return 2 }
+    0
+}
+
+/// Bits of one day word in a list after `except`: `friday`, `fridays`, `weekend`, `weekends`.
+priv fn repeat_list_bits(w: str) -> i64 {
+    match w {
+        "weekend" => REPEAT_WEEKENDS
+        "weekday" | "workday" => REPEAT_WEEKDAYS
+        _ => repeat_day_bit(w) | repeat_plural_bits(w)
+    }
+}
+
+/// The days of a list from `from` (`saturday and sunday`, `mon, wed and fri`) and the index after it.
+priv fn repeat_day_list(lows: Vec<str>, from: u64) -> (i64, u64) {
+    let bits: i64 = 0
+    let j = from
+    let n = lows.len()
+    while j < n {
+        let b = repeat_list_bits(lows[j])
+        if b > 0 {
+            bits = bits | b
+            j = j + 1
+        } else if bits > 0 && j + 1 < n && (lows[j] == "and" || lows[j] == "&" || lows[j] == "or" || lows[j] == "nor") && repeat_list_bits(lows[j + 1]) > 0 {
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    (bits, j)
+}
+
+/// Whether a plural day word at `i` stands where a time phrase stands (start or end of the words,
+/// after `on`, next to a clock or `at`, before `except`, or right after another rule word), not
+/// inside the text of a reminder.
+priv fn repeat_plural_is_rule(lows: Vec<str>, i: u64, after_rule: bool) -> bool {
+    let n = lows.len()
+    if i == 0 || i + 1 == n || after_rule { return true }
+    let prev = lows[i - 1].clone()
+    let next = lows[i + 1].clone()
+    prev == "on" || repeat_is_clock(prev) || repeat_is_clock(next) || next == "at" || repeat_except_len(lows, i + 1) > 0
+}
+
+/// The days that follow `every <first>` from `from`: more days, `and`, or a span such as `to friday`.
+/// Gives all days with `first`, and the index after them.
+priv fn repeat_day_chain(lows: Vec<str>, from: u64, first: i64) -> (i64, u64) {
+    let bits = first
+    let last_day = first
+    let j = from
+    while j < lows.len() {
+        let link = lows[j].clone()
+        let direct = repeat_day_bit(link)
+        let then = if j + 1 < lows.len() { repeat_day_bit(lows[j + 1]) } else { 0 }
+        if direct > 0 {
+            bits = bits | direct
+            last_day = direct
+            j = j + 1
+        } else if then > 0 && (link == "and" || link == "&") {
+            bits = bits | then
+            last_day = then
+            j = j + 2
+        } else if then > 0 && (link == "to" || link == "till" || link == "until" || link == "through" || link == "-") {
+            let day = last_day
+            while day != then {
+                day = if day == 64 { 1 } else { day * 2 }
+                bits = bits | day
+            }
+            last_day = then
+            j = j + 2
+        } else {
+            break
+        }
+    }
+    (bits, j)
+}
+
+/// The phrase made of the words `keep`, without the rule.
+priv fn repeat_rest(body: str, words: Vec<(u64, u64)>, lows: Vec<str>, keep: Vec<u64>) -> str {
+    let buf = std.bytes.Bytes.with_capacity(body.len())
+    for k: u64 in 0..keep.len() {
+        if k > 0 { buf.push_str(" ") }
+        let w = words[keep[k]]
+        buf.push_str(body[w.0..w.1])
+        // `every monday at 9`: a bare hour after `at` is that hour on the dot.
+        let low = lows[keep[k]].clone()
+        if k > 0 && lows[keep[k - 1]] == "at" && low.len() <= 2 && alarm_is_digits(low) && (std.num.parse_i64(low) ?? 99) < 24 { buf.push_str(":00") }
+    }
+    bytes_into_str(buf)
+}
+
+/// Read the repeat words of an alarm or reminder body (after `alarm` or `remind me`).
+pub fn alarm_repeat_ask(body: str) -> RepeatAsk {
+    let words = cal_words(body)
+    let lows = cal_lows(body, words)
+    let n = words.len()
+    let keep: Vec<u64> = []
+    let days: i64 = 0
+    let half: i64 = 0
+    let excluded: i64 = 0
+    let excepts = false
+    // Index just after the last word read as a rule, for `mondays and fridays`.
+    let rule_end: u64 = n + 1
+    let i: u64 = 0
+    while i < n {
+        let w = lows[i].clone()
+        let before = if keep.len() > 0 { lows[keep[keep.len() - 1]].clone() } else { "" }
+        let bits: i64 = 0
+        let took: u64 = 1
+        let ex = repeat_except_len(lows, i)
+        if ex > 0 {
+            let (ex_bits, ex_end) = repeat_day_list(lows, i + ex)
+            let at_time = days > 0 || ex_end == n || (i > 0 && repeat_is_clock(lows[i - 1]))
+            if ex_bits > 0 && at_time {
+                excluded = excluded | ex_bits
+                excepts = true
+                i = ex_end
+                continue
+            }
+            if ex_bits == 0 && days > 0 {
+                let last = if i + ex < n { i + ex } else { i + ex - 1 }
+                return .Unsupported { phrase: std.text.lower(body[words[i].0..words[last].1]) }
+            }
+        }
+        if w == "daily" {
+            if !repeat_daily_is_name(before) { bits = REPEAT_EVERY_DAY }
+        } else if w == "every" || w == "each" {
+            let j = if i + 2 < n && lows[i + 1] == "single" { i + 2 } else { i + 1 }
+            if j >= n {
+                if w == "every" { return .Unsupported { phrase: "every" } }
+            } else {
+                let next = lows[j].clone()
+                bits = repeat_every_bits(next)
+                if bits == 0 {
+                    if repeat_is_unsupported(next) {
+                        let last = if j + 1 < n && (repeat_is_span(lows[j + 1]) || repeat_day_bit(lows[j + 1]) > 0 || repeat_plural_bits(lows[j + 1]) > 0) { j + 1 } else { j }
+                        return .Unsupported { phrase: std.text.lower(body[words[i].0..words[last].1]) }
+                    }
+                } else {
+                    half = repeat_half(next)
+                    took = j + 1 - i
+                    if repeat_day_bit(next) > 0 {
+                        let (all, end) = repeat_day_chain(lows, j + 1, bits)
+                        bits = all
+                        took = end - i
+                        if i + took < n && repeat_half(lows[i + took]) > 0 {
+                            half = repeat_half(lows[i + took])
+                            took = took + 1
+                        }
+                    }
+                }
+            }
+        } else if repeat_plural_bits(w) > 0 {
+            let joined = days > 0 && i > 0 && (lows[i - 1] == "and" || lows[i - 1] == "&") && rule_end == i - 1
+            if repeat_plural_is_rule(lows, i, rule_end == i || joined) { bits = repeat_plural_bits(w) }
+        }
+        if bits > 0 {
+            if keep.len() > 0 && (before == "on" || (days > 0 && (before == "and" || before == "&"))) { keep.truncate(keep.len() - 1) }
+            days = days | bits
+            i = i + took
+            rule_end = i
+        } else {
+            keep.push(i)
+            i = i + 1
+        }
+    }
+    if excepts {
+        if days == 0 { days = REPEAT_EVERY_DAY }
+        days = days & (REPEAT_EVERY_DAY ^ (excluded & REPEAT_EVERY_DAY))
+        if days == 0 { return .Unsupported { phrase: REPEAT_NO_DAY } }
+    }
+    if days == 0 { return .Once }
+    .Every { days, half, rest: repeat_rest(body, words, lows, keep) }
+}
+
+/// The row text for a rule this app cannot keep.
+pub fn alarm_repeat_unsupported_text(phrase: str) -> str {
+    if phrase == "every" { return "Repeats need a day, such as every monday" }
+    if phrase == REPEAT_NO_DAY { return "No day is left to ring on" }
+    "Repeats $phrase are not supported yet"
+}
+
+/// Next ring strictly after `after_s` with one fixed UTC offset `off` (no clock needed).
+pub fn alarm_repeat_next_fixed(r: AlarmRepeat, after_s: i64, off: i64) -> i64 {
+    if r.days <= 0 { return after_s }
+    let today = dt_floor_div(after_s + off, DT_DAY_S)
+    for k: i64 in 0..9 {
+        let z = today + k
+        if r.days & (1 << weekday_index(z).to_i64()) == 0 { continue }
+        let t = z * DT_DAY_S + r.at_min * 60 - off
+        if t > after_s { return t }
+    }
+    after_s + 7 * DT_DAY_S
+}
+
+/// The instant of `at_min` on local day `z` in the system zone: the first of two in a fold, the
+/// shifted clock in a gap (2:30 on a spring-forward night rings at 3:30).
+pub fn alarm_repeat_on_day(r: AlarmRepeat, z: i64, fallback_s: i64) -> i64 needs { std.sys.Clock } {
+    let local = z * DT_DAY_S + r.at_min * 60
+    let guess = local - fallback_s
+    let before = dt_local_offset_at(guess - DT_DAY_S, fallback_s)
+    let after = dt_local_offset_at(guess + DT_DAY_S, fallback_s)
+    let a = local - before
+    let b = local - after
+    let a_ok = dt_local_offset_at(a, fallback_s) == before
+    let b_ok = dt_local_offset_at(b, fallback_s) == after
+    if a_ok && b_ok { return std.num.min(a, b) }
+    if a_ok { return a }
+    if b_ok { return b }
+    a
+}
+
+/// `Every day`, `Weekdays`, `Weekends`, `Mondays`, `Mondays and Fridays`, `Mondays, Tuesdays and Sundays`.
+pub fn alarm_repeat_days_text(days: i64) -> str {
+    if days == REPEAT_EVERY_DAY { return "Every day" }
+    if days == REPEAT_WEEKDAYS { return "Weekdays" }
+    if days == REPEAT_WEEKENDS { return "Weekends" }
+    let names: Vec<str> = []
+    for i in REPEAT_ORDER {
+        if days & (1 << i.to_i64()) != 0 { names.push(REPEAT_PLURAL[i].clone()) }
+    }
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for k: u64 in 0..names.len() {
+        if k > 0 { buf.push_str(if k + 1 == names.len() { " and " } else { ", " }) }
+        buf.push_str(names[k])
+    }
+    bytes_into_str(buf)
+}
+
+/// `Weekdays at 7:30 AM`.
+pub fn alarm_repeat_text(r: AlarmRepeat, fmt: LocaleFormat) -> str {
+    "${alarm_repeat_days_text(r.days)} at ${timer_format_wall_clock_in(r.at_min * 60, 0, fmt)}"
+}
+
+/// `timers.tsv` column: `days@minute@offset`, empty when it rings once.
+pub fn alarm_repeat_encode(r: AlarmRepeat) -> str {
+    if r.days <= 0 { return "" }
+    "${r.days}@${r.at_min}@${r.tz_s}"
+}
+
+/// Read `alarm_repeat_encode`; anything damaged rings once.
+pub fn alarm_repeat_decode(raw: str) -> AlarmRepeat {
+    let parts = std.text.split(std.text.trim(raw), "@")
+    if parts.len() != 3 { return AlarmRepeat {} }
+    let days = std.num.parse_i64(parts[0]) ?? return AlarmRepeat {}
+    let at_min = std.num.parse_i64(parts[1]) ?? return AlarmRepeat {}
+    let tz_s = std.num.parse_i64(parts[2]) ?? return AlarmRepeat {}
+    if days < 1 || days > REPEAT_EVERY_DAY || at_min < 0 || at_min >= 24 * 60 || tz_s < -16 * 3600 || tz_s > 16 * 3600 { return AlarmRepeat {} }
+    AlarmRepeat { days, at_min, tz_s }
+}
+
+/// Parse an alarm or reminder body that repeats: `.None` when it says nothing of the kind (parse it
+/// once), an entry with `unsupported` set for a rule no alarm keeps, or a repeating entry.
+priv fn alarm_parse_repeat(body: str, kind: TimerKind, now_s: i64, tz_offset_s: i64) -> Option<TimerEntrySpec> {
+    match alarm_repeat_ask(body) {
+        RepeatAsk.Once => .None
+        RepeatAsk.Unsupported { phrase } => .Some(TimerEntrySpec { kind, unsupported: alarm_repeat_unsupported_text(phrase) })
+        RepeatAsk.Every { days, half, rest } => {
+            let once = alarm_parse_body(rest, kind, now_s, tz_offset_s)
+            let at_min: i64 = 0
+            let label = ""
+            if once is .Some(e) && e.wall_clock {
+                at_min = dt_floor_mod(e.ends_s + tz_offset_s, DT_DAY_S) / 60
+                label = e.label.clone()
+            } else if kind == TimerKind.Reminder && once is .None {
+                at_min = if half == 2 { REPEAT_EVENING_MIN } else { ALARM_DEFAULT_MIN }
+                label = alarm_clean_label(rest)
+            } else {
+                return .Some(TimerEntrySpec { kind, unsupported: "Repeats need a clock time, such as weekdays at 7:30" })
+            }
+            if half == 1 && at_min >= 720 { at_min = at_min - 720 }
+            if half == 2 && at_min < 720 { at_min = at_min + 720 }
+            let rep = AlarmRepeat { days, at_min, tz_s: tz_offset_s }
+            let ends_s = alarm_repeat_next_fixed(rep, now_s, tz_offset_s)
+            .Some(TimerEntrySpec { kind, secs: ends_s - now_s, ends_s, label, wall_clock: true, repeat: rep })
+        }
+    }
+}
+
+/// Wall-clock offset of a repeating item's current ring for the pure tick: the one it was resolved with.
+@budget(max_heap_allocs: 0)
+priv fn alarm_repeat_ring_after(it: TimerItem, now_s: i64) -> i64 {
+    alarm_repeat_next_fixed(it.repeat, now_s, it.repeat.tz_s)
+}
+
+/// Skip one ring of a repeating alarm: the next one after the coming one. False when it rings once.
+pub fn TimersState.skip_ring(mut st: TimersState, id: u32, now_s: i64) -> bool {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].id == id {
+            if !st.items[i].repeat.repeats() || !st.items[i].kind.is_scheduled() { return false }
+            let from = std.num.max(st.items[i].ends_s, now_s)
+            let next = alarm_repeat_ring_after(st.items[i], from)
+            st.items[i].ends_s = next
+            st.items[i].started_s = now_s
+            st.items[i].total_s = std.num.max(next - now_s, 1)
+            st.items[i].left_s = std.num.max(next - now_s, 0)
+            st.items[i].run = TimerRun.Running
+            st.items[i].notified = false
+            return true
+        }
+    }
+    false
+}
+
+/// +5m on a repeating alarm delays only its coming ring: a one-time ring at that time plus `delta`
+/// takes its place, and the rule's next ring keeps its usual time.
+pub fn alarm_repeat_delay_ring(mut st: TimersState, id: u32, delta: i64, now_s: i64) -> bool {
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].id == id {
+            if st.items[i].run != TimerRun.Running { return false }
+            let kind = st.items[i].kind
+            let label = st.items[i].label.clone()
+            let at = std.num.max(st.items[i].ends_s, now_s) + delta
+            if !TimersState.skip_ring(mut st, id, now_s) { return false }
+            let _ = TimersState.start_alarm(mut st, kind, at, label, now_s)
+            return true
+        }
+    }
+    false
+}
+
+/// The Timers menu's Reset row: skips one ring of a repeating alarm, resets a countdown or stopwatch,
+/// and leaves a one-time alarm alone. Returns the toast, empty when nothing changed.
+pub fn timers_reset_or_skip(mut st: TimersState, id: u32, now_s: i64) -> str {
+    let scheduled = st.items.any(|t: TimerItem| -> bool { t.id == id && t.kind.is_scheduled() })
+    if scheduled {
+        return if TimersState.skip_ring(mut st, id, now_s) { "Skipped one ring" } else { "" }
+    }
+    if !st.items.any(|t: TimerItem| -> bool { t.id == id }) { return "" }
+    TimersState.reset(mut st, id, now_s)
+    "Reset timer"
+}
+
+/// Parse an alarm or reminder body, repeating or once.
+priv fn alarm_parse_any(body: str, kind: TimerKind, now_s: i64, tz_offset_s: i64) -> Option<TimerEntrySpec> {
+    if alarm_parse_repeat(body, kind, now_s, tz_offset_s) is .Some(e) { return .Some(e) }
+    alarm_parse_body(body, kind, now_s, tz_offset_s)
+}
+
+/// Move a repeating item's upcoming ring onto the system zone's wall clock (after a DST change).
+priv fn alarm_repeat_sync(mut st: TimersState, i: u64, now_s: i64, fallback_s: i64) needs { std.sys.Clock } {
+    let it = st.items[i]
+    if !it.repeat.repeats() || !it.kind.is_scheduled() || it.run != TimerRun.Running || it.ends_s <= now_s { return () }
+    let z = dt_floor_div(it.ends_s + it.repeat.tz_s, DT_DAY_S)
+    let t = alarm_repeat_on_day(it.repeat, z, fallback_s)
+    // The zone moved east past this ring's local time (the hours a trip skipped): it does not ring
+    // late on another day; the next due day of the rule rings at the new zone's clock.
+    let k: i64 = 1
+    while t <= now_s && k < 9 {
+        if it.repeat.days & (1 << weekday_index(z + k).to_i64()) != 0 { t = alarm_repeat_on_day(it.repeat, z + k, fallback_s) }
+        k = k + 1
+    }
+    if t <= now_s { return () }
+    st.items[i].ends_s = t
+    st.items[i].left_s = t - now_s
+    st.items[i].repeat.tz_s = dt_local_offset_at(t, fallback_s)
+}
+
+/// Load a saved repeating alarm: a ring missed while closed goes to the startup summary once and
+/// the alarm moves on to its next ring instead of ending.
+/// Works on the item just pushed.
+priv fn timers_load_repeating(mut st: TimersState, now_s: i64, saved_notified: bool) {
+    if st.items.len() == 0 { return () }
+    let i = st.items.len() - 1
+    if st.items[i].run == TimerRun.Running && now_s >= st.items[i].ends_s {
+        let ends = st.items[i].ends_s
+        if ends > 0 && !saved_notified { st.missed.push(TimerMissed { kind: st.items[i].kind, label: st.items[i].label.clone(), ends_s: ends }) }
+        let next = alarm_repeat_ring_after(st.items[i], now_s)
+        st.items[i].ends_s = next
+        st.items[i].started_s = now_s
+        st.items[i].total_s = next - now_s
+    }
+    if st.items[i].run == TimerRun.Running { st.items[i].left_s = st.items[i].ends_s - now_s }
+    st.items[i].notified = false
+}

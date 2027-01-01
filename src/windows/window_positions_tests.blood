@@ -1,0 +1,132 @@
+namespace switchblade
+
+/// Each ordered cover of the long axis is a partition after subtracting gutters.
+/// Check the outer and inner edges independently of the planner's rounding rule.
+priv fn window_strip_cover(geom: WinGeometry, vis: ui.Rect, cmds: Vec<WinCommand>, cells: f32, gap: f32, scale: f32, physical: bool) {
+    let g = if physical { (gap * scale).round() } else { gap }
+    let named = cmds[0] is WinCommand.LeftHalf | WinCommand.TopHalf
+    let vertical = if named { cmds[0] is WinCommand.TopHalf } else { vis.h > vis.w }
+    let cursor = if vertical { vis.y } else { vis.x }
+    for cmd in cmds {
+        let plan = win_plan_command_opts(mut WindowLayoutState {}, cmd, geom, 1, WinPlanOptions { gap, physical })
+        if plan is WinPlan.SetFrame { rect, .. } {
+            assert rect.w > 0.0 && rect.h > 0.0
+            // Gutter-inclusive spans are proportional, up to one rounding unit.
+            let combined = cmd is WinCommand.CenterHalf | WinCommand.FirstTwoThirds | WinCommand.LastTwoThirds
+            let span = if vertical { vis.h } else { vis.w }
+            let actual = if vertical { rect.h } else { rect.w }
+            let expected = (span - g) / cells * (if combined { 2.0 } else { 1.0 })
+            assert (actual + g - expected).abs() <= 1.0
+            if vertical {
+                assert rect.x == vis.x + g && rect.right() == vis.right() - g
+                assert rect.y == cursor + g && rect.bottom() <= vis.bottom() - g
+                cursor = rect.bottom()
+            } else {
+                assert rect.y == vis.y + g && rect.bottom() == vis.bottom() - g
+                assert rect.x == cursor + g && rect.right() <= vis.right() - g
+                cursor = rect.right()
+            }
+        } else { assert false }
+    }
+    assert cursor + g == (if vertical { vis.bottom() } else { vis.right() })
+}
+
+test "strip covers keep exact margins and gutters across axes, rounding residues and display scales" {
+    for i: u64 in 0..12 {
+        for vertical in [false, true] {
+            let span = 1501.0 + i.to_f32()
+            let vis = if vertical { ui.Rect.new(-909.0, -71.0, 909.0, span) } else { ui.Rect.new(-span, -71.0, span, 909.0) }
+            for scale: f32 in [1.0f32, 1.25, 1.5, 2.0] {
+                let geom = WinGeometry.demo()
+                geom.displays[0] = WinDisplay { frame: vis, visible: vis, scale }
+                geom.target = .Some(WinTarget { pid: 3, wid: 4, frame: vis.inset(100.0) })
+                for physical in [false, true] {
+                    for gap: f32 in [0.0f32, 12.0, 24.0] {
+                        window_strip_cover(geom, vis, [.LeftHalf, .RightHalf], 2.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.TopHalf, .BottomHalf], 2.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.FirstThird, .CenterThird, .LastThird], 3.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.FirstTwoThirds, .LastThird], 3.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.FirstThird, .LastTwoThirds], 3.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.FirstFourth, .SecondFourth, .ThirdFourth, .LastFourth], 4.0, gap, scale, physical)
+                        window_strip_cover(geom, vis, [.FirstFourth, .CenterHalf, .LastFourth], 4.0, gap, scale, physical)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Restore undoes minimize despite changed focus, then unwinds tiles safely after an unplug" {
+    let geom = WinGeometry.demo()
+    let layout = WindowLayoutState {}
+    let centered = plan_set_rect(mut layout, .CenterHalf, geom, 8.0, 1)
+    let _ = plan_set_rect(mut layout, .LastFourth, geom, 8.0, 2)
+    assert win_plan_command_opts(mut layout, .Minimize, geom, 3, WinPlanOptions { gap: 8.0 }) is WinPlan.Minimize
+    let other = WinGeometry.demo()
+    other.target = .None
+    assert win_plan_command_opts(mut layout, .Restore, other, 4, WinPlanOptions { gap: 8.0 }) is WinPlan.Focus { pid: 2001, wid: 101 }
+    let previous = plan_set_rect(mut layout, .Restore, geom, 8.0, 5)
+    assert win_rects_close(previous, centered, 0.0)
+    let _ = geom.displays.pop()?
+    let original = plan_set_rect(mut layout, .Restore, geom, 8.0, 6)
+    assert original.right() == 0.0 && original.w == 960.0 && original.y == 110.0 && original.h == 640.0
+    assert win_plan_command_opts(mut layout, .Restore, geom, 7, WinPlanOptions { gap: 8.0 }) is WinPlan.NoRestoreHistory
+}
+
+test "personal positions round-trip and scale point dimensions only on physical displays" {
+    let store = WindowLayoutsStore { repeat_display: true }
+    for spec in ["1/2 300 right center 2", "720 1/2 center bottom current"] {
+        assert WindowLayoutsStore.put(mut store, SavedWindowLayout { name: spec.clone(), position: spec.clone() })
+    }
+    let saved = WindowLayoutsStore.decode_tsv(WindowLayoutsStore.encode_tsv(store))
+    assert saved.repeat_display && saved.items.len() == 2
+    for physical in [false, true] {
+        let r = win_position_rect(saved.items[0].position, WinGeometry.demo(), physical) ?? ui.Rect.zero()
+        assert r.x == 720.0 && r.w == 720.0 && r.h == (if physical { 600.0 } else { 300.0 })
+        assert r.y == (25.0 + (805.0 - r.h) * 0.5).round()
+        let mid = win_position_rect(saved.items[1].position, WinGeometry.demo(), physical) ?? ui.Rect.zero()
+        assert mid.bottom() == 830.0 && mid.h == 403.0 && mid.x * 2.0 + mid.w == 1440.0
+    }
+    for bad in ["1/0 300 right center 2", "1/2 0 left bottom 1", "1/2 500 top top current", "0/1 999 right center 2", "200 300 left bottom 3"] {
+        assert win_position_rect(bad, WinGeometry.demo(), false) is .None
+    }
+}
+
+test "opt-in repeated halves preserve the side while stepping through displays" {
+    for cmd in [WinCommand.LeftHalf, WinCommand.RightHalf, WinCommand.TopHalf, WinCommand.BottomHalf] {
+        let mem = WindowLayoutState {}
+        mem.saved.repeat_display = true
+        let geom = WinGeometry.demo()
+        for i: u64 in 0..5 {
+            let _ = win_plan_command_opts(mut mem, cmd, geom, i, WinPlanOptions {})
+            assert win_display_index_for(geom.displays, mem.last_expected) == (i + 1) % 2
+            assert mem.cycle_stage == 0
+        }
+    }
+}
+
+test "personal position editor refuses invalid dimensions and preserves the binding on edit" {
+    provide { std.sys.Host, AppTest } {
+        let st = wl_launcher()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        app_exec_window_layout_action(mut st, host, .WinPositionNew, 0, 1)
+        wl_type(mut st, mut vs, host, "Read")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2)
+        wl_type(mut st, mut vs, host, "invalid")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3)
+        assert win_layout_editor_open(st) && st.live.win_layout.saved.items.len() == 0
+        app_handle_key(mut st, mut vs, host, 'a', MOD_CMD, 4)
+        wl_type(mut st, mut vs, host, "1/2 700 left top current")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 5)
+        assert !win_layout_editor_open(st) && st.live.win_layout.saved.items.len() == 1
+        OverrideStore.set_hotkey(mut st.overrides, "layout:Read", 5, MOD_ALT, "")
+        app_exec_window_layout_action(mut st, host, .WinPositionEdit, 0, 6)
+        wl_type(mut st, mut vs, host, "1/2 700 right top current")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 7)
+        app_run_layout_hotkey(mut st, host, "layout:Read", 8)
+        assert st.live.win_layout.last_expected.x == 720.0 && st.live.win_layout.saved.items.len() == 1
+        app_exec_window_layout_action(mut st, host, .WinLayoutDelete, 0, 9)
+        assert !app_hotkey_enabled(st, "layout:Read")
+    }
+}

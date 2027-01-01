@@ -1,0 +1,199 @@
+namespace switchblade
+
+/// Deterministic xorshift64 step for the generated cases below.
+priv fn lm_next(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+priv const LM_PIECES: [str; 24] = ["a", "e", "i", "o", "s", "t", "n", "r", "l", "c", "f", "x", "q", "z", "1", "7", "-", ".", " ", "é", "ö", "系", "统", "k"]
+
+priv fn lm_word(mut s: u64, max_len: u64) -> str {
+    let n = 1 + lm_next(mut s) % max_len
+    let out = ""
+    for _ in 0..n {
+        let p = LM_PIECES[lm_next(mut s) % 24]
+        out = "$out$p"
+    }
+    out
+}
+
+/// One typing slip on `w`: swap, drop, add or change one byte (ASCII only; anything else comes back unchanged).
+priv fn lm_slip(mut s: u64, w: str) -> str {
+    let n = w.len()
+    if n < 2 { return w.clone() }
+    for i: u64 in 0..n { if w.byte(i) >= 128 { return w.clone() } }
+    let i = lm_next(mut s) % (n - 1)
+    let c = LM_PIECES[lm_next(mut s) % 16]
+    match lm_next(mut s) % 4 {
+        0 => "${w[0..i]}${w[(i + 1)..(i + 2)]}${w[i..(i + 1)]}${w[(i + 2)..n]}",
+        1 => "${w[0..i]}${w[(i + 1)..n]}",
+        2 => "${w[0..i]}$c${w[i..n]}",
+        _ => "${w[0..i]}$c${w[(i + 1)..n]}",
+    }
+}
+
+priv fn lm_app(mut s: u64, k: u64) -> AppRecord {
+    let title = lm_word(mut s, 14)
+    let alts = if lm_next(mut s) % 2 == 0 { "" } else {
+        let x = lm_word(mut s, 10)
+        let y = lm_word(mut s, 6)
+        "$x|$y"
+    }
+    let kws = if lm_next(mut s) % 2 == 0 { "" } else {
+        let x = lm_word(mut s, 7)
+        let y = lm_word(mut s, 7)
+        "$x $y"
+    }
+    cat_make_app(CatAppInput { path: "/Applications/T$k.app", canon_path: "/Applications/T$k.app", parent_dir: "/Applications", bundle_id: "", title, alts_pipe: alts, kws_space: kws }, 2, true, false, 0, "/Users/demo")
+}
+
+/// A query a person may type for `a`: the start of a name, a slip, random letters, or two of these.
+priv fn lm_query(mut s: u64, a: AppRecord) -> str {
+    let names: Vec<str> = [a.title.clone()]
+    for x in a.alts { names.push(x.clone()) }
+    for x in a.kws_lower { names.push(x.clone()) }
+    let nm = names[lm_next(mut s) % names.len()]
+    let cut = 1 + lm_next(mut s) % std.num.max(nm.len(), 1)
+    let prefix = if cut >= nm.len() || (nm.byte(cut) & 0xc0) != 0x80 { nm[0..cut].clone() } else { nm.clone() }
+    let one = match lm_next(mut s) % 5 {
+        0 => prefix,
+        1 => lm_slip(mut s, nm),
+        2 => lm_slip(mut s, prefix),
+        3 => lm_word(mut s, 3),
+        _ => nm.clone(),
+    }
+    if lm_next(mut s) % 4 == 0 {
+        let x = lm_word(mut s, 4)
+        "$one $x"
+    } else { one }
+}
+
+test "the letter filter never changes an app's match: same receipt as the full matchers, typos and non-ASCII included" {
+    let s: u64 = 0x9e37_79b9_7f4a_7c15
+    let apps: Vec<AppRecord> = []
+    for k: u64 in 0..120 { apps.push(lm_app(mut s, k)) }
+    for a in CatalogIndex.demo().apps { apps.push(a.clone()) }
+    let skipped: u64 = 0
+    let compared: u64 = 0
+    let matched: u64 = 0
+    for qi: u64 in 0..400 {
+        let src = apps[lm_next(mut s) % apps.len()]
+        let terms = split_query_terms(lm_query(mut s, src))
+        for a in apps {
+            for explicit_file in [false, true] {
+                let got = res_score_app(a, terms, explicit_file)
+                let want = res_score_app_full(a, terms, explicit_file)
+                assert got.lexical_cb == want.lexical_cb
+                assert got.hl_mask64 == want.hl_mask64
+                assert got.class == want.class
+                if !res_app_may_match(a, terms) { skipped = skipped + 1 }
+                if want.lexical_cb > 0 { matched = matched + 1 }
+                compared = compared + 1
+            }
+        }
+    }
+    // The filter must do work and the cases must reach matches, or the comparison proves nothing.
+    assert skipped * 4 > compared
+    assert matched > 400
+}
+
+test "app letter masks are built at load from the title, other names and keywords" {
+    let apps = CatalogIndex.demo().apps.clone()
+    assert !apps.is_empty()
+    for a in apps {
+        let want = ascii_char_mask(a.title_lower)
+        for x in a.alts_lower { want = want | ascii_char_mask(x) }
+        for x in a.kws_lower { want = want | ascii_char_mask(x) }
+        assert a.letters_mask == (want & CAT_LETTER_BITS)
+        assert a.letters_mask != 0
+    }
+}
+
+/// A random extension command whose letter mask is built as at load.
+priv fn lm_ext(mut s: u64, k: u64) -> ExtCmd {
+    let title = lm_word(mut s, 12)
+    let pack = lm_word(mut s, 8)
+    let keyword = if lm_next(mut s) % 2 == 0 { "" } else { lm_word(mut s, 4) }
+    let kws = split_query_terms(lm_word(mut s, 9))
+    let kws_ws: Vec<u64> = []
+    for x in kws { kws_ws.push(compute_word_starts(x)) }
+    let title_lower = std.text.lower(title)
+    let pack_lower = std.text.lower(pack)
+    ExtCmd {
+        id: ExtCmdId { raw: k.to_u32() }, pack_id: 1, uri_key: "ext:t/$k", pack_title: pack.clone(), pack_title_lower: pack_lower.clone(),
+        pack_ws_mask: compute_word_starts(pack), title: title.clone(), title_lower: title_lower.clone(), ws_mask: compute_word_starts(title),
+        subtitle: "", symbol: "bolt.fill", tint: ExtTint.Accent, app_path: "", mode: ScriptMode.Compact, exec: ExtExec.Url { template: "https://example.com/$k" },
+        keyword_lower: keyword.clone(), kws_lower: kws.clone(), kws_ws,
+        letters_mask: ext_letters(title_lower, pack_lower, keyword, kws),
+    }
+}
+
+/// A query for `c`: the start of its title, package, keyword or a keyword, a slip, or random letters.
+priv fn lm_ext_query(mut s: u64, c: ExtCmd) -> str {
+    let names: Vec<str> = [c.title.clone(), c.pack_title.clone()]
+    if c.keyword_lower.len() > 0 { names.push(c.keyword_lower.clone()) }
+    for x in c.kws_lower { names.push(x.clone()) }
+    let nm = names[lm_next(mut s) % names.len()]
+    let cut = 1 + lm_next(mut s) % std.num.max(nm.len(), 1)
+    let prefix = if cut >= nm.len() || (nm.byte(cut) & 0xc0) != 0x80 { nm[0..std.num.min(cut, nm.len())].clone() } else { nm.clone() }
+    match lm_next(mut s) % 4 {
+        0 => prefix,
+        1 => lm_slip(mut s, nm),
+        2 => lm_word(mut s, 3),
+        _ => nm.clone(),
+    }
+}
+
+test "the letter filter never changes an extension command's match, demo and generated commands" {
+    let s: u64 = 0x2545_f491_4f6c_dd1d
+    let cmds: Vec<ExtCmd> = []
+    for k: u64 in 0..120 { cmds.push(lm_ext(mut s, k)) }
+    for c in ExtRegistry.demo_for(Platform.MacOS).items { cmds.push(c.clone()) }
+    let skipped: u64 = 0
+    let compared: u64 = 0
+    let matched: u64 = 0
+    for _ in 0..400 {
+        let q = lm_ext_query(mut s, cmds[lm_next(mut s) % cmds.len()])
+        let q_low = idx_lower(std.text.trim(q))
+        let terms = split_query_terms(q)
+        for c in cmds {
+            let (want, want_kw) = ext_match_cmd(c, q_low, terms)
+            if res_letters_may_match(c.letters_mask, terms) {
+                if want.lexical_cb > 0 || want_kw { matched = matched + 1 }
+            } else {
+                assert want.lexical_cb == 0 && !want_kw
+                skipped = skipped + 1
+            }
+            compared = compared + 1
+        }
+    }
+    assert skipped * 4 > compared
+    assert matched > 400
+}
+
+test "extension letter masks are built at load from the title, package title, keyword and keywords" {
+    for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        let reg = ExtRegistry.demo_for(platform)
+        assert reg.items.len() > 0
+        for c in reg.items {
+            let want = ascii_char_mask(c.title_lower) | ascii_char_mask(c.pack_title_lower) | ascii_char_mask(c.keyword_lower)
+            for x in c.kws_lower { want = want | ascii_char_mask(x) }
+            assert c.letters_mask == (want & CAT_LETTER_BITS)
+        }
+    }
+}
+
+test "an alias set after load still finds an app or extension whose names lack its letters" {
+    let st = sys_test_launcher(CatalogIndex.demo())
+    st.catalog.exts = ExtRegistry.demo_for(Platform.MacOS)
+    let ext = st.catalog.exts.items[0].clone()
+    for (alias, key, title) in [("qqzz", "app:/Applications/Safari.app", "Safari"), ("jjvv", ext.uri_key, ext.title)] {
+        OverrideStore.set_alias(mut st.overrides, alias, key)
+        st.query = alias.clone()
+        let rows = root_ranked_rows(st, RootQueryContext {})
+        assert rows.len() > 0 && rows[0].title == title
+    }
+}

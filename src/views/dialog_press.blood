@@ -1,0 +1,112 @@
+/// The pointer on the answers of the launcher's drawn question. As in Settings, an answer looks held
+/// while it is pressed and counts when the button is let go over it; let go elsewhere it does nothing.
+/// A screen reader's press on an answer is a press in its middle.
+namespace switchblade
+
+/// The question drawn in the last frame.
+@derive(Copy)
+priv struct DialogAnswers {
+    shown: bool = false
+    cancel: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    action: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// The second half of a double click that opened the question never gives this answer.
+    danger: bool = false
+    /// The press that brought the question up: the last one before it was there, or the answer to the one it followed.
+    asked_ns: u64 = 0
+    /// The last answer given by a press.
+    given_ns: u64 = 0
+    /// Tab stands on the action. Return there gives a harmless one and closes a dangerous question.
+    reached: bool = false
+    /// Which question it is, so a press never answers the one that took its place.
+    seal: u64 = 0
+}
+
+@derive(Eq, Copy)
+priv enum DialogAnswer { None, Cancel, Action }
+
+@budget(max_heap_allocs: 0)
+priv fn DialogAnswers.at(a: DialogAnswers, x: f32, y: f32) -> DialogAnswer {
+    if !a.shown { .None } else if a.cancel.contains(x, y) { .Cancel } else if a.action.contains(x, y) { .Action } else { .None }
+}
+
+/// A picture of the red question over Recently Deleted: at rest, or with the pointer on an answer, up or held down.
+priv fn trash_ask_proof(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, name: str) needs { AppServices, std.sys.Clock } {
+    trash_page_enter(mut st, mut vs, host)
+    st.overlay.snip_panel.trash.asking = .Some(.Forget)
+    if name == "trash-ask" { return }
+    let ask = trash_ask_content(st.overlay.snip_panel.trash, 0)
+    let l = control_dialog_layout(ask, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), vs.linux_keys)
+    dialog_answers_keep(mut vs, ask, l)
+    let r = if name.ends_with("cancel") { l.cancel } else { l.action }
+    let _ = vs.point_at(r.x + 8.0, r.y + 8.0)
+    if name.contains("held") { vs.answer_down = .Some(ui.HostEvent { kind: ui.EV_DOWN, a: (vs.ptr_x * 16.0).to_i32(), b: (vs.ptr_y * 16.0).to_i32(), ..host_event_zero() }) }
+}
+
+/// Called while a question is drawn. A press on another question is forgotten.
+priv fn dialog_answers_keep(mut vs: LauncherViewState, content: DialogContent, layout: ControlDialogLayout) {
+    let seal = std.hash.fnv1a(content.title) ^ std.hash.fnv1a(content.action)
+    if vs.answers.seal != seal { vs.answer_down = .None }
+    vs.answers = DialogAnswers { shown: true, cancel: layout.cancel, action: layout.action, danger: content.danger, seal
+        reached: vs.answers.reached && vs.answers.seal == seal && !layout.action_default, ..vs.answers }
+}
+
+/// Whether the answer drawn at `r` lights, and whether it is held.
+@budget(max_heap_allocs: 0)
+priv fn dialog_answer_lit(vs: LauncherViewState, r: ui.Rect) -> (bool, bool) {
+    let hover = vs.ptr_in && r.contains(vs.ptr_x, vs.ptr_y)
+    let held = hover && vs.answer_down is .Some(e) && r.contains(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0)
+    (hover, held)
+}
+
+/// Whether a question that needs the glyph drawings is up.
+priv fn launcher_asks(st: LauncherState) -> bool {
+    st.rt.quit_question is .Some || clip_review_open(st) || proc_review_open(st) || !(st.overlay.snip_panel.trash.asking is .None)
+        || st.overlay.snip_panel.review is .Some || !(st.overlay.snip_ed.question is .None)
+}
+
+/// The event the owner of the question gets, or none while an answer is held. The press itself is
+/// passed on when it is let go, with its own time and place.
+priv fn dialog_pointer(mut vs: LauncherViewState, ev: ui.HostEvent, mut dirty: bool) -> Option<ui.HostEvent> {
+    if ev.kind == ui.EV_A11Y_ACTION && ev.mods == ui.A11Y_ACT_PRESS && vs.answers.shown {
+        let id = ui.a11y_event_id(ev).bits
+        let r = if id == LIT_AX_DIALOG + 1 { vs.answers.cancel } else if id == LIT_AX_DIALOG + 2 { vs.answers.action } else { return .Some(ev) }
+        return .Some(ui.HostEvent { kind: ui.EV_DOWN, a: ((r.x + r.w * 0.5) * 16.0).to_i32(), b: ((r.y + r.h * 0.5) * 16.0).to_i32(), t_ns: ev.t_ns, ..host_event_zero() })
+    }
+    if ev.kind == ui.EV_DOWN && !vs.answers.shown {
+        // The second half of a double click on an answer does not press what stood under the question.
+        if vs.answers.given_ns > 0 && !delivery_settled(vs.answers.given_ns, ev.t_ns) { return .None }
+        vs.answers.asked_ns = ev.t_ns
+    }
+    let known = ev.kind == ui.EV_MOVE || ev.kind == ui.EV_DOWN || ev.kind == ui.EV_UP
+    if !vs.answers.shown || !known {
+        if vs.answer_down is .Some && (known || ev.kind == ui.EV_KEY || ev.kind == ui.EV_BLUR) { vs.answer_down = .None; dirty = true }
+        if vs.answers.shown && ev.kind == ui.EV_KEY {
+            let mods = KeyMods.from_bits(ev.mods & ~MOD_REPEAT)
+            if ev.a == KEY_TAB.to_i32() && !mods.cmd && !mods.alt && !mods.ctrl { vs.answers.reached = !vs.answers.reached; dirty = true; return .None }
+            if ev.a == KEY_RETURN.to_i32() && ev.mods == 0 && vs.answers.reached && !vs.answers.danger { return .Some(ui.HostEvent { mods: MOD_CMD, ..ev }) }
+        }
+        return .Some(ev)
+    }
+    let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    let was: DialogAnswer = if vs.ptr_in { vs.answers.at(vs.ptr_x, vs.ptr_y) } else { .None }
+    let now = vs.answers.at(x, y)
+    let _ = vs.point_at(x, y)
+    if was != now { dirty = true }
+    if ev.kind == ui.EV_DOWN {
+        if now == .None { return .Some(ev) }
+        let before = vs.answers.asked_ns
+        if now == .Action && vs.answers.danger && before > 0 && !delivery_settled(before, ev.t_ns) { return .None }
+        vs.answer_down = .Some(ev)
+        dirty = true
+        return .None
+    }
+    if ev.kind == ui.EV_UP && vs.answer_down is .Some(press) {
+        vs.answer_down = .None
+        dirty = true
+        if vs.answers.at(press.a.to_f32() / 16.0, press.b.to_f32() / 16.0) != now { return .None }
+        vs.answers.asked_ns = press.t_ns
+        vs.answers.given_ns = press.t_ns
+        return .Some(press)
+    }
+    .Some(ev)
+}

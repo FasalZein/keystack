@@ -1,0 +1,98 @@
+/// The foreground may ask a question. A control request or update must decide now,
+/// without opening the UI, saving behind the user's back or including private text.
+namespace switchblade
+
+@derive(Copy, Eq)
+pub enum PanelDraft { Settings, Alias, Quicklink, Event }
+
+priv fn panel_draft(st: LauncherState) -> Option<PanelDraft> {
+    if alias_editor_open(st) && st.overlay.actions.alias_ed.current != st.overlay.actions.alias_ed.draft { return .Some(.Alias) }
+    let field = match st.panel.settings.page {
+        .IgnoredApps { draft, .. } | .IgnoredPatterns { draft, .. } | .OpenCodePassword { draft, .. } => draft.len() > 0
+        .OpenCodeUrl { editor } => editor.draft != editor.saved
+        .AiModel { editor } => editor.draft != editor.saved
+        _ => false
+    }
+    if field { return .Some(.Settings) }
+    if quicklink_draft(st.overlay.ql_editor) { return .Some(.Quicklink) }
+    if root_has_staged_create_event(st) && st.query.len() > 0 { return .Some(.Event) }
+    if st.mode is .Root && st.input.active_arg is .None && !st.platform.is_linux() && cal_trigger_len(std.text.lower(std.text.trim(st.query))) > 0 { return .Some(.Event) }
+    .None
+}
+
+priv fn PanelDraft.name(d: PanelDraft) -> str {
+    match d { .Settings => "settings change", .Alias => "alias", .Quicklink => "quicklink", .Event => "event" }
+}
+
+priv fn background_quit_reason(st: LauncherState, host: HostHandle) -> Option<str> needs { System } {
+    if snip_pending(st) { return .Some("Save or discard your snippet first.") }
+    if st.catalog.notes.editor is .Some { return .Some("Finish editing your note first.") }
+    if st.clipboard.edit is .Some { return .Some("Finish editing your clip first.") }
+    if st.live.creating_event { return .Some("Wait for the calendar to save your event.") }
+    if panel_draft(st) is .Some(d) { return .Some("Save or discard your ${d.name()} first.") }
+    if st.rt.settings_unsaved { return .Some("Save or discard your settings changes first.") }
+    if st.platform.is_macos() && st.is_live() && !System.studio(host, host_config_dir(st.home), "can-quit", 0) {
+        return .Some("Resolve unsaved changes in Keystack before quitting")
+    }
+    .None
+}
+
+priv fn panel_quit_question(d: PanelDraft) -> DialogContent {
+    DialogContent { title: "Discard your ${d.name()} and quit?", summary: "Your changes haven’t been saved.", action: "Discard and Quit", danger: true }
+}
+
+priv fn panel_quit_key(mut st: LauncherState, key: u32, mods: u32) -> bool {
+    let held = st.rt.quit_question ?? return false
+    let prompt = ControlDialog.CancelFocused
+    let choice = ControlDialog.key(mut prompt, key, mods)
+    if choice is .Pending || st.rt.stale_actions_in_batch { return true }
+    st.rt.quit_question = .None
+    st.dirty = true
+    if choice is .Confirm && panel_draft(st) == .Some(held) {
+        match held {
+            .Settings => app_close_settings_page(mut st)
+            .Alias => app_close_alias_editor(mut st)
+            .Quicklink => QuicklinkEditorState.cancel(mut st.overlay.ql_editor)
+            .Event => { st.input.active_arg = .None; app_set_query_plain(mut st, "") }
+        }
+        st.should_quit = true
+    }
+    true
+}
+
+/// While the question shows, keys and presses belong to it; a press beside it, a shortcut or the
+/// loss of focus takes it back. True when the event is used up.
+priv fn panel_quit_event(mut st: LauncherState, vs: LauncherViewState, kind: HostEventKind, ev: ui.HostEvent) -> bool needs { TextMeasure } {
+    let draft = st.rt.quit_question ?? return false
+    if kind is .Key { let _ = panel_quit_key(mut st, ev.a.to_u32(), ev.mods); return true }
+    if kind is .Text | .Scroll | .Move | .RightDown | .Up { return true }
+    if kind is .Down {
+        let layout = control_dialog_layout(panel_quit_question(draft), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), vs.linux_keys)
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        if dialog_press_mods(layout, x, y) is .Some(mods) { let _ = panel_quit_key(mut st, KEY_RETURN, mods); return true }
+        if layout.rect.contains(x, y) { return true }
+    }
+    if kind is .Down | .Hotkey | .Blur {
+        st.rt.quit_question = .None
+        st.dirty = true
+    }
+    kind is .Down
+}
+
+/// Preserve the editor when hiding or declining. A forced exit never waits.
+priv fn panel_quit_hold(mut st: LauncherState) -> bool needs { std.sys.Clock } {
+    if !st.should_quit || st.rt.quit_forced { return false }
+    if st.live.creating_event {
+        st.should_quit = false
+        app_set_toast(mut st, "Wait for the calendar to save your event.", std.sys.Clock.now())
+        return true
+    }
+    let draft = panel_draft(st) ?? return false
+    st.should_quit = false
+    st.rt.quit_question = .Some(draft)
+    st.rt.stale_actions_in_batch = true
+    if !st.visible { st.visible = true; st.panel.pending_show = true }
+    st.dirty = true
+    true
+}

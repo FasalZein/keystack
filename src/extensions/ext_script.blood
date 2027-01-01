@@ -1,0 +1,78 @@
+/// Which module an extension runs: WebAssembly, script, recipe or Raycast command.
+namespace switchblade
+
+/// The registry's resolved module slot and generation store serve both targets.
+/// Never infer the language from guest bytes. The suffix is checked at parse time.
+priv fn ext_module_path(m: ExtManifest) -> str {
+    if m.script.is_empty() { m.wasm.clone() } else { m.script.clone() }
+}
+
+priv fn ext_raycast(path: str) -> bool { path.ends_with(".raycast") }
+
+/// A recipe is text the helper reads with libs/recipe: same helper, wire, broker and approval as a script.
+priv fn ext_recipe(path: str) -> bool { path == "recipe.txt" || path.ends_with("/recipe.txt") }
+
+priv fn ext_script_path(path: str) -> bool { path.ends_with(".js") || path.ends_with(".ts") || ext_raycast(path) || ext_recipe(path) }
+
+/// The name the helper sees: the suffix chooses JavaScript, TypeScript or a recipe, never the bytes.
+priv fn ext_script_file(path: str) -> str {
+    if ext_raycast(path) { "session.ray.js" } else if ext_recipe(path) { "recipe.txt" } else if path.ends_with(".ts") { "main.ts" } else { "main.js" }
+}
+
+/// The importer's source pin is part of the approved bytes. It identifies a
+/// revision, not proof of authorship. The installer's hash pins the actual code.
+priv fn ext_raycast_commit(code: [u8]) -> Option<str> {
+    let source = ext_script_source(code) ?? return .None
+    let prefix = "// github.com/raycast/extensions/"
+    let end = prefix.len() + 40
+    if !source.starts_with(prefix) || source.len() <= end + 1 || source.byte(end) != '\n' { return .None }
+    for i in prefix.len()..end {
+        let b = source.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 'a' && b <= 'f') { return .None }
+    }
+    .Some(source[prefix.len()..end].clone())
+}
+
+priv fn ext_script_rel_valid(rel: str) -> bool {
+    if !ext_script_path(rel) || rel.len() > 512 || plugin.sanitize_text(rel, false) != rel { return false }
+    for part in std.text.split(rel, "/") {
+        if part == "." || part == ".." || part.is_empty() || part.len() > 255 || part.contains(":") || part.contains("\\") { return false }
+    }
+    true
+}
+
+priv fn ext_validate_script(m: ExtManifest, seen: ExtV2Seen, mut diags: Vec<ExtDiagnostic>) {
+    if ext_raycast(m.script) && (!m.adds.is_empty() || !m.replaces.is_empty() || !m.wasm_grants.programs.is_empty()
+        || !m.wasm_grants.rights.is_empty() || m.wasm_grants.selection || m.wasm_grants.secrets
+        || m.wasm_grants.open_schemes.any(|scheme: str| -> bool { scheme != "https" && scheme != "http" })) {
+        ext_push_err(mut diags, 1, "ext.manifest.script", "Raycast commands cannot request native programs, files, secrets, selection, custom schemes, extra rights or screen overrides")
+    }
+    if seen.has_wasm || m.schema != 2 || !seen.has_abi || (m.wasm_grants.features != 1 && m.wasm_grants.features != 2) || !ext_script_rel_valid(m.script)
+        || (m.wasm_grants.palette.is_some() && !seen.v3) || !m.widgets.is_empty() || !m.wasm_grants.background.is_empty()
+        || (!ext_raycast(m.script) && !m.wasm_grants.arguments.is_empty()) || m.commands.is_empty() || (m.commands.len() != 1 && !m.adds.any(|a: RowAdd| -> bool { place_root(a.part) })) {
+        ext_push_err(mut diags, 1, "ext.manifest.script", "a script requires schema = 2, abi = 1, features = 1, one .ts, .js, .raycast or recipe.txt module and one foreground command")
+        return ()
+    }
+    for c in m.commands {
+        if c.wasm_inline || (c.wasm_no_view && !ext_raycast(m.script)) || ext_command_exec(c, false).is_some() {
+            ext_push_err(mut diags, c.line, "ext.manifest.script", "script commands must use view mode and cannot declare another target")
+        }
+    }
+}
+
+priv fn ext_module_command(m: ExtManifest, c: ExtCommandSpec) -> Option<ExtExec> {
+    if !m.script.is_empty() { return .Some(.Script { command: c.name.clone() }) }
+    ext_command_exec(c, m.schema == 2 && !m.wasm.is_empty())
+}
+
+priv fn ext_script_manifest(slug: str) -> str {
+    let title = ext_slug_to_title(slug)
+    "schema = 2\nabi = 1\nfeatures = 1\nslug = '$slug'\ntitle = '$title'\nversion = '0.1.0'\nscript = 'main.ts'\n\n[[commands]]\nname = 'open'\ntitle = '$title'\nmode = 'view'\n"
+}
+
+priv fn ext_script_source(bytes: [u8]) -> Option<str> {
+    if bytes.len() == 0 || bytes.len() > 65_536 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    (try buf.to_str()).ok()
+}

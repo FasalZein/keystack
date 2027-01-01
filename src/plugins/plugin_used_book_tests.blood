@@ -1,0 +1,295 @@
+/// How the launcher counts, saves and forgets (plugin_used_book.blood).
+namespace switchblade
+
+priv const PUB_T0: i64 = 20_000 * 86400 + 43_200
+priv const PUB_S: u64 = 1_000_000_000
+
+priv fn pub_notes(what: str, count: u64) -> Vec<plugin.UseNote> { [plugin.UseNote { what: what.clone(), refused: true, count }] }
+
+priv fn pub_week(home: str, slug: str, what: str) -> u64 needs { Store } {
+    let .Kept(rec) = plugin_used_load(home, slug, PUB_T0) else { return 0 }
+    for line in rec.lines { if line.what == what && line.refused { return plugin_used_week(line, PUB_T0) } }
+    0
+}
+
+/// What the launcher counted and has not saved: "SLUG: used|refused NAME COUNT".
+priv fn pub_unsaved(st: LauncherState) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in st.live.plugin_root.used.entries {
+        for l in e.rec.lines { out.push("${e.slug}: ${if l.refused { "refused" } else { "used" }} ${l.what} ${plugin_used_week(l, l.last)}") }
+    }
+    out
+}
+
+/// A data folder with the extension "notes" installed.
+priv fn pub_home(tmp: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$tmp/share")?
+    let home = resolve_store_home("/Users/demo", tmp)
+    std.sys.Fs.make_dir_all(host_data_dir(home))?
+    std.sys.Fs.make_dir_all("${host_extensions_dir(home)}/notes")?
+    std.sys.Fs.write(pub_manifest(home), std.bytes.of_str("slug"))?
+    home
+}
+
+priv fn pub_manifest(home: str) -> str { "${host_extensions_dir(home)}/notes/switchblade.toml" }
+
+priv fn pub_take(mut book: PluginUsedBook, home: str, what: str, count: u64, now_ns: u64) {
+    plugin_used_book_take(mut book, PartStates {}, "notes", PluginPackage { manifest: pub_manifest(home) }, pub_notes(what, count), PUB_T0, now_ns)
+}
+
+/// One save as the frame loop's worker does it.
+priv fn pub_save(mut book: PluginUsedBook, home: str, now_ns: u64) -> bool needs { std.sys.Fs, UsageDisk } {
+    let sent = plugin_used_step(mut book, .Start { now_ns, closing: false })
+    if sent.is_empty() { return false }
+    let left = provide { PluginUsedDiskWorker } { plugin_used_commit_all(home, sent, PUB_T0) }
+    let _ = plugin_used_step(mut book, .Finished { left: left.clone(), at: PUB_T0, now_ns })
+    left.is_empty()
+}
+
+test "a script's refused site, program and clipboard read are noted before the answer" {
+    provide { plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred, plugin.host.Broker.Offline } {
+        let calls: Vec<(plugin.HostCall, bool, str)> = [
+            (.HttpSend(plugin.HttpRequest { url: "https://hunter2.evil.example/", timeout_ms: 5000 }), true, plugin.host.USE_SITE_UNLISTED),
+            (.Extension(.Run { program: "/usr/bin/demo", args: [] }), true, plugin.host.USE_PROGRAM_UNLISTED),
+            (.ClipRead { max_bytes: 40_000 }, true, "clipboard"),
+            (.ClipRead { max_bytes: 10 }, false, "clipboard"),
+        ]
+        for (call, gesture, want) in calls {
+            let run = JsRun.new(JsScript { binary: "", file: "main.ts", source: "", query: "" }, .Action { id: "a", item_id: "" })
+            let grants = plugin.Grants { http: ["api.example.org"], clipboard: .ReadWrite }
+            let broker = JsBroker.new(grants, grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+            let out = script_empty_outcome()
+            let _ = js_step(run, .Start)
+            let _ = js_step(run, .Request(call.clone()))
+            assert js_dispatch_connected(run, mut broker, plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }, mut out, gesture)
+            assert js_step(run, .Resume) is .Some(.Reply(_))
+            assert out.used == [plugin.UseNote { what: want.clone(), refused: true }]
+            std.sync.Shared.release_mutex<JsPhase>(move run.phase)
+        }
+    }
+}
+
+test "two copies add up, a turn only touches memory and a failed save waits longer each time" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = pub_home(tmp)?
+            let path = plugin_kind_path(home, "notes", .Used)
+            let a = PluginUsedBook {}
+            let b = PluginUsedBook {}
+            pub_take(mut a, home, "clipboard", 7, 0)
+            pub_take(mut b, home, "clipboard", 2, 0)
+            pub_take(mut b, home, "storage", 1, 0)
+            assert !pub_save(mut a, home, 29 * PUB_S)
+            assert Store.read_private_checked(path) is .Missing
+            assert pub_save(mut a, home, 30 * PUB_S) && a.write is .Idle
+            assert pub_save(mut b, home, 31 * PUB_S)
+            assert pub_week(home, "notes", "clipboard") == 9 && pub_week(home, "notes", "storage") == 1
+            // Another program holds the lock: 30 s, then 60, 120 ... up to an hour, and nothing is lost.
+            let .Some(held) = host_try_commit_lock(home, plugin_kind_file("notes", .Used)) else { assert false; return }
+            pub_take(mut a, home, "clipboard", 1, 40 * PUB_S)
+            let now = 70 * PUB_S
+            let wait = 30 * PUB_S
+            for _ in 0..9 {
+                assert !pub_save(mut a, home, now)
+                wait = std.num.min<u64>(wait * 2, 3600 * PUB_S)
+                assert a.write == .Waiting { at_ns: now + wait, wait_ns: wait }
+                pub_take(mut a, home, "clipboard", 1, now)
+                now += wait
+            }
+            assert wait == 3600 * PUB_S
+            std.sys.Fs.close_quiet(move held)
+            assert pub_save(mut a, home, now)
+            assert pub_week(home, "notes", "clipboard") == 19
+        }
+    }
+}
+
+test "a newer or unreadable file stays as it is, and counting starts again when it is gone" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = pub_home(tmp)?
+            let path = plugin_kind_path(home, "notes", .Used)
+            let book = PluginUsedBook {}
+            let newer = "keystack-used 2\n5 1 refused clipboard\n"
+            assert Store.write_private(path, newer)
+            pub_take(mut book, home, "clipboard", 1, 0)
+            assert pub_save(mut book, home, 30 * PUB_S)
+            assert Store.read_private_checked(path) == .Text { text: newer }
+            std.sys.Fs.write(path, [0xffu8, 0xfe, 0x0a])?
+            pub_take(mut book, home, "clipboard", 1, 0)
+            assert pub_save(mut book, home, 60 * PUB_S)
+            assert (std.sys.Fs.read(path) ?? []) == [0xffu8, 0xfe, 0x0a]
+            Store.unlink(path)
+            pub_take(mut book, home, "clipboard", 4, 0)
+            assert pub_save(mut book, home, 90 * PUB_S)
+            assert pub_week(home, "notes", "clipboard") == 4
+        }
+    }
+}
+
+test "Remove, with and without data, deletes the record and nothing writes it back" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, UsageDisk } {
+            for purge in [false, true] {
+                let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = pub_home(tmp)?
+                let path = plugin_kind_path(home, "notes", .Used)
+                let book = PluginUsedBook {}
+                pub_take(mut book, home, "clipboard", 1, 0)
+                assert pub_save(mut book, home, 30 * PUB_S)
+                // Removed while a worker has counts, and again by another program with counts in memory.
+                pub_take(mut book, home, "clipboard", 1, 30 * PUB_S)
+                let sent = plugin_used_step(mut book, .Start { now_ns: 60 * PUB_S, closing: false })
+                assert sent.len() == 1
+                pub_take(mut book, home, "clipboard", 1, 60 * PUB_S)
+                std.sys.Fs.remove(pub_manifest(home))?
+                let _ = delivery_removed(home, "notes", purge)
+                assert Store.read_private_checked(path) is .Missing
+                let _ = plugin_used_step(mut book, .Forget("notes"))
+                assert provide { PluginUsedDiskWorker } { plugin_used_commit_all(home, sent, PUB_T0) }.is_empty()
+                let _ = plugin_used_step(mut book, .Finished { left: ["notes"], at: PUB_T0, now_ns: 61 * PUB_S })
+                assert book.write is .Idle && book.entries.is_empty()
+                pub_take(mut book, home, "clipboard", 1, 61 * PUB_S)
+                assert pub_save(mut book, home, 100 * PUB_S)
+                assert Store.read_private_checked(path) is .Missing
+            }
+        }
+    }
+}
+
+test "the part switched off counts nothing and deletes every record, not the values" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = pub_home(tmp)?
+            let off = PartStates {}
+            part_set(mut off, PART_USED_RECORD, true)
+            let book = PluginUsedBook {}
+            plugin_used_book_take(mut book, off, "notes", PluginPackage {}, pub_notes("clipboard", 1), PUB_T0, 0)
+            plugin_used_book_take(mut book, PartStates {}, "../bad", PluginPackage {}, pub_notes("clipboard", 1), PUB_T0, 0)
+            assert book == PluginUsedBook {}
+            // A built-in extension has no file of its own; it is counted all the same.
+            plugin_used_book_take(mut book, PartStates {}, "notes", PluginPackage { manifest: "bundled:notes" }, pub_notes("clipboard", 2), PUB_T0, 0)
+            assert pub_save(mut book, home, 30 * PUB_S)
+            let .Kept(rec) = plugin_used_load(home, "notes", PUB_T0) else { assert false; return }
+            assert plugin_used_json(rec, PUB_T0) == "[{\"what\":\"clipboard\",\"refused\":true,\"last\":$PUB_T0,\"days\":[2,0,0,0,0,0,0]}]"
+            assert Store.write_private(plugin_kind_path(home, "notes", .Values), "k\n")
+            pub_take(mut book, home, "clipboard", 1, 30 * PUB_S)
+            plugin_used_book_off(mut book, home)
+            assert book.entries.is_empty()
+            assert Store.read_private_checked(plugin_kind_path(home, "notes", .Used)) is .Missing
+            assert Store.read_private_checked(plugin_kind_path(home, "notes", .Values)) is .Text
+        }
+    }
+}
+
+test "through the real gate: a guest that is refused and traps is counted like one that lives, and quit saves it" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.demo = false
+            st.headless = false
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for traps in [false, true] {
+                let want: plugin.HostReply = if traps { .Ok } else { .Err(plugin.Error { kind: .Denied, detail: "clipboard read capability not granted" }) }
+                let bytes = pt_checked_call(.ClipRead { max_bytes: 10 }, want)
+                let slug = if traps { "trapper" } else { "honest" }
+                provide { ExtReviewDisk } {
+                    let pack = pa_approve(mut st, tmp, slug, plugin.Grants { notify: true }, bytes.view_of())?
+                    std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+                    let meta = PluginLaunchMeta { slug: slug.clone(), title: "T", command: "open", no_view: true, grants: pack.wasm_grants.clone() }
+                    app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 1_000_000)
+                }
+                assert st.live.plugin.last_trap.is_some() == traps
+                // The turn itself wrote nothing.
+                assert Store.read_private_checked(plugin_kind_path(st.home, slug, .Used)) is .Missing
+                provide { Extensions.Live } { plugin_used_at_quit(mut st) }
+                let .Kept(rec) = plugin_used_load(st.home, slug, plugin_used_now()) else { assert false; return }
+                assert rec.lines.len() == 1 && rec.lines[0].what == "clipboard" && rec.lines[0].refused && rec.lines[0].days == [1]
+            }
+        }
+    }
+}
+
+test "random turns, saves and failures of two copies: the file ends with every count" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = pub_home(tmp)?
+            for seed in 1..25 {
+                Store.unlink(plugin_kind_path(home, "notes", .Used))
+                let r: u64 = seed * 7919
+                let books: Vec<PluginUsedBook> = [PluginUsedBook {}, PluginUsedBook {}]
+                let model: u64 = 0
+                let now: u64 = 0
+                for _ in 0..40 {
+                    r = (r * 1_103_515_245 + 12_345) % 2_147_483_648
+                    let i = (r / 65_536) % 2
+                    let book = books[i].clone()
+                    let act = (r / 262_144) % 4
+                    if act <= 1 {
+                        let n = (r / 1_048_576) % 9 + 1
+                        pub_take(mut book, home, "clipboard", n, now)
+                        model += n
+                    } else if act == 2 {
+                        now += 3600 * PUB_S
+                        let _ = pub_save(mut book, home, now)
+                    } else {
+                        // The save fails after it was handed out.
+                        now += 3600 * PUB_S
+                        let sent = plugin_used_step(mut book, .Start { now_ns: now, closing: false })
+                        let _ = plugin_used_step(mut book, .Finished { left: [e.slug.clone() for e in sent], at: PUB_T0, now_ns: now })
+                    }
+                    books[i] = move book
+                }
+                for i in 0..2 {
+                    let book = books[i].clone()
+                    let _ = pub_save(mut book, home, now + 7200 * PUB_S)
+                    assert book.write is .Idle
+                }
+                assert pub_week(home, "notes", "clipboard") == model
+            }
+        }
+    }
+}
+
+test "a text command without approval is counted, and the frame loop's worker saves it when due" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Store.Live, UsageDisk } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-used")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, false)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            provide { ExtReviewDisk } {
+                let _ = pa_approve_text(mut st, tmp)?
+                assert ext_approval_revoke(st.home, "demo")
+                let cmd = st.catalog.exts.items[0].clone()
+                app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 1)
+            }
+            std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+            let path = plugin_kind_path(st.home, "demo", .Used)
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            provide { std.os.Libc, std.tasks.PoolTasks, Extensions.Live } {
+                plugin_used_drain(host, mut st, mut vs, mut events, mut clip)
+                assert Store.read_private_checked(path) is .Missing
+                st.live.plugin_root.used.write = .Waiting { at_ns: 1, wait_ns: 1 }
+                plugin_used_drain(host, mut st, mut vs, mut events, mut clip)
+            }
+            assert st.live.plugin_root.used.write is .Idle
+            let .Kept(rec) = plugin_used_load(st.home, "demo", plugin_used_now()) else { assert false; return }
+            assert rec.lines.len() == 1 && rec.lines[0].what == "start" && rec.lines[0].refused && rec.lines[0].days == [1]
+        }
+    }
+}

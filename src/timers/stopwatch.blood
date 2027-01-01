@@ -1,0 +1,225 @@
+/// The stopwatch never enters the persisted countdown list. While it runs its time base is a
+/// monotonic clock including suspend; across a quit it is saved as a wall-clock start in its own file.
+namespace switchblade
+
+@derive(Copy)
+pub enum WatchPhase {
+    Idle
+    Running { since: u64, carried: u64 }
+    Paused(u64)
+}
+
+@derive(Copy)
+pub struct Stopwatch {
+    phase: WatchPhase = .Idle
+    laps: u64 = 0
+    split_ms: u64 = 0
+    lap_ms: u64 = 0
+    shown_ms: u64 = 0
+}
+
+@derive(Copy)
+priv enum WatchStep { Toggle, Lap, Reset, Sample }
+
+priv fn watch_elapsed(w: Stopwatch, ms: u64) -> u64 {
+    match w.phase {
+        .Idle => 0
+        .Paused(total) => total
+        .Running { since, carried } => carried + (std.num.max(ms, since) - since)
+    }
+}
+
+priv fn watch_step(mut w: Stopwatch, event: WatchStep, ms: u64) {
+    let elapsed = watch_elapsed(w, ms)
+    w.shown_ms = elapsed
+    match event {
+        .Toggle => {
+            w.phase = if w.phase is .Running { WatchPhase.Paused(elapsed) }
+                else { WatchPhase.Running { since: ms, carried: elapsed } }
+        }
+        .Lap => if w.phase is .Running {
+            w.laps += 1
+            w.lap_ms = elapsed - std.num.min(elapsed, w.split_ms)
+            w.split_ms = elapsed
+        }
+        .Reset => w = Stopwatch {}
+        .Sample => ()
+    }
+}
+
+priv fn watch_clock(ms: u64) -> str {
+    "${timer_format_clock((ms / 1000).to_i64())}.${fmt_pad2((ms / 10) % 100)}"
+}
+
+priv fn watch_ms(st: LauncherState, now_ns: u64) -> u64 needs { System } {
+    if st.is_live() { System.continuous_ms() } else { now_ns / 1000000 }
+}
+
+priv fn watch_title(w: Stopwatch) -> str {
+    if w.phase is .Idle { return "Stopwatch" }
+    let value = if w.phase is .Running { timer_format_clock((w.shown_ms / 1000).to_i64()) } else { watch_clock(w.shown_ms) }
+    "Stopwatch · $value"
+}
+
+priv fn watch_row(move base: DisplayRow, w: Stopwatch, platform: Platform) -> DisplayRow {
+    let mod = platform.mod_symbol()
+    let action = if w.phase is .Running { "Pause" } else if w.phase is .Paused { "Resume" } else { "Start" }
+    let lap = if w.laps > 0 { "Lap ${w.laps}: ${watch_clock(w.lap_ms)} · " } else { "" }
+    let keys = if w.phase is .Running { "${mod}L Lap · " } else { "" }
+    let sub = if w.phase is .Idle { "Count up · Keeps counting after quit" } else { "${lap}${keys}${mod}C Copy · ${mod}R Reset" }
+    DisplayRow { command_words: .Stopwatch, title: watch_title(w), subtitle: sub, run_label: action, sf_symbol: "timer", ..base }
+}
+
+priv const WATCH_FILE: str = "stopwatch.tsv"
+priv const WATCH_HEADER_PREFIX: str = "SWITCHBLADE_STOPWATCH_V"
+priv const WATCH_VERSION: u64 = 1
+priv const WATCH_HEADER: str = "SWITCHBLADE_STOPWATCH_V1"
+/// The sensible range of every saved number: times up to ten years, laps up to a million.
+priv const WATCH_MAX_MS: u64 = 315_576_000_000
+priv const WATCH_MAX_LAPS: u64 = 1_000_000
+
+/// What the saved stopwatch file holds: nothing, our stopwatch, a newer version's file, or damage.
+@derive(Copy)
+pub enum WatchFile {
+    Missing
+    Ours(Stopwatch)
+    Newer
+    Damaged
+}
+
+/// Header, then one row: I (idle), R with the wall-clock start in ms, or P with the total in ms;
+/// then laps, split and lap in ms.
+priv fn watch_encode(w: Stopwatch, mono_ms: u64, wall_ms: i64) -> str {
+    let elapsed = watch_elapsed(w, mono_ms)
+    let row = match w.phase {
+        .Idle => "I\t0"
+        .Paused(total) => "P\t$total"
+        .Running { .. } => "R\t${wall_ms - elapsed.to_i64()}"
+    }
+    "$WATCH_HEADER\n$row\t${w.laps}\t${w.split_ms}\t${w.lap_ms}\n"
+}
+
+/// A saved number: only digits, at most `max`.
+priv fn watch_field(s: str, max: u64) -> Option<u64> {
+    if s.len() == 0 || s.len() > 19 { return .None }
+    for k in 0..s.len() { if !std.text.is_ascii_digit(s.byte(k)) { return .None } }
+    let v = std.num.parse_u64(s) ?? return .None
+    if v > max { .None } else { .Some(v) }
+}
+
+/// The header's version as a number; None when the line is not a stopwatch header.
+priv fn watch_version(line: str) -> Option<u64> {
+    if !line.starts_with(WATCH_HEADER_PREFIX) { return .None }
+    watch_field(line[WATCH_HEADER_PREFIX.len()..line.len()], 1_000_000)
+}
+
+/// Every number is checked against its range. A running stopwatch counts the wall time since its
+/// saved start, zero when the clock was set back, and a start more than ten years off is damage.
+priv fn watch_read(text: str, mono_ms: u64, wall_ms: i64) -> WatchFile {
+    if std.text.trim(text).len() == 0 { return .Missing }
+    let lines = std.text.split(text, "\n")
+    let version = watch_version(strip_cr(lines[0])) ?? return .Damaged
+    if version > WATCH_VERSION { return .Newer }
+    if version < WATCH_VERSION || lines.len() < 2 { return .Damaged }
+    let f = std.text.split(strip_cr(lines[1]), "\t")
+    if f.len() < 5 { return .Damaged }
+    let laps = watch_field(f[2], WATCH_MAX_LAPS) ?? return .Damaged
+    let split_ms = watch_field(f[3], WATCH_MAX_MS) ?? return .Damaged
+    let lap_ms = watch_field(f[4], WATCH_MAX_MS) ?? return .Damaged
+    let phase = if f[0] == "I" { WatchPhase.Idle }
+        else if f[0] == "P" { WatchPhase.Paused(watch_field(f[1], WATCH_MAX_MS) ?? return .Damaged) }
+        else if f[0] == "R" {
+            let wall = std.num.max(wall_ms, 0).to_u64()
+            let start = watch_field(f[1], wall + WATCH_MAX_MS) ?? return .Damaged
+            let carried = if start >= wall { 0 } else { wall - start }
+            if carried > WATCH_MAX_MS { return .Damaged }
+            WatchPhase.Running { since: mono_ms, carried }
+        } else { return .Damaged }
+    let w = Stopwatch { phase, laps, split_ms, lap_ms }
+    w.shown_ms = watch_elapsed(w, mono_ms)
+    .Ours(w)
+}
+
+/// A missing, damaged or newer file reads as an idle stopwatch.
+priv fn watch_decode(text: str, mono_ms: u64, wall_ms: i64) -> Stopwatch {
+    match watch_read(text, mono_ms, wall_ms) { .Ours(w) => w, _ => Stopwatch {} }
+}
+
+priv fn watch_file(home: str, mono_ms: u64, wall_ms: i64) -> WatchFile needs { Store } {
+    if home.len() == 0 { return .Missing }
+    match Store.read_private_checked(host_data_path(home, WATCH_FILE)) {
+        ConfigRead.Text { text } => watch_read(text, mono_ms, wall_ms)
+        ConfigRead.Missing => .Missing
+        ConfigRead.Failed => .Damaged
+    }
+}
+
+/// At start: load the saved stopwatch; the sentence that tells the person about a file left alone.
+priv fn watch_boot(mut st: LauncherState, mono_ms: u64, wall_ms: i64) -> str needs { Store } {
+    match watch_file(st.home, mono_ms, wall_ms) {
+        .Ours(w) => { st.live.watch = w; "" }
+        .Missing => ""
+        .Newer => "The saved stopwatch is from a newer Keystack · Left as it is"
+        .Damaged => "The saved stopwatch file is damaged · Left as it is, the stopwatch starts at zero"
+    }
+}
+
+/// The last press wins over another running copy's; a newer version's or a damaged file is left alone.
+priv fn watch_save(home: str, w: Stopwatch, mono_ms: u64, wall_ms: i64) -> bool needs { Store } {
+    let next = watch_encode(w, mono_ms, wall_ms)
+    let base: Option<str> = .None
+    for _ in 0..3 {
+        match host_commit_data(home, WATCH_FILE, base, next) {
+            DataCommit.Saved => return true
+            DataCommit.Changed { disk } => {
+                if disk is .Some(text) && (watch_read(text, mono_ms, wall_ms) is .Newer | .Damaged) { return false }
+                base = disk
+            }
+            DataCommit.Failed => return false
+        }
+    }
+    false
+}
+
+priv fn watch_action(mut st: LauncherState, host: HostHandle, event: WatchStep, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ms = watch_ms(st, now_ns)
+    watch_step(mut st.live.watch, event, ms)
+    let w = st.live.watch
+    if st.is_live() && !watch_save(st.home, w, ms, now_epoch_ms()) {
+        app_set_toast(mut st, "Couldn’t save the stopwatch · Clears on quit", now_ns)
+    } else if event is .Lap && w.phase is .Running {
+        app_set_toast(mut st, "Lap ${w.laps} · ${watch_clock(w.lap_ms)}", now_ns)
+    }
+    app_rebuild_rows(mut st, host)
+    st.dirty = true
+}
+
+priv fn watch_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !mods.only_cmd() || !(st.mode is .Root) || st.live.strip_sel is .Some || st.overlay.actions.open ||
+        st.selected >= st.rows.len() || !(st.rows[st.selected].command_words is .Stopwatch) { return false }
+    if key == 'l' { watch_action(mut st, host, .Lap, now_ns) }
+    else if key == 'r' { watch_action(mut st, host, .Reset, now_ns) }
+    else if key == 'c' {
+        let value = watch_clock(watch_elapsed(st.live.watch, watch_ms(st, now_ns)))
+        app_copy_to_clipboard(mut st, host, value, "Copied $value", now_ns)
+    } else { return false }
+    true
+}
+
+priv fn watch_tick(mut st: LauncherState, now_ns: u64) needs { System } {
+    if !(st.live.watch.phase is .Running) || !st.visible || !(st.mode is .Root) { return }
+    let ms = watch_ms(st, now_ns)
+    if watch_elapsed(st.live.watch, ms) / 1000 == st.live.watch.shown_ms / 1000 { return }
+    watch_step(mut st.live.watch, .Sample, ms)
+    if st.live.root_widgets.len() > 0 && st.live.root_widgets[0].action is .WatchToggle {
+        st.live.root_widgets[0].badge = timer_format_clock((st.live.watch.shown_ms / 1000).to_i64())
+        st.dirty = true
+    }
+    for i in 0..st.rows.len() {
+        if st.rows[i].command_words is .Stopwatch {
+            st.rows[i].title = watch_title(st.live.watch)
+            st.dirty = true
+            break
+        }
+    }
+}

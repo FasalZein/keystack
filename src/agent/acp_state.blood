@@ -1,0 +1,498 @@
+/// ACP connection and turn state: one phase type and one step function (acp_step) that is the
+/// only place a phase changes. Pure: the session performs the Send and Kill effects.
+///
+/// Permission rule: an allow option is sent only for an Answer the user gave to a pending
+/// session/request_permission. Close, timeout, cancel, crash and errors reject or cancel.
+namespace switchblade
+
+@derive(Copy, std.Eq)
+pub enum AcpPhase { NotStarted, Starting, Ready, Running, AwaitingPermission, Cancelling, Ended, Failed }
+
+/// Which wire the agent speaks: ACP JSON-RPC, or Pi's own RPC records (acp_pi.blood).
+@derive(Copy, std.Eq)
+pub enum AcpProto { Acp, PiRpc }
+
+pub enum AcpOpen { New, Load { session_id: str }, Resume { session_id: str } }
+
+@derive(Copy, std.Eq)
+priv enum AcpPendingKind { Initialize, SessionNew, SessionLoad, SessionResume, Prompt, SetMode, SetConfig, Cancel }
+
+@derive(Copy)
+priv struct AcpPending { id: u64, kind: AcpPendingKind }
+
+pub struct AcpPermOption { pub id: str, pub name: str, pub kind: str }
+
+/// At most 16 concurrent calls: enough for a tool batch, without retaining an
+/// unlimited number of untrusted command/option payloads behind one prompt.
+priv const ACP_ASK_LIMIT: u64 = 16
+
+/// One open permission question. ask_id is the agent's request id, encoded as JSON text.
+pub struct AcpPermAsk {
+    pub ask_id: str,
+    pub rpc_id: jsonrpc.Id,
+    pub tool_call_id: str,
+    pub title: str,
+    pub tool_kind: str,
+    pub options: Vec<AcpPermOption>,
+    pub asked_ns: u64,
+    pub shown_ns: u64 = 0,
+    pub serial: u64 = 0,
+}
+
+pub struct AcpConn {
+    pub phase: AcpPhase,
+    pub session_id: str,
+    pub can_load: bool,
+    pub can_resume: bool,
+    pub asks: Vec<AcpPermAsk>,
+    priv asked_ids: Vec<str> = [],
+    priv now_ns: u64 = 0,
+    pub fail_reason: str,
+    priv next_id: u64,
+    priv pending: Vec<AcpPending>,
+    priv open: AcpOpen,
+    priv cwd: str,
+    priv client_version: str,
+    pub proto: AcpProto,
+    /// Pi only: the value Keystack's approval extension must report before the first prompt.
+    pub guard_nonce: str,
+}
+
+pub enum AcpInput {
+    /// The child is running: send initialize, then open the session in cwd.
+    Start { cwd: str, open: AcpOpen, client_version: str },
+    Line { text: str, now_ns: u64 },
+    Dropped { what: str },
+    Prompt { text: str },
+    PiImage { text: str, png: str },
+    Cancel,
+    /// The user picked option_id for the question ask_id.
+    Answer { ask_id: str, option_id: str },
+    SetMode { mode_id: str },
+    /// Model choice and other session options (session/set_config_option).
+    SetConfig { config_id: str, value: str },
+    /// Advance the front request’s clock, including when the app is hidden.
+    Tick { now_ns: u64, timeout_ns: u64 },
+    /// Reject only the currently presented request.
+    PermissionTimeout,
+    /// The child did not answer in time, exited, or its pipes failed.
+    ChildLost { reason: str },
+    Close,
+}
+
+pub enum AcpOutput {
+    /// Write this line (plus a newline) to the child's stdin.
+    Send { line: str },
+    /// End the child and its process group.
+    Kill,
+    Ready { session_id: str, can_load: bool, can_resume: bool, modes: std.json.Value, config: std.json.Value },
+    /// kind: agent, thought or user (replayed by session/load).
+    Text { kind: str, text: str },
+    Tool { tool_call_id: str, title: str, tool_kind: str, status: str },
+    /// Any other session/update (plan, modes, config options, commands, unknown kinds).
+    Update { kind: str, update: std.json.Value },
+    PermissionAsked { ask_id: str },
+    PermissionAnswered { ask_id: str, option_id: str, allowed: bool, by_user: bool },
+    TurnEnded { stop_reason: str },
+    /// The agent says it is not signed in: tell the user to sign in with that program's own command.
+    SignInNeeded,
+    Notice { text: str },
+    ProtocolError,
+    Failed { reason: str },
+    Ended,
+}
+
+pub fn AcpConn.new() -> AcpConn {
+    AcpConn {
+        phase: AcpPhase.NotStarted, session_id: "", can_load: false, can_resume: false, asks: [],
+        fail_reason: "", next_id: 1, pending: [], open: AcpOpen.New, cwd: "", client_version: "",
+        proto: AcpProto.Acp, guard_nonce: "",
+    }
+}
+
+/// A connection to `pi --mode rpc` with Keystack's approval extension (acp_pi.blood).
+pub fn AcpConn.new_pi(guard_nonce: str) -> AcpConn {
+    let c = AcpConn.new()
+    c.proto = AcpProto.PiRpc
+    c.guard_nonce = guard_nonce.clone()
+    c
+}
+
+pub fn acp_phase_is_turn(p: AcpPhase) -> bool {
+    p == AcpPhase.Running || p == AcpPhase.AwaitingPermission || p == AcpPhase.Cancelling
+}
+
+pub fn acp_option_allows(kind: str) -> bool {
+    kind == "allow_once" || kind == "allow_always"
+}
+
+priv fn acp_set_phase(mut c: AcpConn, p: AcpPhase) {
+    c.phase = p
+}
+
+priv fn acp_request(mut c: AcpConn, mut out: Vec<AcpOutput>, kind: AcpPendingKind, method: str, params: str) {
+    let id = c.next_id
+    c.next_id += 1
+    c.pending.push(AcpPending { id, kind })
+    out.push(AcpOutput.Send { line: acp_enc_request(id, method, params) })
+}
+
+priv fn acp_take_pending(mut c: AcpConn, id: u64) -> Option<AcpPendingKind> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id {
+            let k = c.pending[i].kind
+            let _ = (try c.pending.remove(i)).ok()
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The answer line for one question: option_id "" means cancelled.
+priv fn acp_answer_line(c: AcpConn, ask: AcpPermAsk, option_id: str) -> str {
+    if c.proto == AcpProto.PiRpc { return acp_pi_answer_line(ask, option_id) }
+    let result = if option_id.len() > 0 { acp_result_permission_selected(option_id) } else { acp_result_permission_cancelled() }
+    acp_enc_result(ask.rpc_id, result)
+}
+
+priv fn acp_reject_option(ask: AcpPermAsk) -> str {
+    for o in ask.options {
+        if o.kind == "reject_once" { return o.id.clone() }
+    }
+    ""
+}
+
+/// Answers every open question without the user: reject_once when offered, else cancelled.
+/// cancelled is forced after session/cancel (ACP v1 requires it).
+priv fn acp_refuse_all(mut c: AcpConn, mut out: Vec<AcpOutput>, force_cancelled: bool) {
+    for ask in c.asks {
+        let reject = if force_cancelled { "" } else { acp_reject_option(ask) }
+        out.push(AcpOutput.Send { line: acp_answer_line(c, ask, reject) })
+        out.push(AcpOutput.PermissionAnswered { ask_id: ask.ask_id.clone(), option_id: reject, allowed: false, by_user: false })
+    }
+    c.asks.clear()
+}
+
+priv fn acp_fail(mut c: AcpConn, mut out: Vec<AcpOutput>, reason: str) {
+    if c.phase == AcpPhase.Ended || c.phase == AcpPhase.Failed { return () }
+    // The child is gone or unusable: nobody can receive an answer, so none is sent.
+    c.asks.clear()
+    c.pending.clear()
+    c.fail_reason = reason.clone()
+    acp_set_phase(mut c, AcpPhase.Failed)
+    out.push(AcpOutput.Kill)
+    out.push(AcpOutput.Failed { reason: reason.clone() })
+}
+
+/// The only function that changes c.phase. Returns effects for the session and events for the UI.
+pub fn acp_step(mut c: AcpConn, input: AcpInput) -> Vec<AcpOutput> {
+    let out: Vec<AcpOutput> = []
+    let done = c.phase == AcpPhase.Ended || c.phase == AcpPhase.Failed
+    match input {
+        AcpInput.Start { cwd, open, client_version } => {
+            if c.phase != AcpPhase.NotStarted { return out }
+            c.cwd = cwd.clone()
+            c.open = open.clone()
+            c.client_version = client_version.clone()
+            acp_set_phase(mut c, AcpPhase.Starting)
+            // Pi: nothing is sent until the approval extension reports in (acp_pi_on_line).
+            if c.proto == AcpProto.Acp {
+                acp_request(mut c, mut out, AcpPendingKind.Initialize, "initialize", acp_params_initialize(client_version))
+            }
+        }
+        AcpInput.Line { text, now_ns } => {
+            if done { return out }
+            c.now_ns = now_ns
+            if c.proto == AcpProto.PiRpc { acp_pi_on_line(mut c, mut out, text, now_ns) } else { acp_on_line(mut c, mut out, text, now_ns) }
+        }
+        AcpInput.Dropped { what } => {
+            if done { return out }
+            let _ = what
+            out.push(AcpOutput.ProtocolError)
+        }
+        AcpInput.PiImage { text, png } => {
+            if c.phase != AcpPhase.Ready || c.proto != AcpProto.PiRpc { return out }
+            acp_set_phase(mut c, AcpPhase.Running)
+            let fields = acp_pi_field("message", text)
+            fields.push(",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",")
+            fields.push(acp_pi_field("data", png))
+            fields.push("}]")
+            acp_pi_request(mut c, mut out, AcpPendingKind.Prompt, "prompt", fields)
+        }
+        AcpInput.Prompt { text } => {
+            if c.phase != AcpPhase.Ready {
+                out.push(AcpOutput.Notice { text: "The agent is not ready for a new message." })
+                return out
+            }
+            acp_set_phase(mut c, AcpPhase.Running)
+            if c.proto == AcpProto.PiRpc {
+                acp_pi_request(mut c, mut out, AcpPendingKind.Prompt, "prompt", acp_pi_field("message", text))
+            } else {
+                acp_request(mut c, mut out, AcpPendingKind.Prompt, "session/prompt", acp_params_prompt(c.session_id, text))
+            }
+        }
+        AcpInput.Cancel => {
+            if c.phase != AcpPhase.Running && c.phase != AcpPhase.AwaitingPermission { return out }
+            acp_refuse_all(mut c, mut out, true)
+            if c.proto == AcpProto.PiRpc {
+                acp_pi_request(mut c, mut out, AcpPendingKind.Cancel, "abort", "")
+            } else {
+                out.push(AcpOutput.Send { line: acp_enc_notify("session/cancel", acp_params_session(c.session_id)) })
+            }
+            acp_set_phase(mut c, AcpPhase.Cancelling)
+        }
+        AcpInput.Answer { ask_id, option_id } => {
+            if c.phase != AcpPhase.AwaitingPermission { return out }
+            acp_on_answer(mut c, mut out, ask_id, option_id)
+        }
+        AcpInput.SetMode { mode_id } => {
+            if c.phase != AcpPhase.Ready { return out }
+            if c.proto == AcpProto.PiRpc {
+                out.push(AcpOutput.Notice { text: "Pi has no session modes." })
+                return out
+            }
+            acp_request(mut c, mut out, AcpPendingKind.SetMode, "session/set_mode", acp_params_set_mode(c.session_id, mode_id))
+        }
+        AcpInput.SetConfig { config_id, value } => {
+            if c.phase != AcpPhase.Ready { return out }
+            if c.proto == AcpProto.PiRpc {
+                acp_pi_set_config(mut c, mut out, config_id, value)
+                return out
+            }
+            acp_request(mut c, mut out, AcpPendingKind.SetConfig, "session/set_config_option", acp_params_set_config(c.session_id, config_id, value))
+        }
+        AcpInput.Tick { now_ns, timeout_ns } => {
+            c.now_ns = now_ns
+            if c.asks.len() > 0 && now_ns >= c.asks[0].shown_ns && now_ns - c.asks[0].shown_ns >= timeout_ns {
+                acp_decline_at(mut c, mut out, 0)
+            }
+        }
+        AcpInput.PermissionTimeout => if c.phase == AcpPhase.AwaitingPermission { acp_decline_at(mut c, mut out, 0) }
+        AcpInput.ChildLost { reason } => acp_fail(mut c, mut out, reason)
+        AcpInput.Close => {
+            if done { return out }
+            acp_refuse_all(mut c, mut out, c.phase == AcpPhase.Cancelling)
+            c.pending.clear()
+            acp_set_phase(mut c, AcpPhase.Ended)
+            out.push(AcpOutput.Kill)
+            out.push(AcpOutput.Ended)
+        }
+    }
+    out
+}
+
+/// Only the head is presented. Promotion starts a fresh deadline without
+/// changing the original arrival time or reusing a previous screen identity.
+priv fn acp_show_head(mut c: AcpConn, mut out: Vec<AcpOutput>) {
+    if c.asks.len() == 0 { return acp_set_phase(mut c, AcpPhase.Running) }
+    c.asks[0].shown_ns = std.num.max(c.now_ns, c.asks[0].asked_ns)
+    acp_set_phase(mut c, AcpPhase.AwaitingPermission)
+    out.push(AcpOutput.PermissionAsked { ask_id: c.asks[0].ask_id.clone() })
+}
+
+priv fn acp_decline_at(mut c: AcpConn, mut out: Vec<AcpOutput>, i: u64) {
+    let ask = c.asks.remove(i) ?? return ()
+    let option_id = acp_reject_option(ask)
+    out.push(AcpOutput.Send { line: acp_answer_line(c, ask, option_id) })
+    out.push(AcpOutput.PermissionAnswered { ask_id: ask.ask_id.clone(), option_id, allowed: false, by_user: false })
+    if i == 0 { acp_show_head(mut c, mut out) }
+}
+
+priv fn acp_on_answer(mut c: AcpConn, mut out: Vec<AcpOutput>, ask_id: str, option_id: str) {
+    if c.asks.len() == 0 || c.asks[0].ask_id != ask_id { return () }
+    let choice: Option<bool> = .None
+    for o in c.asks[0].options {
+        if o.id == option_id { choice = .Some(acp_option_allows(o.kind)); break () }
+    }
+    let allowed = choice ?? return out.push(AcpOutput.Notice { text: "That choice is not one the agent offered." })
+    let ask = c.asks.remove(0) ?? return ()
+    out.push(AcpOutput.Send { line: acp_answer_line(c, ask, option_id) })
+    out.push(AcpOutput.PermissionAnswered { ask_id: ask_id.clone(), option_id: option_id.clone(), allowed, by_user: true })
+    acp_show_head(mut c, mut out)
+}
+
+priv fn acp_on_line(mut c: AcpConn, mut out: Vec<AcpOutput>, text: str, now_ns: u64) {
+    match acp_decode(text) {
+        AcpIncoming.Junk { .. } => out.push(AcpOutput.ProtocolError)
+        AcpIncoming.Notify { method, params } => {
+            if method == "session/update" && acp_get_str(params, "sessionId") == c.session_id {
+                let u = acp_get(params, "update")
+                acp_retire_changed_ask(mut c, mut out, acp_get_str(u, "toolCallId"))
+                acp_on_update(mut out, u)
+            }
+            // Unknown notifications are ignored, as ACP allows.
+        }
+        AcpIncoming.Call { id, method, params } => {
+            if method == "session/request_permission" {
+                acp_on_permission(mut c, mut out, id, params, now_ns)
+            } else {
+                // fs/*, terminal/* and anything else: not offered by this client, never performed.
+                out.push(AcpOutput.Send { line: acp_enc_error(id, ACP_ERR_METHOD_NOT_FOUND, "Method not supported by Keystack: $method") })
+            }
+        }
+        AcpIncoming.Reply { id, result } => acp_on_reply(mut c, mut out, id, result)
+        AcpIncoming.ReplyError { id, code, message } => {
+            let kind = acp_take_pending(mut c, id) ?? return ()
+            // ACP auth_required: the agent is not signed in.
+            if code == -32000 { out.push(AcpOutput.SignInNeeded) }
+            match kind {
+                AcpPendingKind.Prompt => {
+                    if acp_phase_is_turn(c.phase) {
+                        acp_refuse_all(mut c, mut out, c.phase == AcpPhase.Cancelling)
+                        acp_set_phase(mut c, AcpPhase.Ready)
+                        out.push(AcpOutput.Notice { text: "The agent reported an error ($code): $message" })
+                        out.push(AcpOutput.TurnEnded { stop_reason: "error" })
+                    }
+                }
+                AcpPendingKind.SetMode => out.push(AcpOutput.Notice { text: "The agent refused the mode ($code): $message" })
+                AcpPendingKind.SetConfig => out.push(AcpOutput.Notice { text: "The agent refused the option ($code): $message" })
+                _ => acp_fail(mut c, mut out, "The agent refused to start ($code): $message")
+            }
+        }
+    }
+}
+
+/// An update for the same call can replace the command or mark it finished.
+/// Refuse rather than guessing whether an earlier approval still applies.
+priv fn acp_retire_changed_ask(mut c: AcpConn, mut out: Vec<AcpOutput>, call_id: str) {
+    if call_id.len() == 0 || c.phase != AcpPhase.AwaitingPermission { return () }
+    let i = c.asks.len()
+    while i > 0 {
+        i -= 1
+        if c.asks[i].tool_call_id == call_id { acp_decline_at(mut c, mut out, i) }
+    }
+}
+
+priv fn acp_on_permission(mut c: AcpConn, mut out: Vec<AcpOutput>, id: jsonrpc.Id, params: std.json.Value, now_ns: u64) {
+    if c.phase == AcpPhase.Cancelling || acp_get_str(params, "sessionId") != c.session_id {
+        out.push(AcpOutput.Send { line: acp_enc_result(id, acp_result_permission_cancelled()) })
+        return ()
+    }
+    let options: Vec<AcpPermOption> = []
+    match acp_get(params, "options") {
+        std.json.Value.List { items } => {
+            if items.len() > 64 { return acp_fail(mut c, mut out, "Agent protocol error: too many permission options.") }
+            for k in 0..items.len() {
+                let it = items[k]
+                let oid = acp_get_str(it, "optionId")
+                if oid.len() > 0 {
+                    for prior in options {
+                        if prior.id == oid { return acp_fail(mut c, mut out, "Agent protocol error: duplicate permission option.") }
+                    }
+                    options.push(AcpPermOption { id: oid, name: acp_get_str(it, "name"), kind: acp_get_str(it, "kind") })
+                }
+            }
+        }
+        _ => ()
+    }
+    let tc = acp_get(params, "toolCall")
+    let title = acp_get_str(tc, "title")
+    let raw = acp_get(tc, "rawInput")
+    if acp_is_present(raw) { title = "$title: ${std.json.encode<std.json.Value>(raw)}" }
+    let ask = AcpPermAsk {
+        ask_id: acp_id_text(id), rpc_id: id.clone(), tool_call_id: acp_get_str(tc, "toolCallId"),
+        title, tool_kind: acp_get_str(tc, "kind"), options, asked_ns: now_ns,
+    }
+    if !acp_phase_is_turn(c.phase) || ask.options.len() == 0 {
+        // Outside a turn, or nothing the user could pick: refuse without asking.
+        let reject = acp_reject_option(ask)
+        let result = if reject.len() > 0 { acp_result_permission_selected(reject) } else { acp_result_permission_cancelled() }
+        out.push(AcpOutput.Send { line: acp_enc_result(id, result) })
+        return ()
+    }
+    acp_present_ask(mut c, mut out, ask)
+}
+
+/// Preserve FIFO order. A repeated RPC id cannot safely identify a reply.
+priv fn acp_present_ask(mut c: AcpConn, mut out: Vec<AcpOutput>, ask: AcpPermAsk) {
+    let ask_id = ask.ask_id.clone()
+    if c.asks.len() >= ACP_ASK_LIMIT { return acp_fail(mut c, mut out, "Too many pending agent permissions.") }
+    if ask_id.len() == 0 || ask_id == "null" || ask_id.len() > 512 || c.asked_ids.len() >= 4096
+        || c.asked_ids.any(|old: str| -> bool { old == ask_id }) {
+        return acp_fail(mut c, mut out, "Agent protocol error: ambiguous permission request.")
+    }
+    c.asked_ids.push(ask_id.clone())
+    c.asks.push(AcpPermAsk { serial: c.asked_ids.len(), ..ask.clone() })
+    if c.asks.len() == 1 { acp_show_head(mut c, mut out) }
+}
+
+pub fn acp_id_text(id: jsonrpc.Id) -> str {
+    match id {
+        jsonrpc.Id.Int { value } => "$value"
+        jsonrpc.Id.Str { value } => std.json.encode<str>(value)
+        jsonrpc.Id.Null => "null"
+    }
+}
+
+priv fn acp_on_reply(mut c: AcpConn, mut out: Vec<AcpOutput>, id: u64, result: std.json.Value) {
+    let kind = acp_take_pending(mut c, id) ?? return ()
+    match kind {
+        AcpPendingKind.Initialize => {
+            let v = acp_get(result, "protocolVersion")
+            let ver = match v { std.json.Value.Number { value } => parse_u64(value.text) ?? 0, _ => 0 }
+            if ver != ACP_PROTOCOL_VERSION {
+                return acp_fail(mut c, mut out, "The agent speaks ACP version $ver; Keystack speaks version $ACP_PROTOCOL_VERSION.")
+            }
+            let caps = acp_get(result, "agentCapabilities")
+            c.can_load = acp_get(caps, "loadSession") is std.json.Value.Bool { value: true }
+            c.can_resume = acp_is_present(acp_get(acp_get(caps, "sessionCapabilities"), "resume"))
+            acp_open_session(mut c, mut out)
+        }
+        AcpPendingKind.Prompt => {
+            if !acp_phase_is_turn(c.phase) { return () }
+            acp_refuse_all(mut c, mut out, c.phase == AcpPhase.Cancelling)
+            acp_set_phase(mut c, AcpPhase.Ready)
+            let reason = acp_get_str(result, "stopReason")
+            out.push(AcpOutput.TurnEnded { stop_reason: if reason.len() > 0 { reason } else { "end_turn" } })
+        }
+        AcpPendingKind.SetMode | AcpPendingKind.SetConfig => {
+            out.push(AcpOutput.Update { kind: "config_applied", update: result.clone() })
+        }
+        _ => {
+            if kind == AcpPendingKind.SessionNew {
+                c.session_id = acp_get_str(result, "sessionId")
+                if c.session_id.len() == 0 { return acp_fail(mut c, mut out, "The agent did not name the new session.") }
+            }
+            acp_set_phase(mut c, AcpPhase.Ready)
+            out.push(AcpOutput.Ready { session_id: c.session_id.clone(), can_load: c.can_load, can_resume: c.can_resume, modes: acp_get(result, "modes"), config: acp_get(result, "configOptions") })
+        }
+    }
+}
+
+/// Opens the session the caller asked for, as the agent's capabilities allow, else a new one.
+priv fn acp_open_session(mut c: AcpConn, mut out: Vec<AcpOutput>) {
+    let want = match c.open {
+        AcpOpen.New => ""
+        AcpOpen.Load { session_id } => session_id.clone()
+        AcpOpen.Resume { session_id } => session_id.clone()
+    }
+    let prefer_resume = c.open is AcpOpen.Resume { .. }
+    if want.len() > 0 {
+        let use_resume = c.can_resume && (prefer_resume || !c.can_load)
+        let use_load = !use_resume && c.can_load
+        if use_resume || use_load {
+            c.session_id = want.clone()
+            let kind = if use_resume { AcpPendingKind.SessionResume } else { AcpPendingKind.SessionLoad }
+            let method = if use_resume { "session/resume" } else { "session/load" }
+            return acp_request(mut c, mut out, kind, method, acp_params_session_open(want, c.cwd))
+        }
+        out.push(AcpOutput.Notice { text: "This agent cannot reopen an earlier session; starting a new one." })
+    }
+    acp_request(mut c, mut out, AcpPendingKind.SessionNew, "session/new", acp_params_session_new(c.cwd))
+}
+
+priv fn acp_content_text(content: std.json.Value) -> str {
+    if acp_get_str(content, "type") == "text" { acp_get_str(content, "text") } else { "" }
+}
+
+priv fn acp_on_update(mut out: Vec<AcpOutput>, u: std.json.Value) {
+    let kind = acp_get_str(u, "sessionUpdate")
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" || kind == "user_message_chunk" {
+        let who = if kind == "agent_message_chunk" { "agent" } else if kind == "agent_thought_chunk" { "thought" } else { "user" }
+        out.push(AcpOutput.Text { kind: who, text: acp_content_text(acp_get(u, "content")) })
+    } else if kind == "tool_call" || kind == "tool_call_update" {
+        out.push(AcpOutput.Tool { tool_call_id: acp_get_str(u, "toolCallId"), title: acp_get_str(u, "title"), tool_kind: acp_get_str(u, "kind"), status: acp_get_str(u, "status") })
+    } else if kind.len() > 0 {
+        out.push(AcpOutput.Update { kind, update: u.clone() })
+    }
+}

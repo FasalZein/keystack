@@ -1,0 +1,282 @@
+/// What stands on the page of a question besides its answers: messages, the ways to what is cut, and the tree that a
+/// screen reader gets.
+namespace switchblade
+
+priv fn ai_page_draw(mut vs: LauncherViewState, st: LauncherState) needs { TextMeasure } {
+    vs.linux_keys = !st.platform.is_macos()
+    render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS)
+}
+
+/// The tree as it is sent: one line a node, "role label".
+priv fn ai_page_tree(mut vs: LauncherViewState, st: LauncherState) -> Vec<str> {
+    lit_panel_tail(mut vs, st)
+    lit_pack_access(mut vs, st)
+    let all = vs.lit_bytes.view_of()
+    let out: Vec<str> = []
+    for n in vs.lit_ax {
+        let words = std.bytes.Bytes.with_capacity(64)
+        words.push_bytes(all[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()])
+        out.push("${bytes_into_str(words)}${if (n.flags & ui.slab.DISABLED) != 0 { " (off)" } else { "" }}")
+    }
+    out
+}
+
+test "a screen reader gets the question, what it runs and its answers in the order of the page" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.mode = .Chat
+        ai_demo_seed(mut st, "ai-worst")
+        let vs = LauncherViewState.new()
+        ai_page_draw(mut vs, st)
+        let tree = ai_page_tree(mut vs, st)
+        let at: u64 = 0
+        for want in ["Read full answer", "Needs your OK: stop vite on port 5173", "Runs ${st.chat.question.command}", "Lines 1", "Copy command", "Deny, Return", "Allow once (off)", "Always allow for ${st.chat.pending_perm_action} (off)", "Stop", "Back", "Open in OpenCode", "Actions"] {
+            while at < tree.len() && !tree[at].starts_with(want) { at += 1 }
+            assert at < tree.len()
+        }
+        // Sent again it is the same: nothing is kept twice.
+        assert ai_page_tree(mut vs, st).len() == tree.len()
+        // Read to its end, the answers can be chosen and say their keys.
+        for _ in 0..12 { let _ = ai_review_scroll(mut st, mut vs, AI_LINE); ai_page_draw(mut vs, st) }
+        assert ai_review_ready(vs)
+        let open = ai_page_tree(mut vs, st)
+        assert open.contains("Allow once, Command Return") && !open.any(|line: str| -> bool { line.contains("(off)") })
+        st.platform = .Windows
+        app_set_query_plain(mut st, "and then")
+        ai_page_draw(mut vs, st)
+        let words = ai_page_tree(mut vs, st)
+        assert words.contains("Deny") && words.contains(AI_ANSWER_FIRST) && words.contains("Allow once, Control Enter")
+        // Another program reads none of it.
+        st.demo = false
+        assert st.redacts_private()
+        let snap = build_ui_snapshot(st, vs)
+        for el in snap.elements { assert !el.label.contains("stop-process") && !el.value.contains("stop-process") }
+    }
+}
+
+test "Copy command stands beside the count of a cut request, and copies it with every set of keys" {
+    provide { std.sys.Host, AppTest, ClipboardSimStore } { provide { Clipboard.Sim } {
+        for platform in [Platform.MacOS, .Windows, .Linux] {
+            for demo in ["ai-worst", "ai-over", "ai-demo"] {
+                for words in ["", "and then"] {
+                    let st = oct_launcher()
+                    st.mode = .Chat
+                    st.platform = platform
+                    ai_demo_seed(mut st, demo)
+                    app_set_query_plain(mut st, words)
+                    let vs = LauncherViewState.new()
+                    ai_page_draw(mut vs, st)
+                    let block = ai_request_rect(vs.ai_review)
+                    let hit = vs.footer_hits.find(|h: FooterHit| -> bool { h.label == "Copy command" })
+                    if demo == "ai-demo" { assert hit is .None; continue }
+                    assert hit is .Some(h) && h.rect.y > block.y && h.rect.bottom() <= ai_row_rect(vs.ai_review, .Permission, 0).y + 4.0
+                    if demo == "ai-over" { continue }
+                    ai_test_key(mut st, mut vs, 'c', MOD_CMD, SNAP_T0_NS + 1)
+                    assert ClipboardSimControl.read_text() == st.chat.question.command && st.overlay.toast == "Command copied"
+                    assert st.chat.pending_perm_id.len() > 0 && st.query == words
+                }
+            }
+        }
+    } }
+}
+
+test "Cmd+C copies the selected text, also above a question whose command is cut" {
+    provide { std.sys.Host, AppTest, ClipboardSimStore } { provide { Clipboard.Sim } {
+        for full in [false, true] {
+            let st = oct_launcher()
+            st.mode = .Chat
+            ai_demo_seed(mut st, "ai-worst")
+            let vs = LauncherViewState.new()
+            ai_page_draw(mut vs, st)
+            if full { ai_test_key(mut st, mut vs, 'y', MOD_CMD, SNAP_T0_NS + 1) }
+            // Above the question only the lines that stand there; text out of view is dropped (ai_gate_tests).
+            let at = if full { 0u64 } else { vs.ai_line_first }
+            assert st.chat.lines.len() > 0 && (full || vs.ai_line_end > at)
+            st.chat.sel = ChatSelection { active: true, anchor: ChatSelPos { line: at }, focus: ChatSelPos { line: at, off: chat_line_text_len(st.chat.lines[at]) } }
+            let want = chat_sel_extract(st.chat.lines, st.chat.sel)
+            assert want.len() > 0
+            ai_test_key(mut st, mut vs, 'c', MOD_CMD, SNAP_T0_NS + 2)
+            assert ClipboardSimControl.read_text() == want
+        }
+    } }
+}
+
+test "@ typed while a question waits opens no list, and the footer and Esc stay those of the question" {
+    provide { std.sys.Host, AppTest } {
+        for before in [false, true] {
+            let st = oct_launcher()
+            st.mode = .Chat
+            st.chat.server.conn = OcConnState.Connected
+            let _ = ChatState.begin_turn(mut st.chat, "What is left?", 1)
+            if before { st.chat.file_picker.open = true; st.chat.file_picker.items = [ChatFileChoice { name: "src", path: "/demo/src" }] }
+            calm_question(mut st, "per_demo")
+            app_set_query_plain(mut st, "@src")
+            if !before { app_chat_file_picker_sync(mut st) }
+            assert !chat_file_picker_visible(st.chat) && (before || !st.chat.file_picker.open)
+            let vs = LauncherViewState.new()
+            ai_page_draw(mut vs, st)
+            assert vs.footer_hits.all(|h: FooterHit| -> bool { h.label != "Attach" && h.label != "Dismiss" })
+            assert vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Back" }) && vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Open in OpenCode" })
+        }
+    }
+}
+
+test "a refused Return lights the line at Deny until the words change" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.mode = .Chat
+        ai_demo_seed(mut st, "ai-demo")
+        app_set_query_plain(mut st, "and then")
+        let vs = LauncherViewState.new()
+        ai_page_draw(mut vs, st)
+        assert !ai_note(vs, st, .Permission).lit
+        ai_test_key(mut st, mut vs, KEY_RETURN, 0, SNAP_T0_NS + 1)
+        assert ai_note(vs, st, .Permission).lit && ai_note(vs, st, .Permission).words == AI_ANSWER_FIRST && st.chat.pending_perm_id.len() > 0
+        app_set_query_plain(mut st, "and then?")
+        assert !ai_note(vs, st, .Permission).lit
+    }
+}
+
+test "what is off is clearly below the quietest word that works, in dark and in light" {
+    for mode in [Theme.Dark, .Light] {
+        for contrast in [false, true] {
+            let vs = LauncherViewState.new()
+            vs.th.mode = mode
+            vs.more_contrast = contrast
+            for ground in 0..3 {
+                vs.ember_panel = ground == 0
+                vs.lit_surface = ground == 1
+                vs.native_controls = ground == 2
+                let (off, _, _, a) = ember_glyph(vs, .Title, .Disabled, TYPE_LABEL, 1)
+                let (live, _, _, _) = ember_glyph(vs, .Faint, .Selected, TYPE_LABEL, 0)
+                assert a == 255 && (if mode == .Dark { off.to_i64() + 40 <= live.to_i64() } else { off.to_i64() >= live.to_i64() + 40 })
+            }
+        }
+    }
+}
+
+priv fn ai_page_press(id: u64, now: u64) -> ui.HostEvent {
+    ui.HostEvent { kind: ui.EV_A11Y_ACTION, mods: ui.A11Y_ACT_PRESS, a: id.to_u32().to_i32(), b: (id >> 32).to_u32().to_i32(), t_ns: now, ..host_event_zero() }
+}
+
+test "a screen reader's press on an answer or a word of the page is a click on it, and none on one that is off" {
+    provide { std.sys.Host, AppTest, ClipboardSimStore } { provide { Clipboard.Sim } {
+        for demo in ["ai-demo", "ai-worst"] {
+            for row: u64 in 0..3 {
+                let st = oct_launcher()
+                st.mode = .Chat
+                ai_demo_seed(mut st, demo)
+                let vs = LauncherViewState.new()
+                ai_page_draw(mut vs, st)
+                let _ = ai_page_tree(mut vs, st)
+                lit_commit_access(mut vs)
+                let id = st.chat.pending_perm_id.clone()
+                let now = SNAP_T0_NS + 900_000_000
+                app_dispatch_event(mut st, mut vs, HostHandle { raw: 1 }, ai_page_press(LIT_AX_ASK + LIT_ASK_ROWS + row, now), now)
+                if demo == "ai-worst" && row > 0 { assert st.chat.pending_perm_id == id }
+                else { assert st.chat.pending_perm_id.is_empty() && st.overlay.toast.starts_with(if row == 0 { "Denied" } else if row == 1 { "Allowed once" } else { "Always allowed" }) }
+            }
+        }
+        let st = oct_launcher()
+        st.mode = .Chat
+        ai_demo_seed(mut st, "ai-worst")
+        let vs = LauncherViewState.new()
+        ai_page_draw(mut vs, st)
+        let _ = ai_page_tree(mut vs, st)
+        lit_commit_access(mut vs)
+        for i: u64 in 0..vs.footer_hits.len() {
+            if vs.footer_hits[i].label == "Read full answer" {
+                // The request changed after the tree was sent: nothing is answered.
+                st.chat.question.command = "echo other"
+                let now = SNAP_T0_NS + 900_000_000
+                let id = st.chat.pending_perm_id.clone()
+                app_dispatch_event(mut st, mut vs, HostHandle { raw: 1 }, ai_page_press(LIT_AX_ASK + LIT_ASK_ROWS, now), now)
+                assert st.chat.pending_perm_id == id
+                app_dispatch_event(mut st, mut vs, HostHandle { raw: 1 }, ai_page_press(LIT_AX_FOOTER + i, now), now)
+                assert st.chat.review_answer
+                break ()
+            }
+        }
+    } }
+}
+
+test "while an answer is checked it says so in its own row, all three are off, and a second answer changes nothing" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        for row: u64 in 0..2 {
+            HttpSimControl.reset()
+            let st = ai_test_waiting()
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, 11)
+            ai_test_key(mut st, mut vs, KEY_RETURN, if row == 0 { 0 } else { MOD_CMD }, 700_000_000)
+            ai_page_draw(mut vs, st)
+            let note = ai_note(vs, st, .Permission)
+            assert ai_checking(st) == .Some(row) && vs.ai_rows_off == 7
+            assert note.words == AI_CHECKING && note.row == row && note.rect.right() == ai_row_rect(vs.ai_review, .Permission, row).right() - 10.0
+            ai_test_key(mut st, mut vs, KEY_RETURN, if row == 0 { MOD_CMD } else { 0 }, 900_000_000)
+            assert ai_checking(st) == .Some(row) && st.overlay.toast == AI_CHECKING && HttpSimControl.requests().len() == 1
+            assert ai_step(mut st.live.http.oc.permissions, "ses_demo", "per_demo", "", .Retry, 900_000_001)
+            app_clear_toast(mut st)
+            ai_page_draw(mut vs, st)
+            assert vs.ai_rows_off == 0 && ai_note(vs, st, .Permission).words.is_empty()
+        }
+    } }
+}
+
+test "the receipt of an answer does not stand at the next question, and a message keeps its place when the answer ends" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.mode = .Chat
+        ai_demo_seed(mut st, "ai-demo")
+        let vs = LauncherViewState.new()
+        ai_page_draw(mut vs, st)
+        ai_tell_answer(mut st, "Ports", "Allowed once", 5)
+        assert ai_note(vs, st, .Permission).words.is_empty() && st.chat.ai_aloud == "Allowed once"
+        ai_tell(mut st, "Command copied", 6)
+        assert ai_note(vs, st, .Permission).words == "Command copied"
+        st = oct_launcher()
+        st.mode = .Chat
+        st.chat.server.conn = OcConnState.Connected
+        let _ = ChatState.begin_turn(mut st.chat, "What is left?", 1)
+        let body = "Two points."
+        for i in 1..41 { body.push("
+- row $i of it") }
+        let _ = ChatState.apply_event(mut st.chat, OcEvent.TextDelta { msg_id: "m", ordinal: 0, text: body }, 2)
+        chat_relayout(mut st.chat)
+        app_show_words(mut st, "Couldn’t stop session: it is still running.", 3)
+        ai_page_draw(mut vs, st)
+        let was = vt_rect((vt_find_run(vs, st.overlay.toast) ?? { assert false; return }).rect)
+        let plate = chat_said_rect(st.overlay.toast, false)
+        // No line of the answer runs under the plate.
+        let top = chat_viewport_top(st.chat)
+        let sy = ChatState.shown_scroll_y(st.chat, SNAP_T0_NS)
+        let page = chat_page_clip(st.chat, top, sy, st.overlay.toast, false)
+        assert page.bottom() < plate.y && page.h > 200.0
+        for line in st.chat.lines { let y = top + line.y_pt - sy; assert y + 0.01 >= page.bottom() || y + line.h_pt <= page.bottom() + 0.01 }
+        let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, 4)
+        ai_page_draw(mut vs, st)
+        assert !ChatState.is_live(st.chat) && vt_find_run(vs, st.overlay.toast) is .Some(now) && vt_rect(now.rect) == was && was.y > plate.y
+        app_clear_toast(mut st)
+        ai_page_draw(mut vs, st)
+        app_show_words(mut st, "Copied answer", 9)
+        ai_page_draw(mut vs, st)
+        assert vt_find_run(vs, "Copied answer") is .Some(foot) && vt_rect(foot.rect).y == FOOTER_CAP_Y
+    }
+}
+
+test "a click on Copy command copies the command whatever is selected, and Back from the full answer drops the selection" {
+    provide { std.sys.Host, AppTest, ClipboardSimStore } { provide { Clipboard.Sim } {
+        let st = oct_launcher()
+        st.mode = .Chat
+        ai_demo_seed(mut st, "ai-worst")
+        let vs = LauncherViewState.new()
+        ai_page_draw(mut vs, st)
+        st.chat.sel = ChatSelection { active: true, anchor: ChatSelPos {}, focus: ChatSelPos { line: 1 } }
+        let Option.Some(hit) = vs.footer_hits.find(|h: FooterHit| -> bool { h.label == "Copy command" }) else { assert false; return }
+        app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 1 }, hit.rect.x + 20.0, hit.rect.y + 12.0, 0, SNAP_T0_NS + 1)
+        assert ClipboardSimControl.read_text() == st.chat.question.command
+        ai_test_key(mut st, mut vs, 'y', MOD_CMD, SNAP_T0_NS + 2)
+        assert st.chat.review_answer
+        ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, SNAP_T0_NS + 3)
+        assert !st.chat.review_answer && !chat_sel_non_empty(st.chat.sel)
+    } }
+}

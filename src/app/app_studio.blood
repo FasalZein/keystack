@@ -1,0 +1,140 @@
+/// Route Keystack commands without opening a second workspace.
+namespace switchblade
+
+/// Respect explicit user choices, including a manually removed alias.
+priv fn studio_defaults(mut overrides: OverrideStore, new_profile: bool) {
+    if !overrides.snippets_auto_expand_set {
+        overrides.snippets_auto_expand = false
+        overrides.snippets_auto_expand_set = true
+    }
+    if new_profile {
+        overrides.show_menu_bar_icon = true
+        overrides.show_menu_bar_icon_set = true
+        OverrideStore.set_alias(mut overrides, "cb", "cmd:clipboard")
+        OverrideStore.set_alias(mut overrides, "am", "app:/System/Applications/Utilities/Activity Monitor.app")
+    }
+}
+
+/// A menu request must not run the normal mode reset over a question or editor.
+priv fn studio_blocked(st: LauncherState) -> bool {
+    proc_review_open(st) || st.live.inspector.editing != 0 || st.rt.quit_question is .Some ||
+        snip_editor_open(st) || template_form_open(st) || emoji_combo_editor_open(st) || win_layout_editor_open(st) ||
+        st.catalog.notes.editor is .Some || st.live.creating_event || st.overlay.actions.recording() ||
+        (st.mode is .Chat && !st.query.is_empty()) || (st.mode is .Plugin && plugin_is_form(st.live.plugin)) ||
+        (st.overlay.develop is .Some(box) && (box.view_of()[0].page == .Create || box.view_of()[0].phase is .Folder)) ||
+        panel_draft(st) is .Some || st.rt.settings_unsaved
+}
+
+priv fn studio_route(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, entry: StudioDestination, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if (entry is .Snippets | .Expansion) && screen_refused(mut st, .Snippets) { return }
+    if studio_blocked(st) {
+        app_notify_hud(mut st, host, "Finish the open question or edit first", 2500, now_ns)
+        return
+    }
+    match entry {
+        .General => ks_request_settings(mut st, mut vs, host, .General)
+        .Extensions => ks_request_settings(mut st, mut vs, host, .Extensions)
+        .Expansion => ks_request_settings(mut st, mut vs, host, .Row { row: .SnippetsAutoExpand })
+        .Snippets | .Ports | .Activity | .Listener { .. } => {
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            if entry is .Snippets {
+                app_enter_mode(mut st, mut vs, host, .Snippets)
+            } else {
+                let page = if entry is .Ports | .Listener { .. } { ProcPage.Ports } else { ProcPage.Activity }
+                if part_state(st.overrides.parts, page) == .Off {
+                    app_set_toast(mut st, "This screen is turned off", now_ns)
+                    return
+                }
+                app_enter_with_inspector(mut st, mut vs, host, .Processes, page)
+                if entry is .Listener { target } { studio_reveal_listener(mut st, target) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum StudioDestination { General, Snippets, Extensions, Expansion, Ports, Activity, Listener { target: ProcAnchor } }
+
+priv fn app_open_studio(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, entry: StudioDestination, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !st.platform.is_macos() || !st.is_live() {
+        app_set_toast(mut st, "The Keystack window requires the live macOS app", now_ns)
+        return
+    }
+    studio_route(mut st, mut vs, host, entry, now_ns)
+}
+
+/// The ordinary Settings item (0) raises the current page. The Keystack
+/// submenu names a specific destination even when Settings is already open.
+priv fn studio_menu(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, now: u64) needs { AppServices, std.sys.Clock } {
+    let b = ev.b
+    if b == 0 {
+        ks_request_settings(mut st, mut vs, host, .Settings)
+        app_clear_root_back(mut st)
+        return
+    }
+    // For submenu items only, the host records whether it built a demo menu.
+    // Never turn an unregistered profile's demo request into a live read.
+    if !st.platform.is_macos() || (ev.mods != 0) != st.demo {
+        app_notify_hud(mut st, host, "Keystack menu profile unavailable", 2500, now)
+        return
+    }
+    if b < 0 {
+        let target = studio_menu_listener((-b.to_i64()).to_u64()) ?? return
+        studio_route(mut st, mut vs, host, .Listener { target }, now)
+        return
+    }
+    let entry: StudioDestination = match b {
+        1 => .Extensions
+        2 => .General
+        3 => .Snippets
+        4 => .Ports
+        5 => .Activity
+        6 => .Expansion
+        _ => return
+    }
+    studio_route(mut st, mut vs, host, entry, now)
+}
+
+/// The native menu posts a negative ticket rather than squeezing a listener
+/// identity into an event. Ignore obsolete tickets, never guess a port by PID.
+priv fn studio_menu_listener(ticket: u64) -> Option<ProcAnchor> needs { ProcExposure } {
+    let pid = ProcExposure.listener(ticket, 0)
+    let start = ProcExposure.listener(ticket, 1)
+    let port = ProcExposure.listener(ticket, 2)
+    if pid == 0 || port == 0 { return .None }
+    .Some(ProcAnchor { pid: pid.to_u32(), start: if start > 0 { .Some(start.to_i64()) } else { .None }, port: port.to_u16() })
+}
+
+/// While the listener requested by Details is missing, show a specific empty
+/// state instead of selecting the row now at its old index. A new search or
+/// filter leaves Details. Rebuilding names or polling is not user input.
+priv fn studio_filter_listener(mut p: ProcPanel, query: str) {
+    let a = p.menu_listener ?? return
+    if query.len() != 0 || p.filter.value != 0 {
+        p.menu_listener = .None
+        return
+    }
+    for index in p.table.order {
+        let t = p.targets[index]
+        let f = p.scan.procs[t.source]
+        if t.port == a.port && f.pid == a.pid && a.start is .Some && f.start_us == a.start { return }
+    }
+    p.table.order = []
+}
+
+priv fn studio_reveal_listener(mut st: LauncherState, target: ProcAnchor) {
+    st.live.inspector.menu_listener = .Some(target)
+    if st.live.inspector.read_at == 0 { return }
+    studio_listener_visibility(mut st.live.inspector)
+    proc_panel_rebuild(mut st)
+    proc_reselect(mut st, .Some(target))
+}
+
+priv fn studio_listener_visibility(mut p: ProcPanel) {
+    let target = p.menu_listener ?? return
+    for f in p.scan.procs {
+        if target.pid != f.pid || target.start is .None || target.start != f.start_us { continue }
+        if (f.system ?? false) || (f.uid is .Some(uid) && uid < PROC_FIRST_USER_UID && uid != p.scan.me.uid) { p.show_system = true }
+        return
+    }
+}

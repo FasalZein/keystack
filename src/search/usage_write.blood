@@ -1,0 +1,95 @@
+/// Only the extension launch defers a save. While that save owns usage.tsv,
+/// ordinary saves join it: the latest complete state includes every prior edit,
+/// including resets. Keep at most one snapshot in flight and one successor.
+namespace switchblade
+
+priv enum UsageWrite {
+    Idle
+    // No writer owns the file. A later save or shutdown can retry, never the drain loop.
+    Dirty(ConfigRead)
+    Queued(ConfigRead)
+    Writing
+}
+
+priv enum UsageStep {
+    Queue
+    Start
+    Finished { job: UsageJob, saved: bool, background: bool }
+}
+
+priv struct UsageJob {
+    home: str
+    expected: ConfigRead
+    text: str
+}
+
+priv fn usage_step(mut st: LauncherState, event: UsageStep) -> Option<UsageJob> needs { Store } {
+    match event {
+        .Queue => {
+            if (st.catalog.usage.write is .Idle | .Dirty(_)) && st.is_live() && !st.home.is_empty() {
+                let expected = Store.read_private_checked(host_data_path(st.home, "usage.tsv"))
+                st.catalog.usage.write = .Queued(move expected)
+            }
+        }
+        .Start => {
+            if st.catalog.usage.write is .Dirty(previous) {
+                let current = Store.read_private_checked(host_data_path(st.home, "usage.tsv"))
+                let text = UsageStore.encode_tsv(st.catalog.usage)
+                // An ordinary synchronous save may already have covered all the edits.
+                if current is .Text { text: bytes } && bytes == text {
+                    st.catalog.usage.write = .Idle
+                    return .None
+                }
+                // A retry is not a new edit: keep the worker's comparison under the lock.
+                // Never overwrite a later writer merely because we are shutting down.
+                let expected = if previous is .Failed { current.clone() } else { previous.clone() }
+                st.catalog.usage.write = .Writing
+                return .Some(UsageJob { home: st.home.clone(), expected: move expected, text: move text })
+            }
+            if !(st.catalog.usage.write is .Queued(_)) { return .None }
+            let .Queued(expected) = std.mem.replace(mut st.catalog.usage.write, .Writing) else { return .None }
+            return .Some(UsageJob { home: st.home.clone(), expected: move expected, text: UsageStore.encode_tsv(st.catalog.usage) })
+        }
+        .Finished { job, saved, background } => {
+            if !(st.catalog.usage.write is .Writing) { return .None }
+            st.catalog.usage.write = .Idle
+            if !saved {
+                if background { st.catalog.usage.write = .Dirty(job.expected.clone()) }
+                host_log(mut st.logs, "Could not save usage history: file busy, changed or unavailable")
+            } else if UsageStore.encode_tsv(st.catalog.usage) != job.text {
+                st.catalog.usage.write = .Queued(.Text { text: job.text.clone() })
+            }
+        }
+    }
+    .None
+}
+
+/// The dev dylib cannot retain a worker or its host service across a swap.
+/// Also cover shutdown entered directly, outside the ordinary frame loop.
+priv fn usage_flush(mut st: LauncherState) needs { Store, Extensions } {
+    let job = usage_step(mut st, .Start) ?? return ()
+    let change = PluginPublication { name: "usage.tsv", expected: job.expected.clone(), text: job.text.clone() }
+    let saved = Extensions.publish(job.home, change) is .Saved
+    let _ = usage_step(mut st, .Finished { job: move job, saved, background: false })
+}
+
+/// Never run a second writer in the nested event pump. Quit skips polling,
+/// not the join or any later snapshot accumulated by the previous pump.
+priv fn app_usage_drain(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { UsageDisk, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    while st.catalog.usage.write is .Queued(_) {
+        let job = usage_step(mut st, .Start) ?? return ()
+        let done = std.sync.WaitFlag.new()
+        let joined = scope {
+            let task = fork {
+                let result = provide { std.sys.SystemFs, UsageDisk } { usage_commit(job) }
+                done.notify_all()
+                result
+            }
+            join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+        }
+        std.sync.WaitFlag.close(move done)
+        let saved = match joined { .Ok(ok) => ok, .Err => false }
+        let _ = usage_step(mut st, .Finished { job: move job, saved, background: true })
+    }
+}

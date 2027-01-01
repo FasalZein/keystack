@@ -1,0 +1,203 @@
+namespace switchblade
+
+test "Root answers local system questions from the demo snapshot" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands()
+        let cases = [
+            ("battery", "84%"), ("电池电量", "84%"), ("電池電量", "84%"), ("battery percentage", "84%"),
+            ("disk space", "412 GB"), ("free disk", "412 GB"), ("Free disk space", "412 GB"),
+            ("memory usage", "19.8 GB of 32.0 GB"), ("memory", "19.8 GB of 32.0 GB"),
+            ("how much ram", "32.0 GB"), ("RAM", "32.0 GB"),
+            ("my ip", "192.0.2.42"), ("local IP address", "192.0.2.42"),
+            ("uptime", "2d 3h 4m"),
+            ("os version", "macOS 15.4.1"),
+            ("hostname", "studio.local"),
+        ]
+        for pair in cases {
+            let (q, expected) = pair
+            st.query = q.clone()
+            app_rebuild_rows(mut st, host)
+            assert st.rows.len() > 0 && st.rows[0].title == expected && st.rows[0].copy_text == expected
+            assert primary_action_for_row(st.rows[0], false) is .CopyResult
+        }
+    }
+}
+
+test "Root samples only complete questions and shares one poll window even after a failed read" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.catalog.cmds = builtin_commands()
+        for q in ["b", "ba", "batt", "batter", "volume 30"] { app_prepare_fact(mut st, host, q, 900_000_000) }
+        assert st.live.sysmon.last_poll_ns == 0
+        app_prepare_fact(mut st, host, "battery", 1_000_000_000)
+        assert st.live.sysmon.last_poll_ns == 1_000_000_000 && !st.live.sysmon.ready
+        for q in ["battery ", "battery", "my ip", "uptime"] { app_prepare_fact(mut st, host, q, 1_500_000_000) }
+        assert st.live.sysmon.last_poll_ns == 1_000_000_000
+        st.query = "battery"
+        st.rows = root_ranked_rows(st, RootQueryContext {})
+        assert sysmon_wants_tick(st)
+        app_sysmon_tick(mut st, host, 2_000_000_000)
+        assert st.live.sysmon.last_poll_ns == 2_000_000_000
+        st.visible = false
+        assert !sysmon_wants_tick(st)
+    }
+}
+
+test "Monitor records propagate to Root but private facts never reach redacted controls" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.catalog.cmds = builtin_commands()
+        let vs = LauncherViewState.new()
+        st.catalog.quicklinks = builtin_quicklinks()
+        for header in ["SYSMON_V1", "SYSMON_LINUX_V1"] {
+            st.live.sysmon = SysMonState {}
+            let raw = "$header\t42\nHOST\tdemo-host\nIP\t192.0.2.99\nUP\t61\nOS\tDemo OS\nPSU\tstatus\tUnknown\nDISK\t?\t100\n"
+            SysMonState.apply(mut st.live.sysmon, parse_sysmon_sample(raw) ?? SysMonSample {})
+            assert fact_from_snapshot(st.live.sysmon, "uptime") == "1m 1s"
+            assert fact_from_snapshot(st.live.sysmon, "system version") == "Demo OS"
+            assert fact_from_snapshot(st.live.sysmon, "battery") == "" && fact_from_snapshot(st.live.sysmon, "disk space") == ""
+            for pair in [("hostname", "demo-host"), ("my ip", "192.0.2.99")] {
+                let (q, secret) = pair
+                st.query = q.clone()
+                let ctx = app_build_root_query_ctx(st, q, .Root, 16, 0, DevToolMemo {})
+                st.rows = root_ranked_rows(st, ctx)
+                assert st.rows[0].title == secret && root_has_private_row(st)
+                assert st.rows.any(|r: DisplayRow| -> bool { r.kind is .Quicklink && plugin_row_is_fallback(r) })
+                for row in st.rows { if plugin_row_is_fallback(row) { assert !row.url.contains(secret) && !row.title.contains(secret) } }
+                let missing = root_ranked_rows(st, RootQueryContext {})
+                assert missing.any(|r: DisplayRow| -> bool { r.uri_key == "cmd:system_monitor" })
+                let shot = ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, "{\"op\":\"screenshot\",\"path\":\"/tmp/keystack-private-fact.png\"}", 4000)
+                assert !ctl_response_is_ok(shot) && shot.contains("privacy_gate")
+                assert !ctl_rows_json(ctl_live_root_rows(st, q, 5, false)).contains(secret)
+            }
+        }
+    }
+}
+
+test "Volume accepts every whole percentage and refuses out of range or malformed requests" {
+    for n in 0..102 {
+        for q in ["volume $n", "set volume to $n%"] {
+            let intent = volume_phrase(q) ?? RootCommandWords.Standard
+            if n <= 100 { assert intent is .Volume(pct) && pct.to_u64() == n }
+            else { assert intent is .BadVolume }
+        }
+    }
+    for q in ["volume -1", "volume 1.1", "volume 9999999999999999999999", "volume 50%%"] {
+        let intent = volume_phrase(q) ?? RootCommandWords.Standard
+        assert intent is .BadVolume
+    }
+    for q in ["volume", "volume up", "volume down", "mute"] { assert volume_phrase(q) is .None }
+}
+
+test "Root Return sets exact volume only on activation, and the monitor is a second fact action" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.visible = true
+        st.catalog.cmds = builtin_commands()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.live.audio = AudioState.demo()
+        let cases: Vec<(str, u32)> = [("volume 0", 0), ("volume 100", 100), ("set volume to 30%", 30), ("volume 101", 30)]
+        for pair in cases {
+            let (q, expected) = pair
+            let old = st.live.audio.volume_pct
+            app_set_query_plain(mut st, q)
+            app_rebuild_rows(mut st, host)
+            assert st.live.audio.volume_pct == old
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1000)
+            assert st.live.audio.volume_pct == expected && st.mode is .Root
+        }
+        assert st.rows[0].title == "Enter a whole number from 0 to 100" && st.overlay.toast == st.rows[0].title
+        app_set_query_plain(mut st, "hostname")
+        app_rebuild_rows(mut st, host)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2000)
+        assert st.overlay.toast == "Copied value" && !UsageStore.encode_tsv(st.catalog.usage).contains("studio.local")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 3000)
+        assert st.mode is .SystemMonitor
+    }
+}
+
+test "System phrases respect aliases, exact app titles and disabled providers" {
+    let ov = OverrideStore.new()
+    let cat = CatalogIndex.parse_tsv("/Applications/Battery.app\t/Applications/Battery.app\t/Applications\tlocal.battery\tBattery\t\t\t3\t1\t0\t1795500000", "/demo")
+    let apps = build_root_rows(cat, SearchIndex.from_entries([]), builtin_commands(), [], [], [], [], [], UsageStore.new(), ov, "Battery", .Root, RootQueryContext { limit: 2, fact_value: "84%" })
+    assert apps.len() == 2 && apps[0].kind is .App && apps[1].title == "84%"
+    OverrideStore.set_alias(mut ov, "volume 30", "cmd:emoji")
+    assert phrase_rows(cat, ov, "volume 30")[0].uri_key == "cmd:emoji"
+    let _ = OverrideStore.hide(mut ov, cmd_slug(.OpenSystemMonitor))
+    let _ = OverrideStore.hide(mut ov, cmd_slug(.OpenAudio))
+    let rows = build_root_rows(cat, SearchIndex.from_entries([]), builtin_commands(), [], [], [], [], [], UsageStore.new(), ov, "my ip", .Root, RootQueryContext { fact_value: "192.0.2.55" })
+    assert !rows.any(|r: DisplayRow| -> bool { r.command_words is .Fact })
+    assert volume_phrase_row(builtin_commands(), ov, "volume 100") is .None
+}
+
+test "A battery answer leaves matching settings, extension and file rows in their normal order" {
+    let st = test_launcher(.Root, true)
+    st.query = "battery"
+    st.catalog.cmds = builtin_commands()
+    st.catalog.panes = builtin_settings_panes()
+    let ext = ext_t_cmd(.Url { template: "https://example.org/" }, "arg")
+    ext.title = "Battery"
+    ext.title_lower = "battery"
+    st.catalog.exts.items = [ext]
+    st.idx = SearchIndex.from_entries([srch_test_entry("battery.txt", "/demo", "demo", false, 1)])
+    let normal = root_ranked_rows(st, RootQueryContext {})
+    let answers = root_ranked_rows(st, RootQueryContext { fact_value: "84%" })
+    assert answers.len() == normal.len() + 1 && answers[0].title == "84%"
+    assert answers.any(|r: DisplayRow| -> bool { r.kind is .Pane && r.title == "Battery Settings" })
+    assert answers.any(|r: DisplayRow| -> bool { r.kind is .Extension && r.title == "Battery" })
+    assert answers.any(|r: DisplayRow| -> bool { r.kind is .Entry && r.title == "battery.txt" })
+    for i in 0..normal.len() { assert root_row_same(answers[i + 1], normal[i]) }
+    let missing = root_ranked_rows(st, RootQueryContext { limit: 2 })
+    assert missing.len() == 2 && missing.any(|r: DisplayRow| -> bool { r.uri_key == "cmd:system_monitor" })
+    let capped = root_ranked_rows(st, RootQueryContext { limit: 2, fact_value: "84%" })
+    assert capped.len() == 2 && capped[0].title == "84%" && root_row_same(capped[1], normal[0])
+    st.rows = answers
+    root_group_rows(mut st)
+    let file = for i in 0..st.rows.len() { if st.rows[i].kind is .Entry { break i } } else { st.rows.len() }
+    st.selected = file
+    st.live.sysmon = SysMonState.demo()
+    st.live.sysmon.bat.pct = 25
+    refresh_fact_row(mut st)
+    assert st.rows[0].title == "25%" && st.selected == file && st.rows[st.selected].title == "battery.txt"
+    st.live.sysmon.bat = BatteryInfo {}
+    refresh_fact_row(mut st)
+    assert !st.rows.any(|r: DisplayRow| -> bool { r.command_words is .Fact }) && st.rows[st.selected].title == "battery.txt"
+    st.live.sysmon = SysMonState.demo()
+    refresh_fact_row(mut st)
+    assert st.rows[0].title == "84%" && st.rows[st.selected].title == "battery.txt"
+}
+
+test "Facts answer with their context: charge state, share used and the moment the computer came on" {
+    let gib: u64 = 1024 * 1024 * 1024
+    let m = SysMonState { ready: true, bat: BatteryInfo { state: .Charging, pct: 84, time_min: 65 }, disk_free: 412_000_000_000, disk_total: 1_000_000_000_000, mem_used: 16 * gib, mem_total: 32 * gib }
+    assert fact_from_snapshot(m, "battery") == "84%\tCharging · full in 1h 5m"
+    assert fact_from_snapshot(m, "disk space") == "412 GB\tFree of 1.0 TB · 59% used"
+    assert fact_from_snapshot(m, "memory usage") == "16.0 GB of 32.0 GB\t50% used"
+    assert fact_from_snapshot(m, "ram") == "32.0 GB"
+    let row = fact_row(.Battery, fact_from_snapshot(m, "battery"))
+    assert row.title == "84%" && row.copy_text == "84%" && row.subtitle == "Charging · full in 1h 5m"
+    let states: Vec<(BatState, i32, str)> = [(BatState.Charged, 30, "Fully charged"), (BatState.OnAc, -1, "Plugged in, not charging"), (BatState.Discharging, 132, "On battery · 2h 12m left"), (BatState.Discharging, -1, "On battery"), (BatState.Charging, 0, "Charging")]
+    for pair in states {
+        let (state, mins, note) = pair
+        m.bat = BatteryInfo { state, pct: 84, time_min: mins }
+        assert fact_from_snapshot(m, "battery") == "84%\t$note"
+    }
+    assert fact_share(999, 1000) == 99 && fact_share(1000, 1000) == 100 && fact_share(0, 1000) == 0 && fact_share(5, 0) == 0
+    // Thursday 1 January 2026, 12:00 UTC.
+    let noon: i64 = 1_767_268_800
+    let up = SysMonState { ready: true, prev: SysMonSample { uptime_s: .Some(3 * 3600) } }
+    assert fact_from_snapshot(up, "uptime") == "3h 0m"
+    assert fact_from_snapshot(up, "uptime", now_s: noon) == "3h 0m\tOn since 9:00 AM"
+    assert fact_from_snapshot(up, "uptime", now_s: noon, tz_offset_s: 3600, locale: LocaleFormat { hour24: true }) == "3h 0m\tOn since 10:00"
+    up.prev.uptime_s = .Some(2 * 86400 + 3 * 3600)
+    assert fact_from_snapshot(up, "uptime", now_s: noon) == "2d 3h 0m\tOn since Tue 9:00 AM"
+    up.prev.uptime_s = .Some(40 * 86400)
+    assert fact_from_snapshot(up, "uptime", now_s: noon) == "40d 0h 0m\tOn since 11/22/2025"
+    assert fact_from_snapshot(up, "uptime", now_s: noon, locale: LocaleFormat { date_order: .Dmy }) == "40d 0h 0m\tOn since 22/11/2025"
+    assert fact_from_snapshot(up, "uptime", now_s: noon, locale: LocaleFormat { date_order: .Ymd }) == "40d 0h 0m\tOn since 2025-11-22"
+}

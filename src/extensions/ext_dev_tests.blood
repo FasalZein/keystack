@@ -1,0 +1,172 @@
+namespace switchblade
+
+test "fixture events reach the offline driver without executing real effects" {
+    let root = json_parse("{\"events\":[{\"type\":\"query\",\"text\":\"demo\"},{\"type\":\"back\"}]}") ?? { assert false; return () }
+    let fixture = ext_fixture(root) ?? { assert false; return () }
+    let m = parse_ext_manifest(ext_scaffold_manifest("sample"), true).manifest
+    let view = plugin.encode_view(.None)
+    let draw: Vec<u8> = [0x41, 0, 0x41, view.len().to_u8(), 0x10, 0, 0x41, 0]
+    let wasm = pt_build_wasm([0x42, 0x01], draw, view)
+    let result = ext_exercise(m, m.commands[0], wasm.view_of(), fixture)
+    assert result is .Ok(r) && r.turns == 3 && r.effects == 0
+    for raw in ["[]", "{\"events\":42}", "{\"events\":[{\"type\":\"typo\"}]}", "{\"events\":[{\"type\":\"query\"}]}"] {
+        let bad = json_parse(raw) ?? { assert false; return () }
+        assert ext_fixture(bad) is .None
+    }
+}
+
+test "manifest dry runs match the launcher's URL expansion without opening a browser" {
+    let m = ExtManifest { slug: "links" }
+    let command = ExtCommandSpec { name: "go", url: "https://example.org/?q={arg}" }
+    for arg in ["", "demo", "two words", "&", "{clipboard}"] {
+        let want = ext_expand_url(command.url, ExtSubstContext { arg: arg.clone() })
+        assert ext_exercise(m, command, [], ExtFixture { arg: arg.clone(), expect: .Some(want) }) is .Ok(_)
+        assert ext_exercise(m, command, [], ExtFixture { arg: arg.clone(), expect: .Some("mismatch") }) is .Err(_)
+    }
+}
+
+test "a broken or stale development build cannot replace a working generation" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ScriptImage, Extensions.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-dev-test")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let folder = "$tmp/source"
+            std.sys.Fs.make_dir_all(folder)?
+            let source = ext_scaffold_manifest("example")
+            let p = ExtProject { folder: folder.clone(), text: source.clone(), manifest: parse_ext_manifest(source, true).manifest, build: true }
+            let dest = "${host_extensions_dir(home)}/example"
+            let before = ext_dev_snapshot(folder)
+            let view = plugin.encode_view(.None)
+            let draw: Vec<u8> = [0x41, 0, 0x41, view.len().to_u8(), 0x10, 0, 0x41, 0]
+            let wasm = pt_build_wasm([0x42, 0x01], draw, view)
+            std.sys.Fs.write("$tmp/output.wasm", wasm)?
+            assert ext_dev_publish(p, tmp, home, before)
+            let old = std.sys.Fs.read_text("$dest/switchblade.toml")?
+            assert ext_recorded_source(dest, old) == .Some("dev:$folder")
+            let module = parse_ext_manifest(old, true).manifest.wasm
+            std.sys.Fs.write("$folder/edited.blood", [])?
+            assert !ext_dev_publish(p, tmp, home, before)
+            std.sys.Fs.write("$tmp/output.wasm", [1, 2, 3])?
+            assert !ext_dev_publish(p, tmp, home, ext_dev_snapshot(folder))
+            assert std.sys.Fs.read_text("$dest/switchblade.toml")? == old
+            assert std.sys.Fs.read("$dest/$module")? == wasm
+        }
+    }
+}
+
+test "a later publication failure restores every earlier extension and replay also repairs a crash" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-update-test")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let root = host_extensions_dir(home)
+            let batch = ExtBatch {}
+            for slug in ["alpha", "beta"] {
+                std.sys.Fs.make_dir_all("$root/$slug")?
+                let old = ext_scaffold_manifest(slug)
+                let next = std.text.replace(old, "0.1.0", "0.2.0")
+                assert Store.write_private("$root/$slug/switchblade.toml", old)
+                batch.entries.push(ExtChange { slug: slug.clone(), old, next })
+            }
+            let second = "$root/beta/switchblade.toml"
+            assert Store.write_private(second, "edited outside the transaction")
+            let held = "$root/alpha/.module.held"
+            std.sys.Fs.make_dir_all(held)?
+            assert !ext_commit_batch(home, batch, [held.clone()])
+            assert (try std.sys.Fs.lstat(held)) is .Ok
+            assert Store.read_private("$root/alpha/switchblade.toml") == batch.entries[0].old
+            assert Store.read_private(second) == "edited outside the transaction"
+            assert Store.write_private(second, batch.entries[1].old)
+            assert Store.write_private("$root/alpha/switchblade.toml", batch.entries[0].next)
+            let lock = ext_author_lock(home) ?? { assert false; return () }
+            defer std.sys.Fs.close_quiet(move lock)
+            for change in batch.entries {
+                assert Store.read_private("$root/${change.slug}/switchblade.toml") == change.old
+            }
+            assert ext_commit_batch(home, batch, [])
+            for change in batch.entries {
+                assert Store.read_private("$root/${change.slug}/switchblade.toml") == change.next
+            }
+        }
+    }
+}
+
+test "manifest template is strict-valid and its fixture expands by the same command contract" {
+    for slug in ["0", "hello-world", "another_pack"] {
+        let parsed = parse_ext_manifest(ext_manifest_starter(slug), true)
+        assert parsed.ok && parsed.manifest.slug == slug && parsed.manifest.wasm.len() == 0
+        let f = ExtFixture { arg: "demo", expect: .Some("https://example.org/?q=demo") }
+        assert ext_exercise(parsed.manifest, parsed.manifest.commands[0], [], f) is .Ok(_)
+    }
+}
+
+test "review shows every declared legacy capability independently" {
+    for flag in ["exec", "network", "clipboard_write"] {
+        let m = ExtManifest { schema: 1, slug: "example", caps: ExtCapabilities {
+            exec: flag == "exec", network: flag == "network", clipboard_write: flag == "clipboard_write",
+        } }
+        let summary = ext_format_permissions(m)
+        for (key, words) in [("exec", "runs programs"), ("network", "uses the internet"), ("clipboard_write", "puts text on your clipboard")] {
+            assert summary.contains("Says it $words") == (flag == key)
+        }
+    }
+}
+
+test "development refuses to publish into its own watched tree" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, ScriptImage, Extensions.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-loop")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", "$tmp/profile")
+            let text = ext_manifest_starter("nested")
+            let root = std.sys.Fs.resolve(tmp)?
+            let p = ExtProject { folder: root.clone(), text: text.clone(), manifest: parse_ext_manifest(text, true).manifest, build: false }
+            assert !ext_dev_publish(p, tmp, home, ext_dev_snapshot(root))
+            assert Store.read_private("${host_extensions_dir(home)}/nested/switchblade.toml") == ""
+        }
+    }
+}
+
+test "a deleted package cannot turn broken Blood edits into successful prebuilt tests" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-stale")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(ext_scaffold_manifest("stale")))?
+            std.sys.Fs.write("$tmp/plugin.wasm", pt_build_wasm([0x42, 0x01], [0x41, 0], []))?
+            assert ext_project(tmp) is .Ok(prebuilt) && !prebuilt.build
+            for file in ["plugin.blood", "custom.blood", "sub/source.blood"] {
+                std.sys.Fs.make_dir_all("$tmp/sub")?
+                std.sys.Fs.write("$tmp/$file", std.bytes.of_str("invalid syntax"))?
+                assert ext_project(tmp) is .Err(reason) && reason.contains("package.blood")
+                std.sys.Fs.remove_tree("$tmp/$file")?
+            }
+            std.sys.Fs.write("$tmp/package.blood", std.bytes.of_str(ext_scaffold_package("stale")))?
+            assert ext_project(tmp) is .Ok(project) && project.build
+        }
+    }
+}
+
+test "failed batch discards staged files only after a clean rollback" {
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-stage-cleanup")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let dest = "${host_extensions_dir(home)}/demo"
+        std.sys.Fs.make_dir_all(dest)?
+        let old = ext_script_manifest("demo")
+        let path = "$dest/switchblade.toml"
+        let .Some(stage) = ext_stage_generation(dest, old, std.bytes.of_str("demo"), "dev:demo") else { assert false; return }
+        assert Store.write_private(path, old)
+        // The first publication makes the second precondition stale. Both
+        // entries agree on the rollback target, so recovery can finish.
+        let change = ExtChange { slug: "demo", old: old.clone(), next: stage.text.clone() }
+        let batch = ExtBatch { entries: [change.clone(), change] }
+        assert !ext_commit_batch(home, batch, [stage.dir.clone()])
+        assert Store.read_private(path) == old && Store.read_private(ext_journal(home)) == "{}"
+        assert (try std.sys.Fs.lstat(stage.dir)) is .Err
+    }
+}

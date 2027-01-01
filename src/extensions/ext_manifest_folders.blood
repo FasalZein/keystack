@@ -1,0 +1,91 @@
+/// `folders` below [needs]: which folders, for what, and the plain words a person reads before he allows them.
+namespace switchblade
+
+priv fn ext_apply_folders(mut grants: plugin.Grants, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let wrong = "expected folders = [{ path = \"~/Notes\", may = \"read\" }], may = read, change or save"
+    let .Array { items } = val else {
+        if !(val is .Invalid) { ext_push_err(mut diags, line, "ext.manifest.invalid_folder", wrong) }
+        return ()
+    }
+    for item in items {
+        let .Table { entries } = item else { ext_push_err(mut diags, line, "ext.manifest.invalid_folder", wrong); return () }
+        let grant = plugin.FolderGrant {}
+        let may: Option<plugin.FolderMay> = .None
+        for e in entries {
+            let key = std.text.join(e.key, ".")
+            let text = ext_expect_str(e.val, line, key, mut diags) ?? return ()
+            if key == "path" { grant.path = text }
+            else if key == "may" { may = plugin.folder_may_named(text) }
+            else { ext_push_err(mut diags, line, "ext.manifest.invalid_folder", wrong); return () }
+        }
+        let .Some(kind) = may else { ext_push_err(mut diags, line, "ext.manifest.invalid_folder", wrong); return () }
+        grant.may = kind
+        if grants.folders.any(|g: plugin.FolderGrant| -> bool { g.path == grant.path }) {
+            ext_push_err(mut diags, line, "ext.manifest.invalid_folder", "each folder is named once: change also reads")
+        }
+        grants.folders.push(move grant)
+    }
+    if !grants.folders.is_empty() && !grants.rights.contains(.Folders) { grants.rights.push(.Folders) }
+}
+
+/// `tools = ["git"]`: names only. Where they are is found and shown when the person reviews the version.
+priv fn ext_apply_tools(mut grants: plugin.Grants, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let names = ext_expect_str_list(val, line, "tools", mut diags) ?? return ()
+    for name in names {
+        let probe = if std.os.windows() { "C:/$name.exe" } else { "/$name" }
+        if !plugin.tool_name_valid(name) || !plugin_direct_program(probe) || grants.tools.contains(name) {
+            ext_push_err(mut diags, line, "ext.manifest.invalid_program", "tools are single names such as 'git', each once; shells and interpreters are refused by name")
+        }
+        grants.tools.push(name.clone())
+    }
+    if names.len() > 8 { ext_push_err(mut diags, line, "ext.manifest.invalid_program", "at most 8 tools") }
+    if !names.is_empty() && !grants.rights.contains(.Program) { grants.rights.push(.Program) }
+}
+
+/// After the whole text was read: a {setting} may stand below [needs].
+priv fn ext_validate_folders(mut m: ExtManifest, seen: ExtV2Seen, mut diags: Vec<ExtDiagnostic>) {
+    if !m.wasm_grants.tools.is_empty() && !seen.v3 { ext_push_err(mut diags, 1, "ext.manifest.invalid_program", "tools needs schema = 3 and stands below [needs]") }
+    let folders = m.wasm_grants.folders.clone()
+    if folders.is_empty() { return () }
+    if !seen.v3 { ext_push_err(mut diags, 1, "ext.manifest.invalid_folder", "folders needs schema = 3 and stands below [needs]") }
+    if folders.len() > plugin.MAX_FOLDERS { ext_push_err(mut diags, 1, "ext.manifest.invalid_folder", "at most 8 folders") }
+    if ext_raycast(m.script) { ext_push_err(mut diags, 1, "ext.manifest.invalid_folder", "a Raycast extension cannot use folders") }
+    for g in folders {
+        let name = g.setting()
+        if !name.is_empty() {
+            let known = m.wasm_grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == name && s.kind is .Folder && s.initial.is_empty() })
+            if !known { ext_push_err(mut diags, 1, "ext.manifest.invalid_folder", "{$name} needs a setting '$name' of type folder without a default: the person chooses it") }
+        } else {
+            let why = shared_path_problem(g.path)
+            if !why.is_empty() { ext_push_err(mut diags, 1, "ext.manifest.invalid_folder", why) }
+        }
+        // Files may hold passwords: keep them out of logs, pictures and answers to other programs.
+        if g.may.covers(.Read) { m.wasm_grants.sensitive = true; m.caps.sensitive = true }
+    }
+}
+
+/// Every folder of `new` was allowed in `old` for at least as much.
+priv fn ext_folders_within(old: plugin.Grants, new: plugin.Grants) -> bool {
+    !new.folders.any(|g: plugin.FolderGrant| -> bool { !old.folders.any(|o: plugin.FolderGrant| -> bool { o.path == g.path && o.may.covers(g.may) }) })
+}
+
+/// One sentence per folder. A fixed path stands in it letter by letter: shared_path_problem refused what cannot be read. `to` names the sites the package may contact, or is empty.
+priv fn rights_of_folders(g: plugin.Grants, to: str, mut out: Vec<ExtRight>) {
+    for f in g.folders {
+        let name = f.setting()
+        let place = if name.is_empty() { "your folder “${f.path}”" } else {
+            let title = name.clone()
+            for spec in g.settings { if spec.name == name && !spec.title.is_empty() { title = spec.title.clone() } }
+            "the folder you choose in its setting ${ext_right_quoted(title)}"
+        }
+        let what = match f.may { .Read => "read", .Save => "save", .Change => "change" }
+        let send = if to.is_empty() { "" } else { " and send it to $to" }
+        // Where it can go is part of the reach: a new site makes it another right.
+        let reach = if to.is_empty() { "$what ${f.path}" } else { "$what and send to ${to.len()}:$to ${f.path}" }
+        match f.may {
+            .Read => rights_push(mut out, .Files, if to.is_empty() { .Reads } else { .SendsOut }, "Can read everything in $place$send", reach),
+            .Change => rights_push(mut out, .Files, if to.is_empty() { .Reads } else { .SendsOut }, "Can read, add and replace files in $place$send", reach),
+            .Save => rights_push(mut out, .Files, .ChangesLook, "Can add new files to $place, but not read or replace any", "$what ${f.path}"),
+        }
+    }
+}

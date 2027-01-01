@@ -1,0 +1,136 @@
+/// Two running copies of Keystack save values of one extension, in every way, while a third writes between the read and
+/// the write of a save and the file cannot be read for a while. Each round holds the promises of
+/// the model check extension-runs-verify, and the steps are written to .build/values-trace/ for its trace.sh.
+namespace switchblade
+
+/// The disk, and a third copy: when a file beside the values asks for it, it saves key "b" after the read of a save, before its write.
+priv layer PvtBetween(home: str): Store needs { Store, std.sys.Fs } {
+    fn commit_overrides(_home: str, _base: str, _text: str) -> bool { false }
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn installed(manifest: str) -> str { Store.installed(manifest) }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+    fn read_private_checked(path: str) -> ConfigRead { Store.read_private_checked(path) }
+    fn replace_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn rewrite_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn create_private(_path: str, _text: str) -> bool { false }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool { Store.write_private(path, text) }
+    fn write_cache(path: str, text: str) -> bool { Store.write_cache(path, text) }
+    fn unlink(path: str) { Store.unlink(path) }
+    fn save_extension(at: str, change: PluginPublication) -> PluginSaved {
+        let sign = "${plugin_kv_path(home, "demo")}.between"
+        if (try std.sys.Fs.read(sign)).ok() is .Some(value) {
+            let _ = std.sys.Fs.remove(sign) ?? ()
+            let kv = plugin_load_kv(plugin_kv_path(home, "demo"))
+            let _ = kv.commit([plugin.StoreOp { key: "b", value: .Some(value) }], .None)
+            let _ = plugin_write_snapshot(home, PluginPackage { manifest: "demo" }, "demo", false, kv)
+        }
+        Store.save_extension(at, change)
+    }
+}
+
+priv fn pvt_value(kv: plugin.host.PluginKv, key: str) -> u64 { match kv.get(key) { .Some(v) => v[0].to_u64(), .None => 0 } }
+
+/// Which save runs, as SavedTrace.tla names it.
+priv fn pvt_op(who: str, way: str, keys: Vec<str>, exact: bool) -> str {
+    "{\"who\": \"$who\", \"way\": \"$way\", \"a\": ${keys.contains("a")}, \"b\": ${keys.contains("b")}, \"exact\": $exact}"
+}
+
+priv fn pvt_step(mut lines: str, op: str, action: str, disk: plugin.host.PluginKv, blind: bool, waits: u64, told: u64) {
+    let step: u64 = if action.is_empty() { 0 } else { std.text.count(lines, "\"action\"") + 1 }
+    let named = if action.is_empty() { "" } else { "\"action\": \"$action\", " }
+    lines.push("{$named\"state\": {\"step\": $step, \"see\": {\"op\": $op, \"rev\": ${disk.rev()}, \"a\": ${pvt_value(disk, "a")}, \"b\": ${pvt_value(disk, "b")}, \"blind\": $blind, \"waits\": $waits, \"told\": $told}}}\n")
+}
+
+test "what was said to be saved is there and no other key changes, whoever writes in between" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-values")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = plugin_kv_path(home, "demo")
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let host = HostHandle { raw: 0 }
+            let package = PluginPackage { manifest: "demo" }
+            let rng = std.rand.seeded(seed)
+            let empty = plugin.host.PluginKv.new()
+            let apps = [test_launcher(ViewMode.Root, true), test_launcher(ViewMode.Root, true)]
+            let held = [empty.clone(), empty.clone()]
+            let want: Map<str, u64> = Map.new()
+            want.insert("a", 0); want.insert("b", 0)
+            let n: u64 = 0
+            let told: u64 = 0
+            let disk = empty.clone()
+            let lines = ""
+            let op = pvt_op("", "", [], false)
+            pvt_step(mut lines, op, "", disk, false, 0, 0)
+            for round: u64 in 0..24 {
+                let who = rng.below(2)
+                let way = rng.below(3)
+                let blind = round > 0 && rng.below(4) == 0
+                let between = !blind && way == 0 && rng.below(3) == 0
+                let exact = way == 0 && rng.below(3) == 0
+                let keys: Vec<str> = match rng.below(3) { 0 => ["a"], 1 => ["b"], _ => ["a", "b"] }
+                apps[who].home = home.clone()
+                n += 1
+                let mine = n
+                let ops: Vec<plugin.StoreOp> = []
+                for key in keys { ops.push(plugin.StoreOp { key: key.clone(), value: .Some([mine.to_u8()]) }) }
+                let kv = if way == 2 { plugin_load_kv(path) } else { held[who].clone() }
+                let prev = kv.rev()
+                assert kv.commit(ops, if exact { .Some(prev) } else { .None }) is .Ok(_)
+                op = pvt_op(if who == 0 { "view" } else { "other" }, match way { 0 => "persist", 1 => "turn", _ => "edit" }, keys, exact)
+                pvt_step(mut lines, op, "Begins", disk, false, 0, told)
+                if blind {
+                    std.sys.Fs.rename(path, "$path.aside")?
+                    std.sys.Fs.make_dir_all(path)?
+                    pvt_step(mut lines, op, "Blinds1", disk, true, 0, told)
+                }
+                if between { n += 1; std.sys.Fs.write("$path.between", [n.to_u8()])? }
+                let ok = false
+                if way == 0 {
+                    let (said, live) = provide { PvtBetween(home) } { plugin_persist(mut apps[who], "demo", 1, kv.clone(), false) }
+                    ok = said
+                    if live is .Some(next) { held[who] = next.clone() }
+                } else if way == 1 {
+                    ok = provide { LauncherPersistence(home, package, "demo") } { plugin_save_turn(home, "demo", false, mut kv) is .Saved }
+                    held[who] = if ok { kv.clone() } else { plugin_load_kv(path) }
+                } else {
+                    ok = plugin_save_revision(home, package, plugin_kind_file("demo", .Values), prev, kv) is .Saved
+                    held[who] = if ok { kv.saved() } else { plugin_load_kv(path) }
+                }
+                assert !(blind && ok)
+                // The third copy wrote when the save came as far as its write.
+                let wrote = between && !std.sys.Fs.exists("$path.between")?
+                if wrote { want.insert("b", n); told += 1 } else if between { std.sys.Fs.remove("$path.between")?; n -= 1 }
+                if ok { told += 1; for key in keys { want.insert(key.clone(), mine) } }
+                let waits = apps[who].live.plugin_root.pending_saves.len()
+                // A change only for a revision that is gone is dropped, all else of plugin_persist waits.
+                let stale = way == 0 && !ok && exact && !blind
+                assert waits == if way == 0 && !ok && !stale { 1u64 } else { 0u64 }
+                if !blind { disk = plugin_load_kv(path) }
+                pvt_step(mut lines, op, "Ends", disk, blind, waits, told)
+                if blind {
+                    std.sys.Fs.remove_tree(path)?
+                    std.sys.Fs.rename("$path.aside", path)?
+                    assert plugin_load_kv(path) == disk
+                    pvt_step(mut lines, op, "Sees1", disk, false, waits, told)
+                }
+                if waits == 1 {
+                    pvt_step(mut lines, op, "Retries", disk, false, 0, told)
+                    plugin_finish_saves(mut apps[who], host, 1)
+                    disk = plugin_load_kv(path)
+                    if pvt_value(disk, keys[0]) == mine { told += 1; for key in keys { want.insert(key.clone(), mine) } }
+                    assert apps[who].live.plugin_root.pending_saves.is_empty()
+                    pvt_step(mut lines, op, "Ends", disk, false, 0, told)
+                }
+                if !ok { held[who] = plugin_load_kv(path) }
+                for key in ["a", "b"] { assert pvt_value(disk, key) == (want.get(key) ?? 0) }
+            }
+            let dir = ".build/values-trace"
+            let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+            assert (try std.sys.write_text("$dir/saves.jsonl", lines)).is_ok()
+        }
+    }
+}

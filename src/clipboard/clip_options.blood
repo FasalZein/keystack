@@ -1,0 +1,122 @@
+/// Clipboard history options are all keyboard commands, including when there is no selected row.
+namespace switchblade
+
+priv fn clip_capture_label(mode: ClipCapture) -> str {
+    match mode {
+        .Saved => "Save Text and Images"
+        .Text => "Save Plain Text Only"
+        .Session => "Keep New Text This Session Only"
+        .Hour => "Keep New Text for 1 Hour or Until Quit"
+    }
+}
+
+priv fn clip_option_rows(st: LauncherState, mut out: Vec<RowAction>) {
+    if st.overlay.paste_deck.open { return }
+    if st.clipboard.unlock is .Failed { .. } { out.push(act_with_divider(act_make(.ClipUnlockRetry, "Try Again", "lock.open", ""))) }
+    if clip_selected_item_idx(st) is .Some(ci) {
+        let e = st.clipboard.items[ci]
+        let images = !part_off(st.overrides.parts, PART_IMAGE_TEXT)
+        if e.files {
+            out.push(act_make(.ClipCopyFiles, "Copy as Files", "doc.on.doc", ""))
+            out.push(act_make(.ClipCopyPaths, "Copy as Paths", "textformat", ""))
+            if !e.indexing && clip_searchable_document(e.text) && (images || !file_ocr_picture(e.text)) && !(st.platform.is_windows() && std.text.lower(e.text).ends_with(".pdf")) {
+                out.push(act_make(.ClipIndexFile, "Search Inside This File Locally This Session", "text.viewfinder", ""))
+            }
+        }
+        if images && e.kind is .Image && !e.ocr_done && !e.indexing {
+            out.push(act_make(.ClipIndexFile, "Recognize and Save Image Text Locally", "text.viewfinder", ""))
+        }
+        out.push(act_make(.ClipPasteStay, "Paste and Return to History", "doc.on.clipboard", ""))
+        clip_bind_entry_actions(mut out, e.id)
+    }
+    if !history_recording_allowed(st.overrides) { return }
+    let on = st.clipboard.recording
+    out.push(act_with_divider(act_make(.ClipPause, if on { "Pause Clipboard History" } else { "Resume Clipboard History" }, if on { "pause" } else { "play" }, "")))
+    for mode in [ClipCapture.Saved, ClipCapture.Text, ClipCapture.Session, ClipCapture.Hour] {
+        let icon = if st.clipboard.capture == mode { "checkmark" } else { "clock" }
+        out.push(act_make(.ClipCaptureMode { mode }, clip_capture_label(mode), icon, ""))
+    }
+    for keep in [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing] {
+        let icon = if st.overrides.clip_keep == keep { "checkmark" } else { "externaldrive" }
+        out.push(act_make(.ClipKeepMode { keep }, "Keep After Quitting: ${keep.label()}", icon, ""))
+    }
+    if !part_off(st.overrides.parts, PART_TRANSFORMS) {
+        out.push(act_make(.ClipPlainDefault, if st.overrides.clip_plain { "Paste with Formatting by Default" } else { "Paste Plain Text by Default" }, "doc.plaintext", ""))
+    }
+}
+
+priv fn app_clip_option(mut st: LauncherState, host: HostHandle, action: RowActionKind, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if action is .ClipUnlockRetry {
+        if clip_unlock_retry(mut st) { app_set_toast(mut st, CLIP_UNLOCKING_TEXT, now) }
+        return ()
+    }
+    if row_actions_off(st) || !history_recording_allowed(st.overrides) { return }
+    let next = st.overrides.clone()
+    match action {
+        .ClipPause => {
+            next.clip_enabled = !st.clipboard.recording
+            next.clip_enabled_set = true
+        }
+        .ClipCaptureMode { mode } => next.clip_capture = mode
+        .ClipKeepMode { keep } => next.clip_keep = keep
+        .ClipPlainDefault => next.clip_plain = !next.clip_plain
+        _ => return
+    }
+    let err = ks_publish_settings(mut st, host, move next, now)
+    if !err.is_empty() { return app_set_toast(mut st, err, now) }
+    if action is .ClipCaptureMode { host_clipboard_sync(host) }
+    st.clipboard.capture = st.overrides.clip_capture
+    if action is .ClipPause { app_set_clip_recording(mut st, host, st.overrides.clip_enabled) }
+    if action is .ClipKeepMode { .. } {
+        clip_keep_apply(mut st)
+        if st.clipboard.save_failed { return () }
+    }
+    let message = match action {
+        .ClipPause => if st.clipboard.recording { "Recording resumed" } else { "Recording paused" }
+        .ClipCaptureMode { .. } => "New copies only · Older clips unchanged"
+        .ClipKeepMode { keep } => clip_keep_toast(keep)
+        _ => if st.overrides.clip_plain { "Plain text by default" } else { "Original formatting by default" }
+    }
+    app_set_toast(mut st, message, now)
+}
+
+/// Drop cached projections too. A stale row must never paste what occupied its index before expiry.
+/// `keep`: the clip that was selected before, so that the selection stays on it.
+priv fn app_clip_removed(mut st: LauncherState, keep: Option<ClipId>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if st.clipboard.edit is .Some(draft) && clip_find_id(st.clipboard.items, draft.id) is .None { st.clipboard.edit = .None }
+    st.rows.retain(|r: DisplayRow| -> bool { !(r.kind is .Clipboard) })
+    if st.mode is .Root && st.selected >= st.rows.len() { st.selected = 0 }
+    // The menu of one clip stays: closed under the fingers, its next Return or Cmd+Backspace would meet another clip.
+    if st.mode is .Root || (st.mode is .Clipboard && actions_clip_payload(st) == 0) { ActionsMenuState.close(mut st.overlay.actions) }
+    paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    if st.mode is .Clipboard {
+        let here = if keep is .Some(id) && clip_find_id(st.clipboard.items, id) is .Some { keep } else { Option<ClipId>.None }
+        app_refresh_clip_keep_local(mut st, here, now_s)
+        app_clamp_clip_selection(mut st)
+    }
+    if st.live.widgets_cfg.is_enabled(.Clipboard) { app_sync_live_widgets(mut st, now_s) }
+    if screen_off(st.overrides.parts, .Clipboard) { return }
+    if app_save_clipboard(mut st) {
+        app_unlink_evicted_clip_files(mut st)
+    } else {
+        app_set_toast(mut st, "Removed from memory only · Could not update saved history", std.sys.Clock.now())
+    }
+    st.dirty = true
+}
+
+priv fn app_clip_expire(mut st: LauncherState, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if st.clipboard.next_expiry_s == 0 || now_s < st.clipboard.next_expiry_s { return }
+    let keep = app_selected_clip_id(st)
+    if ClipboardHistory.prune_expired(mut st.clipboard, now_s) > 0 { app_clip_removed(mut st, keep, now_s) }
+}
+
+priv fn app_clip_quicklink(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now: u64) needs { AppServices, std.sys.Clock } {
+    if row_actions_off(st) || screen_off(st.overrides.parts, .Quicklinks) { return }
+    let ci = clip_selected_item_idx(st) ?? return
+    let e = st.clipboard.items[ci]
+    if !(e.kind is .Link) || !quicklink_url_allowed(e.text) { return app_set_toast(mut st, "Not a supported link", now) }
+    let url = e.text.clone()
+    let title = clip_link_title(e).to_owned()
+    app_open_quicklink_from_page(mut st, mut vs, host, url, title, "", .Clipboard, now)
+    app_set_toast(mut st, "Review before saving", now)
+}

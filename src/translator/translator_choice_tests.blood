@@ -1,0 +1,114 @@
+/// The choice of Apple's translation holds: over a second copy that changes something else, and over a file that cannot be read.
+namespace switchblade
+
+priv fn trc_copy(home: str) -> LauncherState needs { std.sys.Fs } {
+    let st = test_launcher(ViewMode.Translate, false)
+    st.home = home.clone()
+    st.visible = true
+    st.overrides.opencode_enabled = true
+    st.live.translator.src_lang = 1
+    app_tr_load_prefs(mut st)
+    st
+}
+
+test "a copy that changes only a language keeps the service another copy chose, and sends by it" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        for apple in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("sb-tr-choice")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            let a = trc_copy(home)
+            let b = trc_copy(home)
+            a.live.translator.apple_available = true
+            app_exec_translator_action(mut a, host, if apple { RowActionKind.TranslateToggleApple } else { RowActionKind.TranslateToggleFallback }, 0, 5)
+            b.live.translator.awaiting_submit = true
+            app_tr_set_lang(mut b, host, true, 4, 10)
+            let next = trc_copy(home)
+            assert next.live.translator.apple_on_device == apple && next.live.translator.opencode_only == !apple
+            assert next.live.translator.dst_lang == 4
+            if apple {
+                app_set_query_plain(mut b, "my private words")
+                app_tr_translate(mut b, host, 9_000_000_000, false)
+                assert b.live.translator.engine is TrEngine.Apple && HttpSimControl.requests().len() == 0
+                // The first copy still turns it off, and a language changed elsewhere does not turn it on again.
+                app_exec_translator_action(mut a, host, RowActionKind.TranslateToggleApple, 0, 20)
+                app_tr_set_lang(mut b, host, true, 5, 30)
+                assert !trc_copy(home).live.translator.apple_on_device
+            }
+        }
+    } }
+}
+
+test "an Apple file that cannot be read sends nothing until the person chooses again, and the page says why" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        for raw in ["v1\ton\tany\r\n", "v1\toff\tany", "v2\tsomething\n", "", "\u{0}", "folder"] {
+            let td = std.r#test.TempDir.with_prefix("sb-tr-closed")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            let path = host_data_path(home, TR_APPLE_FILE)
+            assert host_write_private_data(home, TR_PREFS_FILE, "v1\ten\tde\n")
+            // One copy was open before the file broke, the other starts after.
+            let before = trc_copy(home)
+            if raw == "folder" { std.sys.Fs.create_dir_mode(path, 448)? } else { assert host_write_private_data(home, TR_APPLE_FILE, raw) }
+            HttpSimControl.reset()
+            let started = trc_copy(home)
+            let copies = [move before, trc_copy(home)]
+            for st in mut copies {
+                app_set_query_plain(mut st, "my private words")
+                app_tr_translate(mut st, host, 9_000_000_000, false)
+                assert HttpSimControl.requests().len() == 0
+                assert st.live.translator.status == TrStatus.Failed && st.live.translator.error.contains("can’t be read")
+                for act in build_translator_actions(st.live.translator, st.query) { assert !(act.kind is .OpenUrl | .TranslateToggleFallback) }
+            }
+            // Turned off is a choice too: OpenCode only.
+            app_exec_translator_action(mut started, host, RowActionKind.TranslateToggleApple, 0, 10)
+            assert !started.live.translator.apple_on_device && started.live.translator.opencode_only
+            app_set_query_plain(mut started, "my words")
+            app_tr_translate(mut started, host, 9_000_000_000, false)
+            assert HttpSimControl.requests().len() == 1 && started.live.translator.engine is TrEngine.OpenCode
+            if raw != "folder" { assert std.sys.Fs.read_text(path)? == "v1\toff\topencode-only\n" }
+        }
+    } }
+}
+
+test "with a service file that cannot be read, the menu offers the choice by keys, sends nothing by it and writes a fresh file" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Http.Sim } {
+        let host = HostHandle { raw: 1 }
+        // The languages' file is readable, missing or broken too; a folder in the place of the file cannot be replaced.
+        for raw in ["v2\tsomething\n", "", "\u{0}", "folder"] {
+            for langs in ["v1\ten\tde\n", "", "v9\n"] {
+                for apple in [true, false] {
+                    let td = std.r#test.TempDir.with_prefix("sb-tr-again")?
+                    defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                    let home = resolve_store_home("/unused", td.path().clone())
+                    let path = host_data_path(home, TR_APPLE_FILE)
+                    assert host_write_private_data(home, TR_PREFS_FILE, langs) || langs.is_empty()
+                    if raw == "folder" { std.sys.Fs.create_dir_mode(path, 448)? } else { assert host_write_private_data(home, TR_APPLE_FILE, raw) }
+                    HttpSimControl.reset()
+                    let st = trc_copy(home)
+                    let vs = LauncherViewState.new()
+                    app_set_query_plain(mut st, "my private words")
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 9_000_000_000)
+                    assert st.live.translator.apple_unreadable && st.live.translator.status == TrStatus.Failed
+                    let hints = tr_footer_hints(st.live.translator, st.query)
+                    assert hints[hints.len() - 1].label == "Actions" && !hints.any(|h: FooterHint| -> bool { h.label == "Retry" })
+                    app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 9_000_000_100)
+                    assert st.overlay.actions.open && st.overlay.actions.filtered[0].title == "Use Apple (on-device)" && st.overlay.actions.filtered[1].title == "Use OpenCode Only"
+                    assert !st.overlay.actions.filtered.any(|a: RowAction| -> bool { a.kind is .TranslateToggleApple | .TranslateRun })
+                    if !apple { app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 9_000_000_200) }
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 9_000_000_300)
+                    assert HttpSimControl.requests().len() == 0 && !st.overlay.actions.open
+                    assert !st.live.translator.apple_unreadable && st.live.translator.apple_on_device == apple && st.live.translator.opencode_only
+                    if raw == "folder" { assert st.overlay.toast.contains("Applies until you quit"); continue }
+                    assert std.sys.Fs.read_text(path)? == if apple { "v1\ton\topencode-only\n" } else { "v1\toff\topencode-only\n" }
+                    // The other file is never written over while it cannot be read.
+                    if langs == "v9\n" { assert std.sys.Fs.read_text(host_data_path(home, TR_PREFS_FILE))? == langs }
+                    let next = trc_copy(home)
+                    assert !next.live.translator.apple_unreadable && next.live.translator.apple_on_device == apple && next.live.translator.opencode_only
+                }
+            }
+        }
+    } }
+}

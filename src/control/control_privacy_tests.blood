@@ -1,0 +1,154 @@
+/// The one privacy list: every control op and MCP tool is placed, and private answers are refused
+/// on live instances that hide private data. Kept small: it must not pull the control_tests fixtures.
+namespace switchblade
+
+priv fn privacy_live_state(allow_private: bool) -> LauncherState {
+    let st = LauncherState { headless: true, demo: false, idx: SearchIndex.from_entries([]), mode: ViewMode.Root }
+    st.rt.allow_private = allow_private
+    st.catalog.quicklinks = demo_quicklinks()
+    LogRing.push(mut st.logs, "open failed: /Users/someone/secret-diary.txt")
+    st
+}
+
+test "every MCP tool names a control op that the privacy list places" {
+    let private_ops: Vec<str> = []
+    for i in 0..MCP_TOOLS.len() {
+        let op_str = if MCP_TOOLS[i].op == "current_view" { "status" } else { MCP_TOOLS[i].op.clone() }
+        let op = control_parse_op(op_str)
+        assert op != ControlOp.Unknown
+        if ctl_op_privacy(op) is .Gated | .SavedFiles { private_ops.push(op_str) }
+    }
+    let wanted: Vec<str> = ["logs.tail", "active_tab", "quicklinks.list", "quicklinks.save_tab", "snippets.list"]
+    for w in wanted { assert private_ops.contains(w) }
+    assert private_ops.len() == wanted.len()
+}
+
+test "private ops are refused only while private data is hidden" {
+    let ops: Vec<ControlOp> = [ControlOp.LogsTail, ControlOp.ActiveTab, ControlOp.QuicklinksList, ControlOp.QuicklinksSaveTab, ControlOp.SnippetsList]
+    for op in ops {
+        assert ctl_privacy_refusal(op, true, true) is .Some
+        assert ctl_privacy_refusal(op, false, true) is .None
+    }
+    assert ctl_privacy_refusal(ControlOp.ActiveTab, false, false) is .Some
+    assert ctl_privacy_refusal(ControlOp.QuicklinksList, false, false) is .None
+    assert ctl_privacy_refusal(ControlOp.QuicklinksList, true, false) is .Some
+    assert ctl_privacy_refusal(ControlOp.SnippetsList, true, false) is .Some
+    assert ctl_privacy_refusal(ControlOp.Status, true, true) is .None
+    assert ctl_privacy_refusal(ControlOp.Inspect, true, false) is .None
+}
+
+test "live control socket tells no logs, tab or quicklinks without --allow-private" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = privacy_live_state(false)
+            assert st.redacts_private()
+            for op in ["logs.tail", "active_tab", "quicklinks.list", "snippets.list"] {
+                let reply = ctl_dispatch_live(mut st, mut vs, host, ctl_op_req_json(op), 100)
+                assert !ctl_response_is_ok(reply) && reply.contains("privacy_gate")
+                assert !reply.contains("secret-diary")
+            }
+            let open = privacy_live_state(true)
+            let logs = ctl_dispatch_live(mut open, mut vs, host, ctl_op_req_json("logs.tail"), 200)
+            assert ctl_response_is_ok(logs) && logs.contains("secret-diary")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut open, mut vs, host, ctl_op_req_json("quicklinks.list"), 300))
+            assert !ctl_response_is_ok(ctl_dispatch_offline("", ctl_op_req_json("active_tab")))
+        }
+    }
+}
+
+test "inspect and screenshot treat file, quicklink, tab and timer rows as private" {
+    let private_rows: Vec<DisplayRow> = [
+        DisplayRow { kind: DisplayRowKind.Entry, title: "secret-diary.txt", subtitle: "", kind_label: "File", copy_text: "" },
+        DisplayRow { kind: DisplayRowKind.Quicklink, title: "Bank", subtitle: "", kind_label: "Quicklink", copy_text: "" },
+        DisplayRow { kind: DisplayRowKind.BrowserTab, title: "Inbox", subtitle: "", kind_label: "Tab", copy_text: "" },
+        DisplayRow { kind: DisplayRowKind.Timer, title: "Call doctor", subtitle: "", kind_label: "Timer", copy_text: "" },
+    ]
+    for r in private_rows { assert ui_root_row_redacts(r) }
+    assert !ui_root_row_redacts(DisplayRow { kind: DisplayRowKind.App, title: "Safari", subtitle: "", kind_label: "Application", copy_text: "" })
+    let st = LauncherState { headless: true, demo: false, idx: SearchIndex.from_entries([]), mode: ViewMode.Root }
+    st.rows = private_rows
+    assert root_has_private_row(st)
+}
+
+
+test "search and run tell no quicklink without --allow-private" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = privacy_live_state(false)
+            st.catalog.quicklinks = merge_quicklinks_tsv("bankq\tMy Secret Bank\thttps://bank.example.com/acct-4711\tbook\tSafari\n")
+            let s = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"search\",\"query\":\"bankq\"}", 200)
+            assert ctl_response_is_ok(s)
+            assert !s.contains("acct-4711") && !s.contains("Secret Bank")
+            assert s.contains("--allow-private")
+            let r = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"run\",\"query\":\"bankq\"}", 300)
+            assert !ctl_response_is_ok(r) && r.contains("privacy_gate")
+            assert !r.contains("acct-4711") && !r.contains("Secret Bank")
+            let open = privacy_live_state(true)
+            open.catalog.quicklinks = merge_quicklinks_tsv("bankq\tMy Secret Bank\thttps://bank.example.com/acct-4711\tbook\tSafari\n")
+            let s2 = ctl_dispatch_live(mut open, mut vs, host, "{\"op\":\"search\",\"query\":\"bankq\"}", 400)
+            assert s2.contains("acct-4711") && !s2.contains("--allow-private")
+        }
+    }
+}
+
+test "offline arm tells no quicklink unless --allow-private" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_priv_offline")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let add = ctl_req_json("quicklinks.add", CtlQuicklinkAddArgs { keyword: "bankq", url: "https://bank.example.com/acct-4711", name: "My Secret Bank", symbol: "book", app: "Safari" })
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, add))
+            let listed = ctl_dispatch_offline(home, ctl_op_req_json("quicklinks.list"))
+            assert listed.contains("privacy_gate") && !listed.contains("acct-4711")
+            let s = ctl_dispatch_offline(home, "{\"op\":\"search\",\"query\":\"bankq\"}")
+            assert !s.contains("acct-4711") && !s.contains("Secret Bank") && s.contains("--allow-private")
+            assert ctl_dispatch_offline_as(home, ctl_op_req_json("quicklinks.list"), true).contains("acct-4711")
+        }
+    }
+}
+
+test "inspect quicklinks and tabs tells nothing without --allow-private" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc, AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = privacy_live_state(false)
+            st.catalog.quicklinks = merge_quicklinks_tsv("bankq\tMy Secret Bank\thttps://bank.example.com/acct-4711\tbook\tSafari\n")
+            let i = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"inspect\",\"mode\":\"quicklinks\"}", 300)
+            assert ctl_response_is_ok(i) && !i.contains("acct-4711") && !i.contains("Secret Bank")
+            assert ui_mode_redacts(st)
+            st.mode = ViewMode.Tabs
+            assert ui_mode_redacts(st)
+        }
+    }
+}
+
+test "only the person's --allow-private opens the offline CLI and MCP" {
+    let args: Vec<str> = ["--allow-private", "ctl", "quicklinks", "list"]
+    assert cli_take_allow_private(mut args) && args.len() == 3 && args[0] == "ctl"
+    let late: Vec<str> = ["ctl", "search", "--allow-private"]
+    assert !cli_take_allow_private(mut late) && late.len() == 3
+    let mcp_args: Vec<str> = ["mcp", "--allow-private"]
+    assert cli_take_allow_private(mut mcp_args) && mcp_args.len() == 1
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_priv_cli")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let add = ctl_req_json("quicklinks.add", CtlQuicklinkAddArgs { keyword: "bankq", url: "https://bank.example.com/acct-4711", name: "My Secret Bank" })
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, add))
+            let list = ctl_op_req_json("quicklinks.list")
+            assert ctl_send_to_or_offline(home, "", list).contains("privacy_gate")
+            assert ctl_send_to_or_offline_as(home, "", list, true).contains("acct-4711")
+            let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_quicklinks_list\",\"arguments\":{}}}"
+            let shut = mcp_handle_line(home, "", call) ?? ""
+            assert shut.contains("privacy_gate") && !shut.contains("acct-4711")
+            assert (mcp_handle_client_as(home, "", call, .Legacy, "", true) ?? "").contains("acct-4711")
+        }
+    }
+}

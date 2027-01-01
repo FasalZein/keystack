@@ -1,0 +1,91 @@
+/// Keep opaque rows byte-for-byte (including CRLF and the missing final newline).
+/// Only regenerate rows that belong to this version. Headerless files stay so.
+namespace switchblade
+
+priv const SAVED_NEWER: str = "File from a newer Keystack"
+
+priv fn saved_newer(name: str, raw: str) -> bool {
+    for row in std.text.split(raw, "\n") {
+        let line = std.text.trim(row)
+        if line.is_empty() { continue }
+        if name == WIN_LAYOUTS_FILE && line == WIN_LAYOUTS_TSV_HEADER { return false }
+        if name == WIN_PROJECTS_FILE && line == WIN_PROJECTS_HEADER { return false }
+        if name == OWN_PREFS && line == "reopen-v1" { return false }
+        if name == "calc-history.tsv" && line == CALC_HISTORY_HEADER { return false }
+        if name == TIMERS_FILE && (line == TIMERS_TSV_HEADER || line == "KNIFE_TIMERS_V1") { return false }
+        let low = std.text.lower(line)
+        if low.starts_with("#") {
+            if low.starts_with("# version") || low.starts_with("# keystack_") || low.starts_with("# switchblade_") { return true }
+            continue
+        }
+        if low.starts_with("reopen-v") || low.starts_with("version\t") || low.starts_with("version ") { return true }
+        let tag = std.text.split(low, "\t")[0]
+        if tag.starts_with("v") && parse_u64(tag[1..tag.len()]) is .Some { return true }
+        if tag.starts_with("switchblade_") || tag.starts_with("keystack_") { return tag.contains("_v") }
+        // A row tag such as PROJECT_V2 followed by fields is not a header.
+        return !low.contains("\t") && (low.contains("-v") || low.contains("_v"))
+    }
+    false
+}
+
+priv fn saved_known_row(name: str, line: str) -> bool {
+    if line.is_empty() { return true }
+    if name == OWN_PREFS { return line == "reopen-v1" || own_place(line) is .Some }
+    if name == "note-pins.tsv" {
+        for token in std.text.split_whitespace(line) { if parse_u64(token) is .None { return false } }
+        return true
+    }
+    if name == "calendar-scope.tsv" { return calendar_rules(line).len() == 1 }
+    if name == TIMERS_FILE { return timers_known_row(line) }
+    if name == OVERRIDES_FILE { return ov_known_row(line) }
+    if name == "meeting-choices.tsv" { return meeting_row(line) is .Some }
+    let f = std.text.split(line, "\t")
+    if name == EMOJI_FAVORITES_FILE {
+        // Decode reads the glyph of any row, extra columns or not: such a row is read, so it can be removed.
+        return line == EMOJI_FAVORITES_TSV_HEADER || emoji_tone_row(line) is .Some || emoji_favorite_glyph_valid(std.text.trim(tsv_unescape(f[0])))
+    }
+    if name == EMOJI_COMBOS_FILE {
+        return line == EMOJI_COMBOS_TSV_HEADER ||
+            (f.len() == 2 && emoji_combo_run(tsv_unescape(f[0])).len() > 0 && std.text.trim(tsv_unescape(f[1])).len() > 0)
+    }
+    if name == WIN_PROJECTS_FILE { return line == WIN_PROJECTS_HEADER || (f[0] == "PROJECT_V1" && win_project_decode(f) is .Some) }
+    if name != WIN_LAYOUTS_FILE { return false }
+    line == WIN_LAYOUTS_TSV_HEADER || line == "REPEAT_DISPLAY_V1" || line == "START_V1" ||
+        ((f[0] == "L" || f[0] == "POSITION_V1") && f.len() == 3) || (f[0] == "S" && f.len() == 9) ||
+        (f[0] == "OPEN_V1" && f.len() == 2)
+}
+
+priv fn saved_merge(name: str, old: str, next: str) -> str {
+    let out = next.clone()
+    let pos: u64 = 0
+    for row in std.text.split(old, "\n") {
+        pos = pos + row.len()
+        if !saved_known_row(name, strip_cr(row)) {
+            if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+            out.push(row)
+            if pos < old.len() { out.push("\n") }
+        }
+        pos = pos + 1
+    }
+    out
+}
+
+/// The window pair uses the same merge inside its longer operation lock.
+priv fn save_preferences(home: str, name: str, next: str) -> Option<str> needs { Store, std.sys.Fs } {
+    let failure = if name == "calendar-scope.tsv" { "Could not save calendar choices" }
+        else if name == "meeting-choices.tsv" { "Could not save meeting choices" }
+        else if name == OWN_PREFS { "Window settings not saved" }
+        else { "Pin not saved" }
+    let lock = host_try_commit_lock(home, name) ?? return .Some(failure.clone())
+    defer std.sys.Fs.close_quiet(move lock)
+    let data = name == "calendar-scope.tsv" || name == "meeting-choices.tsv"
+    let path = if data { host_data_path(home, name) } else { host_resolve_config_target(home, name) ?? return .Some(failure.clone()) }
+    let old = match Store.read_private_checked(path) {
+        .Text { text } => text
+        .Missing => ""
+        .Failed => return .Some(failure.clone())
+    }
+    if saved_newer(name, old) { return .Some(SAVED_NEWER) }
+    if !Store.write_private(path, saved_merge(name, old, next)) { return .Some(failure.clone()) }
+    .None
+}

@@ -1,0 +1,262 @@
+/// The document stays plain UTF-8. Only recognized snippet tokens on visible
+/// rows become chips, and chip padding participates in caret/selection layout.
+namespace switchblade
+
+priv const EDITOR_PAD_X: f32 = FORM_FIELD_PAD
+priv const EDITOR_PAD_Y: f32 = 12.0
+priv const EDITOR_LINE_H: f32 = 20.0
+priv const EDITOR_CHIP_PAD: f32 = 5.0
+priv const EDITOR_WINDOW: u64 = 384
+
+@budget(max_heap_allocs: 0)
+priv fn editor_window(s: str, start: u64, end: u64, caret: u64) -> (u64, u64) {
+    let at = if caret >= start && caret <= end { caret } else { start }
+    let left = if at - start > EDITOR_WINDOW { utf8_floor(s, at - EDITOR_WINDOW) } else { start }
+    (left, utf8_floor(s, std.num.min(end, at + EDITOR_WINDOW)))
+}
+
+/// Exclude arbitrary code blocks, shell braces and unfinished placeholders.
+priv fn editor_token_end(s: str, i: u64) -> Option<u64> {
+    if snippet_parse_placeholder(s, i) is .Some(p) { return .Some(p.end) }
+    if tpl_parse_arg(s, i) is .Some(a) { return .Some(a.end) }
+    .None
+}
+
+/// Return a plain span up to the next chip, or the chip at 'from'.
+priv fn editor_span(s: str, from: u64) -> (u64, bool) {
+    let at = from
+    while at < s.len() {
+        let brace = find_byte_at(s, '{', at) ?? break
+        if editor_token_end(s, brace) is .Some(end) {
+            if brace == from { return (end, true) }
+            return (brace, false)
+        }
+        at = brace + 1
+    }
+    (s.len(), false)
+}
+
+priv fn editor_advance(line: str, pos: u64) -> f32 needs { TextMeasure } {
+    let i: u64 = 0
+    let x: f32 = 0.0
+    while i < pos && i < line.len() {
+        let (end, chip) = editor_span(line, i)
+        if chip { x += EDITOR_CHIP_PAD }
+        x += view_text_w(line[i..std.num.min(end, pos)], TYPE_BODY, 4)
+        if chip && pos >= end { x += EDITOR_CHIP_PAD }
+        i = end
+    }
+    x
+}
+
+/// Code retains snippet chips. Prose is one proportional run, including
+/// literal braces and Markdown. Paint, scroll, hit testing and selection
+/// share the same advances and the same bounded view into long lines.
+@derive(Copy)
+priv enum EditorFace { Snippet, Literal, Prose }
+
+priv fn editor_x(face: EditorFace, line: str, pos: u64) -> f32 needs { TextMeasure } {
+    if !(face is .Prose) { return editor_advance(line, pos) }
+    let w = view_text_w(line[0..pos], TYPE_ROW, 0)
+    if chat_paragraph_rtl(line) { view_text_w(line, TYPE_ROW, 0) - w } else { w }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_top(s: str, start: u64, n: u64) -> u64 {
+    let top = start
+    for _ in 1..n {
+        if top == 0 { break }
+        top = editor_start(s, top - 1)
+    }
+    top
+}
+
+priv fn editor_scroll(cx: f32, width: f32) -> f32 { std.num.max(0.0, cx - width + 6.0) }
+
+priv fn editor_prose_hit(r: ui.Rect, e: ControlEditor, x: f32, y: f32) -> u64 needs { TextMeasure } {
+    editor_prose_hit_from(r, e, x, y, .None)
+}
+
+priv fn editor_prose_hit_from(r: ui.Rect, e: ControlEditor, x: f32, y: f32, first: Option<u64>) -> u64 needs { TextMeasure } {
+    let s = e.doc.text()
+    let viewport = r.inset_xy(EDITOR_PAD_X, EDITOR_PAD_Y)
+    let n = (viewport.h / EDITOR_LINE_H).to_u64()
+    if n == 0 { return e.selection.caret }
+    let pos = e.selection.caret
+    let start = editor_start(s, pos)
+    let top = first ?? editor_top(s, start, n)
+    let row = (std.num.max(0.0, y - viewport.y) / EDITOR_LINE_H).to_u64()
+    for _ in 0..std.num.min(row, n - 1) {
+        let end = find_byte_at(s, '\n', top) ?? return s.len()
+        top = end + 1
+    }
+    let (a, b) = editor_window(s, top, editor_end(s, top), pos)
+    let line = s[a..b]
+    let scroll = if top == start { editor_scroll(editor_x(.Prose, line, pos - a), viewport.w) } else { 0.0 }
+    let local = x - viewport.x + scroll
+    let rtl = chat_paragraph_rtl(line)
+    let i: u64 = 0
+    let left = editor_x(.Prose, line, i)
+    while i < line.len() {
+        let next = std.text.next_grapheme(line, i)
+        let right = editor_x(.Prose, line, next)
+        let mid = (left + right) * 0.5
+        if (rtl && local > mid) || (!rtl && local < mid) { break }
+        i = next
+        left = right
+    }
+    a + i
+}
+
+/// TextRun takes sRGB bytes; Ember quad roles are linear P3.
+priv fn editor_token_text(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, token: str) {
+    let c = form_color(vs, if vs.th.colors is .Some { .TokenText } else { .T1 })
+    let rgb = std.simd.f16x4.to_array(uh_p3_to_srgb_premul(uh_half4(c.r, c.g, c.b, c.a)))
+    let red = (linear_to_srgb(rgb[0].to_f32()) * 255.0).round().to_u8()
+    let green = (linear_to_srgb(rgb[1].to_f32()) * 255.0).round().to_u8()
+    let blue = (linear_to_srgb(rgb[2].to_f32()) * 255.0).round().to_u8()
+    let (off, len) = view_push_text(mut vs.text, token)
+    encode_text_run(mut vs.buffers, r, clip, off, len, TYPE_BODY, 4, 0, red, green, blue, view_fade_a8(255, vs.fade))
+}
+
+priv fn editor_ink(mut vs: LauncherViewState, row: ui.Rect, clip: ui.Rect, line: str, state: State) needs { TextMeasure } {
+    let i: u64 = 0
+    let x = row.x
+    let ink = if line.starts_with("# ") { Ink.Quiet } else { Ink.Text }
+    while i < line.len() && x < clip.right() {
+        let (end, chip) = editor_span(line, i)
+        let width = view_text_w(line[i..end], TYPE_BODY, 4)
+        let pad = if chip { EDITOR_CHIP_PAD } else { 0.0 }
+        let run = ui.Rect.new(x + pad, row.y, width + 3.0, row.h)
+        if run.right() >= clip.x {
+            if chip {
+                // Keep the logical advance for selection and hits; draw the chip inside it.
+                let box = ui.Rect.new(x, row.y + 1.0, width + 2.0 * pad, row.h - 2.0).inset_xy(FORM_CARET_W, 0.0)
+                let custom = vs.th.colors is .Some
+                view_box(mut vs, box, clip, ROOT_KEY_RADIUS, EMBER_RING_W,
+                    form_color(vs, if custom { .TokenChip } else { .Selection }), form_color(vs, if custom { .TokenRing } else { .FieldRing }))
+                editor_token_text(mut vs, run, clip, line[i..end])
+            } else {
+                form_glyphs(mut vs, run, clip, line[i..end], size: TYPE_BODY, weight: 4, ink: ink, state: state)
+            }
+        }
+        x += width + 2.0 * pad
+        i = end
+    }
+}
+
+priv fn editor_band(mut vs: LauncherViewState, row: ui.Rect, clip: ui.Rect, line: str, start: u64,
+    sel: ui.FieldSelection, underline: bool, face: EditorFace) needs { TextMeasure } {
+    let end = start + line.len()
+    if sel.empty() || sel.end() <= start || sel.start() > end { return }
+    let x0 = editor_x(face, line, std.num.max(sel.start(), start) - start)
+    let x1 = editor_x(face, line, std.num.min(sel.end(), end) - start)
+    let extra: f32 = if sel.end() > end { 4.0 } else { 0.0 }
+    let span = row.offset(std.num.min(x0, x1), 0.0).with_w((x1 - x0).abs() + extra)
+    if underline {
+        view_fill(mut vs, span.offset(0.0, row.h - 1.0).with_h(1.0), clip, 0.0, form_color(vs, .Accent))
+    } else {
+        view_fill(mut vs, span, clip, 2.0, form_text_selection(vs))
+    }
+}
+
+priv fn editor_rows(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, s: str, sel: ui.FieldSelection,
+    marked: ui.FieldSelection, state: State) needs { TextMeasure } {
+    editor_rows_with_face(mut vs, r, clip, s, sel, marked, state, .Snippet)
+}
+
+priv fn editor_rows_with_face(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, s: str, sel: ui.FieldSelection,
+    marked: ui.FieldSelection, state: State, face: EditorFace) needs { TextMeasure } {
+    editor_rows_from(mut vs, r, clip, s, sel, marked, state, face, .None)
+}
+
+priv fn editor_rows_from(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, s: str, sel: ui.FieldSelection,
+    marked: ui.FieldSelection, state: State, face: EditorFace, first_line: Option<u64>) needs { TextMeasure } {
+    let viewport = r.inset_xy(EDITOR_PAD_X, EDITOR_PAD_Y)
+    // Prose emits only complete rows. Clip horizontal scrolling only; the
+    // full-height text mask is not a vertically feathered list viewport.
+    let mask = if face is .Prose { ui.Rect.new(viewport.x, clip.y, viewport.w, clip.h) } else { viewport }
+    let bounds = slab_clip_intersect(mask, clip)
+    let n = (viewport.h / EDITOR_LINE_H).to_u64()
+    let focus = state is .Focus
+    let pos = if focus { sel.caret } else { 0 }
+    let start = editor_start(s, pos)
+    let top = first_line ?? editor_top(s, start, n)
+    let first = top
+    let last = top
+    let longest = viewport.w
+    let horizontal: f32 = 0.0
+    for i: u64 in 0..n {
+        let end = editor_end(s, top)
+        let (a, b) = editor_window(s, top, end, pos)
+        let active = focus && top == start
+        let cx = if active { editor_x(face, s[a..b], pos - a) } else { 0.0 }
+        let scroll = editor_scroll(cx, viewport.w)
+        last = end
+        let width = if face is .Prose { view_text_w(s[a..b], TYPE_ROW, 0) } else { editor_advance(s[a..b], b - a) }
+        let ratio = (end - top).to_f32() / std.num.max(1.0, (b - a).to_f32())
+        longest = std.num.max(longest, width * ratio)
+        if active && end > top { horizontal = scroll + width * (a - top).to_f32() / std.num.max(1.0, (b - a).to_f32()) }
+        let row = viewport.with_h(EDITOR_LINE_H).offset(-scroll, i.to_f32() * EDITOR_LINE_H)
+        if focus {
+            editor_band(mut vs, row, bounds, s[a..b], a, sel, false, face)
+            editor_band(mut vs, row, bounds, s[a..b], a, marked, true, face)
+        }
+        if face is .Prose {
+            form_glyphs(mut vs, row.with_w(width + 4.0), bounds, s[a..b], size: TYPE_ROW, state: state)
+        } else if face is .Literal {
+            form_glyphs(mut vs, row.with_w(width + 4.0), bounds, s[a..b], size: TYPE_BODY, weight: 4, state: state)
+        } else { editor_ink(mut vs, row, bounds, s[a..b], state) }
+        if active && sel.empty() { form_caret(mut vs, row, bounds, row.x + cx, false) }
+        let newline = find_byte_at(s, '\n', end) ?? break
+        top = newline + 1
+    }
+    // A bounded viewport: the thumb moves with the visible byte range; a
+    // horizontal rail signals more columns without introducing a soft wrap.
+    if first > 0 || last < s.len() {
+        let h = std.num.max(12.0, viewport.h * (last - first).to_f32() / s.len().to_f32())
+        let fraction = first.to_f32() / std.num.max(1.0, (first + s.len() - last).to_f32())
+        let thumb = ui.Rect.new(r.right() - 7.0, viewport.y + (viewport.h - h) * fraction, 3.0, h)
+        view_fill(mut vs, thumb, clip, 1.5, form_color(vs, .Rim))
+    }
+    if longest > viewport.w {
+        let w = std.num.max(12.0, viewport.w * viewport.w / longest)
+        let x = viewport.x + (viewport.w - w) * std.num.min(1.0, horizontal / (longest - viewport.w))
+        view_fill(mut vs, ui.Rect.new(x, r.bottom() - 7.0, w, 3.0), clip, 1.5, form_color(vs, .Rim))
+    }
+}
+
+pub fn view_control_editor(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, e: ControlEditor, state: State) needs { TextMeasure } {
+    editor_with_face(mut vs, r, clip, e, state, .Snippet)
+}
+
+priv fn editor_with_face(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, e: ControlEditor, state: State, face: EditorFace) needs { TextMeasure } {
+    form_shell(mut vs, r, clip, state: state)
+    editor_inside(mut vs, r, clip, e, state, face)
+}
+
+/// The field of a page that is one large text. In light it is paler than the page's cards, no dark slab: its
+/// ring, not its fill, says that the keys go here. With more contrast it stays pale and gets the strong outline.
+priv fn editor_page_shell(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, state: State) {
+    if !(vs.th.mode is .Light) { form_shell(mut vs, r, clip, state: state); return }
+    if vs.more_contrast {
+        view_layer_box(mut vs, r, clip, LAYER_BASE, EMBER_FIELD_RADIUS, ember_focus_w(.Light, true), form_color(vs, .Card), form_field_edge(vs))
+        return
+    }
+    let rest = form_color(vs, .FieldRing)
+    let ring = if state is .Focus { ui.Color { a: 0.30, ..rest } } else { rest }
+    view_layer_box(mut vs, r, clip, LAYER_BASE, EMBER_FIELD_RADIUS, EMBER_RING_W, form_color(vs, .Card), ring)
+}
+
+/// The words, selection and caret of an editor whose box is drawn already.
+priv fn editor_inside(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, e: ControlEditor, state: State, face: EditorFace) needs { TextMeasure } {
+    if state is .Focus && e.ime.marked_line.len() > 0 {
+        let from = e.selection.start()
+        let (shown, end, _) = ti_replace_sel(e.doc.text(), e.selection.caret, e.selection.anchor, e.ime.marked_line)
+        let marked = ui.FieldSelection { anchor: from, caret: end }
+        let clause = ui.FieldSelection { anchor: from + e.ime.clause.anchor, caret: from + e.ime.clause.caret }
+        editor_rows_with_face(mut vs, r, clip, shown, clause, marked, state, face)
+    } else {
+        editor_rows_with_face(mut vs, r, clip, e.doc.text(), e.selection, ui.FieldSelection {}, state, face)
+    }
+}

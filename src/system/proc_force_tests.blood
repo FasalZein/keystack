@@ -1,0 +1,110 @@
+namespace switchblade
+
+priv fn pf_send(f: StopFlow, p: ProcFacts) -> (StopFlow, StopEffect) {
+    let (a, _) = stop_step(f, StopEvent.Confirm, PM_ME)
+    stop_step(a, StopEvent.Fresh(.Some(pm_copy(p))), PM_ME)
+}
+
+test "Force Quit after a stop failed re-checks the same process, then kills it" {
+    let p = pm_ok(900, 55, 0)
+    let (a, _) = stop_step(stop_flow_new(), StopEvent.Review(pm_copy(p)), PM_ME)
+    let (b, _) = pf_send(a, p)
+    let (failed, _) = stop_step(b, StopEvent.SendDone(.NoGracefulWay), PM_ME)
+    assert failed.phase == .Failed && !failed.force && failed.message.contains("Force Quit")
+    let (forced, none) = stop_step(failed, StopEvent.ReviewForce(pm_copy(p)), PM_ME)
+    assert forced.phase == .Reviewed && forced.force && none is StopEffect.Nothing
+    let (confirming, read) = stop_step(forced, StopEvent.Confirm, PM_ME)
+    assert confirming.force && read is StopEffect.ReadAgain(pid) && pid == 900
+    let (sending, kill) = stop_step(confirming, StopEvent.Fresh(.Some(pm_copy(p))), PM_ME)
+    assert sending.phase == .Sending && sending.force
+    assert kill is StopEffect.SendKill(kp, ks) && kp == 900 && ks == 55
+    // A late plain review while the kill is out leaves the forced flow alone.
+    let (still, _) = stop_step(sending, StopEvent.Review(pm_copy(p)), PM_ME)
+    assert still.phase == .Sending && still.force
+    let (asked, watch) = stop_step(sending, StopEvent.SendDone(.Sent), PM_ME)
+    assert asked.phase == .AskedToStop && asked.force && watch is StopEffect.Watch
+    let (gone, _) = stop_step(asked, StopEvent.Fresh(.None), PM_ME)
+    assert gone.phase == .Exited
+    let (denied, _) = stop_step(sending, StopEvent.SendDone(.Denied), PM_ME)
+    assert denied.phase == .Failed && denied.message == "The system didn't allow Force Quit."
+}
+
+test "Force Quit of an ignored request needs the same pid and start, and a changed process is refused" {
+    let p = pm_ok(900, 55, 1)
+    let (a, _) = stop_step(stop_flow_new(), StopEvent.Review(pm_copy(p)), PM_ME)
+    let (b, _) = pf_send(a, p)
+    let (asked, _) = stop_step(b, StopEvent.SendDone(.Sent), PM_ME)
+    assert asked.phase == .AskedToStop && !asked.force
+    let reused = pm_copy(p)
+    reused.start_us = .Some(56)
+    let (refused, eff) = stop_step(asked, StopEvent.ReviewForce(pm_copy(reused)), PM_ME)
+    assert refused.phase == .Refused && refused.refusal == .Some(ProcRefusal.Reused) && eff is StopEffect.Nothing
+    let other = pm_copy(p)
+    other.pid = 901
+    let (refused2, _) = stop_step(asked, StopEvent.ReviewForce(other), PM_ME)
+    assert refused2.phase == .Refused
+    let (forced, _) = stop_step(asked, StopEvent.ReviewForce(pm_copy(p)), PM_ME)
+    assert forced.phase == .Reviewed && forced.force
+    // Reused between the forced review and its confirmation: nothing is sent.
+    let (c, _) = stop_step(forced, StopEvent.Confirm, PM_ME)
+    let (changed, none) = stop_step(c, StopEvent.Fresh(.Some(reused)), PM_ME)
+    assert changed.phase == .Refused && none is StopEffect.Nothing
+    let (gone, none2) = stop_step(c, StopEvent.Fresh(.None), PM_ME)
+    assert gone.phase != .Sending && none2 is StopEffect.Nothing
+    // Cancel ends the forced review, and a plain review after it is plain again.
+    let (cancelled, _) = stop_step(forced, StopEvent.Cancel, PM_ME)
+    assert cancelled.phase == .Listed && !cancelled.force
+    let (plain, _) = stop_step(cancelled, StopEvent.Review(pm_copy(p)), PM_ME)
+    let (_, term) = pf_send(plain, p)
+    assert term is StopEffect.SendTerm
+}
+
+test "Force Quit never reaches Keystack itself or a process of another user" {
+    for case in 0..2 {
+        let p = pm_ok(900, 55, 1)
+        if case == 0 { p.pid = PM_ME.pid } else { p.uid = .Some(PM_ME.uid + 1) }
+        let (r, eff) = stop_step(stop_flow_new(), StopEvent.ReviewForce(pm_copy(p)), PM_ME)
+        assert r.phase == .Refused && eff is StopEffect.Nothing
+    }
+}
+
+test "The Force Quit question needs the chord, names its cost, and is never offered for OpenCode" {
+    provide { std.sys.Host, Arena, AppTest } {
+        let st = test_launcher(.Root, true)
+        let p = pm_ok(900, 1_000_000, 1)
+        let q = proc_review_copy(p, 3000, force: true)
+        assert q.title == "Force Quit node on port 3000?" && q.action == "Force Quit" && q.danger
+        assert q.summary.starts_with("Unsaved work in node is lost") && q.detail.is_empty() && q.consequences.is_empty()
+        assert proc_review_copy(p, 0).action == "Stop Process"
+        proc_review_begin(mut st, p, PM_ME, 0, 1, force: true)
+        assert proc_review_open(st) && st.live.review.flow.force && proc_review_content(st, p).action == "Force Quit"
+        // Plain Return lands on Cancel: nothing is sent.
+        proc_review_key(mut st, KEY_RETURN, 0, 2)
+        assert !proc_review_open(st) && !(st.live.review.flow.phase is .Confirming | .Sending | .AskedToStop)
+        let oc = pm_ok(901, 1_000_000, 0)
+        oc.name = "opencode"
+        oc.listeners = .Some([ProcListener { proto: .Tcp4, addr: "127.0.0.1", port: PROC_OPENCODE_PORT }])
+        proc_review_begin(mut st, oc, PM_ME, 0, 3, force: true)
+        assert !proc_review_open(st) && st.overlay.toast.contains("OpenCode")
+    }
+}
+
+test "A stop that is still running after five seconds points once to Force Quit" {
+    provide { std.sys.Host, Arena, AppTest } {
+        let st = test_launcher(.Root, true)
+        let p = pm_ok(900, 1_000_000, 1)
+        st.live.review = ProcReview { flow: StopFlow { phase: .AskedToStop, snapshot: .Some(p.clone()) }, me: PM_ME, asked_ns: 10 }
+        app_clear_toast(mut st)
+        proc_review_still_running(mut st, 10 + PROC_STOP_PATIENCE_NS - 1)
+        assert !st.overlay.toast.contains("still running")
+        proc_review_still_running(mut st, 10 + PROC_STOP_PATIENCE_NS)
+        assert st.overlay.toast.contains("node is still running") && st.overlay.toast.contains("Force Quit")
+        app_clear_toast(mut st)
+        proc_review_still_running(mut st, 20 + PROC_STOP_PATIENCE_NS)
+        assert !st.overlay.toast.contains("still running")
+        // A forced flow has nothing further to offer.
+        st.live.review = ProcReview { flow: StopFlow { phase: .AskedToStop, snapshot: .Some(p.clone()), force: true }, me: PM_ME, asked_ns: 10 }
+        proc_review_still_running(mut st, 10 + PROC_STOP_PATIENCE_NS)
+        assert !st.overlay.toast.contains("still running")
+    }
+}

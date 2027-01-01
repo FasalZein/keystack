@@ -1,0 +1,238 @@
+/// The Accessibility primer and Open In picker sit above the launcher on the menu's smoke.
+namespace switchblade
+
+/// Dim what the modal overlay pass already holds (footer labels and symbols) to `k` so the scrim covers
+/// it too; full-colour overlay icons (the footer emoji) cannot fade and are dropped instead.
+priv fn view_dim_overlay_runs(mut vs: LauncherViewState, k: f32) {
+    for i: u64 in 0..vs.buffers.runs.len() {
+        if (vs.buffers.runs[i].align & RUN_OV) != 0 {
+            vs.buffers.runs[i].rgba[3] = view_fade_a8(vs.buffers.runs[i].rgba[3], k)
+        }
+    }
+    for i: u64 in 0..vs.icons.len() {
+        let kind = vs.icons[i].kind
+        if (kind & RUN_OV) != 0 {
+            if (kind & 127) == ICON_SF_SYMBOL {
+                vs.icons[i].rgba[3] = view_fade_a8(vs.icons[i].rgba[3], k)
+            } else {
+                vs.icons[i].rect = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+            }
+        }
+    }
+}
+
+/// How a translucent Liquid Glass sheet (a modal card or the ⌘K popover) sits in the active theme:
+/// the Popover fill laid over its `QUAD_FROST` blur (low enough that what is under it glows
+/// through, high enough that its text stays sharp), its top-lit specular rim, and its floating shadow.
+@derive(Copy)
+pub struct GlassSheet {
+    pub fill_a: f32
+    pub rim_a: f32
+    pub shadow_a: f32
+}
+
+/// The tuned sheet for a modal card, or for the smaller ⌘K popover when `menu` is set.
+@budget(max_heap_allocs: 0)
+priv fn glass_sheet(th: Palette, menu: bool) -> GlassSheet {
+    let light = th.mode == Theme.Light
+    if menu {
+        if light { GlassSheet { fill_a: 0.74, rim_a: 0.10, shadow_a: 0.22 } } else { GlassSheet { fill_a: 0.60, rim_a: 0.05, shadow_a: 0.40 } }
+    } else {
+        if light { GlassSheet { fill_a: 0.70, rim_a: 0.10, shadow_a: 0.22 } } else { GlassSheet { fill_a: 0.54, rim_a: 0.05, shadow_a: 0.48 } }
+    }
+}
+
+/// One translucent Liquid Glass sheet `r` on the modal overlay layer at opacity `alpha`: the frosted
+/// backdrop under a thin Popover fill and a soft shadow (`blur`, `dy`, scaled by `shadow_k`), then a
+/// specular rim lit from the top-left that catches the upper edge and fades down the sides.
+@budget(max_heap_allocs: 0)
+priv fn view_emit_glass_sheet(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, radius: f32, sheet: GlassSheet, blur: f32, dy: f32, shadow_k: f32, alpha: f32) {
+    encode_frosted_quad(
+        mut vs.buffers, r, clip, LAYER_OV, radius, 0.0,
+        vs.th.surface_row(Surface.Popover, State.Rest).with_alpha(sheet.fill_a),
+        ui.Color.clear(),
+        blur, dy, sheet.shadow_a * shadow_k, alpha,
+    )
+    view_glass_quad(
+        mut vs, r, clip, 2, LAYER_OV_ROUND, radius, RULE_W, 6.0, 0.010 * alpha, 0.0,
+        ui.Color.clear(), vs.th.border_row(Border.GlassRim, State.Rest).with_alpha(sheet.rim_a * alpha),
+        sheen: GLASS_SHEET_SHEEN, corner: GLASS_SHEET_CORNER,
+    )
+}
+
+/// The specular rim's top sheen and corner catch-light on every glass sheet.
+priv const GLASS_SHEET_SHEEN: f32 = 0.90
+priv const GLASS_SHEET_CORNER: f32 = 0.30
+
+/// The soft scrim over the whole panel, light enough that the rows under it still feed colour into
+/// the card's frost, then the card `r` itself as a translucent Liquid Glass sheet.
+/// The scrim has the corners of the window it lies on: `corner`, in the window's own curve.
+priv fn view_emit_card_frame(mut vs: LauncherViewState, r: ui.Rect, full_clip: ui.Rect, corner: f32 = PANEL_RADIUS) {
+    let scrim = vs.th.ember(.Scrim, vs.more_contrast)
+    view_dim_overlay_runs(mut vs, 1.0 - scrim.a)
+    view_layer_box(mut vs, full_clip, full_clip, LAYER_OV | PANEL_CORNER, corner, 0.0, scrim, ui.Color.clear())
+    view_smoke(mut vs, r, full_clip, CARD_RADIUS, vs.buffers.quads.len(), SMOKE_DROP)
+}
+
+/// A named launcher tile when available; otherwise a Solar glyph on the
+/// neutral glass plate. The system symbol is only the unready-atlas fallback.
+priv fn view_dialog_badge(mut vs: LauncherViewState, b: ui.Rect, symbol: str, danger: bool, clip: ui.Rect) {
+    if ember_draw(mut vs, ember_role(symbol), b, clip, LAYER_OV) { return () }
+    let icon = if symbol.starts_with("ember.") { ember_fallback(symbol) } else { symbol.clone() }
+    if !ember_draw(mut vs, "ember.neutral", b, clip, LAYER_OV) {
+        view_layer_box(mut vs, b, clip, LAYER_OV, RADIUS_INNER, 0.0, vs.th.ember(.Key, vs.more_contrast), ui.Color.clear())
+    }
+    let slot = b.inset((CONTROL_DIALOG_BADGE - CONTROL_DIALOG_GLYPH) * 0.5)
+    if !glyph_draw(mut vs, icon, danger, slot, clip, ui.QUAD_OVERLAY) {
+        view_emit_icon(mut vs, slot, clip, icon, ICON_SF_SYMBOL | RUN_OV, 1, TYPE_HEADLINE, IconTint.Role { ink: if danger { Ink.Danger } else { Ink.Title }, state: State.Rest })
+    }
+}
+
+/// Keycap-and-label hints (`Esc Cancel`) at `y`, one group gap apart, the last ending at `right`.
+priv fn view_emit_card_hints(mut vs: LauncherViewState, right: f32, y: f32, keys: Vec<str>, labels: Vec<str>, clip: ui.Rect) needs { TextMeasure } {
+    let n = keys.len()
+    let total: f32 = 0.0
+    let caps: Vec<MiniKeycaps> = []
+    for i: u64 in 0..n {
+        caps.push(mini_keycaps(keys[i], vs.linux_keys))
+        total = total + caps[i].w + GAP_PART + view_text_w(labels[i], TYPE_BODY, 1)
+    }
+    if n > 1 { total = total + (n - 1).to_f32() * GAP_GROUP }
+    let x = right - total
+    for i: u64 in 0..n {
+        let cap_w = caps[i].w
+        // Word, then keys, as in the bottom bar.
+        let lw = view_text_w(labels[i], TYPE_BODY, 1)
+        let _ = view_draw_mini_keycaps(mut vs, x + lw + GAP_PART + cap_w, y + 1.0, caps[i], clip, LAYER_OV, false)
+        view_ink_text(mut vs, ui.Rect { x, y, w: lw + 4.0, h: 20.0 }, clip, labels[i], TYPE_BODY, 1, RUN_OV, Ink.Faint, State.Selected)
+        x = x + cap_w + GAP_PART + lw + GAP_GROUP
+    }
+}
+
+/// Open In accepts text at the end of the query. The field, clip and caret
+/// all belong to the overlay pass, above the smoke rather than behind it.
+priv fn view_open_with_filter(mut vs: LauncherViewState, field: ui.Rect, clip: ui.Rect, query: str) needs { TextMeasure } {
+    form_shell_on(mut vs, field, clip, FieldStyle { state: .Focus }, LAYER_OV)
+    view_emit_icon(mut vs, field.offset(8.0, 9.0).with_w(14.0).with_h(14.0), clip, "magnifyingglass", ICON_SF_SYMBOL | RUN_OV, 1, 12.0, IconTint.Role { ink: Ink.Quiet, state: State.Rest })
+    let inner = field.inset_xy(28.0, 0.0)
+    let bounds = slab_clip_intersect(inner, clip)
+    let width = view_text_w(query, TYPE_LABEL, 0)
+    let scroll = ti_scroll_x(width, width, inner.w)
+    if query.len() == 0 {
+        form_placeholder(mut vs, form_hint_rect(inner, true), bounds, "Filter apps…", TYPE_LABEL, 0, RUN_OV)
+    } else {
+        view_text(mut vs, form_line_rect(inner).offset(-scroll, 0.0).with_w(width + 4.0), bounds, query, size: TYPE_LABEL, align: RUN_OV, ink: .Title)
+    }
+    form_caret_on(mut vs, inner, bounds, inner.x + width - scroll, false, LAYER_OV)
+}
+
+/// The modal, inspector and screen reader share the same complete sentences.
+/// Only the item kind is needed, never the clipboard payload.
+priv fn primer_content(windows: bool, emoji: bool, held: str, pc: bool) -> DialogContent {
+    if windows {
+        return DialogContent {
+            title: "Keystack needs permission to move windows"
+            summary: if pc { "Try a window from another app or move this one by dragging its title bar." }
+                else { "In System Settings, open Accessibility and turn on Keystack." }
+            symbol: "ember.app", cancel: "Not Now", action: "Open Settings", action_on_return: true
+        }
+    }
+    let shortcut = if pc { "Ctrl+V" } else { "⌘V" }
+    let copied = if held.is_empty() { "Nothing was copied." }
+        else if emoji { "Paste the copied emoji with $shortcut." }
+        else if held == "the image" { "Paste the copied image with $shortcut." }
+        else { "Paste the copied text with $shortcut." }
+    let next = if pc { "If the app blocks automatic pasting, use its Paste command instead." }
+        else { "To paste automatically, turn on Keystack under Accessibility in System Settings." }
+    DialogContent {
+        title: "Keystack needs permission to paste", summary: "$copied $next"
+        symbol: "ember.clipboard", cancel: "Not Now", action: "Open Settings", action_on_return: true
+    }
+}
+
+/// The Files `Open In…` picker: title and filename, a live filter well, then up to 7 app rows with real
+/// `.app` icons and a muted `Default`. The selection pill sits on its row with no glide.
+priv fn view_emit_open_with_card(mut vs: LauncherViewState, r: ui.Rect, ow: OpenWithState, shown: u64, clip: ui.Rect) needs { TextMeasure } {
+    view_emit_card_frame(mut vs, r, clip)
+    let column = r.inset_xy(CARD_OW_PAD, 0.0)
+    let long = view_text_w(ow.file_name, TYPE_BODY, 0) > column.w
+    let title = column.offset(0.0, if long { 8.0 } else { 16.0 }).with_h(20.0)
+    view_ink_text(mut vs, title, r, "Open In…", TYPE_HEADLINE, 2, RUN_OV, Ink.Title, State.Rest)
+    let line = title.offset(0.0, 20.0).with_h(18.0)
+    if long {
+        // Keep the distinguishing suffix even when two lines aren't enough.
+        let cut = lc_fit_cut(ow.file_name, column.w, TYPE_BODY, 0)
+        let at: u64 = 0
+        let boundary: u64 = 0
+        while at < cut {
+            let next = std.text.next_grapheme(ow.file_name, at)
+            if next > cut { break () }
+            if next > cut / 2 && (ow.file_name.byte(at) == '-' || ow.file_name.byte(at) == ' ' || ow.file_name.byte(at) == '_') { boundary = next }
+            at = next
+        }
+        let end = if boundary > 0 { boundary } else { at }
+        let tail = file_middle(ow.file_name[end..ow.file_name.len()].clone(), "", column.w, TYPE_BODY, 0)
+        view_ink_text(mut vs, line, r, ow.file_name[0..end], TYPE_BODY, 0, RUN_OV, Ink.Quiet, State.Rest)
+        view_ink_text(mut vs, line.offset(0.0, line.h), r, tail, TYPE_BODY, 0, RUN_OV, Ink.Quiet, State.Rest)
+    } else { view_ink_text(mut vs, line, r, ow.file_name, TYPE_BODY, 0, RUN_OV, Ink.Quiet, State.Rest) }
+    view_open_with_filter(mut vs, open_with_input_rect(shown), clip, ow.query)
+    let total = ow.filtered.len()
+    if total == 0 {
+        let row = open_with_row_rect(0, 1)
+        view_ink_text(mut vs, row.offset(0.0, (row.h - 20.0) * 0.5).with_h(20.0), clip, "No matching apps", TYPE_BODY, 0, RUN_OV, Ink.Faint, State.Rest)
+    } else {
+        let start = open_with_window_start(ow.selected, total, shown)
+        for i: u64 in 0..shown {
+            let fi = start + i
+            if fi >= total { break () }
+            let app = ow.apps[ow.filtered[fi]]
+            let row = open_with_row_rect(i, shown)
+            let is_sel = fi == ow.selected
+            let hov = view_track_hover(mut vs, row)
+            let plate = row.inset_xy(0.0, 2.0)
+            if is_sel {
+                if vs.more_contrast { form_menu_selection(mut vs, plate, clip) }
+                else { view_layer_box(mut vs, plate, clip, LAYER_OV_ROUND, EMBER_MENU_ITEM_RADIUS, 0.0, form_color(vs, .Selection), ui.Color.clear()) }
+            } else if hov {
+                view_layer_box(mut vs, plate, clip, LAYER_OV_ROUND, EMBER_MENU_ITEM_RADIUS, 0.0, form_color(vs, .Key), ui.Color.clear())
+            }
+            let icon = ui.Rect.new(row.x + 6.0, row.y + 6.0, 20.0, 20.0)
+            if app.app_path.is_empty() || (vs.demo_app_icons && !app.app_path.starts_with("/System/")) {
+                view_root_app_tile(mut vs, icon, clip, LAYER_OV, is_sel)
+            } else {
+                view_emit_icon(mut vs, icon, clip, app.app_path, ICON_FILE_PATH | RUN_OV, 0, 0.0, IconTint.Native)
+            }
+            let def_w: f32 = if app.is_default { view_text_w("Default", TYPE_BODY, 0) + 12.0 } else { 0.0 }
+            let name = ui.Rect.new(row.x + 34.0, row.y + 6.0, row.w - 46.0 - def_w, 20.0)
+            let ink = if is_sel { Ink.Title } else { Ink.Text }
+            let state = if is_sel { State.Selected } else { State.Rest }
+            if is_sel && view_text_w(app.name, TYPE_LABEL, 0) > name.w {
+                let lines = dialog_wrap(app.name, TYPE_BODY, 0, name.w, 2)
+                for j in 0..lines.len() {
+                    view_ink_text(mut vs, name.offset(0.0, j.to_f32() * 15.0 - 5.0).with_h(15.0), clip, lines[j], TYPE_BODY, 0, RUN_OV, ink, state)
+                }
+            } else { view_ink_text(mut vs, name, clip, app.name, TYPE_LABEL, 0, RUN_OV, ink, state) }
+            if app.is_default {
+                view_ink_text(mut vs, ui.Rect { x: row.right() - def_w - 6.0, y: row.y + 7.0, w: def_w, h: 18.0 }, clip, "Default", TYPE_BODY, 0, 2 | RUN_OV, if is_sel { Ink.Text } else { Ink.Quiet }, if is_sel { State.Selected } else { State.Rest })
+            }
+        }
+    }
+    let right = r.right() - CARD_OW_PAD
+    let y = r.bottom() - 32.0
+    let escape = dialog_hint(true, vs.linux_keys)
+    if total == 0 { view_emit_card_hints(mut vs, right, y, [escape], ["Close"], r) }
+    else if total == 1 { view_emit_card_hints(mut vs, right, y, ["↵", escape], ["Open", "Close"], r) }
+    else { view_emit_card_hints(mut vs, right, y, ["↑↓", "↵", escape], ["Select", "Open", "Close"], r) }
+}
+
+/// The card `card` names over everything else in the frame.
+priv fn view_emit_panel_card(mut vs: LauncherViewState, card: PanelCard, open_with: OpenWithState, full_clip: ui.Rect) needs { TextMeasure } {
+    match card {
+        PanelCard.None => ()
+        PanelCard.AxPrimer { copied, emoji, window_mgmt } => {
+            let content = primer_content(window_mgmt, emoji, copied, vs.linux_keys)
+            let _ = view_emit_dialog(mut vs, content, full_clip, vs.more_contrast)
+        }
+        PanelCard.OpenWith { shown } => view_emit_open_with_card(mut vs, open_with_rect(shown), open_with, shown, full_clip)
+    }
+}

@@ -1,0 +1,115 @@
+/// Per-window ownership. IDs 1..233 belong to thumbnails, 234 to action glyphs,
+/// 235..238 to the four tile atlases and 255..256 to Settings' app icons.
+namespace switchblade
+
+priv const EMBER_FIRST: u64 = 235
+priv const GLYPH_IMAGE: u64 = 234
+priv const FINISH_FIRST: u64 = 255
+priv const FINISH_SIDES: [u64; 2] = [44, 88]
+
+/// The Metal layer and screenshots use Display P3; SVG colours are sRGB.
+/// Transform in linear D65 light, leaving straight alpha unchanged. Tables
+/// avoid doing six exponentiations per pixel during window creation.
+priv fn ember_to_p3(mut rgba: Vec<u8>) {
+    let linear = Vec.filled<f32>(256, 0.0)
+    let encoded = Vec.filled<u8>(4097, 0)
+    for i in 0..linear.len() { linear[i] = ui.srgb_u8_to_linear(i.to_u8()) * 4096.0 }
+    for i in 0..encoded.len() { encoded[i] = ui.linear_to_srgb_u8(i.to_f32() / 4096.0) }
+    for i in 0..(rgba.len() / 4) {
+        let k = i * 4
+        let r = linear[rgba[k].to_u64()]
+        let g = linear[rgba[k + 1].to_u64()]
+        let b = linear[rgba[k + 2].to_u64()]
+        rgba[k] = encoded[(0.822462 * r + 0.177538 * g + 0.5).to_u64()]
+        rgba[k + 1] = encoded[(0.033194 * r + 0.966806 * g + 0.5).to_u64()]
+        rgba[k + 2] = encoded[(0.017083 * r + 0.072398 * g + 0.910519 * b + 0.5).to_u64()]
+    }
+}
+
+/// An empty buffer queries dimensions without taking a screenshot. Prefer
+/// the larger asset at fractional scales and when no size is available yet.
+priv fn ember_scale_offset(host: u64, width: f32) -> u64 needs { ui.WindowHost } {
+    let buf = std.buf.new<u8>()
+    let empty = std.buf.slice_u8_mut(mut buf, 0, 0)
+    let size = ui.PixelSize.unpack(ui.WindowHost.read_pixels(host, mut empty))
+    if size.w.to_f32() == width { 0 } else { 2 }
+}
+
+/// The pixels of one sheet of `EMBER_SIDES` in the colours of the system's layer.
+priv fn ember_sheet(size: u64, m: EmberManifest, light: bool) -> Option<Vec<u8>> {
+    let masks = ember_masks(size) ?? return .None
+    if m.painted.is_empty() { for drawing in m.drawn { icon_mask(mut masks, drawing, size) } }
+    else { icon_layer(mut masks, m.painted[size]) }
+    let pixels = ember_atlas(size, light, masks, m.extra) ?? return .None
+    if std.os.macos() { ember_to_p3(mut pixels) }
+    .Some(pixels)
+}
+
+/// One size of one look. Moving the selection needs no image work or host call.
+priv fn ember_upload(host: u64, m: EmberManifest, large: bool, light: bool) -> bool needs { ui.WindowHost } {
+    let size = m.sheet + if large { 1 } else { 0 }
+    let pixels = ember_sheet(size, m, light) ?? return false
+    let side = EMBER_SIDES[size]
+    let id = ember_id(large, light).raw.to_u64()
+    ui.WindowHost.image(host, id, pixels.view_of(), side * EMBER_COLUMNS, side * ember_rows(m.extra.len())) == id
+}
+
+/// Upload the action glyphs in one look. The same ID takes the new colours after a theme change.
+priv fn glyph_install(host: u64, width: f32, look: u64) -> bool needs { ui.WindowHost } {
+    let i: u64 = if ember_scale_offset(host, width) == 0 { 0 } else { 1 }
+    let side = 18 * (i + 1)
+    let rgba = glyph_strip(ACTION_GLYPH_PIXELS[i], side, look) ?? return false
+    if std.os.macos() { ember_to_p3(mut rgba) }
+    ui.WindowHost.image(host, GLYPH_IMAGE, rgba.view_of(), side, (side + side / 18) * GLYPH_CELLS) == GLYPH_IMAGE
+}
+
+priv fn ember_finishes(host: u64, width: f32) -> bool needs { ui.WindowHost } {
+    let i = ember_scale_offset(host, width) / 2
+    let side = FINISH_SIDES[i]
+    let stride = side * side * 4
+    let rgba = ember_bytes(FINISH_PIXELS[i], stride * APP_ICON_COUNT) ?? return false
+    if std.os.macos() { ember_to_p3(mut rgba) }
+    let pixels = rgba.view_of()
+    for j in 0..APP_ICON_COUNT {
+        let id = FINISH_FIRST + j
+        if ui.WindowHost.image(host, id, pixels[(j * stride)..((j + 1) * stride)], side, side) != id { return false }
+    }
+    true
+}
+
+priv fn ember_install_catalog(host: u64, width: f32, reg: ExtRegistry, mut manifest: EmberManifest, settings: bool, light: bool) -> bool needs { ui.WindowHost } {
+    manifest = ember_manifest(reg)
+    if settings && !ember_finishes(host, width) {
+        ember_release(host)
+        return false
+    }
+    manifest.sheet = ember_scale_offset(host, width)
+    ember_refresh(host, reg, mut manifest, settings, light)
+}
+
+/// Upload the look that shows, once. A reload uploads again only when the extra tint slots changed;
+/// the other look follows when the appearance changes. The Settings window takes the large sheet
+/// too; the launcher makes it at its first use (`host_sync_large_tiles`).
+priv fn ember_refresh(host: u64, reg: ExtRegistry, mut manifest: EmberManifest, large: bool, light: bool) -> bool needs { ui.WindowHost } {
+    if manifest.revision != reg.icon_revision {
+        ember_update(mut manifest, reg)
+        if !manifest.large_dark && !manifest.large_light { ember_release_large(host) }
+    }
+    if ember_has(manifest, light) { return true }
+    if !ember_upload(host, manifest, false, light) || (large && !ember_upload(host, manifest, true, light)) {
+        ember_release(host)
+        return false
+    }
+    if light { manifest.light = true } else { manifest.dark = true }
+    if large { if light { manifest.large_light = true } else { manifest.large_dark = true } }
+    true
+}
+
+priv fn ember_release_large(host: u64) needs { ui.WindowHost } {
+    for light in [false, true] { let _ = ui.WindowHost.release_image(host, ember_id(true, light).raw.to_u64()) }
+}
+
+priv fn ember_release(host: u64) needs { ui.WindowHost } {
+    for id in EMBER_FIRST..(EMBER_FIRST + 4) { let _ = ui.WindowHost.release_image(host, id) }
+    for id in FINISH_FIRST..(FINISH_FIRST + APP_ICON_COUNT) { let _ = ui.WindowHost.release_image(host, id) }
+}

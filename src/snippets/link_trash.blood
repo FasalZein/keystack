@@ -1,0 +1,419 @@
+/// The private Trash for deleted snippets and quicklinks: `trash.tsv` in the data folder (0600).
+/// A delete puts its row here first and does not happen when that fails, so no text is lost; Undo
+/// takes the row back out. Rows older than 30 days go at the next write. Two running copies each
+/// apply their one step to the file as it is on disk (compare-and-swap), and a file of a newer
+/// version is read as empty and never written over. The rows hold private text: never log them.
+namespace switchblade
+
+priv const TRASH_FILE: str = "trash.tsv"
+/// V2 rows keep the place, aliases and hotkey; V1 rows (the row alone) are still read and written as V2.
+priv const TRASH_HEADER: str = "KEYSTACK_TRASH_V2"
+priv const TRASH_HEADER_V1: str = "KEYSTACK_TRASH_V1"
+/// Between aliases, and between the hotkey's keycode, modifiers and label.
+priv const TRASH_SEP: str = "\u{1f}"
+priv const TRASH_KEEP_S: i64 = 30 * 86400
+/// What the delete question says about the Trash.
+priv const TRASH_KEEP_NOTE: str = "It stays in Recently Deleted for 30 days."
+
+@derive(Eq, Copy)
+pub enum TrashKind { Snippet, Quicklink }
+
+@derive(Eq)
+pub struct TrashRow {
+    pub kind: TrashKind
+    /// When it was deleted, in seconds since 1970.
+    pub at_s: i64
+    /// The line as its own file writes it (snippets.tsv or quicklinks.tsv).
+    pub row: str
+    /// Where it stood in its list, so it comes back there.
+    pub place: u64 = 0
+    /// Its aliases and hotkey when it was deleted; given back only when still free.
+    pub aliases: Vec<str> = []
+    pub hotkey: Option<UserHotkey> = .None
+    /// A snippet's tags (they live in another file); quicklinks keep theirs in the row.
+    pub tags: Vec<str> = []
+}
+
+/// The rows, and lines this version cannot read, which are written back as they were.
+priv struct TrashFile {
+    rows: Vec<TrashRow> = []
+    kept: Vec<str> = []
+}
+
+priv fn trash_kind_tag(kind: TrashKind) -> str {
+    match kind {
+        TrashKind.Snippet => "snippet",
+        TrashKind.Quicklink => "quicklink",
+    }
+}
+
+/// A V2 line: kind, time, place, aliases, hotkey, tags, then the row with its own tabs.
+priv fn trash_row_v2(line: str) -> Option<TrashRow> {
+    let parts = std.text.split(line, "\t")
+    if parts.len() < 7 { return .None }
+    let head = parts[0].clone()
+    let kind = match head {
+        "snippet" => TrashKind.Snippet,
+        "quicklink" => TrashKind.Quicklink,
+        _ => return .None,
+    }
+    let at_s = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    let place = (try std.num.parse_u64(parts[2])).ok() ?? return .None
+    let aliases: Vec<str> = []
+    if !parts[3].is_empty() { for a in std.text.split(parts[3], TRASH_SEP) { if !a.is_empty() { aliases.push(a.clone()) } } }
+    let hotkey = Option<UserHotkey>.None
+    if !parts[4].is_empty() {
+        let hk = std.text.split(parts[4], TRASH_SEP)
+        if hk.len() != 3 { return .None }
+        let code = (try std.num.parse_u64(hk[0])).ok() ?? return .None
+        let mods = (try std.num.parse_u64(hk[1])).ok() ?? return .None
+        hotkey = .Some(UserHotkey { key: "", mac_keycode: code.to_u32(), mods: mods.to_u32(), label: hk[2].clone() })
+    }
+    let tags: Vec<str> = []
+    if !parts[5].is_empty() { for g in std.text.split(parts[5], TRASH_SEP) { if !g.is_empty() { tags.push(g.clone()) } } }
+    let skip = parts[0].len() + parts[1].len() + parts[2].len() + parts[3].len() + parts[4].len() + parts[5].len() + 6
+    let row = line[skip..line.len()]
+    if row.is_empty() { return .None }
+    .Some(TrashRow { kind, at_s: at_s.to_i64(), row: row.clone(), place, aliases, hotkey, tags })
+}
+
+/// A field of a V2 line holds no tab, line break or separator.
+priv fn trash_field_ok(s: str) -> bool {
+    !s.contains("\t") && !s.contains("\n") && !s.contains("\r") && !s.contains(TRASH_SEP)
+}
+
+priv fn trash_row_of(line: str) -> Option<TrashRow> {
+    let first = std.text.find_sub_in(line, 0, line.len(), "\t") ?? return .None
+    let rest = line[(first + 1)..line.len()]
+    let second = std.text.find_sub_in(rest, 0, rest.len(), "\t") ?? return .None
+    let kind = match line[0..first] {
+        "snippet" => TrashKind.Snippet,
+        "quicklink" => TrashKind.Quicklink,
+        _ => return .None,
+    }
+    let at_s = (try std.num.parse_u64(rest[0..second])).ok() ?? return .None
+    let row = rest[(second + 1)..rest.len()]
+    if row.is_empty() { return .None }
+    .Some(TrashRow { kind, at_s: at_s.to_i64(), row: row.clone() })
+}
+
+/// None for a file of another version: it is never written over.
+priv fn trash_decode(raw: str) -> Option<TrashFile> {
+    let out = TrashFile {}
+    let seen_header = false
+    let v1 = false
+    for part in std.text.split(raw, "\n") {
+        let line = strip_cr(part)
+        if line.is_empty() { continue }
+        if !seen_header {
+            if line == TRASH_HEADER_V1 { v1 = true } else if line != TRASH_HEADER { return .None }
+            seen_header = true
+            continue
+        }
+        let parsed = if v1 { trash_row_of(line) } else { trash_row_v2(line) }
+        if parsed is .Some(r) { out.rows.push(r) } else { out.kept.push(line.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn trash_encode(f: TrashFile) -> str {
+    let buf = std.bytes.Bytes.with_capacity(64 + f.rows.len() * 96)
+    buf.push_str(TRASH_HEADER)
+    buf.push_byte('\n')
+    for line in f.kept {
+        buf.push_str(line)
+        buf.push_byte('\n')
+    }
+    for r in f.rows {
+        buf.push_str("${trash_kind_tag(r.kind)}\t${r.at_s}\t${r.place}\t")
+        let first = true
+        for a in r.aliases {
+            if !trash_field_ok(a) || a.is_empty() { continue }
+            if !first { buf.push_str(TRASH_SEP) }
+            buf.push_str(a)
+            first = false
+        }
+        buf.push_byte('\t')
+        if r.hotkey is .Some(hk) && trash_field_ok(hk.label) { buf.push_str("${hk.mac_keycode}${TRASH_SEP}${hk.mods}${TRASH_SEP}${hk.label}") }
+        buf.push_byte('\t')
+        let first_tag = true
+        for g in r.tags {
+            if !trash_field_ok(g) || g.is_empty() { continue }
+            if !first_tag { buf.push_str(TRASH_SEP) }
+            buf.push_str(g)
+            first_tag = false
+        }
+        buf.push_byte('\t')
+        buf.push_str(r.row)
+        buf.push_byte('\n')
+    }
+    bytes_into_str(buf)
+}
+
+/// Drop rows deleted more than 30 days before `now_s`. A clock set back keeps every row.
+priv fn trash_prune(mut f: TrashFile, now_s: i64) {
+    f.rows.retain(|r: TrashRow| -> bool { now_s - r.at_s <= TRASH_KEEP_S })
+}
+
+/// One step on the file as it is now: add a row, or take the row of that delete (same text, same time).
+priv enum TrashStep {
+    Put(TrashRow),
+    Take(TrashRow),
+    /// Only the 30-day prune every step does.
+    Prune,
+    /// Empty: every row goes; lines this version cannot read stay.
+    Clear,
+}
+
+/// The row of one delete: a later delete of the same text is another row.
+priv fn trash_same_row(a: TrashRow, b: TrashRow) -> bool { a.kind == b.kind && a.at_s == b.at_s && a.row == b.row }
+
+priv fn trash_apply(mut f: TrashFile, step: TrashStep, now_s: i64) {
+    trash_prune(mut f, now_s)
+    match step {
+        TrashStep.Put(r) => f.rows.push(r.clone()),
+        TrashStep.Prune => (),
+        TrashStep.Clear => f.rows.clear(),
+        TrashStep.Take(r) => {
+            let n = f.rows.len()
+            for k: u64 in 0..n {
+                let i = n - 1 - k
+                if trash_same_row(f.rows[i], r) {
+                    let _ = (try f.rows.remove(i)).ok()
+                    break ()
+                }
+            }
+        }
+    }
+}
+
+/// Apply `step` to the Trash on disk, again on the other copy's text when it saved in between.
+priv fn trash_commit(home: str, step: TrashStep, now_s: i64) -> bool needs { Store } {
+    if home.is_empty() { return false }
+    let disk = match Store.read_private_checked(host_data_path(home, TRASH_FILE)) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return false
+    }
+    for _ in 0..4 {
+        let f = trash_decode(disk.clone() ?? "") ?? return false
+        trash_apply(mut f, step, now_s)
+        match host_commit_data(home, TRASH_FILE, disk, trash_encode(f)) {
+            DataCommit.Saved => return true,
+            DataCommit.Changed { disk: d } => disk = d,
+            DataCommit.Failed => return false,
+        }
+    }
+    false
+}
+
+/// At start, after the first frame: rows over 30 days go even when nobody opens the Trash.
+priv fn trash_start_prune(st: LauncherState) needs { Store, std.sys.Clock } {
+    if st.is_live() { let _ = trash_prune_disk(st.home, now_epoch_s()) }
+}
+
+/// Keep `row` in the Trash before it is deleted from its own file; false: do not delete it.
+priv fn trash_put(home: str, kind: TrashKind, row: str, now_s: i64) -> bool needs { Store } {
+    trash_put_entry(home, TrashRow { kind, at_s: now_s, row: row.clone() }, now_s)
+}
+
+/// [[trash_put]] with the place, aliases and hotkey that come back with it.
+priv fn trash_put_entry(home: str, entry: TrashRow, now_s: i64) -> bool needs { Store } {
+    if entry.row.is_empty() || entry.row.contains("\n") || entry.row.contains("\r") { return false }
+    trash_commit(home, .Put(entry.clone()), now_s)
+}
+
+/// The aliases and hotkey of item `key` now, for its Trash row.
+priv fn trash_bindings_of(entry: TrashRow, ov: OverrideStore, key: str) -> TrashRow {
+    let out = entry.clone()
+    for a in ov.aliases { if a.key == key { out.aliases.push(a.alias.clone()) } }
+    out.hotkey = OverrideStore.get_hotkey(ov, key)
+    out
+}
+
+/// Give item `key` back the aliases and hotkey of `entry` that nobody took meanwhile; true when one
+/// stayed with its new owner. Saves overrides.tsv when something came back.
+priv fn trash_bindings_back(mut st: LauncherState, host: HostHandle, key: str, entry: TrashRow) -> bool needs { AppServices } {
+    let restored = false
+    let lost = false
+    let disk = if entry.aliases.is_empty() && entry.hotkey is .None { OverrideStore.new() } else { bindings_on_disk(st) }
+    for alias in entry.aliases {
+        if alias_taken_there(disk, alias, key) || st.overrides.aliases.any(|a: UserAlias| -> bool { alias_identity(a.alias) == alias_identity(alias) && a.key != key }) {
+            lost = true
+        } else {
+            OverrideStore.add_alias(mut st.overrides, alias, key)
+            restored = true
+        }
+    }
+    if entry.hotkey is .Some(hk) && OverrideStore.get_hotkey(st.overrides, key) is .None {
+        if OverrideStore.find_hotkey_key(st.overrides, st.platform, hk.mac_keycode, hk.mods) is .None && !hotkey_taken_there(disk, st.platform, hk, key) {
+            OverrideStore.set_hotkey(mut st.overrides, key, hk.mac_keycode, hk.mods, hk.label)
+            restored = true
+            if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+        } else {
+            lost = true
+        }
+    }
+    if restored && st.is_live() && !try_save_override_store(st.home, mut st.overrides) { lost = true }
+    lost
+}
+
+/// Undo took the `row` deleted at `at_s` back into its file: take it out of the Trash.
+priv fn trash_take(home: str, kind: TrashKind, row: str, at_s: i64) -> bool needs { Store } {
+    trash_commit(home, .Take(TrashRow { kind, at_s, row: row.clone() }), at_s)
+}
+
+/// What the Trash holds now, oldest first (empty when missing, unreadable or of a newer version).
+priv fn trash_rows(home: str) -> Vec<TrashRow> needs { Store } {
+    if home.is_empty() { return [] }
+    match Store.read_private_checked(host_data_path(home, TRASH_FILE)) {
+        ConfigRead.Text { text } => if trash_decode(text) is .Some(f) { f.rows } else { [] }
+        _ => [],
+    }
+}
+
+/// A snippet as one escaped snippets.tsv line.
+priv fn trash_snippet_row(s: Snippet) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.content.len() + 64)
+    snippet_push_record(mut buf, s)
+    bytes_into_str(buf)
+}
+
+/// The very record of `entry` is in its list now.
+priv fn trash_still_listed(st: LauncherState, entry: TrashRow) -> bool {
+    match entry.kind {
+        TrashKind.Snippet => st.catalog.snippets.items.any(|s: Snippet| -> bool { trash_snippet_row(s) == entry.row })
+        TrashKind.Quicklink => st.catalog.quicklinks.any(|l: Quicklink| -> bool { quicklink_row_text(l) == entry.row })
+    }
+}
+
+/// The last quicklink delete, for Undo while its toast shows.
+pub struct LinkRemoval {
+    pub entry: TrashRow
+}
+
+/// Show "Deleted" with Undo for the quicklink [[app_quicklink_delete_kept]] just removed.
+priv fn link_deleted_toast(mut st: LauncherState, kw: str, now_ns: u64) {
+    st.overlay.snip_panel.link_ticket = .Some(control_toast_show(mut st, .Undo, "Deleted quicklink “$kw”", now_ns))
+}
+
+/// Cmd+Z (or the Undo hint) in Quicklinks or Root while the delete toast shows brings the quicklink back.
+priv fn link_undo_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.mode is .Quicklinks | .Root) || st.overlay.actions.open { return false }
+    let t = st.overlay.snip_panel.link_ticket ?? return false
+    // A held key never ends the offer; a held Cmd+Z waits for a new press ([[undo_offer_key]] swallows it).
+    if (mods & MOD_REPEAT) != 0 { return false }
+    let ev = ui.HostEvent { kind: ui.EV_KEY, mods, a: key.to_i32(), b: 0, t_ns: now_ns }
+    let action = control_toast_key(mut st, t, ev)
+    if action is .Undo { link_restore(mut st, mut vs, host, now_ns) }
+    if !(st.overlay.snip_panel.link_ticket is .Some(cur) && cur.current(st)) {
+        st.overlay.snip_panel.link_ticket = .None
+        st.overlay.snip_panel.link_removed = .None
+    }
+    !(action is .Pass)
+}
+
+/// Undo: put the deleted quicklink back ([[link_bring_back]]). A failed Undo keeps it for another try.
+priv fn link_restore(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let old = st.overlay.snip_panel.link_removed.clone() ?? return ()
+    if link_bring_back(mut st, mut vs, host, old.entry, now_ns) { st.overlay.snip_panel.link_removed = .None; return () }
+    // Its message said why; the same quicklink stays on offer, and in Recently Deleted.
+    let why = st.overlay.toast.clone()
+    st.overlay.snip_panel.link_ticket = .Some(control_toast_show(mut st, .Undo, "$why · ${st.platform.mod_symbol()}Z to try again", now_ns))
+}
+
+/// The quicklinks.tsv text with `row` put just before the first line of `follower`; at the end when
+/// `follower` is empty or has no line of its own (a built-in link).
+priv fn link_tsv_insert(raw: str, row: str, follower: str) -> str {
+    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + row.len() + 2)
+    let placed = follower.is_empty()
+    let start: u64 = 0
+    while start < raw.len() {
+        let stop = for i: u64 in start..raw.len() { if raw.byte(i) == '\n' { break i + 1 } } else { raw.len() }
+        let line = raw[start..stop]
+        start = stop
+        if !placed && quicklink_parse_line(line) is .Some(r) && !r.remove && std.text.lower(r.keyword) == follower {
+            out.push_str(row)
+            out.push_str(eol)
+            placed = true
+        }
+        out.push_str(line)
+    }
+    if !placed || follower.is_empty() {
+        if raw.len() > 0 && raw.byte(raw.len() - 1) != '\n' { out.push_str(eol) }
+        out.push_str(row)
+        out.push_str(eol)
+    }
+    bytes_into_str(out)
+}
+
+/// Save `next`, which holds one link more than now, with its line placed before `follower`'s line;
+/// through the same compared save as other edits. Falls back to the usual save (at the end) when the
+/// placed text would not read back as `next`.
+priv fn link_commit_at(mut st: LauncherState, move next: Vec<Quicklink>, follower: str) -> bool needs { Store, std.sys.Fs } {
+    if screen_off(st.overrides.parts, .Quicklinks) { return false }
+    if !st.is_live() || follower.is_empty() { return app_commit_quicklinks(mut st, next) }
+    let source = match host_read_config(st.home, "quicklinks.tsv") {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return false
+    }
+    let raw = source.clone() ?? ""
+    if merge_quicklinks_tsv(raw) != st.catalog.quicklinks { return false }
+    let kw = for l in next { if quicklink_find_idx(st.catalog.quicklinks, l.keyword_lower) is .None { break l.keyword_lower.clone() } } else { "" }
+    let i = quicklink_find_idx(next, kw) ?? return app_commit_quicklinks(mut st, next)
+    let updated = link_tsv_insert(raw, quicklink_row_text(next[i]), follower)
+    if merge_quicklinks_tsv(updated) != next { return app_commit_quicklinks(mut st, next) }
+    if !save_config_if_unchanged(st.home, "quicklinks.tsv", source, updated) { return false }
+    st.catalog.quicklinks = next
+    true
+}
+
+/// A keyword for a quicklink coming back: its own when free, else the first free `kw-2`, `kw-3`, ...
+priv fn link_free_keyword(links: Vec<Quicklink>, kw: str) -> str {
+    if !quicklink_taken(links, kw) { return kw.clone() }
+    for n: u64 in 2..1000 {
+        let next = "$kw-$n"
+        if !quicklink_taken(links, next) { return next }
+    }
+    kw.clone()
+}
+
+/// Put a trashed quicklink back at its place in quicklinks.tsv (the same compared save), with its tags,
+/// alias and hotkey, under a free keyword when its own was taken meanwhile, and take it out of the
+/// Trash. The toast says what changed. False (told) when it stays in the Trash. The same quicklink in the
+/// list already (a crash between the Trash and quicklinks.tsv leaves both): nothing is added, and its Trash
+/// row stays until its days are over, so a list that is out of date loses nothing.
+priv fn link_bring_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, entry: TrashRow, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let row = quicklink_parse_line(entry.row) ?? { app_fail_toast(mut st, "Couldn't bring it back. It is still in the Trash.", now_ns); return false }
+    if trash_still_listed(st, entry) { app_set_toast(mut st, "Quicklink “${row.keyword}” is still in the list", now_ns); return true }
+    let kw = link_free_keyword(st.catalog.quicklinks, row.keyword)
+    let input = QuicklinkInput { keyword: kw.clone(), name: row.name.clone(), url: row.url.clone(), symbol: row.symbol.clone(), app: row.app.clone(), label: row.label.clone(), tags: row.tags.clone() }
+    let (next, err) = quicklinks_upsert(st.catalog.quicklinks, "", input)
+    if err.len() > 0 { app_fail_toast(mut st, "Couldn't bring it back: $err", now_ns); return false }
+    // Upsert appends a new keyword: move it to where it stood, in the list and in the file.
+    let follower = ""
+    if next.len() > 0 && entry.place < next.len() - 1 {
+        let moved = next.pop() ?? return false
+        let _ = (try next.insert(entry.place, moved)).ok()
+        quicklink_reindex(mut next)
+        follower = next[entry.place + 1].keyword_lower.clone()
+    }
+    if !link_commit_at(mut st, next, follower) { app_fail_toast(mut st, "Couldn't bring it back. Check quicklinks.tsv", now_ns); return false }
+    if st.is_live() { let _ = trash_take(st.home, .Quicklink, entry.row, entry.at_s) }
+    let lost = trash_bindings_back(mut st, host, "ql:${std.text.lower(kw)}", entry)
+    if st.mode is .Quicklinks { app_refilter_quicklinks(mut st, kw) } else { app_refresh_results(mut st, mut vs, host) }
+    let renamed = if kw != row.keyword { " as “$kw”: “${row.keyword}” is taken" } else { "" }
+    let kept = if lost { ". Its alias or hotkey stays with another item" } else { "" }
+    app_set_toast(mut st, "Restored quicklink “${row.keyword}”$renamed$kept", now_ns)
+    true
+}
+
+/// `ctl quicklinks remove`: keep the row in the Trash first (when it saves); the keyword, or None.
+priv fn ctl_trash_quicklink(home: str, links: Vec<Quicklink>, kw: str, persist: bool) -> Option<str> needs { Store, std.sys.Clock } {
+    if !persist { return .Some(kw.clone()) }
+    let i = quicklink_find_idx(links, std.text.lower(quicklink_tsv_clean(kw))) ?? return .Some(kw.clone())
+    if !trash_put(home, .Quicklink, quicklink_row_text(links[i]), now_epoch_s()) { return .None }
+    .Some(kw.clone())
+}

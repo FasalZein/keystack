@@ -1,0 +1,164 @@
+/// The shared process model under the Ports and Activity pages: what one process is, which of it
+/// is unknown, whether Keystack may stop it, and the re-check that refuses a stop when the process
+/// changed since the user reviewed it. Every function is pure; the backends fill `ProcFacts`.
+///
+/// Rules follow the macOS inspector (`libs/switchblade_host/mac/studio_process_stop.m`). The
+/// "start time names one process" rule comes from Anomaly's `bpm.procs` (MIT, Copyright (c) 2026
+/// Anomaly, `blood/apps/bpm/procs/sys.blood`).
+namespace switchblade
+
+/// Uids below this belong to the system on macOS and to system accounts on Linux.
+priv const PROC_FIRST_USER_UID: u32 = 500
+
+/// Transport and address family of one listening socket.
+@derive(Copy, std.Eq, std.Show)
+pub enum ProcProto { Tcp4, Tcp6, Udp4, Udp6, Tcp }
+
+priv fn proc_proto_label(p: ProcProto) -> str {
+    match p { .Tcp4 => "TCP", .Tcp6 => "TCP (IPv6)", .Udp4 => "UDP", .Udp6 => "UDP (IPv6)", .Tcp => "TCP" }
+}
+
+/// One listening socket: protocol, local address as text (`0.0.0.0`, `::1`, `127.0.0.1`) and port.
+@derive(std.Eq)
+pub struct ProcListener {
+    pub proto: ProcProto,
+    pub addr: str,
+    pub port: u16,
+}
+
+/// Everything one reading knows about one process. `.None` means unknown and is never shown as
+/// zero, empty or "none"; `listeners: .Some([])` is a known "no listeners".
+pub struct ProcFacts {
+    pub pid: u32,
+    pub parent: Option<u32> = .None,
+    pub uid: Option<u32> = .None,
+    pub owner: Option<str> = .None,
+    pub name: str,
+    pub exe: Option<str> = .None,
+    /// Start time in microseconds since the Unix epoch; with `pid` it names one process.
+    pub start_us: Option<i64> = .None,
+    /// Tenths of a percent of one core.
+    pub cpu_x10: Option<u32> = .None,
+    pub rss_bytes: Option<u64> = .None,
+    pub cwd: Option<str> = .None,
+    pub listeners: Option<Vec<ProcListener>> = .None,
+    pub connections: Option<u32> = .None,
+    /// The backend's own verdict that this is part of the operating system.
+    pub system: Option<bool> = .None,
+}
+
+/// Who is asking: Keystack's own pid and the uid it runs as.
+@derive(Copy, std.Eq)
+pub struct ProcSelf {
+    pub pid: u32,
+    pub parent: Option<u32> = .None,
+    pub uid: u32,
+}
+
+/// Why Keystack will not send a stop. Each has one plain sentence (`ProcRefusal.text`).
+@derive(Copy, std.Eq, std.Show)
+pub enum ProcRefusal {
+    Core,
+    Myself,
+    Parent,
+    System,
+    OtherUser,
+    OwnerUnknown,
+    IdentityUnknown,
+    ExeUnknown,
+    NetworkUnknown,
+    Gone,
+    Reused,
+    OwnerChanged,
+    ExeChanged,
+    ListenersChanged,
+    ConnectionsChanged,
+    NotReviewed,
+}
+
+priv fn proc_refusal_text(r: ProcRefusal) -> str {
+    match r {
+        .Core => "This is a core part of the system, so Keystack won't stop it.",
+        .Myself => "This is Keystack itself.",
+        .Parent => "This process started Keystack, so Keystack won’t stop it.",
+        .System => "It belongs to the system, so Keystack won't stop it.",
+        .OtherUser => "It belongs to another user, so Keystack won't stop it.",
+        .OwnerUnknown => "Its owner can't be read, so a stop can't be confirmed.",
+        .IdentityUnknown => "Its start time can't be read, so Keystack can't confirm it is the same process.",
+        .ExeUnknown => "Its program can't be identified, so a stop can't be confirmed.",
+        .NetworkUnknown => "Its network activity couldn't be read completely, so a stop can't be confirmed.",
+        .Gone => "It has already exited.",
+        .Reused => "That process has exited and its number now belongs to a different one, so nothing was stopped.",
+        .OwnerChanged => "Its owner changed since you reviewed it, so it wasn't stopped.",
+        .ExeChanged => "Its program changed since you reviewed it, so it wasn't stopped.",
+        .ListenersChanged => "Its listening ports changed since you confirmed, so it wasn't stopped. Review it again.",
+        .ConnectionsChanged => "Its active connections changed since you reviewed it, so it wasn't stopped. Review it again.",
+        .NotReviewed => "Review the process and confirm before stopping it.",
+    }
+}
+
+/// Why `p` may not be stopped at all, or `.None` when a reviewed stop is allowed.
+priv fn proc_stop_refusal(p: ProcFacts, me: ProcSelf) -> Option<ProcRefusal> {
+    if p.pid <= 1 { return .Some(.Core) }
+    if p.pid == me.pid { return .Some(.Myself) }
+    if me.parent == .Some(p.pid) { return .Some(.Parent) }
+    let uid: u32 = p.uid ?? return .Some(.OwnerUnknown)
+    if uid != me.uid {
+        if uid < PROC_FIRST_USER_UID { return .Some(.System) }
+        return .Some(.OtherUser)
+    }
+    if p.system ?? false { return .Some(.System) }
+    if p.start_us is .None { return .Some(.IdentityUnknown) }
+    let exe: str = p.exe ?? return .Some(.ExeUnknown)
+    if exe.len() == 0 { return .Some(.ExeUnknown) }
+    if p.listeners is .None || p.connections is .None { return .Some(.NetworkUnknown) }
+    .None
+}
+
+/// The same listeners in any order, duplicates folded.
+priv fn proc_same_listeners(a: [ProcListener], b: [ProcListener]) -> bool {
+    for x in a {
+        if !(for y in b { if y == x { break true } } else { false }) { return false }
+    }
+    for y in b {
+        if !(for x in a { if x == y { break true } } else { false }) { return false }
+    }
+    true
+}
+
+/// The re-check before a stop: `.None` only when `fresh` is the reviewed process, unchanged, and
+/// still stoppable. `fresh` is `.None` when the pid no longer exists.
+priv fn proc_recheck(reviewed: ProcFacts, fresh: Option<ProcFacts>, me: ProcSelf) -> Option<ProcRefusal> {
+    match proc_stop_refusal(reviewed, me) { .Some(r) => return .Some(r), .None => {} }
+    let now: ProcFacts = fresh ?? return .Some(.Gone)
+    if now.pid != reviewed.pid { return .Some(.Reused) }
+    match now.start_us {
+        .Some(s) => if Option.Some(s) != reviewed.start_us { return .Some(.Reused) },
+        .None => return .Some(.IdentityUnknown),
+    }
+    if now.uid != reviewed.uid { return .Some(.OwnerChanged) }
+    if now.exe != reviewed.exe { return .Some(.ExeChanged) }
+    match proc_stop_refusal(now, me) { .Some(r) => return .Some(r), .None => {} }
+    let before: Vec<ProcListener> = reviewed.listeners ?? return .Some(.NetworkUnknown)
+    let after: Vec<ProcListener> = now.listeners ?? return .Some(.NetworkUnknown)
+    if !proc_same_listeners(before, after) { return .Some(.ListenersChanged) }
+    if now.connections != reviewed.connections { return .Some(.ConnectionsChanged) }
+    .None
+}
+
+/// Text for an optional number: unknown stays "unknown", never "0".
+priv fn proc_known_text(v: Option<u64>) -> str {
+    match v { .Some(n) => "$n", .None => "unknown" }
+}
+
+/// Text for the listener list: unknown is "unknown", a known empty list is "none".
+priv fn proc_listeners_text(v: Option<Vec<ProcListener>>) -> str {
+    let ls: Vec<ProcListener> = v ?? return "unknown"
+    if ls.len() == 0 { return "none" }
+    let out: str = ""
+    for l in ls {
+        if out.len() > 0 { out.push(", ") }
+        out.push("${l.addr}:${l.port} ${proc_proto_label(l.proto)}")
+    }
+    out
+}

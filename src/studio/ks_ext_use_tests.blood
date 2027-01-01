@@ -1,0 +1,85 @@
+/// The page of an extension: when each right was used, what was refused, and answers that come too early.
+namespace switchblade
+
+priv fn ks_test_ext_seen(mut m: KsModel, action: KsExtMsg) {
+    if m.pages.settings.ext.page is .Package { page } && ks_ext_question(page, action) is .Some(ask) { m.pages.settings.ext.asked = ask.title.clone(); m.pages.settings.ext.asked_at = 0 }
+}
+
+priv fn use_right(kind: ExtRightKind, detail: str) -> ExtRight { ExtRight { kind, words: "-", detail: detail.clone(), weight: .Reads } }
+
+test "a right says when it was used last, and nothing where the record cannot tell" {
+    let at: i64 = 1_800_000_000
+    let rec = PluginUsed {}
+    plugin_used_add(mut rec, "site api.x.org", false, 1, at - 7200)
+    plugin_used_add(mut rec, "program git", false, 1, at - 86_400)
+    plugin_used_add(mut rec, "read folders", false, 1, at - 60)
+    plugin_used_add(mut rec, "clipboard", true, 1, at - 60)
+    let rights: Vec<ExtRight> = [use_right(.Site, "API.x.org:443"), use_right(.Program, "/usr/bin/git"), use_right(.Files, "read ~/A"), use_right(.Files, "change ~/B"), use_right(.Clipboard, "write"), use_right(.Typing, ""), use_right(.Store, "")]
+    assert ks_use_words(rights, rec, at) == ["Used 2 hours ago", "Used 1 day ago", "", "", "Not used", "", "Not used"]
+    assert ks_use_tried(rec, at) == [KsTried { what: "Use your clipboard", when: "1 minute ago", kind: .Clipboard }]
+    assert ks_use_tried(rec, at + 31 * 86_400).is_empty()
+    // A site that had no line of its own left may be the used one.
+    plugin_used_add(mut rec, plugin.host.USE_SITE_MORE, false, 1, at)
+    assert ks_use_words([use_right(.Site, "other.org")], rec, at) == [""]
+}
+
+test "approving, removing the approval and forgetting a password wait until the question was read" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-early")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            assert trial_fixture(mut st, tmp)
+            let pack = st.catalog.exts.packs[0].clone()
+            let k = kt_open(st)
+            ks_test_ext_open(mut k, "history counter")
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k); kt_step(mut k)
+            for approve in [true, false] {
+                let .Package { page } = k.app.pages.settings.ext.page else { assert false; return }
+                k.send(ks_ext_asks(page, if approve { .Approve } else { .Revoke }))
+                kt_step(mut k)
+                // Never seen by the loop, then seen too short, then long enough: an early answer does not start the time again.
+                for (at, now, done) in [(0u64, 9_000_000_000u64, false), (9_000_000_000, 9_699_999_999, false), (9_699_999_999, 9_700_000_000, true)] {
+                    if at > 0 { ks_ext_asked(mut k.app, at) }
+                    kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+                    assert ks_apply(mut k, mut st, mut vs, host, now)
+                    kt_step(mut k); kt_step(mut k)
+                    assert (k.app.overlay is .Ask { .. }) == !done
+                    assert ext_approval_review(st.home, pack) is .Some(saved) && saved.approved == (approve == done)
+                }
+            }
+        }
+    }
+}
+
+test "the page of an extension groups its use, its refusals and what ends it; a built-in tool opens its screen" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        ks_worst_extensions(mut st)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for (query, words, never) in [
+            ("Workspace 20", "Used 2 hours ago|Used 5 minutes ago|Not used|Tried without permission|Contact a site it did not ask for|Turning it off keeps settings and approval.|Use not recorded|every 10 minutes|Keep it on?|Remove approval…|Its settings, passwords and data stay on this computer.|Remove with its data", "Approve this version"),
+            ("Workspace 7", "Approve this version|Off until you approve it|Remove…", "Not used"),
+            ("Workspace 21", "Asks for no permissions|Remove with data…", "Use not recorded"),
+            ("ports", "Built in. Turning it off only hides its commands.|Open", "Remove…")] {
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, query)
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            k.win.invalidate(); kt_step(mut k); kt_step(mut k)
+            let text = ks_test_draw_bytes(k)
+            for word in std.text.split(words, "|") { assert text.contains(word) }
+            assert !text.contains(never)
+            if query == "ports" {
+                k.send(ks_ext_msg(.Start { key: "tool:ports" }))
+                assert ks_apply(mut k, mut st, mut vs, host, 2)
+                assert st.mode is ViewMode.Processes
+            }
+        }
+    }
+}

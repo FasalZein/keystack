@@ -1,0 +1,138 @@
+/// What a save writes stays letter for letter as it was when the whole list was copied for it, and a look at the file
+/// says that nobody else saved only when every byte is the same.
+namespace switchblade
+
+test "the text of a save equals the text of a copied view, for every choice of what is kept" {
+    for seed: u64 in 1..25 {
+        let h = ClipboardHistory.decode_tsv(cbf_file(60, seed))
+        h.pinned_view = seed % 2 == 0
+        if seed % 3 == 0 { h.deleted.push("#deleted\t100\t200") }
+        if seed % 4 == 0 { h.cleared.push("#cleared\t5\t9") }
+        if seed % 5 == 0 && !h.items.is_empty() { h.items[0].temporary = true }
+        for keep in [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing] {
+            assert clip_keep_tsv(h, keep) == ClipboardHistory.encode_tsv(clip_keep_disk_view(h, keep))
+        }
+    }
+}
+
+test "a look says Same for the known text alone, plain and sealed, and never for an older or a foreign file" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-look")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let key: Vec<u8> = Vec.filled(CLIP_ENC_KEY_LEN, 7u8)
+                let text = cbf_file(40, 9)
+                assert clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 0, .Some(text.clone()), []) is .Missing
+                assert save_clipboard_tsv(home, text, enc, key.view_of())
+                assert clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 0, .Some(text.clone()), []) is .Same
+                // One letter, the length, or nothing known: the text comes back for the join.
+                let other = "${text[0..text.len() - 1]}x"
+                let others: Vec<Option<str>> = [.Some(other), .Some("$text\n"), .Some(""), .None]
+                for known in others {
+                    assert clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 0, known, []) is .Text { text: got } && got == text
+                }
+                if enc {
+                    assert clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 99, .Some(text.clone()), []) is .Foreign
+                    assert clip_disk_look(home, "clipboard.tsv", enc, [], 0, .Some(text.clone()), []) is .Sealed
+                } else {
+                    assert clip_disk_look(home, "clipboard.tsv", true, key.view_of(), 0, .Some(text.clone()), []) is .Foreign
+                }
+            }
+        }
+    }
+}
+
+/// Windows gives no stamp: there every look reads the file.
+priv fn cst_posix() -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat("/bin/ln")).is_ok() }
+
+priv fn cst_say(d: ClipDisk) -> str {
+    match d { .Missing => "missing", .Unreadable => "unreadable", .Sealed => "sealed", .Foreign => "foreign", .Same => "same", .Text { text } => "text $text" }
+}
+
+test "with the stamp of its own file a look answers as one that reads every byte, whatever somebody else did to the file" {
+    provide { std.sys.Host, AppTest } {
+        if !cst_posix() { return }
+        for enc in [false, true] {
+            for step: u64 in 0..8 {
+                let td = std.r#test.TempDir.with_prefix("sb-clip-stamp")?
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                let home = resolve_store_home("/unused", td.path().clone())
+                let path = host_data_path(home, "clipboard.tsv")
+                provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                    let key: Vec<u8> = Vec.filled(CLIP_ENC_KEY_LEN, 7u8)
+                    let text = cbf_file(30, step + 3)
+                    let other = "${text[0..text.len() - 1]}x"
+                    let stamp: Vec<u8> = []
+                    assert save_clipboard_stamped(home, text, enc, key.view_of(), mut stamp)
+                    assert stamp.len() == 40 && Store.unchanged(path, stamp.view_of())
+                    let old = (try std.sys.Fs.read(path)).ok() ?? []
+                    // 0: nobody. 1: another copy, the same length. 2: the same bytes as a new file. 3: in place, the same length.
+                    // 4: in place, longer. 5: not readable any more. 6: gone. 7: a link to a copy of it.
+                    if step == 1 { assert save_clipboard_tsv(home, other, enc, key.view_of()) }
+                    if step == 2 { assert Store.write_private_bytes(path, old.view_of()) }
+                    if step == 3 { let b = old.clone(); b[b.len() - 1] = b[b.len() - 1] ^ 1; std.sys.Fs.write(path, b)? }
+                    if step == 4 { let b = old.clone(); b.push('\n'); std.sys.Fs.write(path, b)? }
+                    if step == 5 { assert shell_exec_ok("/bin/chmod", ["000", path.clone()]) }
+                    if step == 6 { Store.unlink(path) }
+                    if step == 7 {
+                        assert Store.write_private_bytes("$path.copy", old.view_of())
+                        assert shell_exec_ok("/bin/ln", ["-sf", "$path.copy", path.clone()])
+                    }
+                    let read = cst_say(clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 0, .Some(text.clone()), []))
+                    let quick = cst_say(clip_disk_look(home, "clipboard.tsv", enc, key.view_of(), 0, .Some(text.clone()), stamp.view_of()))
+                    assert read == quick
+                    assert Store.unchanged(path, stamp.view_of()) == (step == 0)
+                    assert (read == "same") == (step == 0 || step == 2)
+                }
+            }
+        }
+    }
+}
+
+test "a save keeps the stamp of the file it wrote, and another copy's save in between is joined" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-stamp")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let a = test_launcher(ViewMode.Clipboard, false)
+                a.home = home.clone()
+                a.clipboard = ClipboardHistory.new()
+                ClipboardHistory.set_recording(mut a.clipboard, true)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic one", 1000) && app_save_clipboard(mut a)
+                if enc { assert app_set_clip_encrypt(mut a, true) is .Ok(true) }
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic two", 2000) && app_save_clipboard(mut a)
+                if cst_posix() { assert Store.unchanged(host_data_path(home, "clipboard.tsv"), a.clipboard.disk_stamp.view_of()) }
+                let b = test_launcher(ViewMode.Clipboard, false)
+                b.home = home.clone()
+                b.overrides = a.overrides.clone()
+                let (hb, kb) = load_clipboard_history_with_key(home, enc)
+                b.clipboard = hb
+                b.rt.clip_enc_key = kb
+                ClipboardHistory.set_recording(mut b.clipboard, true)
+                for k: u64 in 0..4 {
+                    assert ClipboardHistory.record(mut b.clipboard, "from b $k", 3000 + (2 * k).to_i64()) && app_save_clipboard(mut b)
+                    assert ClipboardHistory.record(mut a.clipboard, "from a $k", 3001 + (2 * k).to_i64()) && app_save_clipboard(mut a)
+                }
+                let (h, _) = load_clipboard_history_with_key(home, enc)
+                assert h.items.len() == 10
+                assert ClipboardHistory.encode_tsv(h) == (a.clipboard.disk.clone() ?? "")
+            }
+        }
+    }
+}
+
+test "the mark of the text last read or written stays that text's, whatever a join then puts beside it" {
+    let h = ClipboardHistory.new()
+    assert clip_persisted(h) is .None
+    clip_mark_persisted(mut h, "one")
+    assert clip_persisted(h) == .Some(clip_text_mark("one"))
+    clip_disk_met(mut h, .Some("joined"))
+    clip_disk_met(mut h, .None)
+    assert clip_persisted(h) == .Some(clip_text_mark("one"))
+    clip_mark_written(mut h, "two")
+    assert clip_persisted(h) == .Some(clip_text_mark("two")) && h.disk == .Some("two")
+}

@@ -1,0 +1,143 @@
+/// Tests for dragging copied text, links, pictures and single files out of Clipboard (BC-022, BC-142).
+namespace switchblade
+
+priv const CDT_NOW_S: i64 = 1_764_590_400
+
+priv fn cdt_ptr(kind: u32, x: f32, y: f32) -> ui.HostEvent {
+    ui.HostEvent { kind, a: (x * 16.0).round().to_i32(), b: (y * 16.0).round().to_i32(), ..host_event_zero() }
+}
+
+priv fn cdt_text(raw: u32, text: str) -> ClipEntry { clip_make_entry(ClipId { raw }, text, CDT_NOW_S) }
+
+priv fn cdt_secret() -> str {
+    let dash = "-----"
+    let label = "PRIVATE KEY"
+    "${dash}BEGIN $label$dash\nMIIEvQIBADANBgkqhkiG9w0BAQ\n"
+}
+
+priv fn cdt_state() -> LauncherState {
+    let st = test_launcher(ViewMode.Clipboard, true)
+    st.platform = Platform.MacOS
+    st.headless = true
+    st.visible = true
+    let files = cdt_text(4, "/fixtures/report.pdf")
+    files.files = true
+    let two_files = cdt_text(5, "/fixtures/a.pdf\n/fixtures/b.pdf")
+    two_files.files = true
+    st.clipboard.items = [
+        cdt_text(1, "hello there"),
+        cdt_text(2, "https://example.com/page"),
+        clip_make_image_entry(ClipId { raw: 3 }, "/fixtures/shot.png", 10, 10, 100, CDT_NOW_S),
+        files,
+        two_files,
+        cdt_text(6, cdt_secret()),
+        cdt_text(7, "relative/path.txt"),
+    ]
+    st.input.clip_indices = [0, 1, 2, 3, 4, 5, 6]
+    st
+}
+
+test "clip_drag_load gives each Clipboard row its payload and keeps secret, locked and encrypted rows" {
+    let st = cdt_state()
+    assert st.clipboard.items[1].kind is ClipKind.Link
+    assert clip_drag_load(st, 0) == .Some(ClipDragLoad { kind: .Text, what: "hello there" })
+    assert clip_drag_load(st, 1) == .Some(ClipDragLoad { kind: .Link, what: "https://example.com/page" })
+    assert clip_drag_load(st, 2) == .Some(ClipDragLoad { kind: .Picture, what: "/fixtures/shot.png" })
+    assert clip_drag_load(st, 3) == .Some(ClipDragLoad { kind: .File, what: "/fixtures/report.pdf" })
+    assert clip_drag_load(st, 4) == .Some(ClipDragLoad { kind: .Files, what: "/fixtures/a.pdf\n/fixtures/b.pdf" })
+    st.clipboard.items[4].text = "/fixtures/a.pdf\nb.pdf"
+    assert clip_drag_load(st, 4) is .None
+    st.clipboard.items[4].text = "/fixtures/a.pdf\n/fixtures/b.pdf"
+    assert clip_drag_load(st, 5) is .None
+    assert clip_drag_load(st, 6) == .Some(ClipDragLoad { kind: .Text, what: "relative/path.txt" })
+    assert clip_drag_load(st, 7) is .None
+
+    // An encrypted history keeps its pictures sealed; its text rows still drag.
+    st.clipboard.encrypted_on_disk = true
+    assert clip_drag_load(st, 2) is .None
+    assert clip_drag_load(st, 0) is .Some
+    st.clipboard.encrypted_on_disk = false
+
+    st.clipboard.locked_reason = "Keychain access was denied."
+    assert clip_drag_load(st, 0) is .None
+    st.clipboard.locked_reason = ""
+
+    st.overlay.actions.open = true
+    assert clip_drag_load(st, 0) is .None
+    st.overlay.actions.open = false
+
+    st.platform = Platform.Linux
+    assert clip_drag_load(st, 0) is .Some
+    st.platform = Platform.Windows
+    assert clip_drag_load(st, 0) is .Some
+    st.clipboard.items[3].text = "C:\\fixtures\\report.pdf"
+    assert clip_drag_load(st, 3) == .Some(ClipDragLoad { kind: .File, what: "C:\\fixtures\\report.pdf" })
+    st.clipboard.items[3].text = "C:report.pdf"
+    assert clip_drag_load(st, 3) is .None
+}
+
+test "a Clipboard row drags past 5 pt, pastes on a short release, and Esc lets go" {
+    provide { std.sys.Host, AppTest } {
+        provide { CaretPanelStore() } {
+            provide { CaretPanelSpy } {
+                let host = HostHandle { raw: 0 }
+                let x: f32 = 100.0
+                let y0 = clip_list_viewport(7).row_y(0.0, 0) + 10.0
+                let y1 = clip_list_viewport(7).row_y(0.0, 1) + 10.0
+
+                // Past the threshold: one native drag of the link, no paste.
+                let st = cdt_state()
+                let vs = LauncherViewState.new()
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(4, x, y1), 100)
+                assert vs.file_drag is .Some && st.selected == 1 && st.visible
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(3, x + 4.0, y1 + 3.0), 200)
+                assert vs.file_drag is .None
+                assert CaretPanelControl.file_drags() == ["clip2:https://example.com/page"]
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(3, x + 40.0, y1 + 30.0), 300)
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(5, x, y1), 400)
+                assert st.overlay.toast.len() == 0 && CaretPanelControl.file_drags().len() == 1
+
+                // A single copied file goes as a file drag.
+                let fy = clip_list_viewport(7).row_y(0.0, 3) + 10.0
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(4, x, fy), 500)
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(3, x, fy + 8.0), 600)
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(5, x, fy + 8.0), 650)
+                assert CaretPanelControl.file_drags()[1] == "/fixtures/report.pdf" && st.visible
+
+                // Several copied files go as one list.
+                let my = clip_list_viewport(7).row_y(0.0, 4) + 10.0
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(4, x, my), 660)
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(3, x, my + 8.0), 670)
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(5, x, my + 8.0), 680)
+                assert CaretPanelControl.file_drags()[2] == "clip5:/fixtures/a.pdf\n/fixtures/b.pdf"
+
+                // Esc while held lets go: no drag on the next move and no paste on release.
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(4, x, y0), 700)
+                assert vs.file_drag is .Some
+                app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: 7, a: KEY_ESCAPE.to_i32(), ..host_event_zero() }, 750)
+                assert vs.file_drag is .None
+                app_dispatch_event(mut st, mut vs, host, cdt_ptr(3, x + 20.0, y0), 800)
+                assert CaretPanelControl.file_drags().len() == 3
+
+                // A secret row never waits for a drag: it pastes on press, as before.
+                let sst = cdt_state()
+                let svs = LauncherViewState.new()
+                let sy = clip_list_viewport(7).row_y(0.0, 5) + 10.0
+                app_dispatch_event(mut sst, mut svs, host, cdt_ptr(4, x, sy), 900)
+                assert svs.file_drag is .None && sst.overlay.toast.len() > 0
+                app_dispatch_event(mut sst, mut svs, host, cdt_ptr(3, x + 20.0, sy), 950)
+                assert CaretPanelControl.file_drags().len() == 3
+
+                // A short release on the same row pastes it.
+                let cst = cdt_state()
+                let cvs = LauncherViewState.new()
+                app_dispatch_event(mut cst, mut cvs, host, cdt_ptr(4, x, y0), 1000)
+                app_dispatch_event(mut cst, mut cvs, host, cdt_ptr(3, x + 3.0, y0 + 3.0), 1100)
+                assert cvs.file_drag is .Some && cst.overlay.toast.len() == 0
+                app_dispatch_event(mut cst, mut cvs, host, cdt_ptr(5, x + 3.0, y0 + 3.0), 1200)
+                assert cvs.file_drag is .None && cst.overlay.toast.len() > 0
+                assert CaretPanelControl.file_drags().len() == 3
+            }
+        }
+    }
+}

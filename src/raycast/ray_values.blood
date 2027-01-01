@@ -1,0 +1,136 @@
+/// Raycast values used to live in raycast-SLUG/values.kv. They now live in the
+/// common plugin-SLUG.kv beside every other extension's values. A save first
+/// writes a move mark (the hashes of the common text it is about to write and
+/// of the old file it read), then the common file, and only after the common
+/// file reads back turns the old file into a note. The mark tells the two
+/// cases apart that both show an old file with values beside a common file:
+/// a move that stopped before the note (the mark names this common file) and a
+/// common file left by another extension of the same slug (no mark names it),
+/// which is set aside, never read as these values and never written over.
+namespace switchblade
+
+/// Not hex, so an older Keystack reads the old file as damaged and says so
+/// instead of starting empty, and refuses to write over the moved values.
+priv const RAY_MOVED_NOTE: str = "moved to plugin-"
+
+priv fn ray_old_values_path(home: str, slug: str) -> str {
+    if home.is_empty() || !ext_slug_valid(slug) { "" } else { "${ray_store_dir(home, slug)}/values.kv" }
+}
+
+priv fn ray_move_mark_path(home: str, slug: str) -> str {
+    if home.is_empty() || !ext_slug_valid(slug) { "" } else { "${ray_store_dir(home, slug)}/move-mark" }
+}
+
+priv fn ray_move_mark_common(common: str) -> str { "common=${std.hash.fnv1a(common)}\n" }
+
+/// Written before the common file: which common text the move writes and
+/// which old text it read. Missing old file: the hash of "".
+priv fn ray_move_mark_text(common: str, old: str) -> str { "${ray_move_mark_common(common)}old=${std.hash.fnv1a(old)}\n" }
+
+/// Where the values are. OldBesideForeign: the common file is not this
+/// move's (no mark names it) and stays, set aside at the next save.
+@derive(Copy)
+priv enum RaySource {
+    Common
+    Old
+    OldBesideForeign
+    Missing
+    Failed
+}
+
+priv fn ray_values_source(common: ConfigRead, old: ConfigRead, mark: ConfigRead) -> RaySource {
+    // A finished move always leaves the note, so without an old file only a
+    // stopped move (its mark names the common file) made the common one.
+    let old_text = match old {
+        .Failed => return .Failed,
+        .Missing => "",
+        .Text { text } => text,
+    }
+    let no_old = old is .Missing
+    if old_text.starts_with(RAY_MOVED_NOTE) { return if common is .Missing { .Missing } else { .Common } }
+    match common {
+        .Missing => if no_old { .Missing } else { .Old },
+        .Failed => .Failed,
+        .Text { text } => {
+            let ours = mark is .Text { text: m } && m.starts_with(ray_move_mark_common(text))
+            if !ours { return .OldBesideForeign }
+            // Same old text as at the move: it stopped before the note. Else an
+            // older copy saved to the old file meanwhile: take its values over.
+            if no_old || (mark is .Text { text: m } && m == ray_move_mark_text(text, old_text)) { .Common } else { .Old }
+        },
+    }
+}
+
+priv fn ray_values_load(home: str, slug: str) -> plugin.host.PluginKv needs { Store } {
+    let common = Store.read_private_checked(plugin_kv_path(home, slug))
+    let old = Store.read_private_checked(ray_old_values_path(home, slug))
+    let mark = Store.read_private_checked(ray_move_mark_path(home, slug))
+    match ray_values_source(common, old, mark) {
+        .Common => plugin_kv_from_read(common),
+        .Old | .OldBesideForeign => plugin_kv_from_read(old),
+        .Missing => plugin_kv_from_read(ConfigRead.Missing),
+        .Failed => plugin_kv_from_read(ConfigRead.Failed),
+    }
+}
+
+/// Same lock order as the session: the installer lock first (older copies
+/// write the old file under it), then the lock of the common file.
+priv fn ray_values_save(home: str, package: PluginPackage, slug: str, previous: u64, kv: plugin.host.PluginKv) -> plugin.host.SaveResult needs { std.sys.Fs } {
+    let lock = plugin_save_lock(home) ?? return .Failed
+    defer std.sys.Fs.close_quiet(move lock)
+    if !ray_may_write(home, package, slug) { return .Conflict }
+    let own = host_try_commit_lock(home, plugin_kind_file(slug, .Values)) ?? return .Failed
+    defer std.sys.Fs.close_quiet(move own)
+    ray_values_save_locked(home, slug, previous, kv)
+}
+
+/// The question of every save, asked under the lock of installs and removals.
+priv fn ray_may_write(home: str, package: PluginPackage, slug: str) -> bool needs { std.sys.Fs } {
+    plugin_may_write(package, ext_installation(package.manifest), store_read_private_checked(plugin_kv_path(home, slug))) is .Yes
+}
+
+/// Caller holds the "extensions" commit lock and that of the common file. .Saved only when the note stands
+/// too, so a value an older copy may still write beside it was never promised.
+priv fn ray_values_save_locked(home: str, slug: str, previous: u64, kv: plugin.host.PluginKv) -> plugin.host.SaveResult needs { std.sys.Fs } {
+    let path = plugin_kv_path(home, slug)
+    if path.is_empty() || kv.is_corrupt() || kv.rev() <= previous { return .Failed }
+    let common = store_read_private_checked(path)
+    let old = store_read_private_checked(ray_old_values_path(home, slug))
+    let mark = store_read_private_checked(ray_move_mark_path(home, slug))
+    let source = ray_values_source(common, old, mark)
+    let old_text = if old is .Text { text } { text.clone() } else { "" }
+    let retired = old_text.starts_with(RAY_MOVED_NOTE)
+    let current = match source {
+        .Failed => return .Failed,
+        .Missing => ConfigRead.Missing,
+        .Common => move common,
+        .Old | .OldBesideForeign => move old,
+    }
+    if !plugin_revision_matches(current, previous) { return .Conflict }
+    if source is .OldBesideForeign && !ray_values_set_aside(home, slug) { return .Failed }
+    if (try std.sys.Fs.make_dir_all(host_data_dir(home))) is .Err { return .Failed }
+    let text = kv.encode_text()
+    if !retired {
+        if !oca_ensure_dir_0700(ray_store_dir(home, slug)) || !plugin_worker_write(ray_move_mark_path(home, slug), ray_move_mark_text(text, old_text)) { return .Failed }
+    }
+    if !plugin_worker_write(path, text) { return .Failed }
+    if retired || ray_values_retire(home, slug, kv.rev()) { .Saved } else { .Failed }
+}
+
+/// Moves a common file that is not this extension's out of the way, under a
+/// name "Remove with Data" knows. An earlier one set aside stays: fail closed.
+priv fn ray_values_set_aside(home: str, slug: str) -> bool needs { std.sys.Fs } {
+    let aside = plugin_kind_path(home, slug, .SetAside)
+    if aside.is_empty() || !(store_read_private_checked(aside) is .Missing) { return false }
+    (try std.sys.Fs.rename(plugin_kv_path(home, slug), aside)).is_ok()
+}
+
+/// The common file must read back with this revision before the old file is
+/// replaced. A missing old file gets the note too, so an older Keystack
+/// started later never shows an empty store without a word. Caller holds the
+/// "extensions" lock, so the old file is still the one the save read.
+priv fn ray_values_retire(home: str, slug: str, rev: u64) -> bool needs { std.sys.Fs } {
+    let back = plugin_kv_from_read(store_read_private_checked(plugin_kv_path(home, slug)))
+    if back.is_corrupt() || back.rev() != rev { return false }
+    plugin_worker_write(ray_old_values_path(home, slug), "${RAY_MOVED_NOTE}$slug.kv by a newer Keystack\n")
+}

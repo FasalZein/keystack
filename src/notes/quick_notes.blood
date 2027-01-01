@@ -1,0 +1,274 @@
+/// Markdown is the record, not an export. Never rebuild untouched lines from parsed fields.
+namespace switchblade
+
+pub struct QuickNote {
+    pub file: str
+    pub text: str
+    pub title: str
+    pub lower: str
+    pub preview: NotePreview
+}
+
+pub struct NoteBook {
+    pub items: Vec<QuickNote> = []
+    pub dates: Map<str, str> = Map.new()
+    pub failed: bool = false
+    pub pins: Vec<u64> = []
+    /// Read from disk (or the demo set): only then can a row say whether a title exists.
+    pub loaded: bool = false
+}
+
+/// Keep display metadata separate from the Markdown revision. A missing stamp
+/// says nothing about the text's readability and never prevents an edit.
+priv fn note_changed(day: Option<i64>, today: i64) -> str {
+    let at = day ?? return ""
+    if at == today { return "Today" }
+    if at == today - 1 { return "Yesterday" }
+    let (_, m, d) = civil_from_days(at)
+    "$d ${month_name(m)}"
+}
+
+@derive(Copy)
+pub enum NoteStyle { Title, Body, Heading, Bullet, Todo, Done, Code }
+
+pub struct NoteLine {
+    pub style: NoteStyle
+    pub text: str
+}
+
+pub struct NotePreview {
+    pub summary: str = ""
+    pub lines: Vec<NoteLine> = []
+}
+
+/// The preview pane shows no more lines than this.
+priv const NOTE_PREVIEW_LINES: u64 = 16
+/// How many names a new note or an exported copy tries before it gives up: the plain one and 4,096 numbered ones.
+priv const NOTE_NAME_TRIES: u64 = 4097
+
+/// Bounded input for the visible cells. A single line can be the entire file.
+priv fn note_excerpt(s: str) -> str {
+    if s.len() <= 1024 { return s.clone() }
+    let cut = utf8_floor(s, 1024)
+    "${s[0..cut]}…"
+}
+
+priv fn note_marker(line: str) -> (NoteStyle, u64) {
+    if note_task(line, 0) is .Some(at) {
+        return (if line.byte(at) == ' ' { NoteStyle.Todo } else { NoteStyle.Done }, at + 2)
+    }
+    if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") { return (.Bullet, 2) }
+    let n: u64 = 0
+    while n < line.len() && n < 6 && line.byte(n) == '#' { n += 1 }
+    if n > 0 && n < line.len() && line.byte(n) == ' ' { return (.Heading, n + 1) }
+    (.Body, 0)
+}
+
+/// Count every task, even beyond the viewport. Don't interpret fenced examples.
+/// The original title (for matching and appending) and all saved bytes stay intact.
+priv fn note_prepare(text: str) -> NotePreview {
+    let result = NotePreview {}
+    let total: u64 = 0
+    let done: u64 = 0
+    let code = false
+    let start: u64 = 0
+    loop {
+        let end = std.text.find_sub_in(text, start, text.len(), "\n") ?? text.len()
+        let raw = text[start..end]
+        let line = std.text.trim(raw)
+        if start != 0 && line.starts_with("```") { code = !code }
+        else if line.len() > 0 || start == 0 {
+            let (kind, skip) = if code { (NoteStyle.Code, 0u64) } else { note_marker(line) }
+            if kind is .Todo | .Done { total += 1 }
+            if kind is .Done { done += 1 }
+            if result.lines.len() < NOTE_PREVIEW_LINES {
+                let content = if code { std.text.trim_end(raw) } else { std.text.trim(line[skip..line.len()]) }
+                let shown = if start == 0 && content.len() == 0 { "Untitled" } else { note_excerpt(content) }
+                if start > 0 && result.summary.len() == 0 { result.summary = shown.clone() }
+                result.lines.push(NoteLine { style: if start == 0 { NoteStyle.Title } else { kind }, text: shown })
+            }
+        }
+        if end == text.len() { break }
+        start = end + 1
+    }
+    if total > 0 { result.summary = "$done of $total done" }
+    result
+}
+
+priv fn note_title(text: str) -> str {
+    let end = std.text.find_sub_in(text, 0, text.len(), "\n") ?? text.len()
+    std.text.trim(text[0..end])
+}
+
+priv fn quick_note(file: str, text: str) -> QuickNote {
+    QuickNote { file: file.clone(), text: text.clone(), title: note_title(text), lower: idx_lower(text), preview: note_prepare(text) }
+}
+
+priv fn demo_notes() -> NoteBook {
+    let book = NoteBook { items: [
+        quick_note("Shopping.md", "Shopping\n- [x] Coffee beans\n- [ ] Fresh ginger\n- [ ] Pears"),
+        quick_note("Studio.md", "Studio ideas\nPrint a map of the night sky.\nTry a wooden frame."),
+        quick_note("Weekend.md", "Weekend walk\nMeet at the old railway station at nine.\nBring a thermos and binoculars."),
+    ] }
+    book.dates.insert("Shopping.md", "Today")
+    book.dates.insert("Studio.md", "Yesterday")
+    book.dates.insert("Weekend.md", "28 Dec")
+    book.loaded = true
+    book
+}
+
+/// A leaf on all three hosts, including Windows (no drives, streams or backslashes).
+priv fn note_leaf(name: str) -> bool {
+    if name.len() <= 3 || name.starts_with(".") || !name.ends_with(".md") { return false }
+    for i: u64 in 0..name.len() {
+        let b = name.byte(i)
+        if b < ' ' || b == '/' || b == '\\' || b == ':' { return false }
+    }
+    true
+}
+
+priv fn note_filename(text: str, n: u64) -> str {
+    let title = note_title(text)
+    let stem = std.text.with_capacity(104)
+    let end = utf8_floor(title, std.num.min(title.len(), 96))
+    let start: u64 = 0
+    for i: u64 in 0..end {
+        let b = title.byte(i)
+        if b < ' ' || b == '.' || b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            stem.push(title[start..i])
+            stem.push("-")
+            start = i + 1
+        }
+    }
+    stem.push(title[start..end])
+    // Prefix also protects DOS device names like CON and NUL.
+    if n == 0 { "Note - $stem.md" } else { "Note - $stem ($n).md" }
+}
+
+/// Locate a Markdown task at or following the caret line. The byte offset is always
+/// inside an ASCII marker; unrelated brackets, indentation and CRLF are untouched.
+priv fn note_task(text: str, caret: u64) -> Option<u64> {
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.text.find_sub_in(text, start, text.len(), "\n") ?? text.len()
+        if end >= caret {
+            let i = start
+            while i < end && (text.byte(i) == ' ' || text.byte(i) == '\t') { i = i + 1 }
+            if i + 5 <= end && (text.byte(i) == '-' || text.byte(i) == '*' || text.byte(i) == '+') && text.byte(i + 1) == ' ' && text.byte(i + 2) == '[' && text.byte(i + 4) == ']' {
+                let b = text.byte(i + 3)
+                if b == ' ' || b == 'x' || b == 'X' { return .Some(i + 3) }
+            }
+        }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn note_toggle(text: str, at: u64) -> str {
+    let mark = if text.byte(at) == ' ' { "x" } else { " " }
+    "${text[0..at]}$mark${text[at + 1..text.len()]}"
+}
+
+/// The marker of the last non-empty line when it is a plain bullet ("- ", "* ", "+ ").
+priv fn note_last_bullet(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+        let line = std.text.trim(text[start..end])
+        if line.len() > 0 {
+            let (kind, _) = note_marker(line)
+            return if kind is .Bullet { line[0..2].clone() } else { "" }
+        }
+        if start == 0 { break }
+        end = start - 1
+    }
+    ""
+}
+
+/// A list stays a list: a note with tasks gets a task, one that ends in a bullet gets a bullet.
+priv fn note_append(text: str, line: str) -> str {
+    let nl = if text.len() == 0 || text.ends_with("\n") { "" } else if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let task = if note_task(text, 0) is .Some { "- [ ] " } else { note_last_bullet(text) }
+    "$text$nl$task$line"
+}
+
+/// How well a title names an append target: 0 exact, 1 starts with it, 2 holds all its words, 3 not at all.
+/// Both sides are lowercase.
+priv fn note_target_rank(title: str, target: str) -> u64 {
+    if title == target { return 0 }
+    if title.starts_with(target) { return 1 }
+    let words = std.text.split_whitespace(target)
+    if words.len() > 0 && words.all(|w: str| -> bool { title.contains(w) }) { return 2 }
+    3
+}
+
+priv enum NoteRequest { Browse, Daily, New, Save(str), Find(str), Append { line: str, target: str } }
+priv const NOTE_URI: str = "local:quick-notes"
+
+priv fn parse_note(raw: str, low: str) -> Option<NoteRequest> {
+    if low == "daily note" { return .Some(.Daily) }
+    if low == "notes" || low == "quick notes" { return .Some(.Browse) }
+    if low == "note" || low == "new note" || low == "note to self" || low == "make a note" || low == "jot down" { return .Some(.New) }
+    for lead in ["note to self", "make a note of", "make a note", "jot down"] {
+        let n = lead.len()
+        if low.starts_with(lead) && raw.len() > n && (raw.byte(n) == ' ' || raw.byte(n) == ':') {
+            let body = std.text.trim(raw[n..raw.len()])
+            let body = if body.starts_with(":") { std.text.trim(body[1..body.len()]) } else { body }
+            if body.len() > 0 { return .Some(.Save(body)) }
+        }
+    }
+    if low.starts_with("note ") { return .Some(.Save(std.text.trim(raw[5..raw.len()]))) }
+    if low.starts_with("find ") && low.ends_with(" in notes") && raw.len() > 14 {
+        return .Some(.Find(std.text.trim(raw[5..raw.len() - 9])))
+    }
+    if low.starts_with("add ") {
+        // Scan the original, not a Unicode-lowercased byte offset.
+        for i: u64 in 4..raw.len() {
+            if i + 4 >= raw.len() || raw.byte(i) != ' ' || raw.byte(i + 3) != ' ' { continue }
+            if (raw.byte(i + 1) != 't' && raw.byte(i + 1) != 'T') || (raw.byte(i + 2) != 'o' && raw.byte(i + 2) != 'O') { continue }
+            let line = std.text.trim(raw[4..i])
+            let target = std.text.trim(raw[i + 4..raw.len()])
+            if line.len() > 0 && target.len() > 0 { return .Some(.Append { line, target }) }
+        }
+    }
+    .None
+}
+
+/// The requests without words of the person's own.
+priv fn note_word_row(low: str) -> Option<DisplayRow> {
+    let .Some(req) = parse_note(low, low) else { return .None }
+    if req is .Daily | .Browse | .New { .Some(note_row(req)) } else { .None }
+}
+
+/// "add bread to milk" when no title matches milk makes a new note: the Root row says so.
+priv fn note_new_target_rows(mut rows: Vec<DisplayRow>, book: NoteBook, query: str) {
+    if !book.loaded || book.failed || rows.len() == 0 { return () }
+    let q = std.text.trim(query)
+    let target = match parse_note(q, std.text.lower(q)) {
+        .Some(.Append { target, .. }) => target
+        _ => return ()
+    }
+    let low = std.text.lower(target)
+    if book.items.any(|it: QuickNote| -> bool { note_target_rank(std.text.lower(it.title), low) < 3 }) { return () }
+    for i: u64 in 0..rows.len() {
+        if rows[i].uri_key == NOTE_URI {
+            rows[i].title = "New note “$target”"
+            rows[i].run_label = "Create"
+        }
+    }
+}
+
+priv fn note_row(req: NoteRequest) -> DisplayRow {
+    let (title, label) = match req {
+        .Daily => ("Daily Note", "Open")
+        .Browse => ("Quick Notes", "Open")
+        .New => ("New Note", "Create")
+        .Save(body) => ("Save note “${note_title(body)}”", "Save")
+        .Find(term) => ("Find “$term” in Quick Notes", "Search")
+        .Append { line, target } => ("Add “$line” to “$target”", "Add")
+    }
+    DisplayRow { kind: .Command, uri_key: NOTE_URI, command_words: .ScopedHit, sensitive: true,
+        title, subtitle: "Quick Notes · On this device", kind_label: "Notes", copy_text: "", run_label: label,
+        sf_symbol: "note.text", receipt: phrase_receipt() }
+}

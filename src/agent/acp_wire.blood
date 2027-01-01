@@ -1,0 +1,120 @@
+/// ACP message shapes over the vendored `jsonrpc` codec: decoding what the agent sends and encoding what the client sends.
+/// Unknown fields are ignored; unknown methods and malformed lines decode to values the
+/// connection can answer or report, never to a failure.
+/// Protocol checked: ACP schema v1 (agent-client-protocol main 507bb6e, crate 1.26.1).
+namespace switchblade
+
+pub const ACP_PROTOCOL_VERSION: u64 = 1
+pub const ACP_ERR_METHOD_NOT_FOUND: i32 = jsonrpc.ERR_METHOD_NOT_FOUND
+
+/// One decoded line. Envelopes come from the vendored `jsonrpc` package (libs/jsonrpc);
+/// `params` and `result` are decoded to `std.json.Value` for field access.
+pub enum AcpIncoming {
+    /// A reply to one of our requests (`id` is ours; `u64` max when the id was not ours).
+    Reply { id: u64, result: std.json.Value },
+    ReplyError { id: u64, code: i64, message: str },
+    /// A notification from the agent (`session/update` and anything unknown).
+    Notify { method: str, params: std.json.Value },
+    /// A request from the agent; `id` is echoed in the answer.
+    Call { id: jsonrpc.Id, method: str, params: std.json.Value },
+    /// Not a JSON-RPC 2.0 message.
+    Junk { text: str },
+}
+
+pub fn acp_get_str(v: std.json.Value, key: str) -> str { json_str(v, key) }
+
+pub fn acp_get(v: std.json.Value, key: str) -> std.json.Value { json_or_null(v, key) }
+
+pub fn acp_is_present(v: std.json.Value) -> bool {
+    !(v is std.json.Value.Null)
+}
+
+priv fn acp_value_of(raw: Option<str>) -> std.json.Value {
+    match raw {
+        .Some(t) => (try std.json.decode<std.json.Value>(t)).ok() ?? std.json.Value.Null
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn acp_our_id(id: jsonrpc.Id) -> u64 {
+    match id {
+        jsonrpc.Id.Int { value } => if value >= 0 { value.to_u64() } else { std.u64.MAX }
+        _ => std.u64.MAX
+    }
+}
+
+/// Decodes one line. Never fails: anything that is not a JSON-RPC 2.0 message is `Junk`.
+pub fn acp_decode(line: str) -> AcpIncoming {
+    let msg = (try jsonrpc.parse_message(line)).ok() ?? return AcpIncoming.Junk { text: line.clone() }
+    match msg {
+        jsonrpc.Message.Request { request } => AcpIncoming.Call { id: request.id.clone(), method: request.method.clone(), params: acp_value_of(request.params) }
+        jsonrpc.Message.Notification { notification } => AcpIncoming.Notify { method: notification.method.clone(), params: acp_value_of(notification.params) }
+        jsonrpc.Message.Response { response } => match response.outcome {
+            jsonrpc.Outcome.Result { raw } => AcpIncoming.Reply { id: acp_our_id(response.id), result: acp_value_of(.Some(raw)) }
+            jsonrpc.Outcome.Error { error } => AcpIncoming.ReplyError { id: acp_our_id(response.id), code: error.code.to_i64(), message: error.message.clone() }
+        }
+    }
+}
+
+/// Our params are built here from `std.json.encode` pieces, so encoding cannot fail; a failure
+/// would be a bug and yields an empty line that the agent ignores.
+pub fn acp_enc_request(id: u64, method: str, params_json: str) -> str {
+    let req = jsonrpc.Request { id: jsonrpc.Id.int(id.to_i64()), method: method.clone(), params: .Some(params_json.clone()) }
+    (try jsonrpc.encode_request(req)).ok() ?? ""
+}
+
+pub fn acp_enc_notify(method: str, params_json: str) -> str {
+    let n = jsonrpc.Notification { method: method.clone(), params: .Some(params_json.clone()) }
+    (try jsonrpc.encode_notification(n)).ok() ?? ""
+}
+
+pub fn acp_enc_result(id: jsonrpc.Id, result_json: str) -> str {
+    let r = jsonrpc.Response { id: id.clone(), outcome: jsonrpc.Outcome.Result { raw: result_json.clone() } }
+    (try jsonrpc.encode_response(r)).ok() ?? ""
+}
+
+pub fn acp_enc_error(id: jsonrpc.Id, code: i32, message: str) -> str {
+    let r = jsonrpc.Response { id: id.clone(), outcome: jsonrpc.Outcome.Error { error: jsonrpc.RpcError.new(code, message.clone()) } }
+    (try jsonrpc.encode_response(r)).ok() ?? ""
+}
+
+/// `initialize` params: protocol 1, and no file system or terminal capability, so the agent
+/// cannot ask Keystack to write files or run commands on its behalf.
+pub fn acp_params_initialize(client_version: str) -> str {
+    "{\"protocolVersion\":$ACP_PROTOCOL_VERSION,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false},\"clientInfo\":{\"name\":\"keystack\",\"title\":\"Keystack\",\"version\":${std.json.encode<str>(client_version)}}}"
+}
+
+pub fn acp_params_session_new(cwd: str) -> str {
+    "{\"cwd\":${std.json.encode<str>(cwd)},\"mcpServers\":[]}"
+}
+
+/// `session/load` and `session/resume` share this shape.
+pub fn acp_params_session_open(session_id: str, cwd: str) -> str {
+    "{\"sessionId\":${std.json.encode<str>(session_id)},\"cwd\":${std.json.encode<str>(cwd)},\"mcpServers\":[]}"
+}
+
+pub fn acp_params_prompt(session_id: str, text: str) -> str {
+    "{\"sessionId\":${std.json.encode<str>(session_id)},\"prompt\":[{\"type\":\"text\",\"text\":${std.json.encode<str>(text)}}]}"
+}
+
+pub fn acp_params_session(session_id: str) -> str {
+    "{\"sessionId\":${std.json.encode<str>(session_id)}}"
+}
+
+pub fn acp_params_set_mode(session_id: str, mode_id: str) -> str {
+    "{\"sessionId\":${std.json.encode<str>(session_id)},\"modeId\":${std.json.encode<str>(mode_id)}}"
+}
+
+/// `session/set_config_option` with a value id (how ACP v1 picks a model: the option whose
+/// `category` is `model`).
+pub fn acp_params_set_config(session_id: str, config_id: str, value: str) -> str {
+    "{\"sessionId\":${std.json.encode<str>(session_id)},\"configId\":${std.json.encode<str>(config_id)},\"value\":${std.json.encode<str>(value)}}"
+}
+
+pub fn acp_result_permission_selected(option_id: str) -> str {
+    "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode<str>(option_id)}}}"
+}
+
+pub fn acp_result_permission_cancelled() -> str {
+    "{\"outcome\":{\"outcome\":\"cancelled\"}}"
+}

@@ -1,0 +1,165 @@
+/// A consent record names the exact model and address. It never contains
+/// authentication material, prompts, selections or responses.
+namespace switchblade
+
+@derive(std.Json, Eq)
+pub struct CommandConsent {
+    pub command: str
+    pub assistant: str
+    pub model: str
+    pub address: str
+    pub follows_default: bool
+    pub server_default: bool = false
+}
+
+priv fn command_label(chat: ChatState) -> str {
+    let active = ChatState.active_model(chat)
+    let model = if active.is_empty() && chat_uses_oc(chat) { chat.server.default_model.clone() } else { active }
+    let target = if chat_uses_oc(chat) && chat.server.endpoint.len() > 0 { chat.server.endpoint.clone() } else { agent_label(chat) }
+    if chat_is_direct(chat) { model } else if model.is_empty() { target } else { "$target · $model" }
+}
+
+priv fn command_destination(st: LauncherState, command: str) -> CommandConsent {
+    let explicit = !st.chat.assistant_choice.is_empty()
+    let assistant = if explicit { st.chat.assistant_choice.clone() } else if st.chat.agent.backend is .Some { "pi" } else { "opencode" }
+    let address = if assistant == "opencode" {
+        let ep = st.live.http.oc.status.endpoint
+        if st.overrides.opencode_url.len() > 0 { st.overrides.opencode_url.clone() } else { ep.clone() }
+    } else { "" }
+    let active = ChatState.active_model(st.chat)
+    let server_default = assistant == "opencode" && active.is_empty()
+    let model = if server_default { st.live.http.oc.status.default_model.clone() } else { active }
+    CommandConsent { command: command.clone(), assistant, model, address, follows_default: !explicit, server_default }
+}
+
+priv fn command_saved_pick(mut chat: ChatState, choice: CommandConsent) {
+    if choice.follows_default { return () }
+    if choice.assistant == "remote" {
+        if remote_model(choice.model) is .None { return () }
+    } else if choice.assistant == "local" {
+        if direct_model(choice.model) is .None { return () }
+    } else if choice.assistant == "pi" {
+        if choice.model.len() > 0 && !pi_model_valid(choice.model) { return () }
+    } else if choice.assistant != "opencode" || (choice.model.len() > 0 && !ai_model_valid(choice.model)) { return () }
+    chat.assistant_choice = choice.assistant.clone()
+    chat.pi_no_tools = choice.assistant == "pi"
+    chat.agent = AgentPanel { backend: agent_backend(choice.assistant) }
+    chat.model = .Some(if choice.server_default { "" } else { choice.model.clone() })
+}
+
+priv const AI_CHOICES_FILE: str = "ai-choices.json"
+priv const AI_CHOICES_MAX: u64 = 262144
+priv const AI_CHOICE_SAVE_FAILED_TOAST: str = "Couldn’t save this choice · Applies until you quit"
+
+priv fn ai_decode_choices(raw: Option<str>) -> Vec<CommandConsent> {
+    let text = raw ?? return []
+    if text.len() > AI_CHOICES_MAX { return [] }
+    (try std.json.decode<Vec<CommandConsent>>(text)).ok() ?? []
+}
+
+priv fn ai_read_choices(home: str, mut ai: AiRunState) needs { Store } {
+    ai.choices_disk = match Store.read_private_checked(host_data_path(home, AI_CHOICES_FILE)) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing | ConfigRead.Failed => Option<str>.None
+    }
+    ai.choices = ai_decode_choices(ai.choices_disk)
+}
+
+priv fn ai_find_choice(list: Vec<CommandConsent>, command: str) -> Option<u64> {
+    for i: u64 in 0..list.len() { if list[i].command == command { return .Some(i) } }
+    .None
+}
+
+/// Join another copy's choices into ours, per command, against the `base` both started from: a
+/// choice made here wins; otherwise the other copy's choice (or its removal) is taken.
+priv fn ai_merge_choices(ours: Vec<CommandConsent>, base: Vec<CommandConsent>, theirs: Vec<CommandConsent>) -> Vec<CommandConsent> {
+    let out: Vec<CommandConsent> = []
+    for o in ours {
+        let changed_here = !(ai_find_choice(base, o.command) is .Some(b) && base[b] == o)
+        match ai_find_choice(theirs, o.command) {
+            .Some(t) => out.push(if changed_here { o.clone() } else { theirs[t].clone() })
+            .None => if changed_here { out.push(o.clone()) }
+        }
+    }
+    for t in theirs {
+        if ai_find_choice(ours, t.command) is .None && ai_find_choice(base, t.command) is .None { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Save the choices with the comparison; when another copy saved in between, merge and try again.
+priv fn ai_commit_choices(home: str, mut ai: AiRunState) -> bool needs { Store } {
+    for _ in 0..3 {
+        let text = std.json.encode<Vec<CommandConsent>>(ai.choices)
+        if text.len() > AI_CHOICES_MAX { return false }
+        match host_commit_data(home, AI_CHOICES_FILE, ai.choices_disk, text) {
+            DataCommit.Saved => {
+                ai.choices_disk = .Some(text)
+                return true
+            }
+            DataCommit.Changed { disk } => {
+                let base = ai_decode_choices(ai.choices_disk)
+                ai.choices = ai_merge_choices(ai.choices, base, ai_decode_choices(disk))
+                ai.choices_disk = disk
+            }
+            DataCommit.Failed => return false
+        }
+    }
+    false
+}
+
+priv fn ai_load_choices(mut st: LauncherState) needs { Store } {
+    if !st.is_live() || st.live.ai.loaded { return () }
+    st.live.ai.loaded = true
+    if st.home.is_empty() { return () }
+    ai_read_choices(st.home, mut st.live.ai)
+}
+
+priv fn ai_remember_choice(mut st: LauncherState, now_ns: u64) needs { Store } {
+    if !st.is_live() || st.live.ai.command.is_empty() { return () }
+    let record = command_destination(st, st.live.ai.command)
+    if record.address.len() > 0 && normalize_opencode_url(record.address) is .None { return () }
+    for saved in st.live.ai.choices { if saved == record { return () } }
+    st.live.ai.choices.retain(|saved: CommandConsent| -> bool { saved.command != record.command })
+    st.live.ai.choices.push(record)
+    if st.home.is_empty() { return () }
+    // A failed save is told once, until a save works again; the choice stays for this run.
+    if ai_commit_choices(st.home, mut st.live.ai) {
+        st.live.ai.choices_fail_told = false
+    } else if !st.live.ai.choices_fail_told && !app_failure_on_screen(st, now_ns) {
+        app_set_toast(mut st, AI_CHOICE_SAVE_FAILED_TOAST, now_ns)
+        st.live.ai.choices_fail_told = true
+    }
+}
+
+/// A completed result may be run again elsewhere, but only after showing
+/// the destination and receiving a new explicit Send. Never reuse its session.
+priv fn command_repick(mut st: LauncherState, host: HostHandle, now: u64) needs { Http, std.sys.Clock } {
+    if !app_ai_result_open(st) || ChatState.is_live(st.chat) || st.chat.turns.is_empty() { return () }
+    if !ai_command_staged(st.chat) {
+        if chat_uses_oc(st.chat) {
+            let old = st.chat.run_sid.clone()
+            app_oc_delete(mut st, host, old)
+        }
+        st.live.ai.seq += 1
+        st.chat.run_sid = ai_run_sid(now_epoch_s().to_u64(), st.live.ai.seq)
+        st.live.ai.run_sid = st.chat.run_sid.clone()
+        st.chat.agent = AgentPanel { backend: st.chat.agent.backend }
+        st.chat.session_created = false
+        let _ = ChatState.retry_last_turn(mut st.chat, now)
+        st.chat.phase = .Staged
+    }
+    app_chat_picker_open(mut st)
+}
+
+priv fn command_confirmed(st: LauncherState) -> bool {
+    if st.chat.agent.backend is .Some(id) && id != AcpBackendId.Pi { return false }
+    let target = command_destination(st, st.live.ai.command)
+    if target.server_default && !ai_model_valid(target.model) { return false }
+    for old in st.live.ai.choices {
+        if old.command == target.command { return old == target }
+    }
+    // An explicit local default in Settings is already a choice. The stock
+    // OpenCode value alone cannot distinguish a new profile from consent.
+    target.assistant == "pi" && st.overrides.ai_assistant == "pi" && target.follows_default
+}

@@ -1,0 +1,143 @@
+/// Keeps the highlighted browser tab, and an open actions menu, on the same tab when the list of tabs is read again.
+namespace switchblade
+
+/// Snapshot of the highlighted Browser Tabs row across `TabsReady` (also guards an open ⌘K menu).
+pub enum TabsActionTarget {
+    Inactive
+    Empty
+    Tab { prev_sel: u64, tab: BrowserTab, dup_count: u64, prev_ids: Vec<u64> }
+}
+
+priv fn tab_same_content(a: BrowserTab, b: BrowserTab) -> bool {
+    a.bundle == b.bundle
+        && a.stable_id == b.stable_id
+        && a.can_close == b.can_close
+        && a.url == b.url
+        && (a.url.len() > 0 || a.title == b.title)
+}
+
+priv fn tab_same_scope(a: BrowserTab, b: BrowserTab) -> bool {
+    (!b.stable_id || a.win_idx == b.win_idx) && tab_same_content(a, b)
+}
+
+priv fn tabs_count_matching(tabs: TabsState, want: BrowserTab) -> u64 {
+    let n: u64 = 0
+    for idx in tabs.filtered {
+        if idx < tabs.items.len() && tab_same_scope(tabs.items[idx], want) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Close refuses such a tab on a replaced screen, so nothing asks about it first.
+priv fn tabs_shown_twins(st: LauncherState) -> bool {
+    let tab = tabs_selected_tab(st.live.tabs) ?? return false
+    st.overlay.screen is .Shown { id: "tabs.screen", body: .Rows, .. } && !tab.stable_id && tabs_count_matching(st.live.tabs, tab) > 1
+}
+
+priv fn tabs_window_ids(tabs: TabsState, want: BrowserTab) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for t in tabs.items {
+        if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx {
+            ids.push(t.tab_idx)
+        }
+    }
+    ids
+}
+
+priv fn tabs_find_same_row(tabs: TabsState, want: BrowserTab, prev_dup: u64, prev_ids: Vec<u64>) -> Option<u64> {
+    let n = tabs.filtered.len()
+    if want.stable_id {
+        for i in 0..n {
+            let idx = tabs.filtered[i]
+            if idx < tabs.items.len() {
+                let t = tabs.items[idx]
+                if t.bundle == want.bundle && t.stable_id && t.win_idx == want.win_idx && t.tab_idx == want.tab_idx {
+                    return if tab_same_content(t, want) { Option<u64>.Some(i) } else { Option<u64>.None }
+                }
+            }
+        }
+        // Windows UIA mints fresh tokens on every pass. If any old token in this window survived,
+        // the provider kept IDs across the refresh and the missing tab was removed or filtered out.
+        for t in tabs.items {
+            if t.stable_id && t.bundle == want.bundle && t.win_idx == want.win_idx && prev_ids.contains(t.tab_idx) {
+                return Option<u64>.None
+            }
+        }
+    }
+    let matches: u64 = 0
+    let only_hit: u64 = 0
+    let exact_hit: Option<u64> = Option<u64>.None
+    let exact_count: u64 = 0
+    for i in 0..n {
+        let idx = tabs.filtered[i]
+        if idx < tabs.items.len() {
+            let t = tabs.items[idx]
+            if tab_same_scope(t, want) {
+                matches = matches + 1
+                only_hit = i
+                if t.win_idx == want.win_idx && t.tab_idx == want.tab_idx && t.title == want.title {
+                    exact_hit = Option<u64>.Some(i)
+                    exact_count = exact_count + 1
+                }
+            }
+        }
+    }
+    if prev_dup == 1 && matches == 1 {
+        Option<u64>.Some(only_hit)
+    } else if prev_dup > 1 && matches == prev_dup && exact_count == 1 {
+        exact_hit
+    } else {
+        Option<u64>.None
+    }
+}
+
+/// Capture the selected tab before `tabs_on_ready` while in Browser Tabs.
+priv fn app_capture_tabs_action_target(st: LauncherState) -> TabsActionTarget {
+    if !(st.mode is ViewMode.Tabs) { return TabsActionTarget.Inactive }
+    match tabs_selected_tab(st.live.tabs) {
+        .Some(tab) => {
+            let dup_count = tabs_count_matching(st.live.tabs, tab)
+            let prev_ids = if tab.stable_id { tabs_window_ids(st.live.tabs, tab) } else { [] }
+            TabsActionTarget.Tab { prev_sel: st.live.tabs.selected, tab, dup_count, prev_ids }
+        }
+        .None => TabsActionTarget.Empty
+    }
+}
+
+/// Sync `st.selected` and `st.scroll_y` after `tabs_on_ready`, keeping the highlighted tab (and any
+/// open ⌘K menu) on the same tab when unambiguously preserved, closing a stale ⌘K menu otherwise,
+/// and keeping the highlighted row in view.
+priv fn app_finish_tabs_ready(mut st: LauncherState, host: HostHandle, target: TabsActionTarget) needs { Input } {
+    if !(st.mode is ViewMode.Tabs) { return () }
+    match target {
+        TabsActionTarget.Inactive => {
+            st.selected = st.live.tabs.selected
+            st.scroll_y = 0.0
+        }
+        TabsActionTarget.Empty => {
+            if st.live.tabs.filtered.len() > 0 { app_close_stale_actions(mut st, host) }
+            st.selected = st.live.tabs.selected
+            st.scroll_y = 0.0
+        }
+        TabsActionTarget.Tab { prev_sel, tab, dup_count, prev_ids } => {
+            let hit = tabs_find_same_row(st.live.tabs, tab, dup_count, prev_ids)
+            let cnt = st.live.tabs.filtered.len()
+            let lv = tabs_list_viewport(cnt)
+            match hit {
+                .Some(idx) => {
+                    st.live.tabs.selected = idx
+                    st.selected = idx
+                    st.scroll_y = if idx != prev_sel { lv.reveal(st.scroll_y, idx) } else { lv.clamp(st.scroll_y) }
+                }
+                .None => {
+                    app_close_stale_actions(mut st, host)
+                    st.selected = st.live.tabs.selected
+                    st.scroll_y = lv.reveal(st.scroll_y, st.selected)
+                }
+            }
+        }
+    }
+    st.dirty = true
+}

@@ -1,0 +1,222 @@
+/// Replays of the findings of the model check read-mailbox-verify on the real code, one step per model action: each
+/// was a break of a promise once and is repaired. The `break-*` config of the same name shows its path in the model.
+namespace switchblade
+
+/// A Quit asked late in a turn that the app itself calls off: the calendar still saves an event.
+priv fn rf_quit_called_off(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState) needs { AppServices, std.sys.Clock } {
+    st.live.creating_event = true
+    app_quit_request(host, mut st, mut vs)
+    st.live.creating_event = false
+    assert !st.should_quit
+}
+
+/// The reader has answered and no loop turn took the answer yet.
+priv fn rf_answer_waits(mb: ReadMailbox) -> bool {
+    let worker = mb.worker.view_linear()
+    worker.len > 0 && std.sync.Channel.len(worker[0].answers) > 0
+}
+
+/// The scripts frame once per 1 ms turn until a line is shown or `ms` passed.
+priv fn rf_scripts_line(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut reads: ReadMailboxes, ms: u64) -> bool
+    needs { SlowReads, AppServices, std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until && st.overlay.toast.is_empty() {
+        app_scripts_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    !st.overlay.toast.is_empty()
+}
+
+/// The Open With frame once per 1 ms turn, for `ms`.
+priv fn rf_open_with_turns(mut st: LauncherState, mut reads: ReadMailboxes, ms: u64) needs { SlowReads, std.sys.Threads, std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "reopen-folder: a folder is read again for the panel opened anew, also when the read from before the hide comes back" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "mail-finding")?
+        defer { let _ = (try std.os.remove_all(root)).is_ok() }
+        std.sys.Fs.make_dir_all("$root/Downloads")?
+        std.sys.write_text("$root/Downloads/alpha", "example")?
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.rt.user_home = root.clone()
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        app_set_query_plain(mut st, "~/Downloads/")
+        app_refresh_results(mut st, mut vs, host)
+        folder_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+        assert std.test.wait_until(std.time.millis(5_000), std.time.millis(1), || -> bool { rf_answer_waits(reads.folder) })
+        app_hide(mut st, host)
+        assert !st.visible && st.query == "~/Downloads/"
+        let _ = std.sys.write_text("$root/Downloads/later", "example") ?? ()
+        st.visible = true
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows[0].find is .Loading
+        let _ = folder_mail_turns(host, mut st, mut vs, mut reads, 2000)
+        assert st.rows.any(|r: DisplayRow| -> bool { r.title == "later" }) && reads.folder.asked == 2
+        assert quit_close_readers(mut st, move reads) == 0
+    }
+}
+
+test "reopen-openwith: the apps asked for before the panel hid open no card in the panel opened anew, and the same file is looked up again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SlowOpenWith } {
+        let host = HostHandle { raw: 0 }
+        let st = ow_live(Platform.MacOS)
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        app_hide(mut st, host)
+        rf_open_with_turns(mut st, mut reads, 20)
+        assert !st.visible && st.overlay.card is .None
+        st.visible = true
+        rf_open_with_turns(mut st, mut reads, 700)
+        assert st.overlay.card is .None && st.overlay.toast.is_empty() && st.overlay.open_with.pending_path.is_empty()
+        // Asked, left, back and asked again before the first answer: only the second lookup opens the card.
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        app_hide(mut st, host)
+        st.visible = true
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 200)
+        rf_open_with_turns(mut st, mut reads, 1_500)
+        assert st.overlay.card is .OpenWith { .. } && reads.open_with.asked == 3
+        assert quit_close_readers(mut st, move reads) == 0
+    } }
+}
+
+test "away-openwith: the apps asked for on one screen open no card on another" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SlowOpenWith } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ow_live(Platform.MacOS)
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        app_enter_mode(mut st, mut vs, host, .Timers)
+        assert st.mode is .Timers && st.overlay.card is .None
+        rf_open_with_turns(mut st, mut reads, 700)
+        assert st.mode is .Timers && st.overlay.card is .None && st.overlay.open_with.pending_path.is_empty()
+        assert quit_close_readers(mut st, move reads) == 0
+    } }
+}
+
+test "reopen-procs: a process list asked before the panel hid does not land while it is hidden" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Processes, false)
+        st.visible = true
+        st.live.inspector.page = .Ports
+        st.live.inspector.read = .Requested
+        st.live.inspector.asked_ns = 100
+        let ticket = proc_read_ticket(st)
+        app_hide(mut st, host)
+        assert !st.visible
+        let landed = proc_read_land(mut st, host, ticket, .Some(ProcScan { me: ProcSelf { pid: 1, uid: 1 }, procs: [] }), 200)
+        assert !landed && st.live.inspector.updated != proc_read_age(0)
+    }
+}
+
+test "quit-pw: a Quit that was called off drops no answer an extension waits for" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { switchblade_host.DesktopHost, ScriptImage } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        // Without the Quit the same steps deliver it.
+        for quits in [false, true] {
+            let st = test_launcher(ViewMode.Root, true)
+            let id = pwp_inline(mut st)
+            let before = ptt_log_count(st.live.plugin_root.inline_providers[0].inst)
+            let reads = read_mailboxes_new()
+            assert read_start_pw(mut reads.pw)
+            let _ = read_mailbox_ask(mut reads.pw, .Wait { ms: 300, value: 1 }, std.sys.Clock.now())
+            app_plugin_on_http(mut st, host, id, 1, pwp_hostile_answer(1), 2_000_000)
+            app_plugin_pw_mail_frame(host, mut st, mut reads, std.sys.Clock.now())
+            assert reads.pw_out is .Some
+            if quits {
+                st.should_quit = true
+                app_plugin_pw_mail_frame(host, mut st, mut reads, std.sys.Clock.now())
+                rf_quit_called_off(host, mut st, mut vs)
+            }
+            let _ = pwm_turns(host, mut st, mut reads, 1_500)
+            let got = ptt_log_count(st.live.plugin_root.inline_providers[0].inst) - before
+            assert got == 1 && reads.pw_out is .None && reads.pw.phase is .Idle
+            st.rt.quit_exit = .Record
+            assert quit_close_readers(mut st, move reads) == 0
+        }
+    } }
+}
+
+test "quit-openwith: a Quit that was called off keeps the Open In… lookup" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SlowOpenWith } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = ow_live(Platform.MacOS)
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        // The answer comes while another job pumps, and Quit is asked in that pump.
+        assert std.test.wait_until(std.time.millis(5_000), std.time.millis(1), || -> bool { rf_answer_waits(reads.open_with) })
+        st.should_quit = true
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        rf_quit_called_off(host, mut st, mut vs)
+        app_clear_toast(mut st)
+        rf_open_with_turns(mut st, mut reads, 700)
+        assert st.overlay.card is .OpenWith { .. } && reads.open_with.asked == 1
+        assert quit_close_readers(mut st, move reads) == 0
+    } }
+}
+
+test "hang-scripts: Reload Scripts on a disk that hangs says so once" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SlowScripts } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = sr_live()
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        // A stand-in read holds the thread past READ_HUNG_NS.
+        assert read_start_scripts(mut reads.scripts)
+        let began = std.sys.Clock.now()
+        let _ = read_mailbox_ask(mut reads.scripts, .Wait { ms: 2_500, value: 1 }, began)
+        app_reload_scripts(mut st, mut vs, host, began)
+        assert rf_scripts_line(host, mut st, mut vs, mut reads, 2_000)
+        assert reads.scripts.phase is .Busy { ticket: 1, .. } && st.overlay.toast == SCRIPTS_SLOW && std.sys.Clock.now() >= began + READ_HUNG_NS
+        app_clear_toast(mut st)
+        assert !rf_scripts_line(host, mut st, mut vs, mut reads, 100)
+        let _ = quit_close_readers(mut st, move reads)
+    } }
+}
+
+test "hang-pw: an extension is told once that the search of its answer hangs, and so is each one behind it" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { switchblade_host.DesktopHost, ScriptImage } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let id = pwp_inline(mut st)
+        let before = ptt_log_count(st.live.plugin_root.inline_providers[0].inst)
+        let reads = read_mailboxes_new()
+        assert read_start_pw(mut reads.pw)
+        let began = std.sys.Clock.now()
+        let _ = read_mailbox_ask(mut reads.pw, .Wait { ms: 2_500, value: 1 }, began)
+        app_plugin_on_http(mut st, host, id, 1, pwp_hostile_answer(1), 2_000_000)
+        let _ = pwm_turns(host, mut st, mut reads, 100)
+        // Far past every limit of a request: the loop's clock says so, the read is still out.
+        app_plugin_pw_mail_frame(host, mut st, mut reads, began + 3_600_000_000_000)
+        assert reads.pw.phase is .Busy { ticket: 1, .. }
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == before + 1
+        assert reads.pw_out is .None && reads.pw.next is .None
+        // The next large answer fails at once: nothing waits behind a search that hangs.
+        app_plugin_on_http(mut st, host, id, 2, pwp_hostile_answer(2), 2_000_000)
+        app_plugin_pw_mail_frame(host, mut st, mut reads, began + 3_600_000_000_000)
+        assert ptt_log_count(st.live.plugin_root.inline_providers[0].inst) == before + 2
+        assert reads.pw.asked == 2 && !st.live.plugin_root.pw_busy
+        st.rt.quit_exit = .Record
+        let _ = quit_close_readers(mut st, move reads)
+    } }
+}

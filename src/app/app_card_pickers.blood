@@ -1,0 +1,210 @@
+/// The Files `Open In…` picker card: opening it, filtering, keyboard and pointer handling.
+namespace switchblade
+
+/// Longest `Open In…` filter, in bytes.
+priv const OPEN_WITH_QUERY_MAX: u64 = 64
+
+/// Synthetic picker contents for demo and headless runs, so proofs never read the real Launch Services.
+priv fn open_with_demo_apps() -> Vec<OpenWithApp> {
+    [
+        OpenWithApp { name: "TextEdit", app_path: "/System/Applications/TextEdit.app", is_default: true },
+        OpenWithApp { name: "OpenCode", app_path: "/Applications/OpenCode.app", is_default: false },
+        OpenWithApp { name: "Visual Studio Code", app_path: "/Applications/Visual Studio Code.app", is_default: false },
+        OpenWithApp { name: "Xcode", app_path: "/Applications/Xcode.app", is_default: false },
+    ]
+}
+
+/// Exercise the same filter and seven-row viewport with synthetic data only.
+priv fn open_with_proof(mut st: LauncherState, name: str) {
+    let apps = open_with_demo_apps()
+    if name == "open-with-worst" {
+        apps[0].name = "Entwicklungsumgebung für internationale Dokumentation und Übersetzungen"
+        for i: u64 in 4..1000 { apps.push(OpenWithApp { name: "Editor $i", app_path: "", is_default: false }) }
+    }
+    let path = if name == "open-with-worst" { "/tmp/demo/Benachrichtigungseinstellungen-Aleksandra-Wiśniewska-Kowalczyk-開発環境技術作業領域-ReleaseNotes.blood" } else { "/tmp/demo/main.blood" }
+    OpenWithState.open_for(mut st.overlay.open_with, path, apps)
+    app_open_with_set_query(mut st, if name == "open-with-empty" { "missing" } else if name == "open-with-one" { "xc" } else { "" })
+}
+
+/// Resize the picker card to the current filtered count.
+priv fn app_open_with_sync_card(mut st: LauncherState) {
+    st.overlay.card = PanelCard.OpenWith { shown: open_with_shown(st.overlay.open_with.filtered.len()) }
+    st.dirty = true
+}
+
+/// Open the `Open In…` picker for `path`, titled `title`; with no capable app it explains instead.
+/// A live macOS or Windows lookup asks Launch Services or the shell, which a file on a sleeping disk can hold:
+/// it only queues here, and `app_open_with_mail_frame` asks its reader mailbox.
+priv fn app_open_with_path(mut st: LauncherState, path: str, title: str, now_ns: u64) {
+    if st.is_live() && !st.platform.is_linux() && path.len() > 0 {
+        st.overlay.open_with.pending_path = path.clone()
+        st.overlay.open_with.pending_title = title.clone()
+        st.overlay.open_with.pending_visit = screen_visit(st)
+        return ()
+    }
+    let apps = if !st.is_live() { open_with_demo_apps() } else if st.platform.is_linux() { linux_file_apps(st.catalog.cat) } else { [] }
+    app_open_with_show(mut st, path, title, apps, now_ns)
+}
+
+/// Shown while a lookup is out past OPEN_WITH_SLOW_NS (a file on a sleeping disk), so the person knows it still looks.
+priv const OPEN_WITH_LOOKING: str = "Looking for apps…"
+priv const OPEN_WITH_SLOW_NS: u64 = 400_000_000
+
+/// A queued lookup through the Open With reader mailbox, once per loop turn; never waits. A screen that was left
+/// takes its lookup with it. While Quit is asked nothing moves: a Quit that is called off finds the answer here.
+priv fn app_open_with_mail_frame(mut st: LauncherState, mut reads: ReadMailboxes, now: u64) needs { SlowReads, std.sys.Threads, std.sys.Clock } {
+    if st.should_quit { return () }
+    let visit = screen_visit(st)
+    if reads.open_with_visit != visit { reads.open_with_visit = visit; reads.open_with_path = "" }
+    if !st.overlay.open_with.pending_path.is_empty() && st.overlay.open_with.pending_visit != visit {
+        st.overlay.open_with.pending_path = ""
+        st.overlay.open_with.pending_title = ""
+    }
+    let polled = read_mailbox_poll(mut reads.open_with, now)
+    let asked = reads.open_with_path.clone()
+    match move polled {
+        .Answer(.OpenWith(raw)) => { reads.open_with_path = ""; app_open_with_unlook(mut st); let _ = app_open_with_land(mut st, asked, raw, now) }
+        .Lost => { reads.open_with_path = ""; app_open_with_unlook(mut st); let _ = app_open_with_land(mut st, asked, "", now) }
+        _ => ()
+    }
+    app_open_with_looking(mut st, reads, now)
+    let path = st.overlay.open_with.pending_path.clone()
+    if path.len() == 0 || reads.open_with_path == path || !read_start_open_with(mut reads.open_with) { return () }
+    reads.open_with_path = path.clone()
+    let _ = read_mailbox_ask(mut reads.open_with, .OpenWith { path }, now)
+}
+
+/// The "Looking for apps…" line while the lookup for the pending file is out past OPEN_WITH_SLOW_NS on a shown panel
+/// with no card; kept up while it lasts, taken down when it is dropped.
+priv fn app_open_with_looking(mut st: LauncherState, reads: ReadMailboxes, now: u64) {
+    let pending = st.overlay.open_with.pending_path
+    let out = pending.len() > 0 && reads.open_with_path == pending && st.visible && st.overlay.card is .None
+    let since = match reads.open_with.phase { .Busy { since, .. } => since, _ => now }
+    if !out || now < since + OPEN_WITH_SLOW_NS { if pending.len() == 0 { app_open_with_unlook(mut st) }; return () }
+    // Renewed before it runs out, not every turn: no redraw per loop turn.
+    if st.overlay.toast == OPEN_WITH_LOOKING && st.overlay.toast_until_ns > now + 1_000_000_000 { return () }
+    app_set_toast(mut st, OPEN_WITH_LOOKING, now)
+}
+
+priv fn app_open_with_unlook(mut st: LauncherState) {
+    if st.overlay.toast == OPEN_WITH_LOOKING { app_clear_toast(mut st); st.dirty = true }
+}
+
+/// Shows the answer for `path`, or drops it when a newer lookup replaced it, the panel hid, Quit was asked, or
+/// another card opened meanwhile. True when the panel changed.
+priv fn app_open_with_land(mut st: LauncherState, path: str, raw: str, now_ns: u64) -> bool {
+    if path.is_empty() || st.overlay.open_with.pending_path != path { return false }
+    let title = st.overlay.open_with.pending_title.clone()
+    st.overlay.open_with.pending_path = ""
+    st.overlay.open_with.pending_title = ""
+    if st.should_quit || !st.visible || !(st.overlay.card is .None) { return false }
+    app_open_with_show(mut st, path, title, parse_open_with_tsv(raw), now_ns)
+    true
+}
+
+priv fn app_open_with_show(mut st: LauncherState, path: str, title: str, move apps: Vec<OpenWithApp>, now_ns: u64) {
+    if apps.len() == 0 {
+        app_say_name(mut st, "No apps can open $$name", title, now_ns)
+    } else {
+        OpenWithState.open_for(mut st.overlay.open_with, path, apps)
+        app_open_with_sync_card(mut st)
+    }
+}
+
+priv fn app_open_with_close(mut st: LauncherState) {
+    OpenWithState.close(mut st.overlay.open_with)
+    st.overlay.card = PanelCard.None
+    st.dirty = true
+}
+
+/// Open the file in the selected app and hide Switchblade, or keep the picker and say why it failed.
+priv fn app_open_with_launch(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let app = OpenWithState.selected_app(st.overlay.open_with) ?? return ()
+    let file = st.overlay.open_with.file_path.clone()
+    if !host_open_file_with(file, app.app_path) {
+        app_fail_toast(mut st, "Couldn't open ${st.overlay.open_with.file_name} in ${app.name}", now_ns)
+        st.dirty = true
+    } else {
+        app_open_with_close(mut st)
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+    }
+}
+
+priv fn app_open_with_set_query(mut st: LauncherState, q: str) {
+    OpenWithState.set_query(mut st.overlay.open_with, q)
+    app_open_with_sync_card(mut st)
+}
+
+/// Keys in the picker: ↑/↓ and ⌃J/⌃K/⌃N/⌃P step the selection at once (no glide), ↵ opens, ⌫ trims the
+/// filter, ⌘V pastes into it, plain Space inserts a space, Esc closes.
+priv fn app_open_with_key(mut st: LauncherState, host: HostHandle, key: u32, mods: u32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let cmd = (mods & MOD_CMD) != 0
+    let nav = NavStep.for_key_on(key, KeyMods.from_bits(mods), st.platform)
+    if cmd && key == 'q' {
+        st.should_quit = true
+    } else if key == KEY_ESCAPE {
+        app_open_with_close(mut st)
+    } else if nav is .Some(step) {
+        if step is .Up | .Down {
+            open_with_step(mut st.overlay.open_with, if step is .Up { -1 } else { 1 })
+        } else {
+            let count = st.overlay.open_with.filtered.len()
+            let shown = open_with_shown(count)
+            let cur = st.overlay.open_with.selected
+            let top = open_with_window_start(cur, count, shown)
+            st.overlay.open_with.selected = step_list_by(cur, count, top, shown, nav)
+        }
+        st.dirty = true
+    } else if key == KEY_RETURN {
+        app_open_with_launch(mut st, host, now_ns)
+    } else if key == KEY_BACKSPACE {
+        let q = st.overlay.open_with.query.clone()
+        if q.len() > 0 {
+            let (next, _, _) = ti_backspace_at(q, q.len(), q.len(), 0, KeyMods.from_bits(mods), !st.platform.is_macos())
+            app_open_with_set_query(mut st, next)
+        }
+    } else if cmd && key == 'v' {
+        app_open_with_append(mut st, std.text.trim(host_read_paste_line(host)))
+    } else if key == ' ' && (mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0 {
+        app_open_with_type(mut st, ' ')
+    }
+}
+
+/// Append printable text to the picker filter, capped at `OPEN_WITH_QUERY_MAX` bytes on a UTF-8 boundary.
+priv fn app_open_with_append(mut st: LauncherState, text: str) {
+    if text.len() == 0 || st.overlay.open_with.query.len() >= OPEN_WITH_QUERY_MAX { return () }
+    let next = draft_append_capped(st.overlay.open_with.query, text, OPEN_WITH_QUERY_MAX)
+    if next.len() > st.overlay.open_with.query.len() {
+        app_open_with_set_query(mut st, next)
+    }
+}
+
+/// Typed text in the picker filters it instantly.
+priv fn app_open_with_type(mut st: LauncherState, key_ascii: u32) {
+    if key_ascii < ' ' || key_ascii == 0x7f { return () }
+    app_open_with_append(mut st, std.text.from_scalar(key_ascii))
+}
+
+/// Active IME cursor anchored at the `Open In…` filter well.
+@budget(max_heap_allocs: 0)
+priv fn app_open_with_ime_cursor(ow: OpenWithState, shown: u64) -> ui.ImeCursor {
+    let field = open_with_input_rect(shown)
+    let text_r = field.inset_xy(32.0, (field.h - 20.0) * 0.5)
+    let pos = tr_utf16_len(ow.query)
+    ui.ImeCursor.at(ui.Rect { x: text_r.x, y: text_r.y, w: 1.5, h: text_r.h }, pos, pos)
+}
+
+/// A click while the picker shows: a row opens the file in that app, outside the card dismisses it.
+priv fn app_open_with_click(mut st: LauncherState, host: HostHandle, shown: u64, px: f32, py: f32, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if hit_test_open_with_row(px, py, shown) is .Some(vi) {
+        let total = st.overlay.open_with.filtered.len()
+        let start = open_with_window_start(st.overlay.open_with.selected, total, shown)
+        if start + vi < total {
+            st.overlay.open_with.selected = start + vi
+            app_open_with_launch(mut st, host, now_ns)
+        }
+    } else if !open_with_rect(shown).contains(px, py) {
+        app_open_with_close(mut st)
+    }
+}

@@ -1,0 +1,115 @@
+/// A menu retains identities, never a copy of private input. Only the UI thread
+/// transitions the selection to a one-shot invocation. Closing cancels it.
+namespace switchblade
+
+@derive(Eq)
+priv struct RowPick {
+    slug: str
+    add: RowAdd
+    target: str
+    approval: str
+    fill: Option<SnippetFill> = .None
+}
+
+priv enum RowRun { Idle, Queued(RowPick), Running, Filling }
+priv enum RowStep { Choose(RowPick), Begin, Cancel, Finish }
+
+priv fn row_step(mut menu: ActionsMenuState, move step: RowStep) -> Option<RowPick> {
+    match move step {
+        .Choose(pick) => if (menu.open || place_root(pick.add.part) || pick.fill.is_some()) && menu.row_run is .Idle { menu.row_run = .Queued(move pick) }
+        .Begin => {
+            if !(menu.row_run is .Queued(_)) { return .None }
+            let .Queued(pick) = std.mem.replace(mut menu.row_run, .Running) else { return .None }
+            if pick.fill is .Some { menu.row_run = .Filling }
+            return .Some(move pick)
+        }
+        .Cancel | .Finish => menu.row_run = .Idle
+    }
+    .None
+}
+
+priv fn row_group(mut acts: Vec<RowAction>, pack: ExtPackSummary, subject: RowSubject, digest: str, overrides: OverrideStore) {
+    let entries: Vec<RowAdd> = []
+    for a in pack.adds {
+        if a.part == subject.part && overrides.ext_allows("ext:${pack.slug}/${a.command}") && row_record(subject, a).is_some() { entries.push(a.clone()) }
+    }
+    entries.sort_by(|a: RowAdd, b: RowAdd| -> std.Ordering { std.Ord.cmp(a.order, b.order) })
+    let start = acts.len()
+    let name = plugin.sanitize_text(pack.title, false)
+    for a in entries {
+        let symbol = if a.dangerous { "exclamationmark.triangle" } else { "square.stack.3d.up" }
+        let label = if a.part == SOURCE_TRANSFORM { "Paste as ${a.title} · $name" } else { "$name · ${a.title}" }
+        let act = act_make_idx(.Added { dangerous: a.dangerous }, label, symbol, "", acts.len())
+        act.divider_before = acts.len() == start
+        act.addition = .Some(RowPick { slug: pack.slug.clone(), add: a.clone(), target: row_stamp(subject), approval: digest.clone() })
+        acts.push(move act)
+    }
+}
+
+priv fn row_actions(st: LauncherState, mut acts: Vec<RowAction>) needs { Extensions } {
+    if !st.is_live() || !st.catalog.exts.packs.any(|p: ExtPackSummary| -> bool { !p.adds.is_empty() }) { return }
+    let subject = row_subject(st) ?? return
+    for p in st.catalog.exts.packs {
+        if p.adds.is_empty() || !st.overrides.ext_allows(ext_pack_key(p.slug)) { continue }
+        if p.adds[0].part == SOURCE_TRANSFORM {
+            let clip = source_transform_subject(st) ?? continue
+            let review = ext_approval_review(st.home, p) ?? continue
+            if review.approved { row_group(mut acts, p, clip, ext_review_digest(review), st.overrides) }
+            continue
+        }
+        if !p.adds.any(|a: RowAdd| -> bool { a.part == subject.part }) { continue }
+        let review = ext_approval_review(st.home, p) ?? continue
+        if review.approved { row_group(mut acts, p, subject, ext_review_digest(review), st.overrides) }
+    }
+}
+
+priv fn row_pick(menu: ActionsMenuState, payload: u64) -> Option<RowPick> {
+    for a in menu.all_items {
+        if a.kind is .Added { .. } && a.payload_idx == payload { return a.addition.clone() }
+    }
+    .None
+}
+
+priv fn row_choose(mut st: LauncherState, payload: u64, confirmed: bool) {
+    if !st.overlay.actions.open || !(st.overlay.actions.row_run is .Idle) { return }
+    let pick = row_pick(st.overlay.actions, payload) ?? return
+    if pick.add.dangerous != confirmed { return }
+    let _ = row_step(mut st.overlay.actions, .Choose(move pick))
+    st.dirty = true
+}
+
+priv fn row_approved(st: LauncherState, pick: RowPick) -> Option<ExtPackSummary> {
+    if pick.add.part == SOURCE_TRANSFORM && part_off(st.overrides.parts, PART_TRANSFORMS) { return .None }
+    if !place_root(pick.add.part) && row_actions_off(st) { return .None }
+    if !st.is_live() || !st.visible || st.should_quit || (!st.overlay.actions.open && !place_root(pick.add.part))
+        || !st.overrides.ext_allows("ext:${pick.slug}/${pick.add.command}") { return .None }
+    if place_root(pick.add.part) && !place_current(st, pick) { return .None }
+    for p in st.catalog.exts.packs {
+        if p.slug == pick.slug && p.adds.any(|a: RowAdd| -> bool { a == pick.add }) { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn row_input(st: LauncherState, pick: RowPick, pack: ExtPackSummary, bytes: [u8]) -> Option<str> needs { Extensions } {
+    let review = ext_review_bytes(st.home, pack, bytes) ?? return .None
+    if !review.approved || ext_review_digest(review) != pick.approval { return .None }
+    if place_root(pick.add.part) { return if place_current(st, pick) { .Some("") } else { .None } }
+    let subject = (if pick.add.part == SOURCE_TRANSFORM { source_transform_subject(st) } else { row_subject(st) }) ?? return .None
+    if row_stamp(subject) != pick.target { return .None }
+    row_record(subject, pick.add)
+}
+
+priv fn row_error(mut menu: ActionsMenuState, pick: RowPick, reason: str) {
+    for i in 0..menu.all_items.len() {
+        if menu.all_items[i].addition is .Some(p) && p == pick {
+            let label = menu.all_items[i].title
+            let line = act_make_idx(.Added { dangerous: false }, "$reason · $label", "exclamationmark.triangle", "", i)
+            line.divider_before = menu.all_items[i].divider_before
+            menu.all_items[i] = move line
+            menu.filtered = menu.all_items.clone()
+            menu.selected = i
+            ActionsMenuState.reveal(mut menu)
+            return
+        }
+    }
+}

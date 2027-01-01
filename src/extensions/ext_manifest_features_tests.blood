@@ -1,0 +1,237 @@
+namespace switchblade
+
+priv fn feature_manifest(fields: str) -> str {
+    let prefix = """
+schema = 2
+abi = 1
+slug = "demo"
+title = "Demo"
+wasm = "plugin.wasm"
+"""
+    let command = """
+[[commands]]
+name = "open"
+title = "Open"
+"""
+    "$prefix\n$fields\n$command"
+}
+
+test "settings parse, resolve by command and round trip changed values without password in preferences" {
+    let raw = feature_manifest("""
+features = 1
+[capabilities]
+secrets = true
+[[settings]]
+name = "enabled"
+type = "checkbox"
+default = true
+[[settings]]
+name = "choice"
+type = "dropdown"
+options = ["a", "b"]
+[[settings]]
+name = "pass"
+command = "open"
+type = "password"
+[[settings]]
+name = "source"
+type = "file"
+[[settings]]
+name = "dest"
+type = "folder"
+[[settings]]
+name = "label"
+default = "ok"
+""")
+    let result = parse_ext_manifest(raw, true)
+    assert result.ok
+    let grants = result.manifest.wasm_grants
+    assert grants.sensitive
+    let prefs = plugin.host.PluginKv.new()
+    let secrets = plugin.host.PluginKv.new()
+    let trigger = plugin.Trigger.Command { name: "open", arg: "" }
+    let .Ok(before) = plugin.host.settings_for(grants, trigger, prefs, secrets) else { assert false; return }
+    assert before.len() == 6 && before[0].value == "true" && before[1].value == "a" && before[5].value == "ok"
+    let entry = plugin.SettingEntry { id: "pass", value: "demo" }
+    assert plugin.host.edit_setting(grants, "", entry, mut prefs, mut secrets) is .Err(e) && e.kind is .Denied
+    assert plugin.host.edit_setting(grants, "open", entry, mut prefs, mut secrets) == .Ok(1)
+    assert prefs.len() == 0 && secrets.len() == 1
+    let .Ok(change) = plugin.host.settings_event(grants, trigger, prefs, secrets) else { assert false; return }
+    assert plugin.decode_event(plugin.encode_event(change)) == .Ok(change.clone())
+    assert change is .SettingsChanged { settings } && settings[2] == entry
+    let .Ok(widget) = plugin.host.settings_for(grants, .Widget { name: "open" }, prefs, secrets) else { assert false; return }
+    assert widget.len() == 5
+}
+
+test "feature levels and invalid settings fail closed in strict and discovery modes" {
+    let invalid = ["features = 2", "[[settings]]\nname='s'", "features=1\n[[settings]]\nname='s'\ntype='password'",
+        "features=1\n[[settings]]\nname='s'\ntype='dropdown'", "features=1\n[[settings]]\nname='s'\ncommand='bad'",
+        "features=1\n[[settings]]\nname='s'\ntype='checkbox'\ndefault='yes'"]
+    for fields in invalid {
+        assert !parse_ext_manifest(feature_manifest(fields), true).ok
+        assert !parse_ext_manifest(feature_manifest(fields), false).ok
+    }
+}
+
+test "a password names exact sites that http allows, and the rights say it cannot be read" {
+    let head = "features=1
+[capabilities]
+secrets=true
+http=['api.github.com','http://127.0.0.1:8080','*.example.org']
+[[settings]]
+name='token'
+title='Token'
+type='password'
+"
+    let good = parse_ext_manifest(feature_manifest("${head}sites=['api.github.com','http://127.0.0.1:8080']"), true)
+    assert good.ok && good.manifest.wasm_grants.settings[0].sites == ["api.github.com", "http://127.0.0.1:8080"]
+    assert ext_right_words(ext_rights(good.manifest)).any(|l: str| -> bool {
+        l == "Uses your password only at api.github.com and http://127.0.0.1:8080 and cannot read it: “Token”" })
+    let old = parse_ext_manifest(feature_manifest(head), true)
+    assert old.ok && ext_right_words(ext_rights(old.manifest)).any(|l: str| -> bool { l == "Can read your password: “Token”" })
+    let bad = ["sites=['*.example.org']", "sites=['b.github.com']", "sites=['http://api.github.com']", "sites=['api.github.com/path']",
+        "sites=['http://192.168.1.2:8080']", "sites=['API.github.com']", "sites=['api.github.com','api.github.com','api.github.com','api.github.com','api.github.com','api.github.com','api.github.com','api.github.com','api.github.com']"]
+    for fields in bad { assert !parse_ext_manifest(feature_manifest("$head$fields"), true).ok }
+    let not_password = "features=1
+[capabilities]
+http=['api.github.com']
+[[settings]]
+name='who'
+sites=['api.github.com']"
+    assert !parse_ext_manifest(feature_manifest(not_password), true).ok
+}
+
+test "typed arguments preserve exact input, validate choices and never mix with the legacy arg" {
+    let args = """
+[[commands.arguments]]
+name = "who"
+[[commands.arguments]]
+name = "password"
+type = "password"
+optional = true
+[[commands.arguments]]
+name = "zone"
+type = "dropdown"
+options = ["a", "b"]
+"""
+    let prefix = feature_manifest("features = 1")
+    let parsed = parse_ext_manifest("$prefix\n$args", true)
+    assert parsed.ok
+    let grants = parsed.manifest.wasm_grants
+    assert grants.arguments.len() == 3 && grants.sensitive && parsed.manifest.commands[0].args.is_empty()
+    let ctx = plugin.InitContext { plugin: plugin.Info { slug: "demo", version: "1" }, trigger: .Command { name: "open", arg: "" },
+        arguments: [plugin.SettingEntry { id: "who", value: "a b" }, plugin.SettingEntry { id: "zone", value: "b" }] }
+    assert plugin.valid_arguments(grants, ctx)
+    assert plugin.decode_init_context(plugin.encode_init_context(ctx)) == .Ok(ctx.clone())
+    ctx.arguments[1].value = "other"
+    assert !plugin.valid_arguments(grants, ctx)
+    ctx.arguments[1].value = "a"
+    ctx.trigger = .Command { name: "open", arg: "unexpected" }
+    assert !plugin.valid_arguments(grants, ctx)
+    let legacy = feature_manifest("")
+    assert !parse_ext_manifest("$legacy\n$args", false).ok
+}
+
+test "level-one rights are explicit, even during live discovery" {
+    let caps = "[capabilities]\nsnippets_read = true\nsnippets_add = false"
+    assert !parse_ext_manifest(feature_manifest(caps), false).ok
+    let result = parse_ext_manifest(feature_manifest("features=1\n$caps"), true)
+    assert result.ok && result.manifest.wasm_grants.allows(.SnippetsRead)
+    assert !result.manifest.wasm_grants.allows(.SnippetsAdd)
+}
+
+test "program grants reject shells and show exact approved executables" {
+    for path in ["/bin/sh", "relative", "C:/Windows/System32/cmd.exe", "/usr/../bin/echo", "/bin/env"] {
+        let raw = feature_manifest("features = 1\n[capabilities]\nprograms = ['$path']")
+        assert !parse_ext_manifest(raw, false).ok
+    }
+    let raw = feature_manifest("features = 1\n[capabilities]\nprograms = ['/usr/bin/printf']")
+    let result = parse_ext_manifest(raw, true)
+    assert result.ok
+    assert ext_rights(result.manifest)[0].words == "Runs a program as you, with any arguments: “/usr/bin/printf”"
+}
+
+test "background commands run only for declared signals and while enabled" {
+    let fields = """
+features = 1
+[capabilities]
+background = true
+[[settings]]
+name = "watch"
+type = "folder"
+[[background]]
+command = "open"
+every_s = 60
+[[background]]
+command = "open"
+event = "changed"
+setting = "watch"
+[[background]]
+command = "open"
+event = "wake"
+[[background]]
+command = "open"
+event = "app_started"
+[[background]]
+command = "open"
+event = "clipboard_changed"
+"""
+    let prefix = feature_manifest(fields)
+    let result = parse_ext_manifest("$prefix\nmode='no-view'", true)
+    assert result.ok
+    let grants = result.manifest.wasm_grants
+    let signals: Vec<plugin.Signal> = [.Tick { previous_s: 59, now_s: 240 }, .Changed { setting: "watch" }, .ClipboardChanged, .Wake, .AppStarted]
+    for signal in signals {
+        let triggers = plugin.background_triggers(grants, true, signal)
+        assert triggers.len() == 1 && plugin.permitted_trigger(grants, triggers[0], true)
+        assert !plugin.permitted_trigger(grants, triggers[0], false)
+        assert plugin.background_triggers(grants, false, signal).is_empty()
+    }
+    assert plugin.background_triggers(grants, true, .Tick { previous_s: 60, now_s: 119 }).is_empty()
+    assert plugin.background_triggers(grants, true, .Changed { setting: "other" }).is_empty()
+    assert !plugin.permitted_trigger(grants, .Schedule { name: "unknown" }, true)
+    let denied = feature_manifest("features=1\n[[background]]\ncommand='open'\nevent='wake'")
+    assert !parse_ext_manifest("$denied\nmode='no-view'", false).ok
+}
+
+test "theme packages agree with the launcher contrast calculator and exclude code" {
+    let prefix = """
+schema = 2
+abi = 1
+features = 1
+slug = "demo-theme"
+"""
+    let body = """
+[theme]
+background = "#ffffff"
+accent = "#000000"
+"""
+    for value in ["#767676", "#777777", "#ffffff", "#000000", "#FF00AA"] {
+        let .Some(color) = color_parse_hex(value) else { assert false; return }
+        let white = ColorRgba { r: 255, g: 255, b: 255, a: 255 }
+        let doc = "$prefix\n$body\nforeground='$value'"
+        assert parse_ext_manifest(doc, true).ok == (color_contrast_ratio(color, white) >= 4.5)
+    }
+    let doc = "$prefix\n$body\nforeground='#000000'"
+    assert parse_ext_manifest(doc, true).ok
+    assert !parse_ext_manifest("$doc\ncss='body'", false).ok
+    assert !parse_ext_manifest("$doc\n[capabilities]\nstore=true", false).ok
+    assert !parse_ext_manifest("$prefix\nwasm='plugin.wasm'\n$body\nforeground='#000000'", true).ok
+}
+
+test "an entered site needs a setting of type site, and every new kind is read in settings and arguments" {
+    let head = "features=1\n[capabilities]\nhttp=['{server}']\n"
+    let good = parse_ext_manifest(feature_manifest("${head}[[settings]]\nname='server'\ntype='site'\nrequired=true"), true)
+    assert good.ok && good.manifest.wasm_grants.settings[0].kind is .Site
+    assert !parse_ext_manifest(feature_manifest(head), true).ok
+    assert !parse_ext_manifest(feature_manifest("${head}[[settings]]\nname='server'\ntype='text'"), true).ok
+    assert !parse_ext_manifest(feature_manifest("features=1\n[capabilities]\nhttp=['{server}.example.org']\n[[settings]]\nname='server'\ntype='site'"), true).ok
+    assert ext_right_words(ext_rights(good.manifest)).any(|l: str| -> bool { l.contains("the site you enter in its setting “server”") && !l.contains("{") })
+    // Empty, the entry names no site a request could go to.
+    assert !plugin.url_host_allowed("https://server/", good.manifest.wasm_grants.http)
+    for kind in ["app", "browser", "site", "long", "file", "folder"] {
+        assert parse_ext_manifest(feature_manifest("features=1\n[[settings]]\nname='x'\ntype='$kind'\nrequired=true"), true).ok
+        let base = feature_manifest("features=1")
+        assert parse_ext_manifest("$base\n[[commands.arguments]]\nname='x'\ntype='$kind'", true).ok
+    }
+}

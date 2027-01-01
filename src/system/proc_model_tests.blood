@@ -1,0 +1,176 @@
+/// Seeded property tests for the shared process model: stop rules, the re-check and the stop flow.
+namespace switchblade
+
+priv const PM_ME: ProcSelf = ProcSelf { pid: 4242, uid: 501 }
+
+@overflow(wrap)
+priv fn pm_mix(x: u64) -> u64 {
+    let z: u64 = x + 0x9e37_79b9_7f4a_7c15
+    let a: u64 = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b: u64 = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+/// A process the rules allow to stop, with one listener per `n` (0..3).
+priv fn pm_ok(pid: u32, start: i64, n: u64) -> ProcFacts {
+    let ls: Vec<ProcListener> = []
+    for k in 0..n { ls.push(ProcListener { proto: if k % 2 == 0 { .Tcp4 } else { .Tcp6 }, addr: "127.0.0.1", port: (3000 + k).to_u16() }) }
+    ProcFacts {
+        pid, parent: .Some(1), uid: .Some(PM_ME.uid), owner: .Some("demo"), name: "node",
+        exe: .Some("/opt/demo/bin/node"), start_us: .Some(start), cpu_x10: .Some(3), rss_bytes: .Some(1024),
+        cwd: .Some("/home/demo/storefront"), listeners: .Some(ls), connections: .Some(2), system: .Some(false),
+    }
+}
+
+priv fn pm_copy(p: ProcFacts) -> ProcFacts { p.clone() }
+
+test "a stoppable process passes its own re-check" {
+    let p = pm_ok(900, 1_000_000, 2)
+    assert proc_stop_refusal(p, PM_ME) is .None
+    assert proc_recheck(p, .Some(pm_copy(p)), PM_ME) is .None
+}
+
+test "unknown fields refuse and never read as zero" {
+    let p = pm_ok(900, 1, 1)
+    p.listeners = .None
+    assert proc_stop_refusal(p, PM_ME) == .Some(ProcRefusal.NetworkUnknown)
+    assert proc_listeners_text(p.listeners) == "unknown"
+    assert proc_listeners_text(.Some([])) == "none"
+    assert proc_known_text(.None) == "unknown"
+    let q = pm_ok(900, 1, 1)
+    q.uid = .None
+    assert proc_stop_refusal(q, PM_ME) == .Some(ProcRefusal.OwnerUnknown)
+}
+
+test "core, self, system and other users are refused" {
+    assert proc_stop_refusal(pm_ok(1, 5, 0), PM_ME) == .Some(ProcRefusal.Core)
+    assert proc_stop_refusal(pm_ok(PM_ME.pid, 5, 0), PM_ME) == .Some(ProcRefusal.Myself)
+    let root = pm_ok(77, 5, 0)
+    root.uid = .Some(0)
+    assert proc_stop_refusal(root, PM_ME) == .Some(ProcRefusal.System)
+    let other = pm_ok(78, 5, 0)
+    other.uid = .Some(502)
+    assert proc_stop_refusal(other, PM_ME) == .Some(ProcRefusal.OtherUser)
+    let sys = pm_ok(79, 5, 0)
+    sys.system = .Some(true)
+    assert proc_stop_refusal(sys, PM_ME) == .Some(ProcRefusal.System)
+}
+
+/// Property: a reused pid (any other start), a changed owner, a changed program or one more
+/// listener is always refused.
+test "changed identity, owner, program or listeners always refuse" (seed: u64) {
+    let r: u64 = pm_mix(seed)
+    let pid: u32 = (2 + r % 60000).to_u32()
+    let start: i64 = (1 + (r >> 20) % 1_000_000_000).to_i64()
+    let p = pm_ok(pid, start, r % 4)
+    let reused = pm_copy(p)
+    reused.start_us = .Some(start + 1 + ((r >> 8) % 1000).to_i64())
+    assert proc_recheck(p, .Some(reused), PM_ME) == .Some(ProcRefusal.Reused)
+    let owner = pm_copy(p)
+    owner.uid = .Some((PM_ME.uid.to_u64() + 1 + (r >> 3) % 9000).to_u32())
+    assert proc_recheck(p, .Some(owner), PM_ME) == .Some(ProcRefusal.OwnerChanged)
+    let exe = pm_copy(p)
+    exe.exe = .Some("/opt/demo/bin/other")
+    assert proc_recheck(p, .Some(exe), PM_ME) == .Some(ProcRefusal.ExeChanged)
+    let more = pm_copy(p)
+    let ls: Vec<ProcListener> = more.listeners ?? []
+    ls.push(ProcListener { proto: .Udp6, addr: "::", port: (10000 + (r >> 40) % 50000).to_u16() })
+    more.listeners = .Some(ls)
+    assert proc_recheck(p, .Some(more), PM_ME) == .Some(ProcRefusal.ListenersChanged)
+    let conn = pm_copy(p)
+    conn.connections = .Some(3 + ((r >> 5) % 100).to_u32())
+    assert proc_recheck(p, .Some(conn), PM_ME) == .Some(ProcRefusal.ConnectionsChanged)
+    assert proc_recheck(p, .None, PM_ME) == .Some(ProcRefusal.Gone)
+}
+
+/// One random event for the flow, built from `r`.
+priv fn pm_event(r: u64, base: ProcFacts) -> StopEvent {
+    match r % 10 {
+        0 => StopEvent.Review(pm_copy(base)),
+        1 => StopEvent.Confirm,
+        2 => StopEvent.Cancel,
+        3 => StopEvent.Fresh(.Some(pm_copy(base))),
+        4 => StopEvent.Fresh(.None),
+        5 => {
+            let q = pm_copy(base)
+            q.start_us = .Some((base.start_us ?? 0) + 7)
+            StopEvent.Fresh(.Some(q))
+        },
+        6 => {
+            let q = pm_copy(base)
+            q.uid = .Some(PM_ME.uid + 9)
+            StopEvent.Fresh(.Some(q))
+        },
+        7 => StopEvent.SendDone(if (r >> 8) % 2 == 0 { .Sent } else { .NoGracefulWay }),
+        8 => StopEvent.ReviewForce(pm_copy(base)),
+        _ => {
+            let q = pm_copy(base)
+            q.listeners = .Some([ProcListener { proto: .Tcp4, addr: "0.0.0.0", port: 9 }])
+            StopEvent.Review(q)
+        },
+    }
+}
+
+/// Property: in any order of events, a `SendTerm` comes only out of Confirming, right after a
+/// fresh read that equals the confirmed snapshot, and names that snapshot's pid and start. Every
+/// run opens with Review, Confirm and an unchanged read, so each run reaches one SendTerm, then
+/// goes on with 64 random events.
+test "no order of events sends a stop without a confirmed unchanged snapshot" (seed: u64) {
+    let base = pm_ok((100 + pm_mix(seed) % 30000).to_u32(), 1_234_567, pm_mix(seed + 1) % 3)
+    let flow = stop_flow_new()
+    let r: u64 = seed
+    let sends: u64 = 0
+    let steps: u64 = 0
+    for k in 0..67 {
+        r = pm_mix(r)
+        let ev = match k {
+            0 => StopEvent.Review(pm_copy(base)),
+            1 => StopEvent.Confirm,
+            2 => StopEvent.Fresh(.Some(pm_copy(base))),
+            _ => pm_event(r, base),
+        }
+        let before_phase = flow.phase
+        let before_snap: ProcFacts = flow.snapshot.clone() ?? ProcFacts { pid: 0, name: "" }
+        let fresh: ProcFacts = match ev { StopEvent.Fresh(f) => f.clone() ?? ProcFacts { pid: 0, name: "" }, _ => ProcFacts { pid: 0, name: "" } }
+        let (next, eff) = stop_step(flow, ev, PM_ME)
+        let (is_send, pid, start): (bool, u32, i64) = match eff { StopEffect.SendTerm(p, s) | StopEffect.SendKill(p, s) => (true, p, s), _ => (false, 0, 0) }
+        assert !(eff is StopEffect.SendKill) || flow.force
+        assert !(eff is StopEffect.SendTerm) || !flow.force
+        if is_send { sends += 1 }
+        let send_ok: bool = before_phase == .Confirming && next.phase == .Sending
+            && pid == before_snap.pid && Option.Some(start) == before_snap.start_us
+            && proc_recheck(before_snap, .Some(fresh), PM_ME) is .None
+        assert !is_send || send_ok
+        assert next.phase != .Sending || before_phase == .Confirming || before_phase == .Sending
+        steps += 1
+        flow = next
+    }
+    assert steps == 67
+    assert sends >= 1
+}
+
+test "the happy path ends in asked to stop, then exited" {
+    let p = pm_ok(900, 55, 1)
+    let (a, _) = stop_step(stop_flow_new(), StopEvent.Review(pm_copy(p)), PM_ME)
+    assert a.phase == .Reviewed
+    let (b, e1) = stop_step(a, StopEvent.Confirm, PM_ME)
+    assert b.phase == .Confirming
+    assert e1 is StopEffect.ReadAgain
+    let (c, e2) = stop_step(b, StopEvent.Fresh(.Some(pm_copy(p))), PM_ME)
+    assert c.phase == .Sending
+    assert e2 is StopEffect.SendTerm
+    let (d, _) = stop_step(c, StopEvent.SendDone(.Sent), PM_ME)
+    assert d.phase == .AskedToStop
+    let (e, _) = stop_step(d, StopEvent.Fresh(.None), PM_ME)
+    assert e.phase == .Exited
+}
+
+test "a windows process without a graceful way fails without a kill" {
+    let p = pm_ok(900, 55, 0)
+    let (a, _) = stop_step(stop_flow_new(), StopEvent.Review(pm_copy(p)), PM_ME)
+    let (b, _) = stop_step(a, StopEvent.Confirm, PM_ME)
+    let (c, _) = stop_step(b, StopEvent.Fresh(.Some(pm_copy(p))), PM_ME)
+    let (d, eff) = stop_step(c, StopEvent.SendDone(.NoGracefulWay), PM_ME)
+    assert d.phase == .Failed
+    assert eff is StopEffect.Nothing
+}

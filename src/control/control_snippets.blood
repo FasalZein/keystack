@@ -1,0 +1,120 @@
+/// Snippet edits from the running launcher and offline commands share the editor's validation.
+namespace switchblade
+
+/// Resolve a snippet selector for removal: prefer a keyword match over a name match so row order
+/// can never delete a differently-keyed snippet whose name matches, prefer the spelling typed before
+/// the same word stored another way ([[same_word]]: an accent counts), and refuse ambiguous matches instead of deleting the first row.
+priv fn ctl_find_snippet_by_kw(store: SnippetStore, kw: str) -> Result<SnippetId, str> {
+    let trimmed = std.text.trim(kw)
+    let low = std.text.lower(trimmed)
+    for pass: u64 in 0..5 {
+        let hit: Option<SnippetId> = .None
+        let by_kw = pass < 2
+        for s in store.items {
+            let ok = match pass {
+                0 => s.keyword_lower.len() > 0 && s.keyword_lower == low,
+                1 => s.keyword_lower.len() > 0 && same_word(s.keyword, trimmed),
+                2 => s.name == trimmed,
+                3 => std.text.lower(s.name) == low,
+                _ => same_word(s.name, trimmed),
+            }
+            if ok {
+                if hit is .Some {
+                    let kind = if by_kw { "keyword" } else { "name" }
+                    return .Err("ambiguous snippet $kind: $kw")
+                }
+                hit = .Some(s.id)
+            }
+        }
+        if hit is .Some(id) { return .Ok(id) }
+    }
+    .Err("snippet not found: $kw")
+}
+
+priv struct CtlSnippetMutation {
+    ok: bool = false
+    reply: str = ""
+    next: SnippetStore = SnippetStore.new()
+    select_id: Option<SnippetId> = Option<SnippetId>.None
+    removed_key: str = ""
+}
+
+priv fn ctl_mutate_snippets(
+    move store: SnippetStore,
+    op: ControlOp,
+    req: std.json.Value,
+    home: str,
+    persist: bool,
+) -> CtlSnippetMutation needs { Store, std.sys.Fs, std.sys.Clock } {
+    let change = SnippetChange.Append
+    let removed_key = ""
+    let trashed = ""
+    let at_s = now_epoch_s()
+    let (select_id, reply) = match op {
+        ControlOp.SnippetsAdd => {
+            let content = json_str(req, "content")
+            if std.text.trim(content).len() == 0 {
+                return CtlSnippetMutation { reply: ctl_err_json("content is required") }
+            }
+            let name = json_trimmed(req, "name")
+            // Match macOS snip_parse_tsv, which trims Unicode whitespace (including U+00A0).
+            let kw_in = mig_trim_ws(json_str(req, "keyword"))
+            let kw = if kw_in.len() > 0 { kw_in } else { SnippetStore.fresh_keyword(store, content) }
+            let nm = if name.len() > 0 { name } else { snippet_preview_line(content) }
+            // The editor's sentence names the other snippet; a program learns only that the keyword is taken.
+            if ctl_snippet_taken(store, kw) { return CtlSnippetMutation { reply: ctl_taken_err(kw) } }
+            let ed = SnippetEditorState {
+                keyword: SnipEdField { text: kw },
+                name: SnipEdField { text: nm },
+                symbol: SnipEdField { text: json_str(req, "symbol") },
+                content: SnipEdField { text: content },
+            }
+            let id = match snippet_edit_verdict(store, ed) {
+                SnippetEditVerdict.Refused { note, .. } => return CtlSnippetMutation { reply: ctl_err_json(note) }
+                SnippetEditVerdict.Save { keyword, name, symbol, content } => {
+                    if ctl_snippet_taken(store, keyword) { return CtlSnippetMutation { reply: ctl_taken_err(keyword) } }
+                    SnippetStore.add(mut store, SnippetInput { keyword: keyword.clone(), name: name.clone(), symbol: symbol.clone(), content: content.clone() })
+                }
+            }
+            (Option<SnippetId>.Some(id), ctl_ok_saved_snippet(store, id))
+        }
+        ControlOp.SnippetsRemove => {
+            let kw = json_trimmed(req, "keyword")
+            if kw.len() == 0 { return CtlSnippetMutation { reply: ctl_err_json("keyword is required") } }
+            let id = match ctl_find_snippet_by_kw(store, kw) {
+                .Ok(found) => found
+                .Err(msg) => return CtlSnippetMutation { reply: ctl_err_json(msg) }
+            }
+            let index = SnippetStore.index_of(store, id) ?? return CtlSnippetMutation { reply: ctl_err_json("snippet not found: $kw") }
+            let key = snippet_key(store.items[index])
+            // The Trash keeps it first, as for a delete in the app; the reply never holds its text.
+            trashed = trash_snippet_row(store.items[index])
+            if persist && !trash_put(home, .Snippet, trashed, at_s) { return CtlSnippetMutation { reply: ctl_err_json("could not move the snippet to the Trash") } }
+            change = SnippetChange.Remove { index }
+            let _ = SnippetStore.delete(mut store, id)
+            if !snippet_has_key(store, key) { removed_key = key }
+            (Option<SnippetId>.None, ctl_ok_json("{\"removed\":${jstr(kw)}}"))
+        }
+        _ => return CtlSnippetMutation { reply: ctl_err_json("unsupported snippet mutation") }
+    }
+    if persist && !save_snippet_change(home, mut store, change) {
+        if !trashed.is_empty() { let _ = trash_take(home, .Snippet, trashed, at_s) }
+        return CtlSnippetMutation { reply: ctl_err_json("failed to persist snippets") }
+    }
+    CtlSnippetMutation { ok: true, reply, next: store, select_id, removed_key }
+}
+
+priv fn ctl_offline_mutate_snippets(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs, std.sys.Clock } {
+    if home.len() == 0 {
+        return ctl_mutate_snippets(load_snippet_store(home), op, req, home, true).reply
+    }
+    let lock_fd = try { ctl_lock_offline_config(home, "snippets.tsv")? } catch {
+        std.sys.IoError { .. } => return ctl_err_json("failed to lock snippets")
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let snips = load_snippet_store(home)
+    if snips.read_failed { return ctl_err_json("Could not read snippets") }
+    let m = ctl_mutate_snippets(move snips, op, req, home, true)
+    if m.ok && m.removed_key.len() > 0 { ctl_remove_snippet_bindings_offline(home, m.removed_key) }
+    m.reply
+}

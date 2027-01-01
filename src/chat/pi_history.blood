@@ -1,0 +1,69 @@
+/// A small memory-only index of the Pi threads this launcher has actually
+/// opened. Never scan a profile, accept a pasted session path, or persist titles.
+namespace switchblade
+
+@derive(std.Json)
+pub struct PiThread {
+    pub id: str
+    pub path: str
+    pub title: str
+    pub model: str
+}
+
+priv fn pi_session_path(path: str, id: str) -> bool {
+    if path.len() > 4096 || id.len() != 36 || !(path.starts_with("/") || file_preview_path_safe(path)) { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) && id.byte(i) != '-' { return false }
+    }
+    let normal = path.replace("\\", "/")
+    if !normal.contains("/.pi/agent/sessions/--") || normal.contains("/../") || normal.contains("/./") { return false }
+    let parts = std.text.split(normal, "/")
+    let n = parts.len()
+    n >= 5 && parts[n - 5] == ".pi" && parts[n - 4] == "agent" && parts[n - 3] == "sessions"
+        && parts[n - 2].starts_with("--") && parts[n - 2].ends_with("-agent-work--") && parts[n - 1].ends_with("_$id.jsonl")
+}
+
+priv fn pi_session_available(thread: PiThread) -> bool needs { std.sys.Fs } {
+    if !pi_session_path(thread.path, thread.id) { return false }
+    let info = std.sys.Fs.lstat(thread.path) ?? return false
+    info.kind is .File && info.len > 0
+}
+
+priv fn pi_check_ready(mut chat: ChatState, id: str, config: std.json.Value) -> str {
+    let data = acp_get(config, "model")
+    let provider = acp_get_str(data, "provider")
+    let name = acp_get_str(data, "id")
+    let resolved = "$provider/$name"
+    let path = acp_get_str(config, "sessionFile")
+    if chat.pi_thread is .Some(prev) && (prev.id != id || prev.path != path || prev.model != resolved) {
+        return "Pi could not reopen that exact chat and model. Start a new thread."
+    }
+    if chat.model is .Some(model) && model.len() > 0 {
+        // Pi can fuzzy-match --model. Check the actual destination before sending.
+        let (expected, _) = oc_split_model_ref(model)
+        if expected != resolved { return "Pi did not select the requested model. Start a new thread and use its full provider/model name." }
+    }
+    if chat.pi_thread is .None && chat.run_sid.len() == 0 && pi_model_valid(resolved) && pi_session_path(path, id) {
+        chat.pi_thread = .Some(PiThread { id: id.clone(), path, model: resolved, title: plugin.sanitize_text(app_chat_title_from(chat.turns), false) })
+    }
+    ""
+}
+
+priv fn pi_remember(mut st: LauncherState) {
+    let thread = st.chat.pi_thread ?? return ()
+    if st.chat.turns.len() == 0 || st.chat.phase != ChatPhase.Complete || !ChatState.has_assistant_text(st.chat) { return () }
+    st.live.ai.recent.retain(|old: PiThread| -> bool { old.id != thread.id })
+    let _ = (try st.live.ai.recent.insert(0, thread.clone())).ok()
+    if st.live.ai.recent.len() > 24 { let _ = (try st.live.ai.recent.pop()).ok() }
+}
+
+priv fn pi_recent_choices(recent: Vec<PiThread>, query: str) -> Vec<OcModelChoice> {
+    let out: Vec<OcModelChoice> = []
+    let needle = std.text.lower(std.text.trim(query[7..query.len()]))
+    for item in recent {
+        if needle.len() > 0 && !std.text.lower(item.title).contains(needle) { continue }
+        out.push(OcModelChoice { title: item.title.clone(), subtitle: "Resume in Pi · No tools", assistant: "pi", pi_no_tools: true,
+            ref_str: item.model.clone(), resume: item.id.clone() })
+    }
+    out
+}

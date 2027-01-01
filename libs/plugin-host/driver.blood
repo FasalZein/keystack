@@ -1,0 +1,163 @@
+/// Offline command exercise. No launcher services, network, disk, or native effects.
+namespace plugin.host
+
+priv layer DriverDisk: Persistence {
+    fn save(_secret: bool, _previous: u64, _next: PluginKv) -> SaveResult { .Saved }
+}
+
+@derive(Copy, Eq)
+pub struct Exercise {
+    pub actions: u64 = 0
+    pub turns: u64 = 0
+    pub restarts: u64 = 0
+    pub effects: u64 = 0
+}
+
+/// Peak single-event fuel (not the sum of disjoint budgets) and linear memory.
+@derive(Copy)
+pub struct ExerciseUsage {
+    pub fuel: u64 = 0
+    pub bytes: u64 = 0
+}
+
+priv fn observe_usage(inst: PluginInstance, mut usage: ExerciseUsage) {
+    let remaining = inst.store.get_fuel()
+    if remaining <= inst.config.event_fuel {
+        usage.fuel = std.num.max(usage.fuel, inst.config.event_fuel - remaining)
+    }
+    usage.bytes = std.num.max(usage.bytes, inst.store.memory_len(inst.inst_id))
+}
+
+priv struct Checkpoint {
+    kv: PluginKv = PluginKv.new()
+    secrets: PluginKv = PluginKv.new()
+    report: Exercise = Exercise {}
+}
+
+priv fn add_actions(mut events: Vec<plugin.Event>, actions: Vec<plugin.Action>, item: str) {
+    for a in actions { events.push(.Action { id: a.id.clone(), item_id: item.clone() }) }
+}
+
+priv fn exposed_actions(view: plugin.View) -> Vec<plugin.Event> {
+    let events: Vec<plugin.Event> = []
+    match view {
+        .List(v) => {
+            add_actions(mut events, v.actions, "")
+            for section in v.sections {
+                for item in section.items { add_actions(mut events, item.actions, item.id) }
+            }
+        },
+        .Grid(v) => {
+            add_actions(mut events, v.actions, "")
+            for item in v.items { add_actions(mut events, item.actions, item.id) }
+        },
+        .Inline(v) => { for item in v.items { add_actions(mut events, item.actions, item.id) } },
+        .Detail(v) => add_actions(mut events, v.actions, ""),
+        .Form(v) => add_actions(mut events, v.actions, ""),
+        _ => {},
+    }
+    events
+}
+
+priv fn checked_draw(mut inst: PluginInstance, now: i64) -> Result<plugin.View, str> {
+    let before = (inst.host.kv.rev(), inst.host.secrets.rev(), inst.host.timers.len(), inst.in_flight_count())
+    let .Ok(a) = inst.render_view(plugin.SLOT_MAIN, now) else { return .Err("first draw failed") }
+    let .Ok(b) = inst.render_view(plugin.SLOT_MAIN, now) else { return .Err("second draw failed") }
+    let after = (inst.host.kv.rev(), inst.host.secrets.rev(), inst.host.timers.len(), inst.in_flight_count())
+    if a != b || before != after { return .Err("drawing changed observable state") }
+    .Ok(move b)
+}
+
+/// Fork a cold guest from exactly this durable prefix. The main run continues
+/// independently; writes made by the recovery run never feed back into it.
+priv fn restart_probe(
+    mut state: Checkpoint, secret: bool, snapshot: PluginKv, wasm: [u8],
+    grants: plugin.Grants, ctx: plugin.InitContext, turn: TurnInput,
+) -> Result<(), str> needs { Entropy, Persistence, Broker } {
+    let restored = PluginKv.decode_text(snapshot.encode_text(), plugin.MAX_STORE_BYTES)?
+    if restored != snapshot { return .Err("save did not round trip") }
+    if secret { state.secrets = move restored } else { state.kv = move restored }
+    let .Ok((cold, _)) = PluginInstance.spawn_with(wasm, grants, Config {}, state.kv, state.secrets, ctx, turn)
+        else { return .Err("restart failed") }
+    let result = checked_draw(mut cold, turn.now_ms)
+    cold.close()
+    let _ = result?
+    state.report.restarts += 1
+    .Ok(())
+}
+
+priv fn observe_turn(
+    mut state: Checkpoint, inst: PluginInstance, out: TurnOutcome, wasm: [u8],
+    grants: plugin.Grants, ctx: plugin.InitContext, turn: TurnInput,
+) -> Result<(), str> needs { Entropy, Persistence, Broker } {
+    state.report.turns += 1
+    state.report.effects += out.effects.len()
+    if out.saved_snapshot is .Some((secret, snapshot)) {
+        restart_probe(mut state, secret, snapshot, wasm, grants, ctx, turn)?
+    }
+    for effect in out.effects {
+        match effect {
+            .StoreDirty => {
+                if state.kv.rev() != inst.host.kv.rev() {
+                    restart_probe(mut state, false, inst.host.kv, wasm, grants, ctx, turn)?
+                }
+            },
+            .SecretsDirty => {
+                if state.secrets.rev() != inst.host.secrets.rev() {
+                    restart_probe(mut state, true, inst.host.secrets, wasm, grants, ctx, turn)?
+                }
+            },
+            _ => {},
+        }
+    }
+    .Ok(())
+}
+
+priv fn drive(
+    mut inst: PluginInstance, initial: TurnOutcome, wasm: [u8], grants: plugin.Grants,
+    ctx: plugin.InitContext, turn: TurnInput, fixtures: Vec<plugin.Event>, mut usage: ExerciseUsage,
+) -> Result<Exercise, str> needs { Entropy, Persistence, Broker } {
+    let state = Checkpoint {}
+    observe_usage(inst, mut usage)
+    observe_turn(mut state, inst, initial, wasm, grants, ctx, turn)?
+    let view = checked_draw(mut inst, turn.now_ms)?
+    for event in fixtures {
+        let .Ok(out) = inst.send_event_with(event, turn) else { return .Err("fixture event failed") }
+        observe_usage(inst, mut usage)
+        observe_turn(mut state, inst, out, wasm, grants, ctx, turn)?
+        view = checked_draw(mut inst, turn.now_ms)?
+    }
+    for event in exposed_actions(view) {
+        for _repeat in 0..2 {
+            let .Ok(out) = inst.send_event_with(event, turn) else { return .Err("action failed") }
+            observe_usage(inst, mut usage)
+            observe_turn(mut state, inst, out, wasm, grants, ctx, turn)?
+            let _ = checked_draw(mut inst, turn.now_ms)?
+            state.report.actions += 1
+        }
+    }
+    .Ok(state.report)
+}
+
+/// Supply fake HTTP/paste completions, timer ticks, form submits or other events
+/// in fixtures. All emitted effects are captured, never performed.
+pub fn exercise_command(
+    wasm: [u8], grants: plugin.Grants, ctx: plugin.InitContext, turn: TurnInput, fixtures: Vec<plugin.Event>,
+) -> Result<Exercise, str> {
+    let usage = ExerciseUsage {}
+    exercise_measured(wasm, grants, ctx, turn, fixtures, mut usage)
+}
+
+pub fn exercise_measured(
+    wasm: [u8], grants: plugin.Grants, ctx: plugin.InitContext, turn: TurnInput, fixtures: Vec<plugin.Event>, mut usage: ExerciseUsage,
+) -> Result<Exercise, str> {
+    provide { Entropy.Deterministic, DriverDisk, DriverBroker } {
+        let cfg = Config { trace_saves: true }
+        let .Ok((inst, initial)) = PluginInstance.spawn_with(wasm, grants, cfg, PluginKv.new(), PluginKv.new(), ctx, turn)
+            else { return .Err("command launch failed") }
+        let result = drive(mut inst, initial, wasm, grants, ctx, turn, fixtures, mut usage)
+        usage.bytes = std.num.max(usage.bytes, inst.store.memory_len(inst.inst_id))
+        inst.close()
+        result
+    }
+}

@@ -1,0 +1,180 @@
+/// An older or a plain clipboard.tsv put in place of the encrypted history is noticed.
+namespace switchblade
+
+test "an older encrypted clipboard.tsv put back in place is noticed, not taken silently" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-gen-older")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic old", 1000)
+            assert app_save_clipboard(mut st)
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            let old = std.sys.Fs.read(tsv_path)?
+            assert clip_is_encrypted_v1(old.view_of())
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic newer", 2000)
+            assert app_save_clipboard(mut st)
+            let (h_new, _) = load_clipboard_history_with_key(home, true)
+            assert h_new.items.len() == 2
+            assert Store.write_private_bytes(tsv_path, old.view_of())
+            let (h_old, _) = load_clipboard_history_with_key(home, true)
+            assert h_old.read_failed && h_old.items.len() == 0
+            assert h_old.unlock is .Doubt { older: true, .. }
+            // The answer reaches the loop: nothing is saved over the file while the person decides.
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            st.clipboard.unlock = .Locked
+            assert clip_unlock_begin(mut st.clipboard)
+            let (h_ask, k_ask) = load_clipboard_history_with_key(home, true)
+            assert clip_unlock_apply(mut st, move ClipUnlockAnswer { ticket: st.clipboard.unlock_ticket, history: h_ask, key: k_ask, note: "", encrypt: true })
+            st.visible = true
+            assert st.clipboard.unlock is .Doubt { older: true, .. }
+            assert st.mode is ViewMode.Clipboard && !st.clipboard.doubt_hidden
+            assert clip_doubt_open(st)
+            assert clip_review_open(st)
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic meanwhile", 3000)
+            assert !app_save_clipboard(mut st)
+            assert std.sys.Fs.read(tsv_path)? == old
+            // Use it: the older file is taken, the copy made meanwhile is joined, and saving works again.
+            clip_doubt_decide(mut st, true)
+            assert st.clipboard.unlock is .Open
+            assert st.clipboard.items.len() == 2
+            assert st.clipboard.items[0].text == "synthetic meanwhile" && st.clipboard.items[1].text == "synthetic old"
+            let (h_after, _) = load_clipboard_history_with_key(home, true)
+            assert !h_after.read_failed && h_after.items.len() == 2
+        }
+    }
+}
+
+test "keep it aside moves the older file and its pictures into a dated folder that survives a restart and a sweep" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-gen-aside")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            let img_path = "${host_data_path(home, "clip-images")}/clip-00aa00aa00aa00aa.png"
+            let png = cc_fake_png(0x42)
+            assert Store.write_private_bytes(img_path, png.view_of())
+            assert clip_record_image(mut st.clipboard, img_path, 4, 4, png.len(), 900)
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic old", 1000)
+            assert app_save_clipboard(mut st)
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            let old = std.sys.Fs.read(tsv_path)?
+            let sealed_img = std.sys.Fs.read(img_path)?
+            assert clip_is_encrypted_v1(sealed_img.view_of())
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic newer", 2000)
+            assert app_save_clipboard(mut st)
+            let newer = std.sys.Fs.read(tsv_path)?
+            assert Store.write_private_bytes(tsv_path, old.view_of())
+            // Only a lower counter is older: with the counter file gone nothing is raised.
+            let gen_file = clip_gen_path(home)
+            let saved_gen = std.sys.Fs.read(gen_file)?
+            Store.unlink(gen_file)
+            let (h_free, _) = load_clipboard_history_with_key(home, true)
+            assert !h_free.read_failed && h_free.items.len() == 2
+            assert Store.write_private_bytes(gen_file, saved_gen.view_of())
+            // With the counter back, the older file is noticed again; the newer one is read as before.
+            let (h_new, _) = load_clipboard_history_with_key(home, true)
+            assert h_new.read_failed
+            assert Store.write_private_bytes(tsv_path, newer.view_of())
+            let (h_cur, _) = load_clipboard_history_with_key(home, true)
+            assert !h_cur.read_failed && h_cur.items.len() == 3
+            assert Store.write_private_bytes(tsv_path, old.view_of())
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            st.clipboard.unlock = .Locked
+            assert clip_unlock_begin(mut st.clipboard)
+            let (h_ask, k_ask) = load_clipboard_history_with_key(home, true)
+            assert clip_unlock_apply(mut st, move ClipUnlockAnswer { ticket: st.clipboard.unlock_ticket, history: h_ask, key: k_ask, note: "", encrypt: true })
+            st.visible = true
+            // Escape closes the question without choosing; opening the view again asks again.
+            assert clip_doubt_key(mut st, KEY_ESCAPE, 0)
+            assert !clip_doubt_open(st) && st.clipboard.unlock is .Doubt { .. }
+            clip_doubt_decide(mut st, false)
+            assert st.clipboard.unlock is .Open && st.clipboard.items.len() == 0
+            let data = host_data_dir(home)
+            let folders: Vec<str> = []
+            for e in (std.sys.Fs.list(data) ?? []) {
+                if e.name.starts_with("clipboard-aside-") { folders.push("$data/${e.name}") }
+            }
+            assert folders.len() == 1 && !std.text.ends_with(folders[0], ".partial")
+            let aside = folders[0].clone()
+            if !std.os.windows() { assert (std.sys.Fs.lstat(aside)?.mode & 0o777) == 0o700 }
+            assert !std.sys.Fs.exists(tsv_path)?
+            // A restart and an orphan sweep leave every kept-aside picture as it was, byte for byte.
+            let ov = st.overrides.clone()
+            let (h2, k2, _) = clip_boot_load_and_recover(home, mut ov)
+            assert !h2.read_failed && h2.items.len() == 0
+            st.clipboard = h2
+            st.rt.clip_enc_key = k2
+            app_clip_cache_sweep(st)
+            assert std.sys.Fs.read("$aside/clipboard.tsv")? == old
+            assert std.sys.Fs.read("$aside/clip-images/clip-00aa00aa00aa00aa.png")? == sealed_img
+        }
+    }
+}
+
+test "a half-done move aside is undone at the next start" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-gen-half")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { Store.Live, switchblade_host.DesktopHost } {
+            let imgs = host_data_path(home, "clip-images")
+            assert Store.write_private_bytes("$imgs/clip-1.png", cc_fake_png(0x10).view_of())
+            assert save_clipboard_tsv_raw(home, "")
+            let part = "${host_data_dir(home)}/clipboard-aside-2026-12-31 10.00.00.partial"
+            std.sys.Fs.create_dir_mode(part, 448)?
+            std.sys.Fs.rename(imgs, "$part/clip-images")?
+            clip_aside_recover(home)
+            assert std.sys.Fs.read("$imgs/clip-1.png")? == cc_fake_png(0x10)
+            assert std.sys.Fs.exists(host_data_path(home, "clipboard.tsv"))?
+            assert clip_aside_stamp(86400 * 365 + 3661) == "1971-01-01 01.01.01"
+        }
+    }
+}
+
+test "a plain clipboard.tsv under encryption without an interrupted switch is noticed and can be used" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-gen-plain")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic plain", 1000)
+            assert app_save_clipboard(mut st)
+            let plain = std.sys.Fs.read(tsv_path)?
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            assert Store.write_private_bytes(tsv_path, plain.view_of())
+            let ov = st.overrides.clone()
+            let (h, k, _) = clip_boot_start(home, mut ov)
+            assert k.len() == 0 && h.items.len() == 0
+            assert h.unlock is .Doubt { older: false, .. }
+            assert std.sys.Fs.read(tsv_path)? == plain
+            st.clipboard = h
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            st.visible = true
+            // Copies made before the choice are held in memory, never saved over the plain file.
+            assert ClipboardHistory.record(mut st.clipboard, "synthetic meanwhile", 2000)
+            assert !app_save_clipboard(mut st)
+            assert std.sys.Fs.read(tsv_path)? == plain
+            clip_doubt_decide(mut st, true)
+            assert st.clipboard.unlock is .Open && st.clipboard.items.len() == 2
+            assert clip_is_encrypted_v1(std.sys.Fs.read(tsv_path)?.view_of())
+        }
+    }
+}

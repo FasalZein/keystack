@@ -1,0 +1,197 @@
+/// The list each view shows: how many rows, how far it scrolls, and what the Root search is asked with.
+namespace switchblade
+
+/// Warm cached process and OpenCode session tables when `query` names their Root triggers.
+priv fn app_prepare_root_sources(
+    mut st: LauncherState,
+    host: HostHandle,
+    query: str,
+    now_ns: u64,
+) needs { AppServices } {
+    app_prepare_fact(mut st, host, query, now_ns)
+    if root_processes_on(st.overrides.parts) && root_kill_by_name(query) {
+        app_ensure_processes(mut st, host, now_ns, ProcFetch.Cached)
+    }
+    if oc_parse_root_trigger(query) is .Some {
+        app_oc_refresh_sessions(mut st, host, now_ns)
+    }
+}
+
+/// Canonical `RootQueryContext` builder shared by GUI `app_rebuild_rows` and `ctl search` / `ctl run`.
+/// Avoids deep-cloning panes, dictionary previews, stock quotes, and session vectors when `query` / `scope` cannot reach them.
+priv fn app_build_root_query_ctx(
+    st: LauncherState,
+    query: str,
+    scope: SearchScope,
+    limit: u64,
+    now_s: i64,
+    dt_memo: DevToolMemo,
+) -> RootQueryContext needs { Lookup, std.sys.Clock } {
+    let tz_offset_s = st.rt.tz_offset_s
+    let platform = st.platform
+    let has_calc_history = st.calc_history.items.len() > 0
+    if scope is SearchScope.Files {
+        return RootQueryContext { now_s, tz_offset_s, platform, limit }
+    }
+    let q_trim = std.text.trim(query)
+    if q_trim.len() == 0 {
+        let selection = app_script_selection(st)
+        return RootQueryContext { now_s, tz_offset_s, platform, limit, has_calc_history, context_sel: selection }
+    }
+    if ports_question(q_trim) is .Some || is_emoji_shortcode_query(query) {
+        return RootQueryContext { now_s, tz_offset_s, platform, limit, has_calc_history }
+    }
+    let trigger = if screen_off(st.overrides.parts, .Dictionary) { Option<DictTrigger>.None } else { dict_parse_root_trigger(query) }
+    let (dict_entry, dict_loading) = match trigger {
+        .None => (DictEntry {}, false)
+        .Some(trig) => {
+            if st.dict.root_query == trig.word && (st.dict.root_entry.status is DictStatus.Ready || st.dict.root_entry.status is DictStatus.Miss || st.dict.root_entry.status is DictStatus.Error || st.dict.root_loading) {
+                (st.dict.root_entry.clone(), st.dict.root_loading)
+            } else if !st.is_live() {
+                (dict_demo_lookup(trig.word), false)
+            } else {
+                // Never a slow lookup on the drawing thread: an answer at hand, or the idle row that
+                // app_dict_prepare_root turns into a request.
+                if dict_at_hand(st, trig.word) is .Some(found) {
+                    (found, false)
+                } else {
+                    (DictEntry { status: DictStatus.Idle, headword: trig.word.clone() }, false)
+                }
+            }
+        }
+    }
+    let stock_quote = match stock_parse_query(query) {
+        .None => StockQuote {}
+        .Some(sym) => {
+            let rng = st.live.stocks.range
+            let same = st.live.stocks.active_symbol == sym && st.live.stocks.quote.range == rng
+            if same && (st.live.stocks.quote.status is StockStatus.Loading || ((st.live.stocks.quote.status is StockStatus.Ready || st.live.stocks.quote.status is StockStatus.Error) && (now_s - st.live.stocks.quote.fetched_s) < STOCK_CACHE_TTL_S)) {
+                st.live.stocks.quote.clone()
+            } else if !st.is_live() {
+                stock_demo_quote(sym, rng, now_s)
+            } else {
+                let cached = st.live.stocks.cache.get(stock_cache_key(sym, rng)) ?? StockQuote {}
+                if cached.status is StockStatus.Ready && (now_s - cached.fetched_s) < STOCK_CACHE_TTL_S {
+                    cached.clone()
+                } else {
+                    StockQuote { status: StockStatus.Idle, symbol: sym.clone(), range: rng, fetched_s: now_s }
+                }
+            }
+        }
+    }
+    let memo = if dt_random_kind(q_trim) is .Some { dt_memo.clone() } else { DevToolMemo {} }
+    RootQueryContext {
+        has_calc_history,
+        now_s,
+        tz_offset_s,
+        dt_target_tz_offset_s: dt_query_target_offset_s(query, now_s, tz_offset_s),
+        timer_target_tz_offset_s: timer_query_target_offset_s(query, now_s, tz_offset_s),
+        cal_end_dst_shift_min: if platform is Platform.MacOS { calendar_query_end_dst_shift_min(query, now_s, tz_offset_s) } else { 0 },
+        locale: st.rt.locale,
+        platform,
+        limit,
+        dict_entry,
+        dict_loading,
+        stock_quote,
+        dt_memo: memo,
+        crypto_in_flight: st.live.rates.crypto_in_flight,
+        context_sel: app_script_selection(st),
+        watch: st.live.watch, awake: st.live.sys_cmds.keep_awake, wifi_direct: st.live.sys_cmds.wifi_direct, states: state_now(st),
+        fact_value: fact_from_snapshot(st.live.sysmon, q_trim, now_s: now_s, tz_offset_s: tz_offset_s, locale: st.rt.locale),
+        demo_folders: st.demo,
+        setting_hits: texts_setting_hits(st.catalog.exts.strings, platform, q_trim),
+        places: if places_wanted(platform, st.overrides.parts, q_trim) { st.catalog.places.places.clone() } else { [] },
+        direct_path: if platform.is_windows() && root_files_on(st.overrides.parts) && st.overrides.files_in_search { win_resolve_direct_path_for_ctx(q_trim, st_user_home(st), st.redacts_private(), st.rt.win_env) } else { Option<DirectPathHit>.None },
+        shell_rows: shell_root_rows(q_trim, platform, st.shell.env_shell, shell_allowed(st.overrides.parts, st.overrides.shell_on), st.shell.history, st.shell.saving),
+    }
+}
+
+/// The active mode's list: its viewport and how many items it holds. One table drives hit-testing,
+/// scrolling, stepping and rebuild clamping, so a new mode is one arm here, not two tables apart.
+pub struct ModeListInfo {
+    pub viewport: ListViewport
+    /// Items the mode holds (the emoji grid's tile count, not its tile rows).
+    pub count: u64
+}
+
+priv fn mode_list(move lv: ListViewport, count: u64) -> Option<ModeListInfo> {
+    Option<ModeListInfo>.Some(ModeListInfo { viewport: lv, count })
+}
+
+/// The list the active mode shows, if it has one (Camera, Weather and Chat do not; Chat scrolls its
+/// transcript through `ChatState`, and Dictionary and Timers scroll themselves).
+priv fn app_mode_list_info(st: LauncherState) -> Option<ModeListInfo> {
+    if snip_editor_open(st) || template_form_open(st) || script_output_open(st) || whats_new_open(st) { return .None }
+    if design_viewport(st) is .Some(grid) { return mode_list(grid, design_count(st)) }
+    match st.mode {
+        ViewMode.Root => mode_list(root_viewport(st), root_visible_count(st))
+        ViewMode.Widgets => { let n = widget_row_count(st); mode_list(widgets_list_viewport(n), n) }
+        ViewMode.Processes => process_screen_list(st)
+        ViewMode.Clipboard => if st.overlay.paste_deck.open { .None } else { mode_list(clip_list_viewport(st.input.clip_indices.len()), st.input.clip_indices.len()) }
+        ViewMode.Schedule => mode_list(sched_viewport(st.live.schedule), st.live.schedule.rows.len())
+        ViewMode.Emoji => if st.overlay.combo_ed.open { .None } else { mode_list(emoji_viewport_for(st), st.catalog.emoji_hits.len()) }
+        ViewMode.Audio => mode_list(audio_viewport(st.live.audio, st.query), st.live.audio.filtered.len())
+        ViewMode.Bluetooth => mode_list(bluetooth_viewport(st.live.bt, st.query), st.live.bt.filtered.len())
+        ViewMode.Notes => if st.catalog.notes.editor is .Some { .None } else { mode_list(snip_list_viewport(st.catalog.notes.hits.len()), st.catalog.notes.hits.len()) }
+        ViewMode.Snippets => mode_list(snip_list_viewport(st.catalog.snippet_indices.len()), st.catalog.snippet_indices.len())
+        ViewMode.Quicklinks => if ql_library_open(st) {
+            let lv = ql_library_viewport(st.overlay.ql_editor.library)
+            let n = lv.count
+            mode_list(lv, n)
+        } else if ql_picker_open(st) {
+            let lv = ql_picker_viewport(st.overlay.ql_editor.picker)
+            let n = lv.count
+            mode_list(lv, n)
+        } else if st.overlay.ql_editor.editing { .None }
+        else { mode_list(ql_list_viewport(ql_list_rows(st)), ql_list_rows(st)) }
+        ViewMode.Settings => if settings_has_page(st) { .None } else { let lv = settings_state_viewport(st); let n = lv.count; mode_list(lv, n) }
+        ViewMode.Gif => mode_list(gif_grid_viewport(st.live.gif.layout.content_h), st.live.gif.hits.len())
+        ViewMode.Bookmarks => mode_list(tabs_list_viewport(st.live.bookmarks.filtered.len()), st.live.bookmarks.filtered.len())
+        ViewMode.Tabs => mode_list(tabs_list_viewport(st.live.tabs.filtered.len()), st.live.tabs.filtered.len())
+        ViewMode.Storage => if st.storage.cleanup.reviewing {
+            let n = st.storage.cleanup.marks.len()
+            mode_list(storage_review_viewport(n), n)
+        } else { mode_list(storage_viewport(st.storage.page.visible.len()), st.storage.page.visible.len()) }
+        ViewMode.Windows => if win_layout_editor_open(st) { .None } else { mode_list(windows_list_viewport(st.live.windows.filtered.len()), st.live.windows.filtered.len()) }
+        ViewMode.MenuItems => mode_list(menu_items_list_viewport(st.live.menu_items.filtered.len()), st.live.menu_items.filtered.len())
+        ViewMode.CalcHistory => mode_list(calc_history_list_viewport(st.calc_history.filtered.len()), st.calc_history.filtered.len())
+        ViewMode.Contacts => if st.live.contacts.status is ContactsStatus.Ready { mode_list(contacts_list_viewport(st.live.contacts.filtered.len()), st.live.contacts.filtered.len()) } else { .None }
+        ViewMode.FileTools => mode_list(file_viewport(st.files), file_rows(st.files))
+        ViewMode.Uninstall => mode_list(uninstall_viewport(st.live.uninstall), st.live.uninstall.row_count())
+        ViewMode.Plugin => {
+            let n = plugin_row_count(st.live.plugin)
+            if n > 0 { mode_list(plugin_list_viewport(st.live.plugin), n) } else { .None }
+        }
+        ViewMode.SystemMonitor | ViewMode.Speedtest | ViewMode.Camera | ViewMode.Weather | ViewMode.Chat | ViewMode.Dictionary | ViewMode.Timers | ViewMode.AppIcon | ViewMode.Translate | ViewMode.Scratchpad | ViewMode.Onboarding => .None
+    }
+}
+
+/// The active mode's list viewport, when it scrolls one.
+priv fn app_list_viewport(st: LauncherState) -> Option<ListViewport> {
+    let info = app_mode_list_info(st) ?? return .None
+    .Some(info.viewport)
+}
+
+/// The list on screen and its scroll: an open Settings sub-view's own, else the mode's.
+priv fn app_scroll_list(st: LauncherState) -> Option<(ListViewport, f32)> {
+    if settings_has_page(st) { return settings_page_list(st.panel.settings.page) }
+    let lv = app_list_viewport(st) ?? return .None
+    .Some((lv, st.scroll_y))
+}
+
+/// True when the pointer is within `SCROLLBAR_HOVER_PT` of the active list's scrollbar track and the
+/// list can scroll.
+priv fn app_hit_scrollbar(st: LauncherState, px: f32, py: f32) -> bool {
+    if st.mode is ViewMode.Chat {
+        let top = chat_viewport_top(st.chat)
+        return ChatState.max_scroll(st.chat, chat_viewport_h(st.chat)) > 0.0 && px >= PANEL_W - SCROLLBAR_X_INSET - SCROLLBAR_HOVER_PT && py >= top && py <= CHAT_VP_BOTTOM
+    }
+    let (lv, tx) = if st.mode is ViewMode.Root && st.overlay.dev_inspect.open {
+        let m = app_dev_inspect_model(st) ?? return false
+        (dev_inspect_viewport(m.fields), CLIP_SPLIT_X - SCROLLBAR_X_INSET)
+    } else {
+        let (lv, _) = app_scroll_list(st) ?? return false
+        (lv, app_scrollbar_x(st))
+    }
+    lv.overflows() && px >= tx - SCROLLBAR_HOVER_PT && px <= tx + SCROLLBAR_W + SCROLLBAR_HOVER_PT && py >= lv.top && py <= lv.top + lv.h
+}

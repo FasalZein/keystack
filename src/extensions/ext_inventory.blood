@@ -1,0 +1,241 @@
+/// A read-only snapshot. File identity is kept apart from captions and from
+/// registry keys: malformed files and duplicate slugs must still be selectable.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum ExtFileState { Works, Off, Approval, Fix, Unsafe, NotExecutable, Taken }
+
+priv struct ExtFile {
+    path: str
+    name: str
+    title: str
+    kind: str
+    slug: str = ""
+    count: u64 = 0
+    state: ExtFileState = .Works
+    line: u32 = 0
+    error: str = ""
+    registered: bool = false
+}
+
+priv fn inventory_attention(f: ExtFile) -> bool { !(f.state is .Works | .Off) }
+
+priv fn inventory_status(f: ExtFile) -> str {
+    match f.state {
+        .Works => "Works"
+        .Off => "Turned off"
+        .Approval => "Needs approval"
+        .Fix => "Needs fixing"
+        .Unsafe => "Unsafe permissions"
+        .NotExecutable => "Not executable"
+        .Taken => "Name taken"
+    }
+}
+
+priv fn inventory_text(raw: str) -> str {
+    let s = std.text.trim(plugin.sanitize_text(raw, false))
+    if s.len() > 256 { "${s[0..utf8_floor(s, 256)]}…" } else { s.clone() }
+}
+
+priv fn inventory_issue(mut f: ExtFile, state: ExtFileState, error: str) {
+    f.state = state
+    f.error = inventory_text(error)
+}
+
+priv fn inventory_unsafe(mut f: ExtFile) {
+    inventory_issue(mut f, .Unsafe, "Unsafe permissions. Check the owner and remove group and public write access, then reload.")
+}
+
+priv fn inventory_missing(mut f: ExtFile) {
+    inventory_issue(mut f, .Fix, "File missing or unreadable. Check the folder, then reload.")
+}
+
+priv fn inventory_link(mut f: ExtFile) {
+    inventory_issue(mut f, .Unsafe, "Links and special files are not loaded. Replace with a regular file or folder, then reload.")
+}
+
+priv fn inventory_file(path: str, name: str, kind: str) -> ExtFile {
+    let clean = inventory_text(name)
+    ExtFile { path: path.clone(), name: clean.clone(), title: if clean.is_empty() { "Unnamed file" } else { clean }, kind: kind.clone() }
+}
+
+/// Check the open descriptor, not just the directory entry. Read only the
+/// metadata prefix even when a script is very large or not executable yet.
+priv fn inventory_script(mut f: ExtFile, ov: OverrideStore, mut owners: Map<str, str>, runnable: Map<str, bool>) needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(f.path, std.sys.OpenHow.ReadNonBlockNoFollow) ?? return inventory_missing(mut f)
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = std.sys.Fs.stat_fd(fd) ?? return inventory_missing(mut f)
+    if !(meta.kind is .File) { return inventory_link(mut f) }
+    if std.os.current_euid() is .Some(user) {
+        let raw = (try fd.fstat()).ok() ?? return inventory_missing(mut f)
+        let uid = std.sys.stat_uid(raw)
+        if (uid != 0 && uid != user) || meta.mode & 0x12u16 != 0 { return inventory_unsafe(mut f) }
+    }
+    let buf = std.bytes.Bytes.with_capacity(SCRIPT_HEAD_BYTES)
+    let _ = std.sys.Fs.read_at(fd, 0, SCRIPT_HEAD_BYTES, mut buf) ?? return inventory_missing(mut f)
+    let sc = parse_script_metadata(ScriptId { raw: 0 }, f.path, buf.to_str() ?? "")
+    let title = inventory_text(sc.title)
+    if !title.is_empty() { f.title = title }
+    f.count = 1
+    f.slug = inventory_text(sc.slug)
+    if !std.os.windows() && meta.mode & 0x40u16 == 0 {
+        return inventory_issue(mut f, .NotExecutable, "Not executable. Review the script, copy the chmod command and run it, then reload.")
+    }
+    if !runnable.contains(f.path) {
+        return inventory_issue(mut f, .Fix, "The system cannot run this script. Check the file name and access, then reload.")
+    }
+    if owners.lookup(sc.uri_key) is .Some(other) { return inventory_issue(mut f, .Taken, "Name taken by $other. Rename the script, then reload.") }
+    owners.insert(sc.uri_key.clone(), f.name.clone())
+    if ov.is_hidden(sc.uri_key) { f.state = .Off }
+}
+
+priv fn inventory_module(mut f: ExtFile, home: str, m: ExtManifest, pack: ExtPackSummary) needs { std.sys.Fs, Extensions } {
+    let path = path_parent_dir(f.path)
+    for part in std.text.split(ext_module_path(m), "/") {
+        path.push("/$part")
+        let meta = std.sys.Fs.lstat(path) ?? return inventory_issue(mut f, .Fix, "Missing module. Build the extension, then reload.")
+        if meta.kind is .Symlink { return inventory_link(mut f) }
+        if !std.os.windows() && meta.mode & 0x12u16 != 0 { return inventory_unsafe(mut f) }
+    }
+    let bytes = develop_read(pack.wasm_path, if m.script.is_empty() { EXT_MAX_WASM_BYTES } else { 65_536 })
+    if bytes.len() == 0 { return inventory_issue(mut f, .Fix, "Empty, unreadable or oversized module. Rebuild it, then reload.") }
+    if !m.script.is_empty() {
+        if ext_script_source(bytes.view_of()) is .None { return inventory_issue(mut f, .Fix, "Invalid script source. Check the encoding, then reload.") }
+    } else if plugin.host.validate_wasm(bytes.view_of(), m.wasm_grants.memory_mb) is .Err(reason) {
+        return inventory_issue(mut f, .Fix, "$reason. Rebuild the module, then reload.")
+    }
+    if ext_reviewable(pack) {
+        let review = ext_review_snapshot(home, pack, bytes.view_of(), false)
+        if !(review is .Some(r) && r.approved) { inventory_issue(mut f, .Approval, "Review the permissions in Details and approve this version if you trust it.") }
+    }
+}
+
+priv fn inventory_manifest(mut f: ExtFile, home: str, cat: CatalogIndex, platform: Platform, ov: OverrideStore, mut owners: Map<str, str>, provider: bool) needs { std.sys.Fs, Extensions } {
+    let meta = std.sys.Fs.lstat(f.path) ?? return inventory_missing(mut f)
+    if !(meta.kind is .File) { return inventory_link(mut f) }
+    if !std.os.windows() && meta.mode & 0x12u16 != 0 { return inventory_unsafe(mut f) }
+    if meta.len == 0 || meta.len > 262_144 { return inventory_issue(mut f, .Fix, "Manifest must be 1 byte to 256 KiB. Edit it, then reload.") }
+    if provider && !std.text.lower(f.path).ends_with(".toml") { return inventory_issue(mut f, .Fix, "Provider needs a .toml file. Rename it, then reload.") }
+    let raw = host_ext_read_manifest(f.path)
+    if raw.is_empty() { return inventory_issue(mut f, .Fix, "Cannot read the manifest. Check its owner and UTF-8 encoding, then reload.") }
+    let parsed = parse_ext_manifest(raw, false)
+    let m = parsed.manifest
+    let title = inventory_text(if m.title.is_empty() { m.slug.clone() } else { m.title.clone() })
+    if !title.is_empty() { f.title = title }
+    f.slug = inventory_text(m.slug)
+    f.count = m.commands.len()
+    if !provider {
+        let kind = inventory_kind(m)
+        if !kind.is_empty() { f.kind = kind }
+    }
+    for d in parsed.diagnostics {
+        if d.severity is .Error {
+            f.line = d.line
+            return inventory_issue(mut f, .Fix, "Line ${d.line}: ${d.message}. Open the file, then reload.")
+        }
+    }
+    let key = ext_pack_key(m.slug)
+    if owners.lookup(key) is .Some(other) { return inventory_issue(mut f, .Taken, "Name taken by $other. Change the slug, then reload.") }
+    if ext_claims_native_pack(m.slug) { return inventory_issue(mut f, .Taken, "Name taken by built-in Speedtest. Change the slug, then reload.") }
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    let source = if provider { ExtSourceKind.ProvidersD } else { ExtSourceKind.UserExt }
+    if m.wasm_grants.palette is .None {
+        if !ext_register_local(mut reg, mut seen, cat, f.path, source, m, !platform.is_macos()) {
+            if !m.app.is_empty() { return inventory_issue(mut f, .Fix, "Required application unavailable. Install it, then reload.") }
+            return inventory_issue(mut f, .Fix, "No supported commands on this platform. Check the manifest, then reload.")
+        }
+        f.registered = true
+        let pack = reg.packs[0]
+        f.count = pack.cmd_count.to_u64()
+        if !pack.wasm_path.is_empty() { inventory_module(mut f, home, m, pack) }
+        else if (ext_pack_draws(pack) || pack.runs_text) && !(ext_approval_review(home, pack) is .Some(r) && r.approved) {
+            inventory_issue(mut f, .Approval, if pack.runs_text { "Review what its commands run and approve this version if you trust it." } else { "Review the design and approve this version if you trust it." })
+        }
+    }
+    owners.insert(key.clone(), f.name.clone())
+    if !ov.ext_allows(key) && (f.state is .Works | .Approval) { f.state = .Off; f.error = "" }
+}
+
+/// The manifest an extension folder is known by: switchblade.toml, or the legacy manifest.toml when nothing has that name.
+/// A link counts as an entry and is not followed. The answer names manifest.toml also when neither is there.
+priv fn ext_manifest_path_in(dir: str) -> str needs { std.sys.Fs } {
+    let own = "$dir/switchblade.toml"
+    try {
+        let _ = std.sys.Fs.lstat(own)?
+        own
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { "$dir/manifest.toml" } else { own }
+    }
+}
+
+priv fn inventory_folder(dir: str, name: str, home: str, cat: CatalogIndex, platform: Platform, ov: OverrideStore, mut owners: Map<str, str>) -> ExtFile needs { std.sys.Fs, Extensions } {
+    let f = inventory_file(dir, name, "Commands")
+    let meta = std.sys.Fs.lstat(dir) ?? { inventory_missing(mut f); return f }
+    if !(meta.kind is .Dir) { inventory_link(mut f); return f }
+    let legacy = "$dir/manifest.toml"
+    let path = ext_manifest_path_in(dir)
+    let only_legacy = path == legacy
+    if !(try std.sys.Fs.lstat(path)).is_ok() {
+        inventory_issue(mut f, .Fix, "Missing manifest. Add switchblade.toml or manifest.toml, then reload.")
+        return f
+    }
+    f.path = path
+    inventory_manifest(mut f, home, cat, platform, ov, mut owners, false)
+    if only_legacy || f.registered || f.state == .Works || !(try std.sys.Fs.lstat(legacy)).is_ok() { return f }
+    let alt = inventory_file(legacy, name, "Commands")
+    inventory_manifest(mut alt, home, cat, platform, ov, mut owners, false)
+    if alt.registered || alt.state == .Works { alt } else { f }
+}
+
+priv fn ext_inventory(home: str, cat: CatalogIndex, platform: Platform, ov: OverrideStore) -> Vec<ExtFile> needs { std.sys.Fs, std.os.Libc, Extensions } {
+    let files: Vec<ExtFile> = []
+    if home.is_empty() { return files }
+    let owners: Map<str, str> = Map.new()
+    for root in ["extensions", "providers.d", "scripts"] {
+        let dir = host_config_path(home, root)
+        let meta = std.sys.Fs.lstat(dir) ?? continue
+        if !(meta.kind is .Dir) {
+            let f = inventory_file(dir, root, "Folder")
+            inventory_link(mut f)
+            files.push(move f)
+            continue
+        }
+        let names: Vec<str> = []
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+        for entry in entries {
+            if entry.name.is_empty() || entry.name.starts_with(".") { continue }
+            if !(entry.kind is .Symlink) && (entry.kind is .Dir) != (root == "extensions") { continue }
+            names.push(entry.name.clone())
+        }
+        names.sort()
+        let runnable: Map<str, bool> = Map.new()
+        if root == "scripts" { for path in host_scan_scripts(dir) { runnable.insert(path.clone(), true) } }
+        for name in names {
+            let path = "$dir/$name"
+            if root == "extensions" { files.push(inventory_folder(path, name, home, cat, platform, ov, mut owners)); continue }
+            let f = inventory_file(path, name, if root == "scripts" { "Script" } else { "Provider" })
+            if root == "scripts" {
+                if (try std.sys.Fs.lstat(path)).ok() is .Some(item) && !(item.kind is .File) { inventory_link(mut f) }
+                else { inventory_script(mut f, ov, mut owners, runnable) }
+            } else { inventory_manifest(mut f, home, cat, platform, ov, mut owners, true) }
+            files.push(move f)
+        }
+    }
+    files
+}
+
+/// The kind of a description for the list; "" keeps the default.
+/// A look names the kind only of a package without code or a command that runs something.
+priv fn inventory_kind(m: ExtManifest) -> str {
+    let looks = m.wasm.is_empty() && m.script.is_empty() && ext_text_rights(m).is_empty()
+    if looks && m.wasm_grants.palette is .Some { "Colours" }
+    else if looks && texts_has(m.texts, "strings") { "Interface text" }
+    else if looks && texts_has(m.texts, "keys") { "Keyboard preset" }
+    else if looks && texts_has(m.texts, "icons") { "Icons" }
+    else if !m.designs.is_empty() { "Native design" }
+    else if looks && !m.units.is_empty() { "Calculator units" }
+    else if !m.script.is_empty() { "TypeScript" }
+    else if !m.wasm.is_empty() { "WebAssembly" }
+    else { "" }
+}

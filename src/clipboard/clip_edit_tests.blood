@@ -1,0 +1,176 @@
+namespace switchblade
+
+test "Edit Clip uses a private multiline draft, Escape cancels and modified Return saves in place" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Clipboard, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.visible = true
+        let at = now_epoch_s()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        assert ClipboardHistory.record(mut st.clipboard, "keep", at)
+        assert ClipboardHistory.record(mut st.clipboard, "old", at)
+        let id = st.clipboard.items[0].id
+        assert ClipboardHistory.toggle_pin(mut st.clipboard, id)
+        assert ClipboardHistory.set_top_rich(mut st.clipboard, clip_rich_demo_rtf(), clip_rich_demo_html())
+        app_refresh_clip_keep(mut st, .Some(id))
+        let original = ClipboardHistory.encode_tsv(st.clipboard)
+        for cancel in [true, false] {
+            if cancel {
+                app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 8)
+                app_set_actions_query(mut st, host, "edit clip")
+                assert st.overlay.actions.filtered.len() == 1 && st.overlay.actions.filtered[0].kind is .EditClip
+                provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "clip-menu") }
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 9)
+            } else { app_handle_key(mut st, mut vs, host, 'e', MOD_CMD, 10) }
+            assert clip_edit_open(st)
+            app_handle_key(mut st, mut vs, host, 'a', MOD_CMD, 11)
+            app_handle_text(mut st, mut vs, host, 'A', 12)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 13)
+            app_handle_text(mut st, mut vs, host, 'B', 14)
+            assert st.query == "" && ClipboardHistory.encode_tsv(st.clipboard) == original
+            if cancel {
+                provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "clip-draft") }
+                app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 15)
+                assert st.mode is .Clipboard && ClipboardHistory.encode_tsv(st.clipboard) == original
+            } else {
+                assert ClipboardHistory.record(mut st.clipboard, "arrived during edit", at)
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 16)
+                provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "clip-saved") }
+                let loaded = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(st.clipboard))
+                assert loaded.items.len() == 3 && loaded.items[0].text == "arrived during edit"
+                assert loaded.items[1].text == "A\nB" && loaded.items[1].pinned && loaded.items[2].text == "keep"
+                assert !clip_has_rich(loaded.items[1]) && loaded.items[1].copied_at_s == at
+                assert st.clipboard.items[1].id == id && st.clipboard.items[1].line_count == 2
+            }
+        }
+    }
+}
+
+test "Clip edit rejection keeps the draft and original even on a stale disk version" {
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-clip-edit-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let st = test_launcher(.Clipboard, false)
+        st.home = resolve_store_home("/Users/demo", tmp)
+        let at = now_epoch_s()
+        let now = std.sys.Clock.now()
+        ClipboardHistory.set_recording(mut st.clipboard, true)
+        assert ClipboardHistory.record(mut st.clipboard, "duplicate", at)
+        assert ClipboardHistory.record(mut st.clipboard, "original", at)
+        let id = st.clipboard.items[0].id
+        st.clipboard.items[0].src_name = "Demo"
+        let before = ClipboardHistory.encode_tsv(st.clipboard)
+        st.overrides.ignored_patterns = ["avoid"]
+        st.overrides.ignore_secrets = true
+        let secret = cs_tok("-----", "BEGIN ", "PRIVATE KEY-----")
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert host_write_private_data(st.home, "clipboard.tsv", before)
+            for value in [" ", "duplicate", "avoided", secret.clone(), std.text.repeat("x", CLIP_MAX_BYTES + 1)] {
+                let error = clip_edit_store(mut st, id, value)
+                assert error.len() > 0 && !error.contains(secret)
+                assert ClipboardHistory.encode_tsv(st.clipboard) == before && host_read_data_text(st.home, "clipboard.tsv") == before
+            }
+            assert OverrideStore.ignore_clip_source(mut st.overrides, "demo")
+            assert clip_edit_store(mut st, id, "safe").len() > 0
+            assert OverrideStore.unignore_clip_source(mut st.overrides, "demo")
+            app_clip_edit_open(mut st, 0, now)
+            assert st.clipboard.edit is .Some
+            assert snap_find(snap_render(mut st, .Clipboard), "clip:edit") is .Some(field) && field.value == REDACTED_CLIP
+            let newer = "${before}0\t$at\t0\t0\t0\t\tother\n"
+            assert host_write_private_data(st.home, "clipboard.tsv", newer)
+            assert clip_edit_text(mut st, '!')
+            app_clip_edit_commit(mut st, now)
+            assert st.clipboard.edit is .Some(draft) && draft.editor.doc.text() == "original!"
+            assert ClipboardHistory.encode_tsv(st.clipboard) == before && host_read_data_text(st.home, "clipboard.tsv") == newer
+            assert host_write_private_data(st.home, "clipboard.tsv", before)
+            app_clip_edit_commit(mut st, now)
+            assert st.clipboard.edit is .None && st.clipboard.items[0].text == "original!"
+            let loaded = ClipboardHistory.decode_tsv(host_read_data_text(st.home, "clipboard.tsv"))
+            assert loaded.items.len() == 2 && loaded.items[0].src_name == "Demo" && loaded.items[0].text == "original!"
+            // Exercise the single-rename branch on the same private fixture as well.
+            st.platform = .Windows
+            assert host_write_private_data(st.home, "clipboard.tsv", newer)
+            assert !clip_edit_store(mut st, id, "replacement").is_empty()
+            assert host_read_data_text(st.home, "clipboard.tsv") == newer
+            assert host_write_private_data(st.home, "clipboard.tsv", ClipboardHistory.encode_tsv(st.clipboard))
+            assert clip_edit_store(mut st, id, "replacement").is_empty()
+            assert ClipboardHistory.decode_tsv(host_read_data_text(st.home, "clipboard.tsv")).items[0].text == "replacement"
+            let stat = std.sys.Fs.lstat(host_data_path(st.home, "clipboard.tsv"))?
+            if !std.os.windows() { assert (stat.mode & 511u16) == 384u16 }
+        }
+    }
+}
+
+test "leaving a changed clip draft saves it and an unsavable one stays open" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for by_mode in [false, true] {
+            let st = test_launcher(.Clipboard, true)
+            let vs = LauncherViewState.new()
+            st.visible = true
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "draft base", now_epoch_s())
+            app_refresh_clip_keep(mut st, .Some(st.clipboard.items[0].id))
+            // Untouched: closes without a word.
+            app_clip_edit_open(mut st, 0, 1)
+            assert app_clip_edit_leave(mut st, host, 2) && st.clipboard.edit is .None && st.overlay.toast.is_empty()
+            app_clip_edit_open(mut st, 0, 3)
+            assert clip_edit_text(mut st, '!')
+            if by_mode { app_enter_mode(mut st, mut vs, host, .Root) } else { app_hide(mut st, host) }
+            assert st.clipboard.edit is .None && st.clipboard.items[0].text == "draft base!"
+            // Refused: the old text stays saved, the draft waits in Clipboard.
+            app_enter_mode(mut st, mut vs, host, .Clipboard)
+            st.visible = true
+            app_clip_edit_open(mut st, 0, 4)
+            app_handle_key(mut st, mut vs, host, 'a', MOD_CMD, 5)
+            assert clip_edit_text(mut st, ' ')
+            if by_mode { app_enter_mode(mut st, mut vs, host, .Root) } else { app_hide(mut st, host) }
+            assert st.clipboard.edit is .Some && st.clipboard.items[0].text == "draft base!"
+            // The next summon shows it again, and an update must not quit over it.
+            app_summon(mut st, mut vs, host, 5)
+            assert st.visible && clip_edit_open(st) && background_quit_reason(st, host) is .Some
+            // Quitting asks for the draft once more instead of dropping it.
+            st.should_quit = true
+            app_quit_request(host, mut st, mut vs)
+            assert !st.should_quit && st.visible && clip_edit_open(st)
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 6)
+            assert st.clipboard.edit is .None && st.clipboard.items[0].text == "draft base!"
+        }
+    }
+}
+
+test "a clip edit also writes copies an earlier failed save left in memory, never over a foreign change" {
+    provide { std.sys.Host, AppTest } {
+        let tmp = "${std.sys.temp_dir()}/sb-clip-ahead-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let at = now_epoch_s()
+        for platform in [Platform.MacOS, Platform.Windows] {
+            let st = test_launcher(.Clipboard, false)
+            st.platform = platform
+            st.home = resolve_store_home("/Users/demo", tmp)
+            provide { switchblade_host.DesktopHost, Store.Live } {
+                // Loading drops the repeated row, so memory and file differ from the start.
+                let raw = "SWITCHBLADE_CLIP_V2\n0\t$at\t0\t0\t0\t\tone\n0\t$at\t0\t0\t0\t\tone\n0\t$at\t0\t0\t0\t\ttwo\n"
+                assert host_write_private_data(st.home, "clipboard.tsv", raw)
+                st.clipboard = load_clipboard_history(st.home)
+                ClipboardHistory.set_recording(mut st.clipboard, true)
+                assert clip_edit_store(mut st, st.clipboard.items[1].id, "two edited").is_empty()
+                // A full disk: the copy is in memory only.
+                assert ClipboardHistory.record(mut st.clipboard, "late", at)
+                provide { Store.Refusing } { assert !app_save_clipboard(mut st) }
+                assert !host_read_data_text(st.home, "clipboard.tsv").contains("late")
+                let id = st.clipboard.items[1].id
+                assert clip_edit_store(mut st, id, "one edited").is_empty()
+                let disk = ClipboardHistory.decode_tsv(host_read_data_text(st.home, "clipboard.tsv"))
+                assert disk.items.len() == 3 && disk.items[0].text == "late" && disk.items[1].text == "one edited" && disk.items[2].text == "two edited"
+                // Ahead again, but now someone else changed the file: refuse and keep theirs.
+                assert ClipboardHistory.record(mut st.clipboard, "later", at)
+                let foreign = "${host_read_data_text(st.home, "clipboard.tsv")}0\t$at\t0\t0\t0\t\ttheirs\n"
+                assert host_write_private_data(st.home, "clipboard.tsv", foreign)
+                assert !clip_edit_store(mut st, id, "mine").is_empty()
+                assert host_read_data_text(st.home, "clipboard.tsv") == foreign
+            }
+        }
+    }
+}

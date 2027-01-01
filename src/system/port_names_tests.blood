@@ -1,0 +1,165 @@
+/// Port names file: parser properties and fault-injected saves on the simulated disk (`std.sim`).
+namespace switchblade
+
+priv const PN_PATH: str = "/cfg/studio/port-names.json"
+
+@overflow(wrap)
+priv fn pn_mix(x: u64) -> u64 {
+    let z: u64 = x + 0x9e37_79b9_7f4a_7c15
+    let a: u64 = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let b: u64 = (a ^ (a >> 27)) * 0x94d0_49bb_1331_11eb
+    b ^ (b >> 31)
+}
+
+test "the macOS format parses and unknown keys are dropped" {
+    let m = port_names_parse("{\"version\":1,\"names\":{\"3000\":\"Web app\",\"0\":\"x\",\"99999\":\"y\",\"80\":\"  \"}}") ?? Map.new()
+    assert m.len() == 1
+    assert (m.get_cloned(3000) ?? "") == "Web app"
+    assert port_names_parse("{\"version\":2,\"names\":{}}") is .None
+    assert port_names_parse("not json") is .None
+}
+
+/// Property: encode then parse gives back the same names, for any set of ports and names.
+test "encode and parse round-trip" (seed: u64) {
+    let m: Map<u16, str> = Map.new()
+    let r: u64 = seed
+    for _ in 0..(seed % 12) {
+        r = pn_mix(r)
+        let port: u16 = (1 + r % 65535).to_u16()
+        m.insert(port, "App \"$r\" \\ é")
+    }
+    let back = port_names_parse(port_names_encode(m)) ?? Map.new()
+    assert back.len() == m.len()
+    m.for_each(|p: u16, v: str| { assert (back.get_cloned(p) ?? "") == v })
+}
+
+test "clean drops control characters and caps at 64 characters" {
+    assert port_name_clean("  a\tb\n ") == "ab"
+    let long: str = ""
+    for _ in 0..100 { long.push("é") }
+    let c = port_name_clean(long)
+    assert c.len() == 128
+}
+
+/// The simulated disk behind `Store`: the standard library's atomic 0600 writer, as the plugin worker
+/// uses it. The native writer cannot run there; the test on a real folder below covers that one.
+priv layer PnSimStore: Store needs { std.sim.Disk } {
+    fn write_private(path: str, text: str) -> bool {
+        let dir = (try std.path.parent(path)).ok() ?? return false
+        provide { std.sys.SimFs } { (try std.sys.Fs.make_dir_all(dir)).is_ok() && plugin_worker_write(path, text) }
+    }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn commit_overrides(_home: str, _base: str, _text: str) -> bool { false }
+    fn read_private(_path: str) -> str { "" }
+    fn read_private_checked(_path: str) -> ConfigRead { ConfigRead.Failed }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Failed }
+    fn create_private(_path: str, _text: str) -> bool { false }
+    fn replace_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn rewrite_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn write_cache(_path: str, _text: str) -> bool { false }
+    fn unlink(_path: str) {}
+}
+
+priv fn pn_save(port: u16, name: str) -> PortNamesSave needs { std.sim.Disk, Store } {
+    provide { std.sys.SimFs } { port_names_set(PN_PATH, port, name) }
+}
+
+priv fn pn_names() -> Option<Map<u16, str>> needs { std.sim.Disk } {
+    provide { std.sys.SimFs } { port_names_load(PN_PATH) }
+}
+
+test "a save keeps other names and reads the file again first" {
+    provide { std.sim.SimDisk, PnSimStore } {
+        let first = pn_save(3000, "Web app")
+        assert first != .WriteFailed
+        assert first != .Unreadable
+        assert first == .Saved
+        assert pn_save(5173, "Docs") == .Saved
+        assert pn_save(3000, "") == .Saved
+        let m = pn_names() ?? Map.new()
+        assert m.len() == 1 && (m.get_cloned(5173) ?? "") == "Docs"
+    }
+}
+
+test "an unreadable file is refused and left as it is" {
+    provide { std.sim.SimDisk, PnSimStore } {
+        let _ = (try { provide { std.sys.SimFs } { std.sys.Fs.make_dir_all("/cfg/studio")?; std.sys.Fs.write(PN_PATH, [123u8, 33])? } }).ok()
+        assert pn_save(3000, "Web app") == .Unreadable
+        let raw: Vec<u8> = (try { provide { std.sys.SimFs } { std.sys.Fs.read(PN_PATH)? } }).ok() ?? Vec.new()
+        assert raw == [123u8, 33]
+    }
+}
+
+/// Fault: an I/O error at any one disk operation of the save. The save reports WriteFailed or
+/// Saved, and the file holds exactly the old names or exactly the new ones.
+test "a failed write at any step leaves the old or the new names" {
+    for at in 1..40 {
+        provide { std.sim.SimDisk, PnSimStore } {
+            assert pn_save(3000, "Old") == .Saved
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0, eintr_mask: 0 })
+            let res = pn_save(3000, "New")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, eintr_mask: 0 })
+            let m = pn_names() ?? Map.new()
+            let now: str = m.get_cloned(3000) ?? "missing"
+            assert now == "Old" || now == "New"
+            if res == .Saved { assert now == "New" }
+        }
+    }
+}
+
+/// Fault: a crash right after the temporary file is written and before the rename, and a crash
+/// at any point after a full save. The old names survive the first; nothing is ever torn.
+test "a crash between write and rename keeps the old names" (seed: u64) {
+    provide { std.sim.SimDisk, PnSimStore } {
+        assert pn_save(3000, "Old") == .Saved
+        let _ = (try { provide { std.sys.SimFs } {
+            std.sys.Fs.write("/cfg/studio/.port-names.9.tmp", [123u8, 125])?
+        } }).ok()
+        std.sim.Disk.crash(seed)
+        let m = pn_names() ?? Map.new()
+        assert (m.get_cloned(3000) ?? "") == "Old"
+        assert pn_save(3000, "New") == .Saved
+        std.sim.Disk.crash(pn_mix(seed))
+        let after = pn_names() ?? Map.new()
+        assert (after.get_cloned(3000) ?? "") == "New"
+    }
+}
+
+test "a name another page saved survives the next save" {
+    provide { std.sim.SimDisk, PnSimStore } {
+        assert pn_save(3000, "Web app") == .Saved
+        assert pn_save(5173, "Docs") == .Saved
+        let m = pn_names() ?? Map.new()
+        assert (m.get_cloned(3000) ?? "") == "Web app" && (m.get_cloned(5173) ?? "") == "Docs"
+    }
+}
+
+test "a save on disk is 0600, replaces the old file whole and never writes through a link" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_port_names")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let path = port_names_path("$tmp/cfg")
+        assert port_names_set(path, 3000, "Web app") == .Saved
+        let first = std.sys.Fs.read_text(path)?
+        assert first == "{\"version\":1,\"names\":{\"3000\":\"Web app\"}}"
+        if std.os.windows() { return }
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384
+        assert (std.sys.Fs.lstat("$tmp/cfg/studio")?.mode & 511) == 448
+
+        store_loose_file(path, first, "$tmp/kept")?
+        assert port_names_set(path, 5173, "Docs") == .Saved
+        assert std.sys.Fs.read_text("$tmp/kept")? == first
+        let both = std.sys.Fs.read_text(path)?
+        assert both == "{\"version\":1,\"names\":{\"3000\":\"Web app\",\"5173\":\"Docs\"}}"
+        assert (std.sys.Fs.lstat(path)?.mode & 511) == 384
+        assert std.sys.Fs.list("$tmp/cfg/studio")?.len() == 1
+
+        std.sys.Fs.rename(path, "$tmp/real.json")?
+        std.sys.Fs.symlink("$tmp/real.json", path)?
+        assert port_names_set(path, 3000, "") == .Saved
+        assert std.sys.Fs.lstat(path)?.kind is .File
+        assert std.sys.Fs.read_text(path)? == "{\"version\":1,\"names\":{\"5173\":\"Docs\"}}"
+        assert std.sys.Fs.read_text("$tmp/real.json")? == both
+    } }
+}

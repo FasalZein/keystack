@@ -1,0 +1,110 @@
+/// The launcher and a standard window never edit separate copies. While the launcher
+/// has the file open, both input paths borrow its ControlEditor, including IME and undo.
+namespace switchblade
+
+priv struct OwnNote {
+    base: QuickNote
+    editor: Option<ControlEditor> = .None
+}
+
+priv fn own_shared(panel: NotePanel, file: str) -> bool {
+    match panel.page {
+        .Edit(n) | .Conflict(n) | .ReloadReview(n) | .QuitReview(n) => n.file == file
+        _ => false
+    }
+}
+
+priv fn own_index(book: NoteBook, file: str) -> Option<u64> {
+    for i: u64 in 0..book.items.len() { if book.items[i].file == file { return .Some(i) } }
+    .None
+}
+
+priv fn own_note_take(mut panel: NotePanel, file: str) -> Option<ControlEditor> {
+    if own_shared(panel, file) { return std.mem.replace(mut panel.editor, .None) }
+    for n in mut panel.own.notes {
+        if n.base.file == file { return std.mem.replace(mut n.editor, .None) }
+    }
+    let i = own_index(panel.book, file) ?? return .None
+    let base = panel.book.items[i].clone()
+    let ed = ControlEditor.new(base.text.clone())
+    panel.own.notes.push(OwnNote { base: move base })
+    .Some(move ed)
+}
+
+priv fn own_note_put(mut panel: NotePanel, file: str, move ed: ControlEditor) {
+    if own_shared(panel, file) { panel.editor = .Some(move ed); return }
+    for n in mut panel.own.notes {
+        if n.base.file == file { n.editor = .Some(move ed); return }
+    }
+}
+
+/// Drop clean caches before loading a new disk snapshot. A dirty editor keeps
+/// its old base so the save can detect an intervening write.
+priv fn own_reload(mut panel: NotePanel, move book: NoteBook) {
+    panel.own.notes.retain(|n: OwnNote| -> bool { n.editor is .Some(ed) && ed.doc.text() != n.base.text })
+    panel.book = move book
+    panel.own.revision += 1
+}
+
+priv fn own_forget(mut panel: NotePanel, file: str) {
+    panel.own.notes.retain(|n: OwnNote| -> bool { n.base.file != file })
+}
+
+priv fn own_note_open(mut panel: NotePanel, file: str) -> bool {
+    let transferred = for n in mut panel.own.notes {
+        if n.base.file == file {
+            panel.page = .Edit(n.base.clone())
+            panel.editor = std.mem.replace(mut n.editor, .None)
+            break true
+        }
+    } else { false }
+    if !transferred { return false }
+    own_forget(mut panel, file)
+    true
+}
+
+priv fn own_note_dirty(panel: NotePanel, file: str) -> bool {
+    if panel.page is .Edit(n) && n.file == file && panel.editor is .Some(ed) { return ed.doc.text() != n.text }
+    for n in panel.own.notes {
+        if n.base.file == file && n.editor is .Some(ed) { return ed.doc.text() != n.base.text }
+    }
+    false
+}
+
+/// The system ends the app and nobody can be asked. Text its own file refuses becomes a new note,
+/// as an open draft in the launcher does.
+priv fn own_note_rescue(st: LauncherState, file: str) -> bool needs { AppServices } {
+    if !st.is_live() || own_shared(st.catalog.notes, file) { return false }
+    for n in st.catalog.notes.own.notes {
+        if n.base.file == file && n.editor is .Some(ed) && ed.doc.text() != n.base.text {
+            return NoteDisk.save(st.home, quick_note("", ""), note_editor_body(ed)) is .Saved
+        }
+    }
+    false
+}
+
+/// A failed save holds the window and the exact base revision for the next attempt.
+priv fn own_note_flush(mut st: LauncherState, file: str) -> bool needs { AppServices } {
+    if own_shared(st.catalog.notes, file) { return true }
+    for j: u64 in 0..st.catalog.notes.own.notes.len() {
+        let n = st.catalog.notes.own.notes[j]
+        if n.base.file != file { continue }
+        let .Some(ed) = n.editor else { return false }
+        if ed.doc.text() == n.base.text { return true }
+        let i = own_index(st.catalog.notes.book, file) ?? return false
+        let text = note_editor_body(ed)
+        if note_title(text).is_empty() || st.catalog.notes.book.items[i].text != n.base.text { return false }
+        if st.is_live() && !(NoteDisk.save(st.home, n.base, text) is .Saved) { return false }
+        let saved = quick_note(file, text)
+        st.catalog.notes.own.notes[j].base = saved.clone()
+        st.catalog.notes.book.items[i] = move saved
+        st.catalog.notes.book.dates.insert(file.clone(), "Today")
+        if st.mode is .Notes {
+            note_filter(mut st.catalog.notes, st.query)
+            st.selected = std.num.min(st.selected, std.num.max(1, st.catalog.notes.hits.len()) - 1)
+            st.dirty = true
+        }
+        return true
+    }
+    true
+}

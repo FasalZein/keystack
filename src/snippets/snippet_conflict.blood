@@ -1,0 +1,77 @@
+/// Notices when a snippet changed on disk while its draft is open.
+namespace switchblade
+
+/// Compare the draft's opening bytes even after a summon refreshed the catalog.
+@derive(Eq)
+pub struct SnipRevision {
+    pub body: Option<str>
+    pub tags: Option<str>
+}
+
+priv fn snip_revision(store: SnippetStore) -> SnipRevision {
+    SnipRevision { body: store.source.clone(), tags: store.tags_source.clone() }
+}
+
+priv const SNIP_TAGS_UNREADABLE: str = "Couldn’t read the tags file. Repair it, or remove the tags to save the text."
+
+priv fn snip_has_tags(ed: SnippetEditorState) -> bool { ed.tags.tags.len() > 0 || std.text.trim(ed.tags.input.value).len() > 0 }
+
+/// An unreadable tags file only matters to a draft that has tags: a save without them leaves it alone.
+priv fn snip_disk_changed(st: LauncherState) -> bool needs { std.sys.Fs } {
+    if !st.is_live() { return false }
+    let store = st.catalog.snippets
+    let tags = !store.tags_unreadable || snip_has_tags(st.overlay.snip_ed)
+    if st.overlay.snip_ed.revision is .Some(r) && (r.body != store.source || (tags && r.tags != store.tags_source)) { return true }
+    if !snip_unchanged(st.home, "snippets.tsv", store.source) { return true }
+    // A file that stays unreadable is no change; the save itself explains it.
+    tags && !(store.tags_unreadable && store.tags_source is .None) && !snip_unchanged(st.home, SNIP_TAG_FILE, store.tags_source)
+}
+
+/// Our own save is no outside change for a draft that waits. The draft's own row is still compared when it is saved.
+priv fn snip_advance_drafts(mut st: LauncherState, before: SnipRevision) {
+    let now = snip_revision(st.catalog.snippets)
+    if std.mem.replace(mut st.overlay.snip_panel.suspended, .None) is .Some(ed) { st.overlay.snip_panel.suspended = .Some(snip_advance(ed, before, now)) }
+    if std.mem.replace(mut st.overlay.snip_panel.parked, .None) is .Some(ed) { st.overlay.snip_panel.parked = .Some(snip_advance(ed, before, now)) }
+}
+
+priv fn snip_advance(ed: SnippetEditorState, before: SnipRevision, now: SnipRevision) -> SnippetEditorState {
+    let next = ed.clone()
+    if ed.revision is .Some(r) && r == before { next.revision = .Some(now.clone()) }
+    next
+}
+
+/// Reload never overwrites either file. Saving a copy deliberately abandons
+/// the old row identity, including its usage/alias and expansion keyword.
+priv fn snip_reconcile(mut st: LauncherState, host: HostHandle, copy: bool, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    st.overlay.snip_ed.question = .None
+    app_reload_user_config(mut st, host)
+    if st.catalog.snippets.read_failed || (st.catalog.snippets.tags_unreadable && st.catalog.snippets.tags_source is .None && (!copy || snip_has_tags(st.overlay.snip_ed))) {
+        st.overlay.snip_ed.note = "Couldn't reload the library. Check file permissions and retry."
+        return ()
+    }
+    if !copy { return app_snip_editor_close(mut st) }
+    let name = st.overlay.snip_ed.name.text.clone()
+    let unique = snip_copy_name(st.catalog.snippets, name)
+    st.overlay.snip_ed.editing = .None
+    st.overlay.snip_ed.name = snip_field_at_end(unique, false)
+    st.overlay.snip_ed.keyword = SnipEdField {}
+    st.overlay.snip_ed.revision = .Some(snip_revision(st.catalog.snippets))
+    app_snip_editor_commit(mut st, host, now_ns)
+}
+
+/// A tag replacement is a separate, confirmed commit. Compare the exact
+/// malformed bytes; never publish over another application’s repair.
+priv fn snip_replace_tags(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    st.overlay.snip_ed.question = .None
+    let store = st.catalog.snippets
+    let side = host_resolve_config_target(st.home, SNIP_TAG_FILE)
+    let body = host_resolve_config_target(st.home, "snippets.tsv")
+    if side is .None || body is .None || side == body || !store.tags_unreadable || store.tags_source is .None || snip_disk_changed(st) ||
+        !save_config_if_unchanged(st.home, SNIP_TAG_FILE, store.tags_source, SNIP_TAG_EMPTY) {
+        st.overlay.snip_ed.note = "Couldn’t replace tags. Check the file and try again."
+        return ()
+    }
+    snippet_load_tags(st.home, mut st.catalog.snippets)
+    st.overlay.snip_ed.revision = .Some(snip_revision(st.catalog.snippets))
+    app_snip_editor_commit(mut st, host, now_ns)
+}

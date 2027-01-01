@@ -1,0 +1,145 @@
+namespace switchblade
+
+/// Compare the visible row with the dispatcher on both sides of each edge. Neighbouring
+/// rows may touch, so the outside probe must miss *this* row, not every row.
+priv fn sim_row_hits(st: LauncherState, r: ui.Rect, i: u64) -> bool {
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    for edge in [r.x, r.right()] {
+        for dx in [-0.25f32, 0.25] {
+            if (app_hit_mode_row(st, edge + dx, y) == .Some(i)) != r.contains(edge + dx, y) { return false }
+        }
+    }
+    for edge in [r.y, r.bottom()] {
+        for dy in [-0.25f32, 0.25] {
+            if (app_hit_mode_row(st, x, edge + dy) == .Some(i)) != r.contains(x, edge + dy) { return false }
+        }
+    }
+    true
+}
+
+priv const SIM_PRIVATE: str = "zzprivateframeszz"
+
+priv fn sim_panel_check(mut st: LauncherState, mut vs: LauncherViewState, now: u64) -> str needs { AppServices, std.sys.Clock } {
+    if !st.visible { return "" }
+    if !(st.mode is .Root) { return "unexpected panel page" }
+    let demo = st.demo
+    let headless = st.headless
+    defer { st.demo = demo; st.headless = headless }
+    if st.query == SIM_PRIVATE { st.demo = false; st.headless = false }
+    app_present(HostHandle { raw: 0 }, mut st, mut vs, now)
+    let snap = build_ui_snapshot(st, vs)
+    for w in snap.audit_warnings { return "panel ${w.kind.slug()} ${w.ref_id}" }
+    if st.query == SIM_PRIVATE {
+        // He sees and hears his own words; only answers to other programs mask them.
+        let list_spoken = lit_panel_visible(st) && !st.overlay.actions.open
+        if list_spoken && !(std.bytes.to_str(vs.lit_bytes.view_of()) ?? "").contains(SIM_PRIVATE) { return "own words not spoken" }
+        if ui_snapshot_json(snap).contains(SIM_PRIVATE) { return "private fallback" }
+        if lit_panel_visible(st) && !vs.lit_nodes.any(|el: LitElement| -> bool { el.role is .ListItem && el.selected }) { return "missing spoken focus" }
+        lit_commit_access(mut vs)
+    }
+    let count: u64 = 0
+    let selected: u64 = 0
+    let tip = vt_find_run(vs, "Keystack menu")
+    if tip is .Some(t) {
+        let plate = vt_rect(t.clip)
+        let button = footer_menu_rect()
+        if plate.x < button.right() && plate.bottom() > button.y { return "tip covers button" }
+    }
+    for el in snap.elements {
+        if !el.ref_id.starts_with("row:") { continue }
+        let i = count
+        count += 1
+        if el.selected {
+            selected += 1
+            if i != st.selected || el.offscreen { return "panel selection clipped" }
+        }
+        if el.offscreen || st.overlay.actions.open { continue }
+        if tip is .Some(t) && vt_rect(t.clip).y < el.rect.bottom() { return "tip covers results" }
+        if !sim_row_hits(st, el.rect, i) { return "panel row hit area" }
+        // The synthetic tool titles are unique. Inspect the paint itself, not just the snapshot.
+        if el.label.starts_with("Tool ") {
+            let run = vt_find_run(vs, el.label) ?? return "missing row text"
+            let ink = vt_rect(run.rect)
+            if ink.y < el.rect.y || ink.bottom() > el.rect.bottom() || run.rgba[3] == 0 { return "cut row text" }
+            if tip is .Some && run.rgba[3] < 64 { return "hover cuts row" }
+        }
+    }
+    if count != st.rows.len() || selected != std.num.min(1u64, count) { return "panel focus" }
+    ""
+}
+
+priv fn sim_panel_frames(trace: str) -> str needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let st = lit_test_root()
+    st.platform = .MacOS
+    st.visible = true
+    st.catalog.cmds = builtin_commands_for(st.platform)
+    st.overrides.labs_focused_search = false
+    let vs = LauncherViewState.new()
+    let host = HostHandle { raw: 0 }
+    // The tail is part of replay too. The reducer cannot erase the escape obligation.
+    for i: u64 in 0..(trace.len() + 8) {
+        let op: u8 = if i < trace.len() { trace.byte(i) } else { 'e' }
+        if i >= trace.len() && !st.visible { return "" }
+        let now = SNAP_T0_NS + i * 100_000_000
+        let before = st.scroll_y
+        let listening = st.overlay.actions.recording()
+        let modal = st.overlay.actions.open
+        let shown = st.visible
+        let ev = ui.HostEvent { kind: 0, t_ns: now, ..host_event_zero() }
+        if op == 'h' { ev.kind = ui.EV_HOTKEY; ev.a = HOTKEY_TOGGLE_ID.to_i32() }
+        else if op == 'b' { ev.kind = ui.EV_BLUR }
+        else if op == 'f' { ev.kind = ui.EV_FOCUS }
+        else if !st.visible { continue }
+        else if op == 'e' || op == 'd' || op == 'u' {
+            ev.kind = ui.EV_KEY
+            ev.a = (if op == 'e' { KEY_ESCAPE } else if op == 'd' { KEY_DOWN } else { KEY_UP }).to_i32()
+        } else if !modal && (op == 'j' || op == 's') {
+            ev.kind = ui.EV_SCROLL
+            ev.b = if op == 'j' { -992 } else { 736 }
+        } else if !modal && op == 'm' {
+            let button = footer_menu_rect()
+            ev.kind = ui.EV_MOVE
+            ev.a = ((button.x + 12.0) * 16.0).to_i32()
+            ev.b = ((button.y + 12.0) * 16.0).to_i32()
+        } else if !modal && op == 'r' {
+            app_open_hotkey_recorder(mut st, host, "cmd:windows", "Switch Window")
+            if !st.overlay.actions.recording() { return "recorder missing" }
+        } else if !modal && op == 't' {
+            app_handle_text(mut st, mut vs, host, 'a', now)
+        } else if !modal && op == 'a' {
+            // A late batch arrives after the last input, with a private hit beside two fallbacks.
+            app_set_query_plain(mut st, SIM_PRIVATE)
+            st.rows = [vt_row(SIM_PRIVATE, false), dict_fallback_row(SIM_PRIVATE), DisplayRow { kind: .Command, title: "Ask AI $SIM_PRIVATE", subtitle: "OpenCode", ask_prompt: SIM_PRIVATE, copy_text: SIM_PRIVATE, kind_label: "Ask AI" }]
+            st.rows[0].sensitive = true
+            st.selected = 1
+            st.scroll_y = 0.0
+        } else if !modal && op == 'x' {
+            app_show_confirm_command(mut st, mut vs, host, .RestartFrontmostApp, cmd_slug(.RestartFrontmostApp), "Restart Frontmost App", now)
+        } else if !modal && op == '!' && st.selected < st.rows.len() && st.rows[st.selected].uri_key == cmd_slug(.RestartFrontmostApp) {
+            ev.kind = ui.EV_KEY
+            ev.a = KEY_RETURN.to_i32()
+        }
+        if ev.kind != 0 { app_dispatch_event(mut st, mut vs, host, ev, now) }
+        if !listening && op == 'h' && shown == st.visible { return "summon ignored" }
+        if listening && op == 'h' && (!st.visible || !st.overlay.actions.recording()) { return "shortcut during recording" }
+        if op == '!' && ev.kind == ui.EV_KEY && (!st.visible || st.overlay.confirm_slug is .None) { return "plain Return ran danger" }
+        if ev.kind == ui.EV_SCROLL && st.scroll_y != root_viewport(st).clamp(before - ev.b.to_f32() / 16.0) { return "panel wheel" }
+        if (op == '.' || op == 'm') && before != st.scroll_y { return "panel jump" }
+        let issue = sim_panel_check(mut st, mut vs, now)
+        if !issue.is_empty() { return issue }
+    }
+    if st.visible { "Escape trapped" } else { "" }
+}
+
+test "Simulation panel frames: dispatch, paint, privacy and escape" {
+    provide { std.os.Libc, std.sys.Host, AppTest, ui.WindowHost } {
+        assert sim_run(.PanelFrames, ["mjjssm", "js", "rhhe", "x!.!", "a.ud", "bbhft"])
+    }
+}
+
+test "Simulation window frames: navigation, geometry, wheel and idle" {
+    provide { std.os.Libc, std.sys.Host, AppTest, ui.WindowHost } {
+        assert sim_run(.WindowFrames, ["gxcxag.", "rc+-dmt.", "apdued", "gqk!e", "r+r+"])
+    }
+}

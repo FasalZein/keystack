@@ -1,0 +1,98 @@
+/// The `> command` runner: what it starts, what it refuses, what it keeps, and how it stops.
+namespace switchblade
+
+/// A process double: the chunks it prints and the signals it got.
+priv struct ShellProcDouble {
+    chunks: Vec<str> = []
+    signals: Vec<ShellSignal> = []
+    alive: bool = true
+}
+
+priv fn shell_double_pump(mut p: ShellProcDouble, mut run: ShellRun) {
+    for c in p.chunks {
+        let sig = shell_feed(mut run, c)
+        if sig != .Nothing { p.signals.push(sig); p.alive = false }
+    }
+}
+
+test "only a leading > is a command, and the row says which shell runs it" {
+    assert shell_typed("> ls -la") == .Some("ls -la")
+    assert shell_typed("  >echo hi ") == .Some("echo hi")
+    assert shell_typed("ls > out") is .None
+    let mac = shell_launch(.MacOS, "", "/Users/demo", "ls -la")
+    assert mac.program == "/bin/zsh" && mac.argv == ["-l", "-c", "ls -la"] && mac.cwd == "/Users/demo"
+    assert shell_row_label(mac) == "Run in zsh"
+    let lin = shell_launch(.Linux, "/usr/bin/fish", "/home/demo", "echo \"a b\"; rm x")
+    // The command stays one argument: no string building, no quoting.
+    assert lin.program == "/usr/bin/fish" && lin.argv.len() == 3 && lin.argv[2] == "echo \"a b\"; rm x"
+    assert shell_launch(.Linux, "fish", "/h", "x").program == "/bin/sh"
+    let win = shell_launch(.Windows, "", "C:\\Users\\demo", "dir")
+    assert win.program == "powershell.exe" && win.argv[win.argv.len() - 1] == "dir"
+    assert shell_row_label(win) == "Run in powershell"
+    // The script runner passes at most SCRIPT_MAX_ARGS arguments: none may be cut off, the command last.
+    for p in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+        let l = shell_launch(p, "/bin/bash", "/h", "uptime")
+        assert l.argv.len() <= SCRIPT_MAX_ARGS && l.argv[l.argv.len() - 1] == "uptime"
+    }
+}
+
+test "plain Return runs only the command the field shows; a first word sudo gets the password help" {
+    assert shell_return_runs("> ls", "ls")
+    assert !shell_return_runs("> ls -la", "ls")
+    assert !shell_return_runs("ls", "ls")
+    assert !shell_return_runs(">", "")
+    for bad in ["sudo rm -rf /", "/usr/bin/sudo ls", "sudo\tls", "  sudo"] {
+        assert shell_refusal(bad) == .Some(SHELL_PASSWORD_HELP)
+        assert !shell_return_runs("> ${bad}", bad)
+    }
+    assert SHELL_PASSWORD_HELP == "Commands that ask for a password don't work here. Use Run in Terminal (⌘T)."
+    // Only a help: other spellings are not looked for (no terminal, no input: a password prompt fails).
+    for ok in ["ls -la", "echo sudoku", "pseudo", "git status", "true; sudo ls", "doas ls"] { assert shell_refusal(ok) is .None }
+}
+
+test "lines stream as they come, a partial line waits for its end, and typing filters them" {
+    let run = ShellRun { cmd: "ls" }
+    let p = ShellProcDouble { chunks: ["alpha\nbe", "ta\r\nGamma\n", "tail"] }
+    shell_double_pump(mut p, mut run)
+    assert run.lines == ["alpha", "beta", "Gamma"] && run.partial == "tail"
+    assert p.signals.len() == 0
+    shell_exited(mut run, 0)
+    assert run.lines == ["alpha", "beta", "Gamma", "tail"] && run.phase is .Exited
+    assert shell_filter(run, "A") == [0, 1, 2, 3]
+    assert shell_filter(run, "gam") == [2]
+    assert shell_filter(run, "") == [0, 1, 2, 3]
+    assert shell_all_text(run) == "alpha\nbeta\nGamma\ntail"
+    // Output after the end is ignored.
+    assert shell_feed(mut run, "late\n") == .Nothing && run.lines.len() == 4
+}
+
+test "output past 1 MB is cut, says so once, and stops the process" {
+    let run = ShellRun { cmd: "yes" }
+    let line = "${std.text.repeat("y", 1023)}\n"
+    let p = ShellProcDouble { chunks: [] }
+    for _ in 0..1100 { p.chunks.push(line.clone()) }
+    shell_double_pump(mut p, mut run)
+    assert run.cut && run.bytes == SHELL_OUTPUT_MAX_BYTES
+    assert run.lines[run.lines.len() - 1] == "output cut"
+    assert p.signals == [ShellSignal.Stop]
+    let kept: u64 = 0
+    for l in run.lines { if l != "output cut" { kept += l.len() + 1 } }
+    assert kept <= SHELL_OUTPUT_MAX_BYTES + 1
+}
+
+test "Cmd+. stops, a second forces, and an ended run takes no signal" {
+    let run = ShellRun { cmd: "sleep 100" }
+    assert shell_stop(mut run) == .Stop && run.phase is .Stopping
+    assert shell_stop(mut run) == .Force && run.phase is .Forced
+    assert shell_stop(mut run) == .Force
+    shell_exited(mut run, 137)
+    assert shell_stop(mut run) == .Nothing && run.exit_code == 137
+}
+
+test "history keeps the last 30 in memory, newest first, without repeats" {
+    let h = ShellHistory {}
+    for i in 0..40 { shell_remember(mut h, "echo ${i}") }
+    assert h.items.len() == SHELL_HISTORY_MAX && h.items[0] == "echo 39" && h.items[29] == "echo 10"
+    shell_remember(mut h, "echo 20")
+    assert h.items[0] == "echo 20" && h.items.len() == 30 && h.items[1] == "echo 39"
+}

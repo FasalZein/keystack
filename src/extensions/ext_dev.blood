@@ -1,0 +1,155 @@
+/// Keep the last published generation live until a stable edit passes its offline checks.
+namespace switchblade
+
+@derive(Eq)
+priv struct ExtDevSnapshot {
+    files: Vec<str> = []
+    has_blood: bool = false
+}
+
+priv fn ext_dev_snapshot(folder: str) -> ExtDevSnapshot needs { std.sys.Fs } {
+    let dirs: Vec<str> = [folder.clone()]
+    let snapshot = ExtDevSnapshot {}
+    while dirs.len() > 0 {
+        let dir = (try dirs.pop()).ok() ?? break
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            let name = entry.name
+            let path = "$dir/$name"
+            if entry.kind is std.sys.FileKind.Dir {
+                if name != ".blood" && name != ".build" && name != ".git" { dirs.push(path) }
+            } else if ext_script_path(name) || name.ends_with(".blood") || name.ends_with(".wasm") || name.ends_with(".toml") || name == "fixtures.json" {
+                let meta = std.sys.Fs.lstat(path) ?? continue
+                if name.ends_with(".blood") { snapshot.has_blood = true }
+                snapshot.files.push("$path:${meta.modified.ns}:${meta.len}")
+            }
+        }
+    }
+    snapshot.files.sort()
+    snapshot
+}
+
+priv fn ext_dev_stop(sw: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(sw) ?? .None) is .Some
+}
+
+/// The build shell and compiler share a private process group (Job Object on Windows).
+/// Its TMPDIR is nested under the caller's staging tree even on forced cancellation.
+priv fn ext_dev_build(sw: std.sys.SignalWatcher, folder: str, tmp: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Signals } {
+    let log = "$tmp/build.log"
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .MergeStdout,
+        own_group: true, reset_sigpipe: true,
+    }
+    let sdk = ext_author_sdk()
+    let cmd = ext_author_build_cmd(folder, tmp, sdk) ?? return .Err(EXT_BLOOD_NEEDS)
+    let child = std.sys.spawn_io(cmd, opts) ?? return .Err("cannot start bash; set KEYSTACK_SDK to the checkout")
+    let deadline = std.sys.Clock.now() + EXT_BUILD_LIMIT_NS
+    let stop = false
+    let status: Option<std.sys.Exit> = .None
+    while std.sys.Clock.now() < deadline {
+        if ext_dev_stop(sw) { stop = true; break }
+        status = std.sys.IoChild.try_wait(mut child) ?? Option<std.sys.Exit>.Some(std.sys.Exit.Unknown)
+        if status is .Some { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    if status is .None {
+        std.sys.IoChild.abort(move child)
+        return if stop { .Err("") } else { .Err("build timed out") }
+    }
+    let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown
+    if status is .Some(std.sys.Exit.Code { code: 0 }) { return .Ok(()) }
+    .Err(std.sys.Fs.read_text(log) ?? "build failed")
+}
+
+priv fn ext_request_reload(home: str, slug: str) needs { ControlSocket, std.sys.Env, std.os.Libc } {
+    let request = "{\"op\":\"ext_reload\",\"id\":${jstr(slug)}}"
+    match ControlSocket.call(ctl_socket_path(home), request) {
+        .None => { let _ = std.os.print("App not running. Start Keystack to load $slug.\n") ?? () }
+        .Some(reply) => {
+            if ctl_response_is_ok(reply) { let _ = std.os.print("Reloaded $slug.\n") ?? () }
+            else {
+                let reason = if json_parse(reply) is .Some(v) { plugin.sanitize_text(json_str(v, "error"), false) } else { "invalid reply" }
+                let _ = std.os.print("Reload unavailable ($reason). Restart Keystack to load $slug.\n") ?? ()
+            }
+        }
+    }
+}
+
+/// No publication after failed build, missing module, stale snapshot or failed test.
+priv fn ext_dev_publish(p: ExtProject, tmp: str, home: str, before: ExtDevSnapshot) -> bool needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let bytes = match ext_project_module(p, tmp) {
+        .Ok(data) => data
+        .Err(reason) => { let _ = ext_test_error(reason, false); return false }
+    }
+    if ext_project_check(p, bytes.view_of(), false) != 0 { return false }
+    if ext_dev_snapshot(p.folder) != before { return false }
+    let lock = ext_author_lock(home) ?? return false
+    defer std.sys.Fs.close_quiet(move lock)
+    let root = host_extensions_dir(home)
+    let dest = "$root/${p.manifest.slug}"
+    if !ext_cli_ensure_real_dir(root) || !ext_cli_ensure_real_dir(dest) { return false }
+    let target = std.sys.Fs.resolve(dest) ?? return false
+    if path_starts_with_win("$target/", "${p.folder}/") || path_starts_with_win("${p.folder}/", "$target/") {
+        let _ = ext_test_error("develop from a separate source folder, not the installed copy", false)
+        return false
+    }
+    if p.build {
+        let sdk = ext_author_sdk()
+        if !sdk.is_empty() && !Store.write_private(ext_sdk_path(home, p.manifest.slug), sdk) { return false }
+    }
+    ext_publish_install(dest, p.text, bytes, "dev:${p.folder}")
+}
+
+priv fn ext_dev_cycle(sw: std.sys.SignalWatcher, home: str, folder: str, before: ExtDevSnapshot, mut slug: str) -> bool needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+    let p = match ext_project(folder) {
+        .Ok(project) => project
+        .Err(reason) => { let _ = ext_test_error(reason, false); return true }
+    }
+    if ext_claims_native_pack(p.manifest.slug) || (slug.len() > 0 && slug != p.manifest.slug) {
+        let _ = ext_test_error("reserved or changed slug; restart ext dev for a new extension", false)
+        return true
+    }
+    slug = p.manifest.slug.clone()
+    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-dev") ?? { let _ = ext_test_error("cannot stage build", false); return true }
+    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+    if p.build {
+        let _ = std.os.print("Building $slug…\n") ?? ()
+        if ext_dev_build(sw, folder, tmp) is .Err(reason) {
+            if reason.len() == 0 { return false }
+            let _ = ext_test_error(reason, false)
+            return true
+        }
+    }
+    if ext_dev_stop(sw) { return false }
+    let approved_before: Option<ExtDevBuild> = match ext_dev_review(home, slug, folder) { .Some((_, build)) => .Some(move build), .None => .None }
+    if ext_dev_publish(p, tmp, home, before) {
+        let _ = std.os.print("Installed $slug.\n") ?? ()
+        ext_dev_allow(home, slug, folder, approved_before)
+        ext_request_reload(home, slug)
+    } else { let _ = std.os.eprint("Not published; keeping the previous version.\n") ?? () }
+    true
+}
+
+priv fn ext_dev(folder: str, home: str) -> u8 needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Process } {
+    if home.len() == 0 { return ext_test_error("missing Keystack home", false) }
+    let root = std.sys.Fs.resolve(folder) ?? return ext_test_error("cannot resolve $folder", false)
+    let sigs: Vec<std.sys.Signal> = [.Int, .Term]
+    let sw = std.sys.Signals.open(sigs) ?? return ext_test_error("cannot watch for interrupts", false)
+    let _ = std.os.print("Watching $root (Ctrl-C to stop).\n") ?? ()
+    let previous: Option<ExtDevSnapshot> = .None
+    let slug = ""
+    while !ext_dev_stop(sw) {
+        let current = ext_dev_snapshot(root)
+        if !(previous is .Some(prior) && prior == current) {
+            std.sys.Clock.sleep(std.time.millis(100))
+            if ext_dev_snapshot(root) != current { continue }
+            if !ext_dev_cycle(sw, home, root, current, mut slug) { break }
+            previous = .Some(move current)
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    let _ = std.sys.Signals.close(move sw) ?? ()
+    let _ = std.os.print("Stopped watching.\n") ?? ()
+    0
+}

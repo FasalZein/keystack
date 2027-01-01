@@ -1,0 +1,160 @@
+/// Summarize KEYSTACK_FRAME_LOG. Input kinds and numeric timestamps only, no event payloads.
+namespace frame_summary
+
+priv const HEADER: str = "seq,epoch,kind,input_us,poll_us,update_us,drawable_wait_us,present_us,screen_us,hz,active,sync,inputs,host_stamp"
+priv const KINDS: [str; 6] = ["all", "key", "arrow", "scroll", "summon", "other"]
+
+@derive(Copy)
+priv struct Frame {
+    seq: u64 = 0
+    epoch: u64 = 0
+    kind: u64 = 0
+    input: u64 = 0
+    poll: u64 = 0
+    update: u64 = 0
+    drawable_wait: u64 = 0
+    present: u64 = 0
+    screen: u64 = 0
+    hz: u64 = 0
+    active: bool = false
+    inputs: u64 = 0
+    fallback: bool = false
+}
+
+priv fn parse_frame(line: str) -> Option<Frame> {
+    let cols = std.text.split(line, ",")
+    if cols.len() != 14 { return .None }
+    let kind: u64 = 0
+    for i: u64 in 1..6 { if cols[2] == KINDS[i] { kind = i } }
+    if kind == 0 { return .None }
+    let nums: Vec<u64> = Vec.with_capacity(14)
+    for i: u64 in 0..14 {
+        let value: u64 = if i == 2 { 0 } else { std.num.parse_u64(cols[i]) ?? return .None }
+        // Keep interval arithmetic below u64 limits even on a malformed input file.
+        if value > 10_000_000_000_000_000 { return .None }
+        nums.push(value)
+    }
+    if nums[0] == 0 || nums[9] > 500 || nums[10] > 1 || nums[11] > 1 || nums[13] > 1 { return .None }
+    if nums[3] > nums[4] || nums[4] > nums[5] || nums[5] > nums[7] || (nums[8] > 0 && nums[7] > nums[8]) { return .None }
+    if (nums[3] == 0) != (kind == 5) || (nums[12] == 0) != (nums[3] == 0) || nums[12] > 256 { return .None }
+    .Some(Frame {
+        seq: nums[0], epoch: nums[1], kind, input: nums[3], poll: nums[4], update: nums[5],
+        drawable_wait: nums[6], present: nums[7], screen: nums[8], hz: nums[9], active: nums[10] == 1,
+        inputs: nums[12], fallback: nums[13] == 1,
+    })
+}
+
+/// Nearest rank: p99 for 30 input frames is the largest input latency.
+priv fn p(sorted: Vec<u64>, percentile: u64) -> str {
+    if sorted.len() == 0 { return "-" }
+    let rank = (sorted.len() * percentile + 99) / 100
+    "${sorted[rank - 1]}"
+}
+
+priv fn summary(frames: Vec<Frame>, kind: u64) -> str {
+    let latency: Vec<u64> = []
+    let queue: Vec<u64> = []
+    let work: Vec<u64> = []
+    let metal: Vec<u64> = []
+    let drawable: Vec<u64> = []
+    let compositor: Vec<u64> = []
+    let shown: u64 = 0
+    let skipped: u64 = 0
+    let extra: u64 = 0
+    let fallback: u64 = 0
+    let late: u64 = 0
+    let missed: u64 = 0
+    let longest: u64 = 0
+    let active_gap: u64 = 0
+    let prev = Frame {}
+    for frame in frames {
+        let include = kind == 0 || frame.kind == kind
+        if frame.screen == 0 {
+            if include { skipped += 1 }
+            continue
+        }
+        if include {
+            shown += 1
+            if frame.input != 0 {
+                let elapsed = frame.screen - frame.input
+                latency.push(elapsed)
+                queue.push(frame.poll - frame.input)
+                work.push(frame.update - frame.poll)
+                extra += frame.inputs - 1
+                if frame.fallback { fallback += 1 }
+                if frame.hz > 0 && elapsed * frame.hz > 1_000_000 { late += 1 }
+            }
+            metal.push(frame.present - frame.update)
+            drawable.push(frame.drawable_wait)
+            compositor.push(frame.screen - frame.present)
+            // Compare with the immediately preceding displayed frame, not the preceding key of
+            // this kind. Do not label a pause in typing or a hidden window as missed animation.
+            if prev.screen != 0 && prev.epoch == frame.epoch {
+                let gap = frame.screen - prev.screen
+                longest = std.num.max(longest, gap)
+                if prev.active {
+                    active_gap = std.num.max(active_gap, gap)
+                    if prev.hz > 0 {
+                        let periods = (gap * prev.hz + 500_000) / 1_000_000
+                        if periods > 1 { missed += periods - 1 }
+                    }
+                }
+            }
+        }
+        prev = frame
+    }
+    latency.sort()
+    queue.sort()
+    work.sort()
+    metal.sort()
+    drawable.sort()
+    compositor.sort()
+    "${KINDS[kind]} $shown ${latency.len()} ${p(latency, 50)} ${p(latency, 95)} ${p(latency, 99)} $late $missed $active_gap $longest $skipped $extra $fallback ${p(queue, 95)} ${p(work, 95)} ${p(metal, 95)} ${p(drawable, 95)} ${p(compositor, 95)}"
+}
+
+priv fn println(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$line\n")
+    let _ = std.sys.Stdio.write_out(bytes.view_of()) ?? ()
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 { std.sys.Stdio.eprintln("usage: frame_summary.blood <frame log>"); return 2 }
+    let data = std.sys.Fs.read_text(args[0]) ?? { std.sys.Stdio.eprintln("cannot read frame log"); return 2 }
+    let frames: Vec<Frame> = []
+    let line_no: u64 = 0
+    for raw in std.text.split(data, "\n") {
+        line_no += 1
+        let line = std.text.trim(raw)
+        if line_no == 1 {
+            if line != HEADER { std.sys.Stdio.eprintln("wrong frame log header"); return 2 }
+        } else if line.len() > 0 {
+            let frame = parse_frame(line) ?? { std.sys.Stdio.eprintln("invalid frame log row $line_no"); return 2 }
+            frames.push(frame)
+        }
+    }
+    if frames.len() == 0 { std.sys.Stdio.eprintln("no drawable callbacks recorded"); return 1 }
+    // Presented handlers can run out of order. Sequence gaps count submissions with no row,
+    // separate from measured presentation gaps, and cannot detect a missing final callback.
+    frames.sort_by(|a: Frame, b: Frame| -> std.Ordering { std.Ord.cmp(a.seq, b.seq) })
+    let last: u64 = 0
+    let missing: u64 = 0
+    let displayed: u64 = 0
+    for frame in frames {
+        if frame.seq <= last { std.sys.Stdio.eprintln("duplicate frame number"); return 2 }
+        missing += frame.seq - last - 1
+        last = frame.seq
+        if frame.screen > 0 { displayed += 1 }
+    }
+    frames.sort_by(|a: Frame, b: Frame| -> std.Ordering {
+        if a.screen == b.screen { std.Ord.cmp(a.seq, b.seq) } else { std.Ord.cmp(a.screen, b.screen) }
+    })
+    println("microseconds; missing submissions=$missing; late=input over one period; missed=estimated active slots")
+    println("kind shown input_frames p50 p95 p99 late missed active_gap_max gap_max unshown coalesced host_stamp queue95 update95 metal95 drawable95 screen95")
+    for i: u64 in 0..6 { println(summary(frames, i)) }
+    if displayed == 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { run() }
+}

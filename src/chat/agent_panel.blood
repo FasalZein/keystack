@@ -1,0 +1,201 @@
+/// Ask AI owns the selection and the display; AcpConn owns the only child phase. The
+/// linear pipe never enters a cloneable launcher snapshot. A ticket binds the two.
+namespace switchblade
+
+pub struct AgentPanel {
+    pub backend: Option<AcpBackendId> = .None
+    pub direct_id: u64 = 0
+    pub setup: AgentSetup = .Default
+    pub ticket: str = ""
+    pub prompt: str = ""
+    pub answer: str = ""
+    pub ask: Option<AcpPermAsk> = .None
+    pub tool_ids: Vec<str> = []
+    pub next_poll_ns: u64 = 0
+    pub presentation: u64 = 0
+}
+
+priv fn agent_label(chat: ChatState) -> str {
+    if chat.assistant_choice == "remote" && remote_model(ChatState.active_model(chat)) is .Some(pair) { return pair.0.clone() }
+    if chat_is_direct(chat) { return "Local model" }
+    let id = chat.agent.backend ?? return "OpenCode"
+    if id == AcpBackendId.OpenCode { "OpenCode ACP" } else { acp_backend(id).label }
+}
+
+priv fn app_agent_select(mut st: LauncherState, host: HostHandle, now: u64) needs { Http, Store } {
+    if screen_off(st.overrides.parts, .Chat) || ChatState.is_adopted(st.chat) || st.chat.run_sid.len() > 0 { return () }
+    if st.chat.assistant_choice.len() > 0 { return () }
+    let next = agent_backend(st.overrides.ai_assistant)
+    if st.chat.agent.backend == next { return () }
+    if st.chat.turns.len() > 0 || st.chat.session_created { app_chat_clear_thread(mut st, host, now) }
+    st.chat.agent = AgentPanel { backend: next }
+    st.chat.picker = OcModelPicker {}
+    st.dirty = true
+}
+
+priv fn agent_detach(mut chat: ChatState, now: u64) {
+    ChatState.interrupt(mut chat, now)
+    chat.agent = AgentPanel { backend: chat.agent.backend }
+    chat.question = AiQuestion {}
+}
+
+priv fn agent_error(mut st: LauncherState, message: str, now: u64) {
+    agent_detach(mut st.chat, now)
+    let _ = ChatState.apply_event(mut st.chat, OcEvent.Error { code: 0, msg: message.clone() }, now)
+    st.dirty = true
+}
+
+priv fn agent_choice(ask: AcpPermAsk, decision: str) -> Option<AcpPermOption> {
+    let kind = match decision { "once" => "allow_once", "always" => "allow_always", _ => "reject_once" }
+    let found: Option<AcpPermOption> = .None
+    for o in ask.options {
+        if o.kind != kind { continue }
+        if decision == "reject" { return .Some(o.clone()) }
+        if found is .Some || o.id.is_empty() || std.text.trim(o.name).is_empty() || ai_command_lines(o.name).len() == 0 { return .None }
+        found = .Some(o.clone())
+    }
+    found
+}
+
+priv fn agent_can_choose(chat: ChatState, decision: str) -> bool {
+    let ask = chat.agent.ask ?? return false
+    if decision == "reject" { return true }
+    if ask.tool_call_id.len() == 0 || (decision == "always" && (!ai_named_tool(ask.tool_kind) || ask.tool_kind == "other")) { return false }
+    ai_has_command(chat) && ai_command_fits(chat) && (agent_choice(ask, decision) is .Some)
+}
+
+priv fn agent_answer(mut st: LauncherState, decision: str, now: u64) needs { TextMeasure } {
+    if !st.visible || !(st.mode is ViewMode.Chat) { return () }
+    let row = if decision == "reject" { 0 } else if decision == "once" { 1 } else { 2 }
+    if st.chat.agent.answer.len() > 0 || ai_row_disabled(st.chat, .Permission, row, !st.platform.is_macos()) {
+        app_set_toast(mut st, "That choice is unavailable", now)
+        return ()
+    }
+    st.chat.agent.answer = decision.clone()
+}
+
+priv fn agent_ask_id(chat: ChatState, serial: u64) -> str {
+    "per_${chat.agent.ticket}_${serial}_${chat.agent.presentation}"
+}
+
+/// The child and its deadline survive navigation. A key or pointer event from
+/// the old presentation cannot authorize anything before the next render.
+priv fn agent_background(mut chat: ChatState) {
+    chat.agent.answer = ""
+    if chat.agent.ask is .Some(ask) {
+        chat.agent.presentation += 1
+        chat.pending_perm_id = agent_ask_id(chat, ask.serial)
+        chat.question.id = chat.pending_perm_id.clone()
+    }
+}
+
+/// The pump runs before this check. No key can target an expired or superseded
+/// request, even when the replacement arrived between input and the next frame.
+priv fn agent_decision(chat: ChatState, c: AcpConn, now: u64) -> Option<AcpInput> {
+    let decision = chat.agent.answer
+    if decision.len() == 0 || c.phase != AcpPhase.AwaitingPermission || c.asks.len() == 0 { return .None }
+    let ask = c.asks[0]
+    let seen = chat.agent.ask ?? return .None
+    if chat.pending_perm_id != agent_ask_id(chat, ask.serial) || seen.ask_id != ask.ask_id { return .None }
+    if seen.asked_ns != ask.asked_ns || seen.shown_ns != ask.shown_ns
+        || chat.pending_perm_action != ask.tool_kind || chat.question.command != ask.title || seen.tool_call_id != ask.tool_call_id
+        || now < ask.shown_ns || now - ask.shown_ns >= ACP_PERMISSION_TIMEOUT_NS || !agent_can_choose(chat, decision) {
+        return .Some(AcpInput.PermissionTimeout)
+    }
+    let chosen = agent_choice(ask, decision) ?? return .Some(AcpInput.PermissionTimeout)
+    let shown = agent_choice(seen, decision) ?? return .Some(AcpInput.PermissionTimeout)
+    if chosen.id != shown.id || chosen.name != shown.name { return .Some(AcpInput.PermissionTimeout) }
+    .Some(AcpInput.Answer { ask_id: ask.ask_id.clone(), option_id: chosen.id.clone() })
+}
+
+priv fn agent_show_request(mut chat: ChatState, c: AcpConn) {
+    if c.phase != AcpPhase.AwaitingPermission || c.asks.len() == 0 { return () }
+    let id = agent_ask_id(chat, c.asks[0].serial)
+    if chat.pending_perm_id == id { return () }
+    let ask = c.asks[0]
+    chat.agent.answer = ""
+    chat.agent.ask = .Some(ask.clone())
+    chat.pending_perm_id = id.clone()
+    chat.pending_perm_action = ask.tool_kind.clone()
+    chat.pending_since_ns = ask.shown_ns
+    chat.review_answer = false
+    chat.question = AiQuestion { id, command: ask.title.clone() }
+}
+
+/// A tool_call_update may carry only an id, and parallel calls may have the same title.
+priv fn agent_tool(mut chat: ChatState, id: str, now: u64, title: str, kind: str, status: str) {
+    let state = match status { "completed" => ToolState.Done, "failed" => ToolState.Failed, _ => ToolState.Running }
+    for i in 0..chat.agent.tool_ids.len() {
+        if chat.agent.tool_ids[i] == id && i < chat.tools.len() {
+            if title.len() > 0 { chat.tools[i].name = title.clone() }
+            chat.tools[i].state = state
+            chat_status_tools(mut chat, now)
+            return ()
+        }
+    }
+    let name = if title.len() > 0 { title.clone() } else if kind.len() > 0 { kind.clone() } else { "Tool" }
+    chat.tools.push(ToolPill { name, state })
+    chat.agent.tool_ids.push(id.clone())
+    chat_status_tools(mut chat, now)
+}
+
+priv fn agent_events(mut st: LauncherState, outs: Vec<AcpOutput>, now: u64) {
+    if outs.len() == 0 { return () }
+    st.dirty = true
+    let changed = false
+    let error = ""
+    for o in outs {
+        match o {
+            AcpOutput.Ready { session_id, config, .. } => if st.chat.agent.backend is .Some(AcpBackendId.Pi) {
+                error = pi_check_ready(mut st.chat, session_id, config)
+                if error.len() > 0 { break () }
+            } else {
+                st.chat.agent.setup = agent_check_config(config, st.chat.model ?? "", "")
+            }
+            AcpOutput.Update { kind, update } => if st.chat.agent.backend != .Some(AcpBackendId.Pi) {
+                if kind == "config_applied" && st.chat.agent.setup is .Waiting { category, .. } {
+                    st.chat.agent.setup = agent_check_config(acp_get(update, "configOptions"), st.chat.model ?? "", category)
+                } else if kind == "config_option_update" && !(st.chat.agent.setup is .Waiting { .. }) {
+                    st.chat.agent.setup = agent_check_config(acp_get(update, "configOptions"), st.chat.model ?? "", "")
+                }
+            }
+            AcpOutput.Notice { .. } => if st.chat.agent.setup is .Waiting { .. } { st.chat.agent.setup = .Refused }
+            AcpOutput.Text { kind, text } => if st.chat.agent.prompt.len() == 0 && ChatState.is_live(st.chat) {
+                if kind == "agent" {
+                    let ev = OcEvent.TextDelta { msg_id: "", ordinal: 0, text: text.clone() }
+                    if ChatState.apply_event(mut st.chat, ev, now) { changed = true }
+                } else if kind == "thought" { let _ = ChatState.apply_event(mut st.chat, OcEvent.Reasoning, now) }
+            }
+            AcpOutput.Tool { tool_call_id, title, tool_kind, status } => if st.chat.agent.prompt.len() == 0 && ChatState.is_live(st.chat) {
+                agent_tool(mut st.chat, tool_call_id, now, title, tool_kind, status)
+            }
+            AcpOutput.PermissionAnswered { ask_id, allowed, .. } => {
+                let seen = st.chat.agent.ask ?? continue
+                if seen.ask_id != ask_id { continue }
+                st.chat.agent.answer = ""
+                ChatState.resolve_permission(mut st.chat, "", allowed, now)
+                st.chat.agent.ask = .None
+                st.chat.question = AiQuestion {}
+            }
+            AcpOutput.TurnEnded { stop_reason } => {
+                let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, now)
+                if stop_reason == "error" { error = "The agent could not complete the request." }
+            }
+            AcpOutput.SignInNeeded => {
+                if st.chat.agent.backend is .Some(id) { error = "Sign in first. Run ${acp_backend(id).sign_in}." }
+                break ()
+            }
+            AcpOutput.Failed { reason } => { error = reason.clone(); break () }
+            AcpOutput.ProtocolError => {
+                error = "Agent protocol error. Check the installed version."
+                break ()
+            }
+            _ => ()
+        }
+    }
+    if changed {
+        chat_relayout(mut st.chat)
+        ChatState.follow_at(mut st.chat, chat_viewport_h(st.chat), now, !st.headless && !st.panel.reduced_motion)
+    }
+    if error.len() > 0 { agent_error(mut st, error, now) }
+}

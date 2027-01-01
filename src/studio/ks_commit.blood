@@ -1,0 +1,121 @@
+/// Publish through the same registry as settings.toml. Do not change the live
+/// preferences, trim history or register keys until both writes have succeeded.
+namespace switchblade
+
+priv fn ks_registry_row(row: SettingRow) -> Option<ConfigKey> {
+    match row {
+        .ClipboardHistory => .Some(.ClipEnabled)
+        .ClipIgnoreSecrets => .Some(.ClipIgnoreSecrets)
+        .ClipRetention => .Some(.ClipRetention)
+        .ClipMaxItems => .Some(.ClipMaxItems)
+        .ClipMaxBytes => .Some(.ClipMaxBytes)
+        .ClipEnterAction => .Some(.ClipEnterAction)
+        .ClipInSearch => .Some(.SearchClipboard)
+        .LinkPreviews => .Some(.ClipLinkPreviews)
+        .Appearance => .Some(.Appearance)
+        .Accent => .Some(.Accent)
+        .UiScale => .Some(.UiScale)
+        .AppIcon => .Some(.AppIcon)
+        .DockIcon => .Some(.DockIcon)
+        .WindowGaps => .Some(.WindowGaps)
+        .MeetingNotifications => .Some(.MeetingNotifications)
+        .ScreenShare => .Some(.ScreenSharePrivate)
+        .CmdTabSwitcher => .Some(.CmdTabSwitcher)
+        .CmdGraveSwitcher => .Some(.CmdGraveSwitcher)
+        .LabsExpandMotion => .Some(.LabsExpandMotion)
+        .RecordCalcHistory => .Some(.CalcHistory)
+        .OpenCodeEnabled => .Some(.OpenCodeEnabled)
+        .EmojiSkinTone => .Some(.EmojiSkinTone)
+        .AlmostMaximizeSize => .Some(.AlmostMaximizeSize)
+        .WindowCycling => .Some(.WindowCycling)
+        .MenuBarMeetingLead => .Some(.MenuBarMeetingLead)
+        .MenuBarMeetingHideAfter => .Some(.MenuBarMeetingHideAfter)
+        .Own { key } => .Some(.Own { key })
+        .WebEngine => .Some(.WebEngine)
+        .HotkeyToggleVisibility => .Some(.HotkeyToggleVisibility)
+        .SnippetsAutoExpand => .Some(.SnippetsAutoExpand)
+        _ => .None
+    }
+}
+
+priv fn ks_save_setting(mut st: LauncherState, host: HostHandle, id: ConfigKey, json: str, now: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let idx = for i: u64 in 0..CONFIG_SPEC_COUNT {
+        if CONFIG_SPECS[i].id == id { break i }
+    } else { return "Unknown setting" }
+    let next = st.overrides.clone()
+    if json.is_empty() { config_reset_on_overrides(mut next, id, st.platform) }
+    else {
+        let val = json_parse(json) ?? return "Invalid value"
+        if config_set_on_overrides(mut next, idx, val, st.platform) is .Err(e) { return e }
+    }
+    let error = ks_publish_settings(mut st, host, move next, now)
+    if !error.is_empty() { return error }
+    ctl_config_apply_live_effect(mut st, host, id, now)
+    host_haptic(host, HapticKind.Alignment)
+    ""
+}
+
+/// Three entries of settings.toml, saved together: a slider move sets the number
+/// and stops following the package, and half of that must never reach the disk.
+priv fn ks_save_glass(mut st: LauncherState, host: HostHandle, preference: GlassPreference, now: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let next = st.overrides.clone()
+    next.sheet = preference
+    let error = ks_publish_settings(mut st, host, move next, now)
+    if !error.is_empty() { return error }
+    st.dirty = true
+    host_haptic(host, HapticKind.Alignment)
+    ""
+}
+
+priv fn ks_publish_settings(mut st: LauncherState, host: HostHandle, move next: OverrideStore, now: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && st.settings_file.enabled {
+        let stat = match settings_file_stat(st.home) {
+            .Ok(x) => x
+            .Err(_) => return "Couldn’t save. Check access to settings.toml."
+        }
+        if stat != st.settings_file.stat {
+            if settings_file_poll(mut st, host, now) || stat != st.settings_file.stat {
+                return "Couldn’t save. Check the new settings.toml and try again."
+            }
+        }
+        if !settings_file_last_error(st).is_empty() { return "Couldn’t save. Fix settings.toml and try again." }
+    }
+    let prior = std.mem.replace(mut st.overrides, move next)
+    if !app_save_bindings(mut st) {
+        st.overrides = prior
+        return "Couldn’t save. Check access to the settings folder."
+    }
+    if st.is_live() && st.settings_file.enabled && settings_file_flush(mut st, true) is .Err(e) {
+        st.overrides = prior
+        let restored = app_save_bindings(mut st)
+        settings_file_report(mut st, e)
+        return if restored { "Couldn’t save settings.toml. Check the file and try again." } else { "Couldn’t save or restore the file. Check the settings folder." }
+    }
+    ""
+}
+
+priv fn ks_next_setting(st: LauncherState, id: ConfigKey, forward: bool) -> str needs { std.sys.Fs } {
+    if id == .WindowGaps { return "${win_gaps_step(st.overrides.window_gaps_pt, forward)}" }
+    // The switch shows whether recording runs, which can differ from the saved default.
+    if id == .ClipEnabled { return jbool(!st.clipboard.recording) }
+    if id is .Own { key } && !own_value_choices(key).is_empty() { return own_value_next(st.overrides.values, st.overrides.search_keys.choices, key, forward) }
+    let current = config_value_json(id, ctl_config_live_snapshot(st))
+    if current == "true" || current == "false" { return jbool(current == "false") }
+    let choices = config_allowed(id, st.platform)
+    for i: u64 in 0..choices.len() {
+        if jstr(choices[i]) == current {
+            let at = if forward { i + 1 } else { i + choices.len() - 1 }
+            return jstr(choices[at % choices.len()])
+        }
+    }
+    ""
+}
+
+priv fn ks_registry_change(mut st: LauncherState, host: HostHandle, id: ConfigKey, forward: bool, reset: bool, now: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // Limit rows must go through clip_change_apply, never the wrapping choice stepper.
+    if id is .ClipRetention | .ClipMaxItems | .ClipMaxBytes { return false }
+    let json = if reset { "" } else { ks_next_setting(st, id, forward) }
+    let error = ks_save_setting(mut st, host, id, json, now)
+    if !error.is_empty() { app_set_toast(mut st, error, now); return false }
+    true
+}

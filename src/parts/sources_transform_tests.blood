@@ -1,0 +1,110 @@
+namespace switchblade
+
+test "clipboard transforms have a distinct right and cannot acquire another trigger or effect" {
+    let raw = row_test_manifest(SOURCE_TRANSFORM, "quotation")
+    for strict in [true, false] {
+        let parsed = parse_ext_manifest(raw, strict)
+        assert parsed.ok && ext_right_words(ext_rights(parsed.manifest)) == ["Read the one clipboard text you choose and paste its replacement (never secret items)"]
+        for suffix in ["dangerous=true", "[capabilities]\nclipboard='write'", "[capabilities]\nnotify=true", "[[adds]]\npart='clipboard.row.actions'\ncommand='copy'", "actions=['copy']", "snippet_text=true"] {
+            assert !parse_ext_manifest("$raw$suffix", strict).ok
+        }
+    }
+}
+
+priv fn source_proof(menu: ActionsMenuState, name: str) needs { std.sys.Env, ui.WindowHost, switchblade_host.DesktopHost, Panel, TextMeasure } {
+    // The offscreen specimen deliberately omits even the synthetic clip.
+    let frame = test_launcher(.Clipboard, true)
+    frame.visible = true
+    frame.overlay.actions = menu.clone()
+    plugin_demo_proof(frame, name)
+}
+
+priv fn source_guest(output: str) -> Vec<u8> {
+    let encoded = plugin.encode_view(plugin.detail(output))
+    let body: Vec<u8> = [0x41, 0, 0x41]
+    pt_push_sleb_i32(mut body, encoded.len().to_i32())
+    body.push(0x10); body.push(0); body.push(0x41); body.push(0)
+    pt_build_wasm([0x42, 1], body, encoded)
+}
+
+test "only the chosen current clip goes to an approved transform; late failed and revoked turns cannot paste" {
+    provide { std.os.Libc, std.sys.Host, AppTest, ClipboardSimStore, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live, Clipboard.Sim } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-transform")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let st = test_launcher(.Clipboard, false)
+            st.home = resolve_store_home("/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let raw = std.text.replace(row_test_manifest(SOURCE_TRANSFORM, "quotation"), "Copy as Markdown Link", "Quotation")
+            let parsed = parse_ext_manifest(raw, true)
+            let path = "$tmp/switchblade.toml"
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            let seen: Map<str, bool> = Map.new()
+            assert parsed.ok && st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let output = "**literal**\n"
+            let original = "  café\t\n"
+            st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, original, 1), clip_make_entry(ClipId { raw: 2 }, "other", 2)]
+            st.input.clip_indices = [0, 1]
+            st.overrides.ignore_secrets = false
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            for scenario in ["trap", "timeout", "revoke", "success"] {
+                st.visible = true
+                let code = if scenario == "trap" { pt_build_wasm([0], [0x41, 0], []) } else { source_guest(output) }
+                std.sys.Fs.write("$tmp/main.wasm", code)?
+                let .Some(review) = ext_approval_review(st.home, pack) else { assert false; return }
+                if !review.approved {
+                    app_open_actions(mut st, host)
+                    assert !st.overlay.actions.all_items.any(|a: RowAction| -> bool { a.addition.is_some() })
+                    assert ext_approval_approve(st.home, pack, review)
+                }
+                for hidden in ["-----BEGIN PRIVATE KEY-----", cs_rep('a', 32769)] {
+                    st.clipboard.items[0].text = hidden.clone()
+                    assert source_transform_subject(st) is .None
+                }
+                st.clipboard.items[0].text = original.clone()
+                app_open_actions(mut st, host)
+                st.overlay.actions.select_last()
+                assert st.overlay.actions.selected_action() is .Some(a) && a.title.starts_with("Paste as ") && !action_danger(a)
+                if scenario == "success" {
+                    provide { ui.WindowHost, Panel.Live, TextMeasure.Proportional } { source_proof(st.overlay.actions, "paste-as") }
+                }
+                app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 1)
+                let .Queued(pick) = st.overlay.actions.row_run.clone() else { assert false; return }
+                let exact = row_input(st, pick, pack, code.view_of()) == .Some(original.clone())
+                assert exact
+                part_set(mut st.overrides.parts, PART_TRANSFORMS, true)
+                assert row_approved(st, pick) is .None && row_input(st, pick, pack, code.view_of()) is .None
+                part_set(mut st.overrides.parts, PART_TRANSFORMS, false)
+                st.selected = 1
+                assert row_input(st, pick, pack, code.view_of()) is .None
+                st.selected = 0
+                if scenario == "timeout" || scenario == "revoke" {
+                    let _ = row_step(mut st.overlay.actions, .Begin)
+                    if scenario == "revoke" { assert ext_approval_revoke(st.home, pack.slug) }
+                    if scenario == "timeout" { source_transform_finish(mut st, host, pick, .Err("Timed out")) }
+                    source_transform_finish(mut st, host, pick, .Ok(.Plain(output.clone())))
+                } else {
+                    st.rt.turn_grace_ns = 5_000_000_000
+                    row_run(host, mut st, mut vs, mut events, mut clip)
+                    row_run(host, mut st, mut vs, mut events, mut clip)
+                }
+                if scenario == "trap" || scenario == "timeout" {
+                    let reason = place_error(st.catalog.exts, pack.slug)
+                    assert reason.contains(if scenario == "trap" { "trap" } else { "Timed out" })
+                    assert Store.read_private(plugin_log_path(st.home, pack.slug)).contains(reason)
+                    assert st.overlay.actions.all_items.any(|a: RowAction| -> bool { a.kind is .ClipUpper })
+                    if scenario == "timeout" {
+                        provide { ui.WindowHost, Panel.Live, TextMeasure.Proportional } { source_proof(st.overlay.actions, "failed") }
+                    }
+                }
+                let writes = ClipboardSimControl.writes()
+                let once = writes.len() == 1 && writes[0].tag == "paste" && writes[0].value == output
+                if scenario == "success" { assert once } else { assert writes.is_empty() }
+            }
+        }
+    }
+}

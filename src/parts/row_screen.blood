@@ -1,0 +1,147 @@
+/// The chosen row of the screens whose own actions have no switch: notes, contacts, tabs, bookmarks,
+/// timers, events, windows and emoji. Their parts switch only what extensions add. Each record holds
+/// what its right names and nothing else; the identity that guards a changed row never leaves the host.
+namespace switchblade
+
+priv const PART_NOTE_ADDED: u64 = 82
+priv const PART_CONTACT_ADDED: u64 = 83
+priv const PART_TAB_ADDED: u64 = 84
+priv const PART_BOOKMARK_ADDED: u64 = 85
+priv const PART_TIMER_ADDED: u64 = 86
+priv const PART_EVENT_ADDED: u64 = 87
+priv const PART_WINDOW_ADDED: u64 = 88
+priv const PART_EMOJI_ADDED: u64 = 90
+
+/// The part a screen's chosen row belongs to; empty for a screen without one.
+@budget(max_heap_allocs: 0)
+priv fn row_screen_part(mode: ViewMode) -> (str, u64) {
+    match mode {
+        .Notes => ("notes.row.actions", PART_NOTE_ADDED)
+        .Contacts => ("contacts.row.actions", PART_CONTACT_ADDED)
+        .Tabs => ("tabs.row.actions", PART_TAB_ADDED)
+        .Bookmarks => ("bookmarks.row.actions", PART_BOOKMARK_ADDED)
+        .Timers => ("timers.row.actions", PART_TIMER_ADDED)
+        .Schedule => ("events.row.actions", PART_EVENT_ADDED)
+        .Windows => ("windows.row.actions", PART_WINDOW_ADDED)
+        .Emoji => ("emoji.row.actions", PART_EMOJI_ADDED)
+        _ => ("", 0)
+    }
+}
+
+priv fn row_screen_permission(part: str) -> str {
+    match part {
+        "notes.row.actions" => "Read the chosen note’s title, never its text"
+        "contacts.row.actions" => "Read the chosen contact’s name, first email and first phone number"
+        "tabs.row.actions" => "Read the chosen browser tab’s title and address"
+        "bookmarks.row.actions" => "Read the chosen bookmark’s title and address"
+        "timers.row.actions" => "Read the chosen timer’s name and length"
+        "events.row.actions" => "Read the chosen event’s title, start and end"
+        "windows.row.actions" => "Read the chosen window’s app and title"
+        "emoji.row.actions" => "Read the chosen emoji and its name"
+        _ => ""
+    }
+}
+
+/// Made-up fields for `keystack ext test`.
+priv fn row_screen_example(part: str) -> str {
+    match part {
+        "notes.row.actions" => "\"title\":\"Packing list\""
+        "contacts.row.actions" => "\"name\":\"Ada Example\",\"email\":\"ada@example.org\",\"phone\":\"+1 555 0100\""
+        "tabs.row.actions" | "bookmarks.row.actions" => "\"title\":\"Docs\",\"address\":\"https://example.org/docs\""
+        "timers.row.actions" => "\"name\":\"Tea\",\"seconds\":240"
+        "events.row.actions" => "\"title\":\"Planning\",\"start\":1800000000,\"end\":1800003600"
+        "windows.row.actions" => "\"app\":\"Editor\",\"title\":\"draft.md\""
+        "emoji.row.actions" => "\"emoji\":\"🙂\",\"name\":\"Slightly smiling face\""
+        _ => ""
+    }
+}
+
+priv fn row_first(values: Vec<LabeledContactValue>) -> str { if values.is_empty() { "" } else { values[0].value.clone() } }
+
+/// A second net under the system's own answer (OpenWindow.plain): words in the name, the id or the path of
+/// a browser. A short name must be the whole name of the app, or a whole part of its id or path.
+priv const BROWSER_WORDS: [str; 22] = ["safari", "chrome", "chromium", "brave", "msedge", "microsoft edge", "edgemac", "firefox", "mozilla", "librewolf",
+    "waterfox", "floorp", "tor browser", "torbrowser", "opera", "vivaldi", "orion", "helium", "duckduckgo", "thebrowser", "browser", "pale moon"]
+priv const BROWSER_SHORT: [str; 11] = ["edge", "comet", "epiphany", "falkon", "min", "whale", "palemoon", "ulaa", "sigmaos", "ladybird", "zen"]
+
+/// A browser's window may be a private one, and no system says so for every browser.
+priv fn row_window_browser(w: OpenWindow) -> bool {
+    let app = std.text.lower(w.app)
+    if app_is_browser(app) { return true }
+    let place = "${std.text.lower(w.bundle)}/${std.text.lower(w.app_path)}"
+    for name in BROWSER_SHORT { if app == name || text_has_part(place, name) { return true } }
+    let all = "$app $place"
+    for word in BROWSER_WORDS { if all.contains(word) { return true } }
+    false
+}
+
+/// Whether `name` stands in an id or a path as a part of its own, between its ends, dots and separators.
+@budget(max_heap_allocs: 0)
+priv fn text_has_part(text: str, name: str) -> bool {
+    let start: u64 = 0
+    for i: u64 in 0..text.len() + 1 {
+        if i < text.len() && !(text.byte(i) == '.' || text.byte(i) == '/' || text.byte(i) == '\\' || text.byte(i) == '-' || text.byte(i) == '_') { continue }
+        if i - start == name.len() && text[start..i] == name { return true }
+        start = i + 1
+    }
+    false
+}
+
+/// What no extension gets, whatever its right says: a key, an address that opens something for whoever
+/// holds it, and what the person's own ignore rules name.
+priv fn row_private(st: LauncherState, fields: str) -> bool {
+    if fields.len() > CLIP_SECRET_SCAN_MAX_BYTES { return true }
+    let .Some(.Object { values, .. }) = json_parse("{$fields}") else { return true }
+    for i: u64 in 0..values.len() {
+        if values[i] is .Str { value: text } && (clip_contains_secret(text) || address_opens(text) || clip_should_ignore_text(text, st.overrides.ignored_patterns)) { return true }
+    }
+    false
+}
+
+/// None for a switched-off part, an open editor or form, a private row, and a list without a chosen row.
+priv fn row_screen(st: LauncherState) -> Option<RowSubject> {
+    let (part, slot) = row_screen_part(st.mode)
+    if slot == 0 || part_off(st.overrides.parts, slot) { return .None }
+    let (identity, fields): (str, str) = match st.mode {
+        .Notes if st.catalog.notes.page is .List => {
+            let n = st.catalog.notes.book.items[note_selected(st) ?? return .None]
+            // The right says "never its text": the title of a note of one line is all of it.
+            if std.text.trim(n.text).len() <= n.title.len() { return .None }
+            (n.file.clone(), "\"title\":${jstr(n.title)}")
+        }
+        .Contacts if st.live.contacts.status is .Ready && st.selected < st.live.contacts.filtered.len() => {
+            let c = st.live.contacts.items[st.live.contacts.filtered[st.selected]]
+            (c.id.clone(), "\"name\":${jstr(c.full_name)},\"email\":${jstr(row_first(c.emails))},\"phone\":${jstr(row_first(c.phones))}")
+        }
+        .Tabs => {
+            let t = tabs_selected_tab(st.live.tabs) ?? return .None
+            if !tab_for_packages(st.overrides, t) { return .None }
+            ("${t.bundle} ${t.win_idx} ${t.tab_idx}", "\"title\":${jstr(t.title)},\"address\":${jstr(t.url)}")
+        }
+        .Bookmarks if st.selected < st.live.bookmarks.filtered.len() => {
+            let b = st.live.bookmarks.rows[st.live.bookmarks.filtered[st.selected]].leaf
+            ("", "\"title\":${jstr(b.title)},\"address\":${jstr(b.url)}")
+        }
+        // The time left changes every second and would retire the action while it is read.
+        .Timers if st.live.timers.selected < st.live.timers.items.len() && !apple_query(st.query) => {
+            let t = st.live.timers.items[st.live.timers.selected]
+            ("${t.id}", "\"name\":${jstr(t.label)},\"seconds\":${t.total_s}")
+        }
+        .Schedule if st.selected < st.live.schedule.rows.len() => {
+            let e = st.live.schedule.events[st.live.schedule.rows[st.selected].event_idx]
+            (e.cal_id.clone(), "\"title\":${jstr(e.title)},\"start\":${e.start_s},\"end\":${e.end_s}")
+        }
+        .Windows => {
+            let w = windows_selected_win(st.live.windows) ?? return .None
+            if !w.plain || row_window_browser(w) || clip_should_skip_source(st.overrides, w.bundle, w.app) { return .None }
+            ("${w.pid} ${w.wid}", "\"app\":${jstr(w.app)},\"title\":${jstr(w.title)}")
+        }
+        .Emoji if !emoji_draft_active(st) && st.selected < st.catalog.emoji_hits.len() => {
+            let e = st.catalog.emojis[st.catalog.emoji_hits[st.selected].emoji_idx]
+            ("", "\"emoji\":${jstr(emoji_entry_glyph(e, st.overrides.emoji_skin_tone))},\"name\":${jstr(e.name)}")
+        }
+        _ => return .None
+    }
+    if row_private(st, fields) { return .None }
+    .Some(RowSubject { part, identity, fields })
+}

@@ -1,0 +1,174 @@
+/// Root answers from the events already loaded: `next event` (and its synonyms) shows one row with
+/// title, start and time left; `calendar today`, `calendar tomorrow` and `calendar <weekday>` list that
+/// day. Nothing here asks for Calendar access: without it the row says so and Return opens Schedule,
+/// which holds the existing access step. Idea from Bloodcast 0.1.5 (MIT) src/views/events.blood.
+namespace switchblade
+
+/// A running event that started this long ago still counts as next; older ones give way.
+priv const NEXT_EVENT_LATE_S: i64 = 900
+/// At most this many rows for a `calendar <day>` answer.
+priv const CALENDAR_DAY_MAX_ROWS: u64 = 8
+
+@derive(Eq, Copy)
+pub enum CalendarAsk {
+    None,
+    Next,
+    /// Days after today (0 = today).
+    Day(i64),
+}
+
+/// What a Root query asks of the calendar, with `today_z` the local day number.
+pub fn calendar_ask(query: str, today_z: i64) -> CalendarAsk {
+    let q = std.text.lower(std.text.trim(query))
+    if q == "next event" || q == "next meeting" || q == "next appointment" || q == "upcoming meeting" || q == "upcoming event" {
+        return .Next
+    }
+    if !q.starts_with("calendar ") { return .None }
+    let rest = std.text.trim(q["calendar ".len()..q.len()])
+    if rest == "today" { return .Day(0) }
+    if rest == "tomorrow" { return .Day(1) }
+    if dt_weekday_from_name(rest) is .Some(wd) {
+        let today_wd = ((today_z + 4) % 7 + 7) % 7
+        return .Day(((wd - today_wd) % 7 + 7) % 7)
+    }
+    // A date ("12 march", "march 12", "christmas"): the next one, never a past day.
+    let (day_z, _) = dt_parse_date_expr(rest, today_z, DtYearBias.Forward) ?? return .None
+    if day_z < today_z { .None } else { .Day(day_z - today_z) }
+}
+
+/// The next timed event, link or not: the earliest one not over that started at most
+/// `NEXT_EVENT_LATE_S` ago, else the newest one still running. All-day events never count.
+pub fn ScheduleState.next_event(sc: ScheduleState, now_s: i64) -> Option<ScheduleEvent> {
+    if !(sc.status is ScheduleStatus.Ready) { return .None }
+    let best = Option<ScheduleEvent>.None
+    let running = Option<ScheduleEvent>.None
+    for ev in sc.events {
+        if ev.all_day || ev.end_s <= now_s { continue }
+        if ev.start_s >= now_s - NEXT_EVENT_LATE_S {
+            let better = match best { .None => true, .Some(cur) => ev.start_s < cur.start_s }
+            if better { best = .Some(ev.clone()) }
+        } else {
+            let better = match running { .None => true, .Some(cur) => ev.start_s > cur.start_s }
+            if better { running = .Some(ev.clone()) }
+        }
+    }
+    if best is .Some { best } else { running }
+}
+
+/// "in 25 min", "in 2h 5m", "now · 20 min left", or the day for later than a day ahead.
+pub fn next_event_when(ev: ScheduleEvent, now_s: i64, tz_offset_s: i64, fmt: LocaleFormat) -> str {
+    if ev.start_s <= now_s {
+        let left_m = (ev.end_s - now_s + 59) / 60
+        return if left_m < 60 { "now · $left_m min left" } else { "now · ${dt_duration_hm(left_m * 60)} left" }
+    }
+    let mins = (ev.start_s - now_s + 59) / 60
+    if mins < 60 { return "in $mins min" }
+    if mins < 24 * 60 { return "in ${dt_duration_hm(mins * 60)}" }
+    let today_z = sched_local_day(now_s, tz_offset_s)
+    sched_day_header(sched_local_day(ev.start_s, ev.start_tz(tz_offset_s)), today_z, fmt)
+}
+
+/// Answer rows keep their own key: the Schedule command row's live subtitle is found by `cmd:schedule`.
+priv const CALENDAR_ANSWER_URI_KEY: str = "calendar:answer"
+
+/// Drawn with its real title for the person; "sensitive" hides it from other programs and from history.
+priv fn calendar_event_row(ev: ScheduleEvent, subtitle: str, schedule: CmdId) -> DisplayRow {
+    let has_link = !(ev.video_provider is VideoProvider.None) && ev.video_url.len() > 0
+    DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: ev.title.clone(),
+        subtitle: subtitle.clone(),
+        kind_label: "Calendar",
+        copy_text: ev.title.clone(),
+        uri_key: CALENDAR_ANSWER_URI_KEY,
+        receipt: phrase_receipt(),
+        rank_key: phrase_receipt().rank_key,
+        cmd_id: schedule,
+        run_label: "Open Schedule",
+        sf_symbol: if has_link { "video.fill" } else { "calendar" },
+        sensitive: true,
+    }
+}
+
+priv fn calendar_note_row(title: str, subtitle: str, schedule: CmdId) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        kind_label: "Calendar",
+        copy_text: "",
+        uri_key: CALENDAR_ANSWER_URI_KEY,
+        receipt: phrase_receipt(),
+        rank_key: phrase_receipt().rank_key,
+        cmd_id: schedule,
+        run_label: "Open Schedule",
+        sf_symbol: "calendar",
+    }
+}
+
+/// The answer rows for `ask`; Return on each runs the Schedule command `schedule`.
+pub fn calendar_answer_rows(sc: ScheduleState, ask: CalendarAsk, now_s: i64, tz_offset_s: i64, platform: Platform, schedule: CmdId) -> Vec<DisplayRow> {
+    let out: Vec<DisplayRow> = []
+    if ask is .None { return out }
+    match sc.status {
+        .NeedsPermission | .Denied => {
+            out.push(calendar_note_row("Allow calendar access", "Keystack needs Calendar access to show your events", schedule))
+            return out
+        }
+        .Unavailable => {
+            let (head, detail) = sched_unavailable_copy(platform)
+            out.push(calendar_note_row(head, detail, schedule))
+            return out
+        }
+        .Loading => {
+            out.push(calendar_note_row("Open Schedule", "Calendar has not been read yet", schedule))
+            return out
+        }
+        .Ready => (),
+    }
+    let today_z = sched_local_day(now_s, tz_offset_s)
+    match ask {
+        .None => (),
+        .Next => match ScheduleState.next_event(sc, now_s) {
+            .None => out.push(calendar_note_row("No upcoming events", "Nothing ahead in your calendar", schedule)),
+            .Some(ev) => {
+                let clk = sched_fmt_clock(ev.start_s, ev.start_tz(tz_offset_s), sc.locale)
+                out.push(calendar_event_row(ev, "$clk · ${next_event_when(ev, now_s, tz_offset_s, sc.locale)}", schedule))
+            }
+        },
+        .Day(ahead) => {
+            for ev in calendar_day_events(sc, today_z + ahead, tz_offset_s) {
+                out.push(calendar_event_row(ev, schedule_time_range_in(ev, tz_offset_s, sc.locale), schedule))
+            }
+            if out.len() == 0 {
+                out.push(calendar_note_row("No events ${sched_day_header(today_z + ahead, today_z, sc.locale)}", "Your calendar is free that day", schedule))
+            }
+        }
+    }
+    out
+}
+
+/// The events of local day `day_z` in answer-row order, at most `CALENDAR_DAY_MAX_ROWS`.
+pub fn calendar_day_events(sc: ScheduleState, day_z: i64, tz_offset_s: i64) -> Vec<ScheduleEvent> {
+    let out: Vec<ScheduleEvent> = []
+    for ev in sc.events {
+        if out.len() >= CALENDAR_DAY_MAX_ROWS { break () }
+        let first = sched_local_day(ev.start_s, ev.start_tz(tz_offset_s))
+        let last = if ev.all_day { sched_local_day(ev.end_s - 1, ev.end_tz(tz_offset_s)) } else { first }
+        if day_z < first || day_z > last { continue }
+        out.push(ev.clone())
+    }
+    out
+}
+
+/// Put the calendar answer for `query` on top of Root, when the Calendar part and the Schedule command are on.
+priv fn inject_root_calendar_rows(mut rows: Vec<DisplayRow>, sc: ScheduleState, cmds: Vec<SystemCmd>, ov: OverrideStore, query: str, now_s: i64, tz_offset_s: i64, platform: Platform) {
+    if !root_calendar_on(ov.parts) { return () }
+    let ask = calendar_ask(query, sched_local_day(now_s, tz_offset_s))
+    if ask is .None { return () }
+    let schedule = visible_phrase_command(cmds, ov, "cmd:schedule") ?? return ()
+    let answer = calendar_answer_rows(sc, ask, now_s, tz_offset_s, platform, schedule)
+    for i: u64 in 0..answer.len() {
+        let _ = rows.insert(i, answer[i].clone()) ?? ()
+    }
+}

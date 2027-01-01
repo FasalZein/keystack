@@ -1,0 +1,104 @@
+/// A site the person enters in a setting: `internet = ["{server}"]`. The entry is filled in when the package is
+/// loaded, so the rights list, the approval record and every request read the real site. Another site gives
+/// other words in the record: the package asks again. Without a value the entry stays as it is and names no site.
+namespace switchblade
+
+/// The setting an entry such as "{server}" names; empty for a plain site.
+pub fn site_setting(entry: str) -> str {
+    if entry.len() < 3 || !entry.starts_with("{") || !entry.ends_with("}") { return "" }
+    let name = entry[1..entry.len() - 1].clone()
+    if ext_slug_valid(name) { name } else { "" }
+}
+
+priv fn ext_validate_setting_sites(m: ExtManifest, mut diags: Vec<ExtDiagnostic>) {
+    for entry in m.wasm_grants.http {
+        if !entry.contains("{") { continue }
+        let name = site_setting(entry)
+        if name.is_empty() || !m.wasm_grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == name && s.kind is .Site }) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "'$entry' under internet needs a setting of that name with type site")
+        }
+    }
+}
+
+/// The saved or default address of each site setting, as (name, address).
+priv fn site_values(grants: plugin.Grants, prefs: plugin.host.PluginKv) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !grants.http.any(|entry: str| -> bool { !site_setting(entry).is_empty() }) { return out }
+    for spec in grants.settings {
+        if !(spec.kind is .Site) { continue }
+        let saved = if prefs.is_corrupt() { "" } else {
+            match prefs.get(plugin.host.setting_key(spec)) {
+                .Some(raw) => (try std.text.from_utf8(raw)).ok() ?? ""
+                .None => spec.initial.clone()
+            }
+        }
+        if !saved.is_empty() && plugin.site_origin(saved) == saved { out.push((spec.name.clone(), saved)) }
+    }
+    out
+}
+
+/// Put the real sites in the place of "{name}", for requests and for passwords bound to that site.
+priv fn site_fill(mut grants: plugin.Grants, values: Vec<(str, str)>) {
+    for (name, origin) in values {
+        let entry = plugin.site_entry(origin)
+        for i in 0..grants.http.len() { if site_setting(grants.http[i]) == name { grants.http[i] = entry.clone() } }
+        for i in 0..grants.settings.len() {
+            for k in 0..grants.settings[i].sites.len() {
+                if site_setting(grants.settings[i].sites[k]) == name { grants.settings[i].sites[k] = entry.clone() }
+            }
+        }
+    }
+}
+
+priv fn site_fill_pack(mut pack: ExtPackSummary, prefs: plugin.host.PluginKv) {
+    pack.site_values = site_values(pack.wasm_grants, prefs)
+    site_fill(mut pack.wasm_grants, pack.site_values)
+}
+
+/// For a fresh scan of all packages. Only a package with such an entry has its settings read.
+priv fn site_fill_registry(home: str, mut reg: ExtRegistry) needs { std.sys.Fs } {
+    if home.is_empty() { return () }
+    for i in 0..reg.packs.len() {
+        if !reg.packs[i].wasm_grants.http.any(|entry: str| -> bool { !site_setting(entry).is_empty() }) { continue }
+        let path = plugin_kind_path(home, reg.packs[i].slug, .Settings)
+        let read = match (try std.sys.Fs.read_regular_bounded_nofollow(path, plugin.MAX_STORE_BYTES * 2)).ok() {
+            .Some(data) => ConfigRead.Text { text: bytes_into_str(data) }
+            .None => ConfigRead.Missing
+        }
+        site_fill_pack(mut reg.packs[i], plugin_kv_from_read(read))
+    }
+}
+
+/// A person entered another site: the package is read again with it, everything of it that runs ends, and it
+/// waits for a new approval, which names that site.
+priv fn site_changed(mut st: LauncherState, host: HostHandle, id: str) needs { AppServices, std.sys.Clock } {
+    for i in 0..st.catalog.exts.packs.len() {
+        if st.catalog.exts.packs[i].slug != id { continue }
+        let old = st.catalog.exts.packs[i].clone()
+        match plugin_reload_candidate(st, old) {
+            .Ok(local) => plugin_replace_pack(mut st.catalog.exts, i, local)
+            // Never go on with the old site: no entry is left that a request could match.
+            .Err(_) => st.catalog.exts.packs[i].wasm_grants.http = []
+        }
+        break
+    }
+    app_extension_deactivate(mut st, host, id)
+}
+
+/// What the launcher keeps for a setting: a pasted address becomes the site, "~" the home folder.
+priv fn plugin_clean_value(st: LauncherState, kind: plugin.InputKind, value: str) -> Result<str, str> {
+    let t = std.text.trim(value).clone()
+    if t.is_empty() { return .Ok(if kind is .Site | .File | .Folder { "" } else { value.clone() }) }
+    match kind {
+        .Site => {
+            let origin = plugin.site_origin(t)
+            if origin.is_empty() { .Err("Enter one address, such as photos.example.org") } else { .Ok(origin) }
+        }
+        .File | .Folder => {
+            if t == "~" || t.starts_with("~/") || t.starts_with("~\\") { t = "${st_user_home(st)}${t[1..t.len()]}" }
+            let full = if st.platform.is_windows() { windows_path_absolute(t) } else { t.starts_with("/") }
+            if full { .Ok(t) } else { .Err("Enter the full path, such as ~/Documents") }
+        }
+        _ => .Ok(value.clone())
+    }
+}

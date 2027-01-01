@@ -1,0 +1,113 @@
+/// The one door to talk_native.c. A talk travels as an HttpSpec with the method TALK through the Http service: it starts,
+/// is cancelled and comes back with the requests, and where Http.None is provided (demo, tests) nothing can be spoken to.
+namespace switchblade
+
+/// `Http.cancel` with this bit closes every line of the screen whose instance id is below it. Request ids count up from 1.
+priv const TALK_SCREEN: u64 = 0x8000_0000_0000_0000
+priv const TALK_HEAD: u64 = 16
+/// More than one talk may bring back, or a line may ask to have cleaned.
+priv const TALK_ROOM: u64 = 1_048_576
+/// The status of a line that asks to have what it heard cleaned of passwords (talk_native.c, TALK_ASKS).
+priv const TALK_ASKS: u16 = 1
+
+priv fn talk_send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool needs { ScriptImage } {
+    let owner: u64 = 0
+    let pin = ""
+    let raw = std.bytes.Bytes.new()
+    for h in spec.headers {
+        if h.name == "screen" { owner = std.num.parse_u64(h.value) ?? return false }
+        else if h.name == "certificate" { pin = h.value.clone() }
+        else if h.name == "secret" { talk_push(mut raw, 's', h.value) }
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(body.len())
+    for b in body { copy.push(b) }
+    let .Ok(steps) = plugin.host.talk_steps(copy, !spec.url.starts_with("ws")) else { return false }
+    for step in steps { talk_push(mut raw, if step.hear { 'h' } else { 't' }, step.text) }
+    let to = std.bytes.of_str(spec.url)
+    let known = std.bytes.of_str(pin)
+    ScriptImage.talk_send(host.raw, req_id, owner, spec.timeout_ms, to.view_of(), known.view_of(), raw.view_of()) == 1
+}
+
+priv fn talk_push(mut raw: std.bytes.Bytes, kind: u8, text: str) {
+    raw.push_byte(kind)
+    raw.push_u32_le(text.len().to_u32())
+    raw.push_str(text)
+}
+
+/// One text behind its length, and where the next begins.
+priv fn talk_frame(raw: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    if at + 4 > raw.len() { return .None }
+    let n = std.bytes.load_u32_le(raw, at).to_u64()
+    if n > raw.len() - at - 4 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in (at + 4)..(at + 4 + n) { out.push(raw[i]) }
+    .Some((move out, at + 4 + n))
+}
+
+/// A line that was told a password waits here until what it heard is cleaned; only then it compares.
+priv fn talk_cleaned(raw: [u8]) needs { ScriptImage } {
+    let at = TALK_HEAD
+    if at + 4 > raw.len() { return () }
+    let secrets_end = at + 4 + std.bytes.load_u32_le(raw, at).to_u64()
+    at += 4
+    let secrets: Vec<str> = []
+    while at < secrets_end {
+        let (form, next) = talk_frame(raw, at) ?? return ()
+        secrets.push(std.text.from_utf8_lossy(form.view_of()))
+        at = next
+    }
+    let (before, after_at) = talk_frame(raw, at) ?? return ()
+    let (after, pieces_at) = talk_frame(raw, after_at) ?? return ()
+    at = pieces_at
+    let pieces: Vec<Vec<u8>> = []
+    while at < raw.len() {
+        let (piece, next) = talk_frame(raw, at) ?? return ()
+        pieces.push(move piece)
+        at = next
+    }
+    let out = std.bytes.Bytes.new()
+    for piece in plugin.host.talk_clean(before, pieces, after, secrets) {
+        out.push_u32_le(piece.len().to_u32())
+        out.push_bytes(piece.view_of())
+    }
+    let _ = ScriptImage.talk_clean(std.bytes.load_u64_le(raw, 0), out.view_of())
+}
+
+priv fn talk_cancel(req_id: u64) -> bool needs { ScriptImage } {
+    (if req_id >= TALK_SCREEN { ScriptImage.talk_close(0, req_id - TALK_SCREEN) } else { ScriptImage.talk_close(req_id, 0) }) != 0
+}
+
+priv fn talk_drain(host: HostHandle, mut out: Vec<HttpEvent>) needs { ScriptImage } {
+    // Asked with no room first: a frame without an answer makes nothing.
+    let none: [u8; 1] = [0u8]
+    while out.len() < HTTP_DRAIN_MAX_FRAMES {
+        let size = ScriptImage.talk_drain(host.raw, mut none)
+        if size < TALK_HEAD || size > TALK_ROOM { return () }
+        let raw = Vec.zeroed_u8(size)
+        if ScriptImage.talk_drain(host.raw, mut raw) != size { return () }
+        if std.bytes.load_u32_le(raw.view_of(), 8).to_u16() == TALK_ASKS { talk_cleaned(raw.view_of()); continue }
+        out.push(talk_event(raw.view_of()) ?? return ())
+    }
+}
+
+/// The answer as the extension gets it: what was heard as a JSON list of texts, and how it went as status and header.
+priv fn talk_event(raw: [u8]) -> Option<HttpEvent> {
+    let note = std.bytes.load_u32_le(raw, 12).to_u64()
+    if note > raw.len() - TALK_HEAD { return .None }
+    let at = TALK_HEAD + note
+    let body = std.bytes.Bytes.new()
+    body.push_byte('[')
+    let first = true
+    while at + 4 <= raw.len() {
+        let n = std.bytes.load_u32_le(raw, at).to_u64()
+        if n > raw.len() - at - 4 { return .None }
+        if !first { body.push_byte(',') }
+        first = false
+        body.push_str(jstr(std.text.from_utf8_lossy(raw[(at + 4)..(at + 4 + n)])))
+        at += 4 + n
+    }
+    body.push_byte(']')
+    let said = std.text.from_utf8_lossy(raw[TALK_HEAD..(TALK_HEAD + note)])
+    .Some(HttpEvent { kind: .Response, status: std.bytes.load_u32_le(raw, 8).to_u16(), req_id: std.bytes.load_u64_le(raw, 0),
+        meta: if said.is_empty() { "" } else { "talk=$said\n" }, body })
+}

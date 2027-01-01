@@ -1,0 +1,185 @@
+namespace switchblade
+
+priv fn dpt_event(kind: u32, x: f32, y: f32) -> ui.HostEvent {
+    ui.HostEvent { kind, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), ..host_event_zero() }
+}
+
+priv fn dpt_timed(kind: u32, x: f32, y: f32, t_ns: u64) -> ui.HostEvent { ui.HostEvent { t_ns, ..dpt_event(kind, x, y) } }
+
+/// The fill of the answer at `r` in the last drawn frame.
+priv fn dpt_fill(vs: LauncherViewState, r: ui.Rect) -> f32 {
+    let q = vs.buffers.quads.find(|q: ui.QuadInst| -> bool { vt_rect(q.rect) == r }) ?? return -1.0
+    std.simd.f16x4.to_array(q.fill)[3].to_f32()
+}
+
+test "an answer of the launcher's question lights, is held, and counts when let go over it" {
+    provide { std.os.Libc, std.sys.Host, Arena, AppTest } {
+        let st = spoken_launcher(0)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.rt.quit_question = .Some(.Settings)
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        let r = control_dialog_layout(panel_quit_question(.Settings), vt_full(), vs.linux_keys).cancel
+        let (x, y) = (r.x + 10.0, r.y + 10.0)
+        // Let go beside the answer: the question stays.
+        for (kind, px) in [(ui.EV_MOVE, x), (ui.EV_DOWN, x), (ui.EV_MOVE, r.x - 40.0), (ui.EV_UP, r.x - 40.0)] {
+            app_dispatch_event(mut st, mut vs, host, dpt_event(kind, px, y), 10)
+            assert st.rt.quit_question is .Some
+        }
+        // A key pressed meanwhile takes the press back.
+        app_dispatch_event(mut st, mut vs, host, dpt_event(ui.EV_DOWN, x, y), 11)
+        assert vs.answer_down is .Some && st.rt.quit_question is .Some
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, a: KEY_TAB.to_i32(), ..host_event_zero() }, 12)
+        app_dispatch_event(mut st, mut vs, host, dpt_event(ui.EV_UP, x, y), 13)
+        assert st.rt.quit_question is .Some
+        app_dispatch_event(mut st, mut vs, host, dpt_event(ui.EV_DOWN, x, y), 14)
+        app_dispatch_event(mut st, mut vs, host, dpt_event(ui.EV_UP, x, y), 15)
+        assert st.rt.quit_question is .None && !st.should_quit
+    }
+}
+
+test "the red answer lights and is held, and a press never answers another question" {
+    provide { TextMeasure.Fixed } {
+        let vs = LauncherViewState.new()
+        let ask = DialogContent { title: "Delete “Beta” for good?", summary: "It can’t come back.", action: "Delete", danger: true }
+        let r = control_dialog_layout(ask, vt_full(), false).action
+        let fills: Vec<f32> = []
+        let dirty = false
+        for kind in [ui.EV_TICK, ui.EV_MOVE, ui.EV_DOWN] {
+            let _ = dialog_pointer(mut vs, dpt_event(kind, r.x + 10.0, r.y + 10.0), mut dirty)
+            ui.FrameBuffers.clear(mut vs.buffers)
+            let _ = control_dialog_draw(mut vs, .CancelFocused, ask, vt_full(), false)
+            fills.push(dpt_fill(vs, r))
+        }
+        assert dirty && fills[0] > 0.0 && fills[0] < fills[1] && fills[1] < fills[2]
+        let _ = control_dialog_draw(mut vs, .CancelFocused, DialogContent { title: "Delete “Alpha” for good?", ..ask }, vt_full(), false)
+        assert vs.answer_down is .None
+    }
+}
+
+test "the second half of a double click never gives the red answer it uncovered, but Cancel answers at once" {
+    provide { TextMeasure.Fixed } {
+        for danger in [true, false] {
+            let vs = LauncherViewState.new()
+            let dirty = false
+            let ask = DialogContent { title: "Stop vite?", summary: "It will stop.", action: "Stop", danger }
+            let l = control_dialog_layout(ask, vt_full(), false)
+            let (yes, no) = (dpt_event(ui.EV_DOWN, l.action.x + 4.0, l.action.y + 4.0), dpt_event(ui.EV_DOWN, l.cancel.x + 4.0, l.cancel.y + 4.0))
+            let _ = dialog_pointer(mut vs, ui.HostEvent { t_ns: 1_000_000_000, ..yes }, mut dirty)
+            let _ = control_dialog_draw(mut vs, .CancelFocused, ask, vt_full(), false)
+            assert dialog_pointer(mut vs, ui.HostEvent { t_ns: 1_300_000_000, ..yes }, mut dirty) is .None
+            assert vs.answer_down.is_some() == !danger
+            vs.answer_down = .None
+            for (ev, at) in [(no, 1_400_000_000u64), (yes, 1_700_000_000)] {
+                let _ = dialog_pointer(mut vs, ui.HostEvent { t_ns: at, ..ev }, mut dirty)
+                assert vs.answer_down is .Some
+                vs.answer_down = .None
+            }
+        }
+    }
+}
+
+/// The four questions whose red answer ends, drops or deletes something.
+@derive(Eq, Copy)
+priv enum DptAsk { Stop, Force, Quit, Clips }
+
+priv fn dpt_open(ask: DptAsk) -> LauncherState needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let st = spoken_launcher(0)
+    match ask {
+        .Stop | .Force => proc_review_begin(mut st, pm_ok(900, 1_000_000, 1), PM_ME, 0, 1, force: ask == .Force)
+        .Quit => {
+            st.overlay.actions.open = true
+            st.overlay.actions.alias_ed.active = true
+            st.overlay.actions.alias_ed.draft = "gh"
+            st.rt.quit_question = .Some(.Alias)
+        }
+        .Clips => {
+            st.mode = .Settings
+            st.overrides.clip_max_bytes = .Gb2
+            st.clipboard.max_bytes = .Gb2
+            st.clipboard.items = []
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            for i in 0..2 { assert ClipboardHistory.record_image_sized(mut st.clipboard, "/fixture/s$i.png", 100, 100, 400_000_000, now_epoch_s()) }
+            app_clip_change(mut st, HostHandle { raw: 0 }, .Step { row: .ClipMaxBytes, forward: false }, 1)
+        }
+    }
+    app_begin_event_batch(mut st)
+    st
+}
+
+/// What is left after an answer: whether a question stands, what was decided and what the person is told.
+priv fn dpt_left(st: LauncherState) -> str {
+    "${proc_review_open(st)} ${st.live.review.flow.phase == .Listed} ${st.live.review.asked_ns} ${st.rt.quit_question is .Some} ${st.should_quit} ${clip_review_open(st)} ${undo_wait_open(st)} ${st.overlay.toast}"
+}
+
+test "a press on the red answer does what its shortcut does, and let go elsewhere it does nothing" {
+    provide { std.os.Libc, std.sys.Host, Arena, AppTest } {
+        let wrong: Vec<str> = []
+        for (ask, name) in [(DptAsk.Stop, "stop"), (.Force, "force"), (.Quit, "quit"), (.Clips, "clips")] {
+            let host = HostHandle { raw: 0 }
+            let (st, by_key) = (dpt_open(ask), dpt_open(ask))
+            let (vs, other) = (LauncherViewState.new(), LauncherViewState.new())
+            app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+            let asked = dpt_left(st)
+            let r = vs.answers.action
+            assert vs.answers.shown && r.w > 0.0
+            let (x, y) = (r.x + 10.0, r.y + 10.0)
+            for (kind, px) in [(ui.EV_MOVE, x), (ui.EV_DOWN, x), (ui.EV_MOVE, r.x - 4.0), (ui.EV_UP, r.x - 4.0)] {
+                app_dispatch_event(mut st, mut vs, host, dpt_event(kind, px, y), 20)
+                assert dpt_left(st) == asked
+            }
+            for kind in [ui.EV_MOVE, ui.EV_DOWN, ui.EV_UP] { app_dispatch_event(mut st, mut vs, host, dpt_event(kind, x, y), 20) }
+            app_dispatch_event(mut by_key, mut other, host, ui.HostEvent { kind: ui.EV_KEY, a: KEY_RETURN.to_i32(), mods: MOD_CMD, ..host_event_zero() }, 20)
+            assert dpt_left(by_key) != asked
+            if dpt_left(st) != dpt_left(by_key) { wrong.push(name.clone()) }
+        }
+        assert std.text.join(wrong, " ") == ""
+    }
+}
+
+test "a screen reader's press on an answer does what the pointer does" {
+    provide { std.os.Libc, std.sys.Host, Arena, AppTest } {
+        for answer in [1u64, 2] {
+            let st = dpt_open(.Quit)
+            let vs = LauncherViewState.new()
+            app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+            let id = LIT_AX_DIALOG + answer
+            let press = ui.HostEvent { kind: ui.EV_A11Y_ACTION, mods: ui.A11Y_ACT_PRESS, a: id.to_u32().to_i32(), b: (id >> 32).to_u32().to_i32(), ..host_event_zero() }
+            app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, press, 20)
+            assert st.rt.quit_question is .None && st.should_quit == (answer == 2)
+        }
+    }
+}
+
+test "Tab reaches the red answer of the launcher's question, and Return there closes it" {
+    provide { std.os.Libc, std.sys.Host, Arena, AppTest } {
+        let st = dpt_open(.Quit)
+        let (vs, host) = (LauncherViewState.new(), HostHandle { raw: 0 })
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        for reached in [true, false, true] {
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, a: KEY_TAB.to_i32(), ..host_event_zero() }, 20)
+            app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+            assert vs.answers.reached == reached && st.rt.quit_question is .Some
+        }
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_KEY, a: KEY_RETURN.to_i32(), ..host_event_zero() }, 21)
+        assert st.rt.quit_question is .None && !st.should_quit
+    }
+}
+
+test "the second half of a double click on an answer gives no later question's answer and presses nothing under it" {
+    provide { TextMeasure.Fixed } {
+        let vs = LauncherViewState.new()
+        let dirty = false
+        let ask = DialogContent { title: "Delete 2 clips?", summary: "Pinned clips stay.", action: "Delete clips", danger: true }
+        let r = control_dialog_layout(ask, vt_full(), false).action
+        let (x, y) = (r.x + 4.0, r.y + 4.0)
+        let _ = control_dialog_draw(mut vs, .CancelFocused, ask, vt_full(), false)
+        assert dialog_pointer(mut vs, dpt_timed(ui.EV_DOWN, x, y, 1_000_000_000), mut dirty) is .None
+        assert dialog_pointer(mut vs, dpt_timed(ui.EV_UP, x, y, 1_050_000_000), mut dirty) is .Some
+        let _ = control_dialog_draw(mut vs, .CancelFocused, DialogContent { title: "Delete 3 clips?", ..ask }, vt_full(), false)
+        assert dialog_pointer(mut vs, dpt_timed(ui.EV_DOWN, x, y, 1_200_000_000), mut dirty) is .None && vs.answer_down is .None
+        vs.answers.shown = false
+        assert dialog_pointer(mut vs, dpt_timed(ui.EV_DOWN, x, y, 1_300_000_000), mut dirty) is .None
+        assert dialog_pointer(mut vs, dpt_timed(ui.EV_DOWN, x, y, 1_800_000_000), mut dirty) is .Some
+    }
+}

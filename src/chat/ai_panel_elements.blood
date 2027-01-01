@@ -1,0 +1,219 @@
+/// Mirror the visible question and its choices in the native element tree. Never
+/// expose the user's prompt, command, answer, tool name or toast to a redacted client.
+namespace switchblade
+
+priv const AI_DENY_ONLY: str = "Can’t show the whole request. Only Deny is available."
+
+/// Name the offending code point without emitting it into the text run.
+/// Avoid exposing it to redacted clients, just like the rest of the command.
+priv fn ai_deny_reason(chat: ChatState) -> str {
+    if ai_has_command(chat) && chat.question.command.len() <= AI_REVIEW_BYTES {
+        if ai_first_hidden(chat.question.command) is .Some(cp) {
+            return ai_hidden_reason(cp, "the request")
+        }
+    }
+    if ai_hidden_name(chat) is .Some(cp) { return ai_hidden_reason(cp, "the name") }
+    AI_DENY_ONLY.clone()
+}
+
+priv fn ai_hidden_reason(cp: u32, place: str) -> str {
+    let hex = std.bytes.Bytes.with_capacity(8)
+    hex.push_hex(cp.to_u64(), 4, std.enc.Case.Upper)
+    "Hidden character U+${bytes_into_str(hex)} in $place. Only Deny is available."
+}
+
+priv fn ai_choice_shortcut(kind: AiPanel, index: u64, platform: Platform) -> str {
+    let mod = if platform.is_macos() { "Cmd+" } else { "Ctrl+" }
+    let key = if platform.is_macos() { "Return" } else { "Enter" }
+    if index == 0 { return key }
+    if kind == AiPanel.Offline { return if index == 1 { "${mod}M" } else { "${mod}," } }
+    if index == 1 { "$mod$key" } else { "${mod}Shift+$key" }
+}
+
+/// Keyboard and native inspector target the first visible Copy pill. Other
+/// blocks become the target as their predecessors scroll out of view.
+priv fn chat_first_copyable_fence(chat: ChatState, sy: f32) -> Option<u32> {
+    let top = chat_viewport_top(chat)
+    for fence in chat.fences {
+        let r = chat_fence_copy_rect(fence, top, sy)
+        if r.y >= CHAT_VP_BOTTOM { break () }
+        if r.bottom() > top && fence.code.len() > 0 { return .Some(fence.idx) }
+    }
+    .None
+}
+
+priv fn chat_fence_elements(st: LauncherState, mut els: Vec<UiElement>) {
+    let top = chat_viewport_top(st.chat)
+    let first = chat_first_copyable_fence(st.chat, st.chat.scroll_y)
+    for fence in st.chat.fences {
+        let r = chat_fence_copy_rect(fence, top, st.chat.scroll_y)
+        if r.y >= CHAT_VP_BOTTOM { break () }
+        if r.bottom() <= top { continue }
+        let key = if first != Option<u32>.Some(fence.idx) { "" } else if st.platform.is_macos() { "Cmd+Option+C" } else { "Ctrl+Alt+C" }
+        els.push(UiElement { ref_id: "chat:fence_copy:${fence.idx}", role: UiRole.Button, label: "Copy code",
+            rect: r, shortcut: key, disabled: fence.code.len() == 0 })
+    }
+}
+
+/// Where the newest answer stands, at its status line. Only the state, so nothing private.
+priv fn chat_standing_element(chat: ChatState, mut els: Vec<UiElement>) {
+    let label = chat_standing(chat).label()
+    if label.len() == 0 || chat.cards.len() == 0 { return () }
+    let y = chat_viewport_top(chat) + CHAT_VP_PAD_TOP + chat.cards[chat.cards.len() - 1].bot_y - snap_scroll_y(chat.scroll_y) + CHAT_STATUS_TOP
+    if y < chat_viewport_top(chat) || y + CHAT_STATUS_TEXT_H > CHAT_VP_BOTTOM { return () }
+    els.push(UiElement { ref_id: "chat:status", role: UiRole.SectionHeader, label, rect: ui.Rect.new(SPINE_X, y, 180.0, CHAT_STATUS_TEXT_H), interactive_override: .Some(false) })
+}
+
+priv fn ai_panel_elements(st: LauncherState, vs: LauncherViewState, redact: bool, mut els: Vec<UiElement>) needs { TextMeasure } {
+    let panel = ai_panel(st.chat)
+    let mod = if st.platform.is_macos() { "Cmd+" } else { "Ctrl+" }
+    let model = ai_model_hit(st.chat, panel, vs.linux_keys)
+    if chat_uses_oc(st.chat) && model.w > 0.0 {
+        els.push(UiElement { ref_id: "ai:model", role: UiRole.Button, label: "Choose model", rect: model, shortcut: "${mod}M" })
+    }
+    let chat = st.chat
+    if panel != AiPanel.Offline && chat.turns.len() > 0 {
+        let answer = if redact { REDACTED_CLIP } else { ChatState.last_assistant_text(chat) }
+        let prompt = if redact { REDACTED_CLIP } else { chat.turns[chat.turns.len() - 1].user_prompt.clone() }
+        let dismiss = chat_chip_dismiss_rect(chat)
+        if panel == AiPanel.Permission && dismiss.w > 0.0 { els.push(UiElement { ref_id: "chat:chip_dismiss", role: UiRole.Button, label: "Dismiss context", rect: dismiss }) }
+        els.push(UiElement { ref_id: "ai:answer", role: UiRole.SectionHeader, label: prompt, value: answer,
+            rect: ui.Rect.new(SPINE_X, 69.0, PANEL_W - 2.0 * SPINE_X, 20.0), interactive_override: .Some(false) })
+    }
+    let toast = if panel == AiPanel.Permission { ai_toast(st) } else { st.overlay.toast.clone() }
+    let status = if redact { "" } else if toast.len() > 0 { toast }
+        else if panel == AiPanel.Offline { AI_OFFLINE_TITLE }
+        else if panel == AiPanel.Permission && ai_has_words(st) && !chat.review_answer { AI_ANSWER_FIRST } else { "" }
+    if status.len() > 0 {
+        let note = ai_note(vs, st, panel)
+        let at = if note.words.len() > 0 { note.rect } else if panel == AiPanel.Permission || ChatState.is_live(chat) { chat_said_rect(status, panel == AiPanel.Transcript && chat_latest_on(chat)) }
+            else { ui.Rect.new(ROOT_SPINE_X, ROOT_CAP_Y, 180.0, 20.0) }
+        els.push(UiElement { ref_id: "ai:status", role: UiRole.SectionHeader, label: status,
+            rect: at, interactive_override: .Some(false) })
+    }
+    for hit in vs.footer_hits {
+        let key = match hit.label {
+            "Stop" => "${mod}."
+            "Read full answer" => "${mod}Y"
+            "Copy command" => "${mod}C"
+            "Back" => "Escape"
+            "Open in OpenCode" => "${mod}J"
+            _ => ""
+        }
+        if key.len() > 0 { els.push(UiElement { ref_id: "ai:footer:${hit.label}", role: UiRole.Button, label: hit.label.clone(), shortcut: key, rect: hit.rect }) }
+    }
+    if chat.review_answer && panel != AiPanel.Offline { chat_fence_elements(st, mut els) }
+    if chat.review_answer { return () }
+    if panel == AiPanel.Permission {
+        let q = chat.question
+        let action = if ai_hidden_name(chat) is .Some { "Tool" } else if q.summary.len() > 0 { q.summary.clone() } else { chat.pending_perm_action.clone() }
+        let label = if redact { REDACTED_CLIP } else if ai_command_fits(chat) {
+            let prefix = if q.target { "For" } else { "Runs" }
+            "Needs your OK: $action. $prefix ${q.command}${q.impact}"
+        } else { "Needs your OK: $action. ${ai_deny_reason(chat)}" }
+        let block = ai_request_rect(vs.ai_review)
+        let count = ai_review_counter(vs.ai_review)
+        let hint = if count.len() > 0 && !ai_review_ready(vs) { "$count. $AI_READ_MORE" } else { count.clone() }
+        els.push(UiElement { ref_id: "ai:question", role: UiRole.SectionHeader, label, value: hint, scrollable: vs.ai_review.total > AI_PAGE,
+            rect: ui.Rect.new(ROOT_ICON_X, block.y, block.right() - ROOT_ICON_X, block.h), interactive_override: .Some(false) })
+    }
+    let words = panel == AiPanel.Permission && ai_has_words(st)
+    for i in 0..3 {
+        let unavailable = ai_row_disabled(chat, panel, i, vs.linux_keys)
+        let disabled = unavailable || (panel == AiPanel.Permission && (ai_checking(st) is .Some || i > 0 && !ai_review_ready(vs)))
+        let label = if unavailable && i > 0 { ai_unavailable(i) }
+            else if redact && panel == AiPanel.Permission && i > 0 { if i == 1 { "Allow once" } else { "Always allow for this tool" } }
+            else { ai_row_label(chat, panel, i) }
+        els.push(UiElement { ref_id: "ai:choice:$i", role: UiRole.Button, label, selected: i == 0 && !disabled && !words && !st.overlay.actions.open,
+            parent_ref: if panel == AiPanel.Permission { "ai:question" } else { "" }, rect: ai_row_rect(vs.ai_review, panel, i),
+            value: if disabled && !unavailable && ai_checking(st) is .None { AI_READ_MORE.clone() } else { "" },
+            disabled, shortcut: if disabled || i == 0 && words { "" } else { ai_choice_shortcut(panel, i, st.platform) } })
+    }
+}
+
+/// The parts of a question in the tree of a screen reader, by id from LIT_AX_ASK.
+priv const LIT_AX_ASK: u64 = 0x4b53_4153_4b00_0000
+priv const LIT_ASK_TITLE: u64 = 0
+priv const LIT_ASK_RUNS: u64 = 1
+priv const LIT_ASK_PAGE: u64 = 2
+priv const LIT_ASK_NOTE: u64 = 3
+priv const LIT_ASK_ROWS: u64 = 4
+priv const LIT_ASK_END: u64 = 7
+
+@budget(max_heap_allocs: 0)
+priv fn lit_ask_node(id: u64) -> bool { id >= LIT_AX_ASK && id < LIT_AX_ASK + LIT_ASK_END }
+
+/// The question stands on the page, with its three answers.
+priv fn lit_asks(st: LauncherState) -> bool {
+    st.mode is .Chat && !st.chat.picker.open && !st.chat.review_answer && ai_panel(st.chat) == AiPanel.Permission
+}
+
+/// What a part says. Made when it is sent and never kept: the command and the names are the person's own.
+priv fn lit_ask_words(vs: LauncherViewState, st: LauncherState, part: u64) -> str {
+    let chat = st.chat
+    let q = chat.question
+    match part {
+        LIT_ASK_TITLE => ai_question_heading(chat)
+        LIT_ASK_RUNS => if ai_command_fits(chat) { "${if q.target { "For" } else { "Runs" }} ${q.command}${q.impact}" } else { ai_deny_reason(chat) }
+        LIT_ASK_PAGE => {
+            let count = ai_review_counter(vs.ai_review)
+            if count.is_empty() || ai_review_ready(vs) { count } else { "$count. $AI_READ_MORE" }
+        }
+        LIT_ASK_NOTE => vs.ai_note.clone()
+        _ => if ai_row_shut(vs, part - LIT_ASK_ROWS) && !ai_command_fits(chat) && part > LIT_ASK_ROWS { ai_unavailable(part - LIT_ASK_ROWS) } else { ai_row_label(chat, .Permission, part - LIT_ASK_ROWS) }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_row_shut(vs: LauncherViewState, i: u64) -> bool { (vs.ai_rows_off >> i.to_u8()) & 1 != 0 }
+
+/// The keys an answer has now. None for one that is off, and none for Deny with words in the field.
+priv fn lit_ask_keys(vs: LauncherViewState, st: LauncherState, part: u64) -> str {
+    if part < LIT_ASK_ROWS || ai_row_shut(vs, part - LIT_ASK_ROWS) || (part == LIT_ASK_ROWS && ai_has_words(st)) { return "" }
+    ai_row_keys(.Permission, part - LIT_ASK_ROWS, false)
+}
+
+priv fn lit_ask_push(mut vs: LauncherViewState, st: LauncherState, part: u64, rect: ui.Rect, role: ui.slab.Role) {
+    let words = lit_ask_words(vs, st, part)
+    if words.is_empty() { return () }
+    vs.lit_nodes.push(LitElement {
+        id: LIT_AX_ASK + part, parent: 0, rect, label: "", role, action_title: std.hash.fnv1a(words),
+        detail: .Some(std.hash.fnv1a(lit_ask_keys(vs, st, part))), disabled: part >= LIT_ASK_ROWS && ai_row_shut(vs, part - LIT_ASK_ROWS),
+    })
+}
+
+/// The page of a question from its top to its end: the way to the whole answer, what is asked, what it runs, how much of
+/// it is in view, and the three answers. What stands in the footer follows (lit_collect_footer).
+priv fn lit_collect_ask(mut vs: LauncherViewState, st: LauncherState) {
+    let block = ai_request_rect(vs.ai_review)
+    for i: u64 in 0..vs.footer_hits.len() { if vs.footer_hits[i].rect.bottom() <= block.y + 4.0 { lit_push_hit(mut vs, i) } }
+    lit_ask_push(mut vs, st, LIT_ASK_TITLE, block.with_h(AI_LINE), .Heading)
+    lit_ask_push(mut vs, st, LIT_ASK_RUNS, block.offset(0.0, AI_LINE).with_h(block.h - AI_LINE), .Label)
+    if vs.ai_review.total > AI_PAGE { lit_ask_push(mut vs, st, LIT_ASK_PAGE, block.offset(0.0, block.h - AI_LINE).with_h(AI_LINE), .Label) }
+    for i: u64 in 0..vs.footer_hits.len() {
+        let r = vs.footer_hits[i].rect
+        if r.bottom() > block.y + 4.0 && r.bottom() < FOOTER_TOP { lit_push_hit(mut vs, i) }
+    }
+    for i: u64 in 0..3 {
+        let row = ai_row_rect(vs.ai_review, .Permission, i)
+        lit_ask_push(mut vs, st, LIT_ASK_ROWS + i, row, .Button)
+        if i == vs.ai_note_row { lit_ask_push(mut vs, st, LIT_ASK_NOTE, row.offset(row.w * 0.5, 0.0).with_w(row.w * 0.5), .Label) }
+    }
+}
+
+/// A screen reader presses a button of Ask AI: the same as a click in the middle of it, with the same guards. An answer
+/// that is off, or a question that is not the one on the page any more, answers nothing.
+priv fn ask_access_press(vs: LauncherViewState, st: LauncherState, ev: ui.HostEvent) -> Option<ui.HostEvent> {
+    if ev.kind != ui.EV_A11Y_ACTION || ev.mods != ui.A11Y_ACT_PRESS || !(st.mode is .Chat) || !lit_panel_visible(st) || st.overlay.actions.open { return .Some(ev) }
+    let id = ui.a11y_event_id(ev).bits
+    let answer = lit_ask_node(id)
+    if !answer && !(id >= LIT_AX_FOOTER && id - LIT_AX_FOOTER < vs.footer_hits.len()) { return .Some(ev) }
+    if answer && (!lit_asks(st) || !ai_sight_holds(st, vs)) { return .None }
+    for el in vs.lit_sent {
+        if el.id != id { continue }
+        if !(el.role is .Button) || el.disabled { return .None }
+        let r = el.rect
+        return .Some(ui.HostEvent { kind: ui.EV_DOWN, a: ((r.x + r.w * 0.5) * 16.0).to_i32(), b: ((r.y + r.h * 0.5) * 16.0).to_i32(), t_ns: ev.t_ns, ..host_event_zero() })
+    }
+    .None
+}

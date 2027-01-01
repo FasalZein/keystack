@@ -1,0 +1,136 @@
+/// Many clips and long clips: one delete, a Clear and its Undo look at each clip once, a second draw of a
+/// long clip measures nothing, and every picture that encryption kept from being read is read after it.
+namespace switchblade
+
+priv fn cm_ms(since: u64) -> u64 { (std.perf.now_ns() - since) / 1_000_000 }
+
+test "deleting one of 25,000 clips, and a Clear with its Undo, take no walk per clip" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-many")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, ch_raw(25_000, 0))
+            let st = ch_start(home, .Unlimited)
+            let prev = st.clipboard.clone()
+            assert ClipboardHistory.delete_at(mut st.clipboard, prev.items[24_000].id, 10)
+            let t0 = std.perf.now_ns()
+            let gone = clip_removal_of(prev, st.clipboard)
+            let walk = cm_ms(t0)
+            assert gone.kept.len() == 1 && gone.kept[0].at == 24_000 && gone.kept[0].entry.text == "row-24000"
+            st.clipboard = prev.clone()
+            let t1 = std.perf.now_ns()
+            assert app_clip_delete_kept(mut st, prev.items[24_000].id, 1_000_000)
+            let one = cm_ms(t1)
+            app_clip_bring_back(mut st, clip_removal_of(prev, st.clipboard), 2_000_000)
+            assert st.clipboard.items.len() == 25_000 && st.clipboard.items[24_000].text == "row-24000"
+            let t2 = std.perf.now_ns()
+            assert app_clear_unpinned_clips(mut st, 3_000_000) == .Some(25_000)
+            let clear = cm_ms(t2)
+            let t3 = std.perf.now_ns()
+            app_clip_bring_back(mut st, clip_removal_of(prev, ClipboardHistory.new()), 4_000_000)
+            let back = cm_ms(t3)
+            assert st.clipboard.items.len() == 25_000 && st.clipboard.items[24_999].text == "row-24999"
+            std.sys.Stdio.eprintln("25,000 clips: what one delete took $walk ms, delete $one ms, clear $clear ms, undo $back ms")
+            assert walk < 100
+            assert clear < 3_000 && back < 3_000
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cm_hidden(mut vs: LauncherViewState, text: str) -> u64 needs { TextMeasure } {
+    clip_preview_hidden_lines_cached(mut vs, text, 10, 52, SPLIT_DETAIL_W, TYPE_BODY, 0)
+}
+
+/// What launcher_frame_begin empties before every draw: words and quads never pile up from frame to frame.
+priv fn cm_frame_begin(mut vs: LauncherViewState) {
+    ui.FrameBuffers.clear(mut vs.buffers)
+    vs.icons.clear()
+    vs.text.clear()
+}
+
+test "a long clip is measured for its hidden lines once, not on each draw" {
+    provide { std.sys.Host, AppTest } {
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } {
+            let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+            defer { host_close(panel) }
+            let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+            let vs = LauncherViewState.new()
+            let text = std.text.repeat("\u{6587}\u{5b57}\u{5316}\u{3051} ", 20_000)
+            let clip = clip_make_entry(ClipId { raw: 1 }, text, 100)
+            let _ = view_text_w("warm", TYPE_BODY, 0)
+            let t0 = std.perf.now_ns()
+            vm_emit_clip_preview_pane(mut vs, clip, false, false, 1000, full)
+            let first = std.perf.now_ns() - t0
+            let t1 = std.perf.now_ns()
+            for _ in 0..10u64 {
+                cm_frame_begin(mut vs)
+                vm_emit_clip_preview_pane(mut vs, clip, false, false, 1000, full)
+            }
+            let next = (std.perf.now_ns() - t1) / 10
+            let cat = CatalogIndex.new()
+            let deck = ui.Rect { x: 0.0, y: 0.0, w: 360.0, h: 190.0 }
+            deck_emit_card(mut vs, clip, cat, 1, deck, full, LAYER_OV, true, true, 0.0, 0.0, 1.0, 1000, 0.0, full)
+            let t2 = std.perf.now_ns()
+            for _ in 0..10u64 {
+                cm_frame_begin(mut vs)
+                deck_emit_card(mut vs, clip, cat, 1, deck, full, LAYER_OV, true, true, 0.0, 0.0, 1.0, 1000, 0.0, full)
+            }
+            let card = (std.perf.now_ns() - t2) / 10
+            let hidden = cm_hidden(mut vs, text)
+            assert hidden == clip_preview_hidden_lines_w(text, 10, 52, SPLIT_DETAIL_W, TYPE_BODY, 0) && hidden > 1_000
+            std.sys.Stdio.eprintln("260 KB of Japanese: first draw ${first / 1000} us, next ${next / 1000} us, deck card ${card / 1000} us")
+            assert next * 5 < first && card * 5 < first
+        }
+    }
+}
+
+test "every picture encryption kept from being read is asked for, as the answers land, by the rules of that moment" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore, OcrLogLive, OcrRecordLookup } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.platform = Platform.MacOS
+            st.overrides.image_text = true
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            for i: u64 in 0..80 {
+                assert ClipboardHistory.record_image_sized(mut st.clipboard, "/demo/p$i.png", 64, 64, 100, 1000 + i.to_i64())
+            }
+            ocr_auto_read_skipped(mut st, host)
+            let asked = OcrLog.take()
+            assert asked.len() == 32 && asked[0] == "/demo/p79.png"
+            // One gives nothing to keep; the others get a text.
+            for p in asked {
+                assert ocr_auto_take(mut st, p)
+                let _ = ocr_auto_land(mut st, p, if p == "/demo/p79.png" { "" } else { "some text" })
+                ocr_auto_read_next(mut st, host)
+            }
+            let more = OcrLog.take()
+            assert more.len() == 32 && more[0] == "/demo/p47.png"
+            // Encryption goes on again: nothing more is asked for, and no late text is kept.
+            st.overrides.clip_encrypt = true
+            for p in more {
+                assert ocr_auto_take(mut st, p)
+                assert !ocr_auto_land(mut st, p, "private text")
+                ocr_auto_read_next(mut st, host)
+            }
+            assert OcrLog.take().len() == 0
+            st.overrides.clip_encrypt = false
+            ocr_auto_read_skipped(mut st, host)
+            let left = OcrLog.take()
+            while !left.is_empty() {
+                for p in left {
+                    let _ = ocr_auto_take(mut st, p)
+                    let _ = ocr_auto_land(mut st, p, "some text")
+                    ocr_auto_read_next(mut st, host)
+                }
+                left = OcrLog.take()
+            }
+            let unread: u64 = 0
+            for e in st.clipboard.items { if !e.ocr_done { unread += 1 } }
+            assert unread == 1 && st.overlay.ocr_auto.is_empty() && st.overlay.ocr_auto_later.is_empty()
+        }
+    }
+}

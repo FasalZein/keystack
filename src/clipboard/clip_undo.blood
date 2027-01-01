@@ -1,0 +1,288 @@
+/// Undo for a deleted clip and a cleared Paste Deck (undo_offer.blood): the deleted entries stay in
+/// memory only while their toast shows, with their place, pin, name, picture and rich forms. Their
+/// picture files stay on disk meanwhile (they were there) and go to the ordinary unlink when the toast
+/// ends. Nothing new is written for them; bringing one back saves the history as before the delete.
+namespace switchblade
+
+/// One deleted clip and where it stood.
+pub struct KeptClip {
+    pub at: u64
+    pub entry: ClipEntry
+    /// Its place in the Paste Deck, when it was queued.
+    pub stack_at: Option<u64> = .None
+}
+
+/// What one removal of clips took, for Undo: the clips with their places, the rows this version
+/// keeps but cannot show, and the picture files held from the unlink.
+pub struct ClipRemoval {
+    pub kept: Vec<KeptClip> = []
+    pub rows: Vec<str> = []
+    /// The `#cleared` spans a Delete since noted, and the marks for a file beside (clip_gone.blood): taken back with its clips.
+    pub spans: Vec<str> = []
+    pub files: Vec<str> = []
+    /// How much its pictures weigh (CLIP_UNDO_MAX_BYTES).
+    pub bytes: u64 = 0
+}
+
+/// Pictures over this are not held for Undo: the removal is final and its question says so.
+pub const CLIP_UNDO_MAX_BYTES: u64 = 64 * 1024 * 1024
+
+/// Whether the unpinned clips of `h` (what Clear deletes) hold more pictures than Undo keeps.
+pub fn clip_undo_too_big(h: ClipboardHistory) -> bool {
+    let n: u64 = 0
+    for e in h.items { if !e.pinned { n += e.image_bytes } }
+    n > CLIP_UNDO_MAX_BYTES
+}
+
+/// Delete clip `id` and keep it for Undo; false when it is gone or the save fails (nothing changed).
+pub fn app_clip_delete_kept(mut st: LauncherState, id: ClipId, now_ns: u64) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    // Older clips that can be read again come in first: the delete and its Undo then hold for them too.
+    if !clip_beside_first(mut st, now_ns) { return false }
+    let prev = st.clipboard.clone()
+    if !ClipboardHistory.delete_at(mut st.clipboard, id, now_epoch_s()) { return false }
+    let gone = clip_removal_of(prev, st.clipboard)
+    if !app_commit_clipboard(mut st, move prev, now_ns) { return false }
+    app_clip_offer_removal(mut st, move gone, "Deleted clip", now_ns)
+    app_refresh_clip_keep(mut st, .None)
+    app_clamp_clip_selection(mut st)
+    true
+}
+
+/// What a step took from `prev` to get to `next`. Work it out before the save: the save joins the file, and
+/// a clip that another running copy deleted for good leaves the list there too. It must not come back.
+pub fn clip_removal_of(prev: ClipboardHistory, next: ClipboardHistory) -> ClipRemoval {
+    let gone = ClipRemoval {}
+    // One look at each list: a history can hold many thousand clips.
+    let left: Set<u64> = Set.new()
+    for e in next.items { let _ = left.insert(e.id.raw.to_u64()) }
+    for i: u64 in 0..prev.items.len() {
+        let e = prev.items[i]
+        if left.contains(e.id.raw.to_u64()) { continue }
+        gone.bytes += e.image_bytes
+        gone.kept.push(KeptClip { at: i, entry: e.clone(), stack_at: clip_stack_index(prev.paste_stack, e.id) })
+        clip_queue_entry_files(mut gone.files, e)
+    }
+    let rows: Map<str, bool> = Map.with_capacity(next.kept_rows.len() * 2)
+    for row in next.kept_rows { rows.insert_str_view(row, true) }
+    for row in prev.kept_rows { if !rows.contains_str(row) { gone.rows.push(row.clone()) } }
+    for row in next.cleared { if !prev.cleared.contains(row) { gone.spans.push(row.clone()) } }
+    for i: u64 in prev.gone.len()..next.gone.len() { gone.spans.push(next.gone[i].clone()) }
+    gone
+}
+
+/// After a saved removal: offer Undo for `gone` (count only in `message`), holding its pictures from
+/// the unlink; over CLIP_UNDO_MAX_BYTES of pictures nothing is kept. Then unlinks the rest.
+pub fn app_clip_offer_removal(mut st: LauncherState, move gone: ClipRemoval, message: str, now_ns: u64) needs { Store } {
+    if gone.bytes > CLIP_UNDO_MAX_BYTES || gone.kept.is_empty() && gone.rows.is_empty() {
+        app_unlink_evicted_clip_files(mut st)
+        app_set_toast(mut st, message, now_ns)
+        return ()
+    }
+    // Keep these pictures out of the unlink while Undo can bring them back.
+    st.clipboard.evicted_image_paths.retain(|p: str| -> bool { !gone.files.contains(p) })
+    app_unlink_evicted_clip_files(mut st)
+    undo_offer(mut st, UndoKept.Clips { gone }, message, now_ns)
+}
+
+priv fn clip_stack_index(stack: Vec<ClipId>, id: ClipId) -> Option<u64> {
+    for i: u64 in 0..stack.len() { if stack[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the history would refuse `e` now: off, or its text or source is ignored.
+priv fn clip_undo_refused(st: LauncherState, e: ClipEntry) -> bool {
+    screen_off(st.overrides.parts, .Clipboard) || clip_should_skip_text(st.overrides, e.text)
+        || clip_should_skip_source(st.overrides, e.src_bundle, e.src_name)
+}
+
+/// What the list holds, so putting many clips back looks at each row once.
+priv struct ClipsThere {
+    ids: Set<u64>
+    same: Map<str, bool>
+}
+
+priv fn clips_there(h: ClipboardHistory) -> ClipsThere {
+    let there = ClipsThere { ids: Set.new(), same: Map.with_capacity(h.items.len() * 2) }
+    for e in h.items { clips_there_add(mut there, e) }
+    there
+}
+
+priv fn clips_there_add(mut there: ClipsThere, e: ClipEntry) {
+    let _ = there.ids.insert(e.id.raw.to_u64())
+    there.same.insert(clip_same_key(e), true)
+}
+
+/// Equal for two clips exactly when [[clip_same_as]] takes one for the other.
+priv fn clip_same_key(e: ClipEntry) -> str { if e.kind is .Image { "i${e.image_path}" } else { "t${e.text}" } }
+
+/// The clip in `h` that shows the same text or picture as `e`.
+priv fn clip_same_as(h: ClipboardHistory, e: ClipEntry) -> Option<u64> {
+    if e.kind is .Image { clip_find_image(h.items, e.image_path) } else { clip_find_text(h.items, e.text) }
+}
+
+/// The words of `k` were copied again with other formatting (or a file clip's path as formatted text): one row
+/// cannot hold both, and the newer one stays.
+priv fn clip_newer_form(row: ClipEntry, k: ClipEntry) -> bool {
+    if k.files && !row.files { return clip_has_rich(row) }
+    !k.rtf.is_empty() && !row.rtf.is_empty() && k.rtf != row.rtf || !k.html.is_empty() && !row.html.is_empty() && k.html != row.html
+}
+
+/// Gives `row` the formatting or files of `k` that it lacks, unless it has newer formatting. True when it lacked one.
+priv fn clip_give_form(mut row: ClipEntry, k: ClipEntry) -> bool {
+    if clip_newer_form(row, k) { return false }
+    let changed = false
+    if k.files && !row.files { clip_mark_files(mut row); changed = true }
+    if !k.rtf.is_empty() && row.rtf.is_empty() { row.rtf = k.rtf.clone(); changed = true }
+    if !k.html.is_empty() && row.html.is_empty() { row.html = k.html.clone(); changed = true }
+    changed
+}
+
+/// The deleted clip `k` was copied again meanwhile: row `i` stays the only one and gets back its pin, its
+/// name, its place in the Paste Deck, and its formatting or files unless the row has newer formatting. It
+/// stays for good when `k` did. True when it lacked one of them.
+priv fn clip_give_back(mut h: ClipboardHistory, i: u64, k: KeptClip) -> bool {
+    let changed = false
+    if !k.entry.temporary && h.items[i].temporary { h.items[i].temporary = false; h.items[i].expires_s = 0; changed = true }
+    if k.entry.pinned && !h.items[i].pinned { h.items[i].pinned = true; changed = true }
+    if !k.entry.name.is_empty() && h.items[i].name.is_empty() { h.items[i].name = k.entry.name.clone(); changed = true }
+    if clip_give_form(mut h.items[i], k.entry) { changed = true }
+    if k.stack_at is .Some(s) && clip_stack_index(h.paste_stack, h.items[i].id) is .None {
+        let _ = (try h.paste_stack.insert(std.num.min(s, h.paste_stack.len()), h.items[i].id)).ok()
+        h.stack_revision += 1
+        changed = true
+    }
+    changed
+}
+
+/// Undo: put the kept clips back at their places, with the `#deleted` mark of each pinned one taken
+/// out again (else another copy drops it). A clip the history would refuse now stays gone, and so does one
+/// whose hour is over. The `#cleared` span of a Delete since leaves the file with them, so a copy that has not
+/// met it keeps its own clips of that time; one that has takes the rows back ([[clip_cleared_own]]). A refused
+/// save offers the same clips again.
+pub fn app_clip_bring_back(mut st: LauncherState, gone: ClipRemoval, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let prev = st.clipboard.clone()
+    let screen = clip_screen_of(st)
+    // First what another copy saved, so its Delete since cannot take the clips out again in the save. Beside an
+    // unreadable history only that file: the older clips come in after the marks of this delete are taken back.
+    if st.clipboard.beside.is_empty() { let _ = clip_join_first(mut st) } else { let _ = clip_join_disk(mut st, true) }
+    let now_s = now_epoch_s()
+    let back: u64 = 0
+    let refused: u64 = 0
+    let late: u64 = 0
+    let there: u64 = 0
+    let newer: u64 = 0
+    let times: Vec<i64> = []
+    let list = clips_there(st.clipboard)
+    for k in gone.kept {
+        // A refused clip stays gone, with its picture files.
+        if clip_undo_refused(st, k.entry) { refused += 1; clip_queue_entry_files(mut st.clipboard.evicted_image_paths, k.entry); continue }
+        if k.entry.expires_s > 0 && k.entry.expires_s <= now_s { late += 1; clip_queue_entry_files(mut st.clipboard.evicted_image_paths, k.entry); continue }
+        if list.ids.contains(k.entry.id.raw.to_u64()) { continue }
+        if list.same.contains_str(clip_same_key(k.entry)) && clip_same_as(st.clipboard, k.entry) is .Some(i) {
+            there += 1
+            if clip_newer_form(st.clipboard.items[i], k.entry) { newer += 1 }
+            // Its own thumbnail goes; a file the row in the list shows is spared by the unlink.
+            clip_queue_entry_files(mut st.clipboard.evicted_image_paths, k.entry)
+            if clip_give_back(mut st.clipboard, i, k) { back += 1 }
+            continue
+        }
+        let entry = k.entry.clone()
+        // Its reading may have been answered while it was gone.
+        entry.indexing = false
+        // A yes that named it before it was deleted no longer counts for it.
+        entry.returns += 1
+        // The timer may have stopped while no hour clip was left.
+        if entry.expires_s > 0 && (st.clipboard.next_expiry_s == 0 || entry.expires_s < st.clipboard.next_expiry_s) { st.clipboard.next_expiry_s = entry.expires_s }
+        clips_there_add(mut list, entry)
+        let _ = (try st.clipboard.items.insert(std.num.min(k.at, st.clipboard.items.len()), move entry)).ok()
+        if k.stack_at is .Some(s) {
+            let _ = (try st.clipboard.paste_stack.insert(std.num.min(s, st.clipboard.paste_stack.len()), k.entry.id)).ok()
+            st.clipboard.stack_revision += 1
+        }
+        if k.entry.pinned { times.push(k.entry.copied_at_s) }
+        back += 1
+    }
+    st.clipboard.deleted.retain(|row: str| -> bool { !(clip_deleted_copy_time(row) is .Some(t) && times.contains(t)) })
+    if refused == 0 {
+        let rows: Map<str, bool> = Map.with_capacity(st.clipboard.kept_rows.len() * 2)
+        for row in st.clipboard.kept_rows { rows.insert_str_view(row, true) }
+        for row in gone.rows {
+            if rows.contains_str(row) { continue }
+            rows.insert(row.clone(), true)
+            st.clipboard.kept_rows.push(row.clone())
+            st.clipboard.skipped_rows += 1
+            back += 1
+        }
+    }
+    // Something of it stands in the list again: the Delete since is taken back for every copy.
+    let freed = back + there > 0 && ClipboardHistory.cleared_take_back(mut st.clipboard, gone.spans)
+    if back == 0 && !freed {
+        st.overlay.undo.release_due = true
+        app_set_toast(mut st, if there > 0 { clip_there_words(newer) }
+            else if late > 0 { "Couldn’t bring it back: its hour is over" }
+            else { "Couldn’t bring it back: clipboard history refuses it now" }, now_ns)
+        return ()
+    }
+    if !app_save_clipboard(mut st) {
+        app_clip_roll_back(mut st, move prev, move screen)
+        undo_offer_again(mut st, UndoKept.Clips { gone: gone.clone() }, CLIP_SAVE_FAILED_TOAST, now_ns)
+        return ()
+    }
+    // Pictures of the clips that stay gone.
+    st.overlay.undo.release_due = true
+    paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    app_refresh_clip_keep(mut st, .None)
+    app_clamp_clip_selection(mut st)
+    app_set_toast(mut st, if back == 0 { clip_there_words(newer) }
+        else if refused > 0 { "Brought back ${clip_count(back)}; the rest are refused by clipboard history now" }
+        else if newer > 0 { "Brought back ${clip_count(back)}; newer formatting stays" }
+        else { "Brought back ${clip_count(back)}" }, now_ns)
+    st.dirty = true
+}
+
+/// Undo found the words in the list already and had nothing to add.
+priv fn clip_there_words(newer: u64) -> str {
+    if newer > 0 { "Already in clipboard history, with newer formatting" } else { "Already back in clipboard history" }
+}
+
+/// Picture files an open Undo offer holds: the cache sweep and the unlink count them as live.
+pub fn undo_held_files(st: LauncherState) -> Vec<str> {
+    match st.overlay.undo.offer {
+        .Some(o) => if o.kept is .Clips { gone } { gone.files.clone() } else { [] }
+        .None => []
+    }
+}
+
+/// The app leaves ([[app_release]], when nothing can hold the quit back any more): an open clip offer ends
+/// now and its pictures are unlinked, so nothing of it stays on disk.
+pub fn undo_offer_end_now(mut st: LauncherState) needs { Store } {
+    undo_offer_toast_ended(mut st)
+    app_unlink_evicted_clip_files(mut st)
+}
+
+/// Clear the Paste Deck and keep its order for Undo.
+pub fn app_paste_deck_clear_kept(mut st: LauncherState, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let ids = st.clipboard.paste_stack.clone()
+    clip_stack_clear(mut st.clipboard)
+    PasteDeckState.reset_gesture(mut st.overlay.paste_deck)
+    st.overlay.paste_deck.session_total = 0
+    app_sync_paste_deck_scope(mut st)
+    let _ = app_save_clipboard(mut st)
+    if ids.is_empty() { app_set_toast(mut st, "Cleared Paste Deck", now_ns) }
+    else { undo_offer(mut st, UndoKept.PasteStack { ids }, "Cleared Paste Deck", now_ns) }
+    st.dirty = true
+}
+
+/// Undo a cleared Paste Deck: its clips that still exist, in their order, before any queued since.
+pub fn app_paste_deck_bring_back(mut st: LauncherState, ids: Vec<ClipId>, now_ns: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let stack: Vec<ClipId> = []
+    for id in ids { if clip_find_id(st.clipboard.items, id) is .Some && !stack.contains(id) { stack.push(id) } }
+    for id in st.clipboard.paste_stack { if !stack.contains(id) { stack.push(id) } }
+    st.clipboard.paste_stack = move stack
+    st.clipboard.stack_revision += 1
+    paste_deck_end_flights(mut st.overlay.paste_deck)
+    app_sync_paste_deck_scope(mut st)
+    let _ = app_save_clipboard(mut st)
+    app_set_toast(mut st, "Paste Deck brought back", now_ns)
+    st.dirty = true
+}

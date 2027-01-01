@@ -1,0 +1,330 @@
+/// An extension with an account saves passwords of its own, has several accounts on one site, and is asked to sign out
+/// while a renewal lands. Two running copies are two states on one made-up home.
+namespace switchblade
+
+/// A copy of the extension that holds the password file as `old`. In one turn it saves `n` passwords of its own.
+priv fn kso_guest(mut st: LauncherState, old: plugin.host.PluginKv, n: u64) -> bool needs { AppServices } {
+    let calls: Vec<plugin.HostCall> = []
+    for i in 0..n { calls.push(.SecretSet { key: "own$i", value: "demo" }) }
+    let ctx = plugin.InitContext { trigger: .Command { name: "open", arg: "" }, plugin: plugin.Info { slug: "demo", version: "0.1.0" }, selection: .None,
+        env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false }, now_ms: 1_000, mono_ms: 1, last_trap: .None }
+    let turn = plugin.host.TurnInput { now_ms: 1_000, mono_ms: 1, clipboard_text: "", clipboard_html: "" }
+    let wasm = pst_init_calls_wasm(calls)
+    let .Ok((inst, _)) = plugin.host.PluginInstance.spawn(wasm.view_of(), plugin.Grants { secrets: true }, plugin.host.Config {}, plugin.host.PluginKv.new(), old, ctx, turn) else { assert false; return false }
+    plugin_persist_kv(mut st, "demo", 7, mut inst, true)
+}
+
+/// The password file without the extension's own entries, and how many of those it has.
+priv fn kso_file(st: LauncherState) -> (Vec<plugin.StoreEntry>, u64) needs { Store } {
+    let all = plugin_load_kv(plugin_secrets_path(st.home, "demo")).scan("", "", 512)
+    let kept = [e.clone() for e in all if !e.key.starts_with("own")]
+    let own = all.len() - kept.len()
+    (move kept, own)
+}
+
+@derive(Copy)
+priv enum KsoBetween { Nothing, SignOut, OtherPerson, Renewal }
+
+
+test "own passwords of an extension change nothing else in the file, whatever another copy did meanwhile" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            for between in [KsoBetween.Nothing, .SignOut, .OtherPerson, .Renewal] {
+                for n in [1u64, 2, 4, 9] {
+                    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-a")?
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let st = test_launcher(.Root, false)
+                    assert ksa_fixture(mut st, tmp)
+                    let host = HostHandle { raw: 1 }
+                    let vs = LauncherViewState.new()
+                    let k = kt_open(st)
+                    k.win.prefer(.Instant)
+                    assert ksa_signed(mut k, mut st, mut vs, host)
+                    let old = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+                    let other = ksc_copy(st)
+                    match between {
+                        .Nothing => ()
+                        .SignOut => assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT && ksa_empty(st)
+                        .OtherPerson => assert ksc_other_person(mut other, host, true)
+                        .Renewal => {
+                            let q = ksc_401(mut other, host, 1)
+                            assert q != 0
+                            app_account_on_http(mut other, q, ksc_renewed(q, 2), account_now_ms())
+                            assert ksc_refresh(st) == "demo-refresh-2"
+                        }
+                    }
+                    let (before, none) = kso_file(st)
+                    assert none == 0 && kso_guest(mut st, old, n)
+                    let (after, own) = kso_file(st)
+                    assert after == before && own == n && st.live.plugin_root.pending_saves.is_empty()
+                    // Windows files carry no such mode.
+                    assert std.os.windows() || shell_exec_ok("/bin/sh", ["-c", "test -n \"$$(find \"$$1\" -perm 600)\"", "x", plugin_secrets_path(st.home, "demo")])
+                }
+            }
+        }
+    }
+}
+
+/// Gives the extension more accounts on the sites of "login", each signed in and kept.
+priv fn kso_accounts(mut st: LauncherState, names: Vec<str>) -> bool needs { std.sys.Fs, Store, Extensions, std.sys.Clock } {
+    let path = st.catalog.exts.packs[0].manifest_path.clone()
+    let raw = std.sys.Fs.read_text(path) ?? return false
+    let more = ""
+    for name in names {
+        more.push("[[settings]]\nname = \"$name\"\ncommand = \"open\"\ntype = \"account\"\nsign_in = \"https://auth.example.test/authorize\"\ntokens = \"https://auth.example.test/token\"\nclient = \"demo-client\"\nsites = [\"auth.example.test\", \"api.example.test\"]\n")
+    }
+    let text = raw.replace("[[commands]]", "$more\n[[commands]]")
+    if !(try std.sys.Fs.write(path, std.bytes.of_str(text))).is_ok() { return false }
+    let seen: Map<str, bool> = Map.new()
+    st.catalog.exts.packs.clear()
+    st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(text, true).manifest, .UserExt, path, "", "")
+    if st.catalog.exts.packs.is_empty() { return false }
+    let pack = st.catalog.exts.packs[0].clone()
+    let shown = ext_approval_review(st.home, pack) ?? return false
+    if !ext_approval_approve(st.home, pack, shown) { return false }
+    for name in names {
+        let t = AccountTokens { signed_in: true, access_ends: 0, renewing: false }
+        let got = AccountGot { access: "$name-access-1", refresh: "$name-refresh-1", life_ms: 0 }
+        if !(account_save_tokens(AccountPlace { home: st.home.clone(), slug: "demo", command: "open", name: name.clone(), manifest: plugin_manifest(st, "demo"), since: 5 }, ["auth.example.test", "api.example.test"], got, true, mut t, 1, 1) is .Written) { return false }
+    }
+    st.live.http.accounts.clear()
+    st.live.http.account_loaded.clear()
+    account_load_once(mut st, "demo")
+    st.live.http.accounts.len() == names.len() + 1
+}
+
+/// The site answers 401 to a request that carried the tokens of `names`.
+priv fn kso_refused(mut st: LauncherState, host: HostHandle, req: u64, names: Vec<str>) needs { Http, Store, Extensions, SignInLock, std.sys.Clock } {
+    kso_send(mut st, req, names)
+    asn_answer(mut st, host, req, 401)
+}
+
+priv fn kso_req(st: LauncherState, name: str) -> u64 {
+    let i = account_at(st, "demo", name) ?? return 0
+    st.live.http.accounts[i].req
+}
+
+priv fn kso_kept(st: LauncherState, name: str) -> str needs { Store } { account_kept_refresh(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", name) }
+
+priv fn kso_renew(mut st: LauncherState, name: str, n: u64) needs { Store, Extensions, SignInLock, std.sys.Clock } {
+    let r = kso_req(st, name)
+    app_account_on_http(mut st, r, asn_reply(r, 200, "{\"access_token\":\"$name-access-$n\",\"refresh_token\":\"$name-refresh-$n\",\"expires_in\":3600}"), account_now_ms())
+}
+
+/// A request of the extension that carries the tokens of `names`.
+priv fn kso_send(mut st: LauncherState, req: u64, names: Vec<str>) needs { Store, Extensions, std.sys.Clock } {
+    account_load_once(mut st, "demo")
+    asn_send_as(mut st, req, "https://api.example.test/me", names)
+}
+
+test "several accounts on one site: a refusal counts for the account whose token was sent, and for no other" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            for three in [false, true] {
+                let names: Vec<str> = ["work"]
+                if three { names.push("club") }
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-b")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                assert ksa_fixture(mut st, tmp)
+                let host = HostHandle { raw: 1 }
+                let vs = LauncherViewState.new()
+                let k = kt_open(st)
+                k.win.prefer(.Instant)
+                assert ksa_signed(mut k, mut st, mut vs, host)
+                assert kso_accounts(mut st, names)
+                let last = names[names.len() - 1].clone()
+                kso_refused(mut st, host, 1, [last.clone()])
+                assert kso_req(st, last) != 0 && kso_req(st, "login") == 0 && (names.len() == 1 || kso_req(st, "work") == 0)
+                kso_renew(mut st, last, 2)
+                assert kso_kept(st, last) == "$last-refresh-2" && kso_kept(st, "login") == "demo-refresh-1"
+                // Refused again at once: only that one is over.
+                kso_refused(mut st, host, 2, [last.clone()])
+                assert kso_kept(st, last).is_empty() && kso_kept(st, "login") == "demo-refresh-1" && asn_fills(st, "demo-access-1")
+                assert names.len() == 1 || kso_kept(st, "work") == "work-refresh-1"
+                // The first one still renews as ever.
+                kso_refused(mut st, host, 3, ["login"])
+                assert kso_req(st, "login") != 0
+            }
+        }
+    }
+}
+
+test "two refusals at once renew both accounts, each with its own answer, and a success of one clears only that one" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-c")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            assert kso_accounts(mut st, ["work"])
+            kso_send(mut st, 1, ["login"])
+            kso_send(mut st, 2, ["work"])
+            asn_answer(mut st, host, 2, 401)
+            asn_answer(mut st, host, 1, 401)
+            assert kso_req(st, "login") != 0 && kso_req(st, "work") != 0 && kso_req(st, "login") != kso_req(st, "work")
+            kso_renew(mut st, "work", 2)
+            kso_renew(mut st, "login", 2)
+            assert kso_kept(st, "login") == "login-refresh-2" && kso_kept(st, "work") == "work-refresh-2"
+            kso_send(mut st, 3, ["login"])
+            asn_answer(mut st, host, 3, 200)
+            let one = account_at(st, "demo", "login") ?? 9
+            let two = account_at(st, "demo", "work") ?? 9
+            assert !st.live.http.accounts[one].tokens.fresh && st.live.http.accounts[two].tokens.fresh
+            // A request with the tokens of both says not whose was refused: it ends neither.
+            kso_refused(mut st, host, 4, ["login", "work"])
+            assert !kso_kept(st, "login").is_empty() && !kso_kept(st, "work").is_empty() && st.live.http.accounts[two].tokens.signed_in
+            // A request without any token is about no account.
+            let busy = kso_req(st, "login")
+            kso_refused(mut st, host, 5, [])
+            assert kso_req(st, "login") == busy && !kso_kept(st, "work").is_empty()
+        }
+    }
+}
+
+/// The file as a version left it that knew no time of a sign-in, read again by this copy.
+priv fn kso_untimed(mut st: LauncherState) -> bool needs { AppServices, std.sys.Clock } {
+    let kv = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+    let before = kv.rev()
+    if !(kv.commit([plugin.StoreOp { key: account_since_key("open", "login"), value: .None }], .None) is .Ok) { return false }
+    if !(plugin_save_revision(st.home, plugin_manifest(st, "demo"), plugin_kind_file("demo", .Passwords), before, kv) is .Saved) { return false }
+    st.live.http.accounts.clear()
+    st.live.http.account_loaded.clear()
+    account_load_once(mut st, "demo")
+    account_uses(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", "login").since == 0
+}
+
+
+test "a renewal while the Sign Out question is open does not stop it, here or in another copy, with or without a known time" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            for untimed in [false, true] {
+                for here in [true, false] {
+                    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-d")?
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let st = test_launcher(.Root, false)
+                    assert ksa_fixture(mut st, tmp)
+                    let host = HostHandle { raw: 1 }
+                    let vs = LauncherViewState.new()
+                    let k = kt_open(st)
+                    k.win.prefer(.Instant)
+                    assert ksa_signed(mut k, mut st, mut vs, host)
+                    if untimed {
+                        assert kso_untimed(mut st)
+                        k.win.invalidate()
+                        ksa_turn(mut k, mut st, mut vs, host)
+                    }
+                    let other = ksc_copy(st)
+                    assert ksf_ask(mut k, mut st, mut vs, host)
+                    let r = if here { ksc_401(mut st, host, 1) } else { ksc_401(mut other, host, 1) }
+                    assert r != 0
+                    if here { app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms()) } else { app_account_on_http(mut other, r, ksc_renewed(r, 2), account_now_ms()) }
+                    assert ksc_refresh(st) == "demo-refresh-2"
+                    ksf_press(mut k, mut st, mut vs, host)
+                    assert ksa_empty(st) && st.overlay.toast == ACCOUNT_SIGNED_OUT
+                }
+            }
+        }
+    }
+}
+
+test "another person, or the same one signed in again, does stop that sign-out" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            for untimed in [false, true] {
+                for same in [false, true] {
+                    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-e")?
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let st = test_launcher(.Root, false)
+                    assert ksa_fixture(mut st, tmp)
+                    let host = HostHandle { raw: 1 }
+                    let vs = LauncherViewState.new()
+                    let k = kt_open(st)
+                    k.win.prefer(.Instant)
+                    assert ksa_signed(mut k, mut st, mut vs, host)
+                    if untimed {
+                        assert kso_untimed(mut st)
+                        k.win.invalidate()
+                        ksa_turn(mut k, mut st, mut vs, host)
+                    }
+                    let other = ksc_copy(st)
+                    assert ksf_ask(mut k, mut st, mut vs, host)
+                    assert ksc_other_person(mut other, host, true)
+                    if same {
+                        let i = account_at(other, "demo", "login") ?? 9
+                        let s = other.live.http.accounts[i].clone()
+                        assert account_change(account_place(other, s, .Some(s.uses)), .Name { who: "mira.demo" }) is .Written
+                    }
+                    ksf_press(mut k, mut st, mut vs, host)
+                    assert ksc_refresh(st) == "other-refresh-9" && st.overlay.toast == ACCOUNT_CHANGED
+                }
+            }
+        }
+    }
+}
+
+test "a script and a start on the worker save their own passwords into the file as it is now" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            for worker in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-f")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                assert ksa_fixture(mut st, tmp)
+                let host = HostHandle { raw: 1 }
+                let vs = LauncherViewState.new()
+                let k = kt_open(st)
+                k.win.prefer(.Instant)
+                assert ksa_signed(mut k, mut st, mut vs, host)
+                let mine = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+                let other = ksc_copy(st)
+                assert ksc_other_person(mut other, host, true)
+                let (before, _) = kso_file(st)
+                for n in ["own1", "own2", "own3", "own4"] { assert mine.commit([plugin.StoreOp { key: n.clone(), value: .Some(std.bytes.of_str("demo")) }], .None) is .Ok }
+                let package = plugin_manifest(st, "demo")
+                let saved = if worker { provide { WorkerPersistence(st.home, package, "demo") } { plugin_save_turn(st.home, "demo", true, mut mine) is .Saved } }
+                    else { provide { LauncherPersistence(st.home, package, "demo") } { plugin_save_turn(st.home, "demo", true, mut mine) is .Saved } }
+                let (after, own) = kso_file(st)
+                // On Windows the worker never saves (plugin_start_on_worker): it refuses and leaves the file as it is.
+                if worker && std.os.windows() { assert !saved && after == before && own == 0; continue }
+                assert saved && after == before && own == 4 && mine == plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+            }
+        }
+    }
+}
+
+test "a request is counted by the token it left with: another account's, or one replaced since, ends nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-own-g")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host) && kso_accounts(mut st, ["work"])
+            let grants = st.catalog.exts.packs[0].wasm_grants.clone()
+            let map: Vec<(u64, u64)> = []
+            // What a running copy held before the renewal below.
+            let old = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+            for n in [1u64, 2] {
+                let ask = plugin.HttpRequest { url: "https://api.example.test/me", headers: [plugin.Header { name: "Authorization", value: "Bearer {secret:work}" }] }
+                let .Ok(f) = plugin.host.fill_http(grants, old, ask) else { assert false; return }
+                let h = plugin.host.OutboundHttp { req_id: plugin.ReqId { raw: n }, method: "GET", url: f.url.clone(), headers: f.headers.clone(), body: [], stream: false, timeout_ms: 1000, sent: f.sent.clone() }
+                assert plugin_send_http(host, mut st.live.http, 7, mut map, h, ["api.example.test"], "demo") is .None
+                asn_answer(mut st, host, n, 401)
+                assert kso_req(st, "login") == 0
+                // The second one still left with the replaced token, a moment after the renewal.
+                if n == 1 { assert kso_req(st, "work") != 0; kso_renew(mut st, "work", 2) }
+                assert kso_kept(st, "work") == "work-refresh-2" && kso_kept(st, "login") == "demo-refresh-1" && kso_req(st, "work") == 0
+            }
+        }
+    }
+}

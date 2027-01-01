@@ -1,0 +1,407 @@
+/// Ports and Activity share one reading. Sorting and filtering permute source indices,
+/// not the reading itself. Never use a display index as a PID.
+namespace switchblade
+
+@derive(Copy, Eq)
+pub enum ProcPage { Closed, Ports, Activity }
+
+@derive(Copy)
+pub struct ProcTarget {
+    pub source: u64
+    pub port: u16
+    /// Members behind a closed app group row; 0 for a row of one process.
+    pub group: u64 = 0
+    /// The app's own row of a group Return opened: Return closes it again.
+    pub closes: bool = false
+}
+
+@derive(Copy)
+pub struct ProcAnchor {
+    pub pid: u32
+    pub start: Option<i64>
+    pub port: u16
+}
+
+@derive(Copy, Eq)
+pub enum ProcRead { Idle, Requested }
+
+pub struct ProcPanel {
+    pub page: ProcPage = .Closed
+    pub scan: ProcScan = ProcScan { me: ProcSelf { pid: 0, uid: 0 }, procs: [] }
+    pub details: bool = false
+    pub fixture: Option<u64> = .None
+    pub failed: bool = false
+    pub read_at: i64 = 0
+    pub read: ProcRead = .Idle
+    /// When the pending read was asked for: an answer for an older ask is dropped.
+    pub asked_ns: u64 = 0
+    pub sampled_ns: u64 = 0
+    pub elapsed: u64 = 0
+    pub updated: str = ""
+    pub due_ns: u64 = 0
+    pub names: Map<u16, str> = Map.new()
+    pub projects: Map<str, str> = Map.new()
+    pub projects_due: bool = false
+    pub names_error: bool = false
+    pub field: ui.TextField = ui.TextField {}
+    pub editing: u16 = 0
+    pub save_error: str = ""
+    pub filter: ControlChoice = ControlChoice { kind: .Segments }
+    pub filter_focus: bool = false
+    pub filter_labels: Vec<str> = ["All", "Named", "Connected"]
+    pub choice_focus: bool = false
+    pub choice: ControlChoice = ControlChoice { kind: .Dropdown }
+    /// How a row of an app says its processes ([[proc_count_words]]).
+    priv count_one: str = "1 process"
+    priv count_many: str = "$$n processes"
+    pub menu_listener: Option<ProcAnchor> = .None
+    pub show_system: bool = false
+    pub hidden: u64 = 0
+    pub targets: Vec<ProcTarget> = []
+    /// App bundles whose helper processes are shown one by one.
+    pub open_groups: Vec<str> = []
+    /// App groups a search opened, so the member it found shows; they close when the query does.
+    pub query_open: Vec<str> = []
+    pub search: Vec<str> = []
+    pub table: ControlTable = ControlTable { columns: [], rows: [], order: [] }
+}
+
+priv const PROC_POLL_NS: u64 = 3_000_000_000
+priv const PROC_SPLIT: f32 = 290.0
+priv const PROC_TABLE_Y: f32 = ROOT_HEADER_H + 34.0
+priv const PROC_PORT_Y: f32 = ROOT_LIST_TOP + ROOT_GROUP_H
+
+@budget(max_heap_allocs: 0)
+priv fn proc_panel_active(st: LauncherState) -> bool {
+    st.mode is ViewMode.Processes && st.live.inspector.page != .Closed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_table_bounds() -> ui.Rect {
+    // Cells keep TABLE_PAD inside, so the first column starts on the text line and the last ends on the trailing line.
+    let x = SPINE_X - TABLE_PAD
+    ui.Rect.new(x, PROC_TABLE_Y, PANEL_W - x * 2.0, ROOT_LIST_BOTTOM - PROC_TABLE_Y)
+}
+
+priv fn proc_panel_viewport(p: ProcPanel) -> ListViewport {
+    if p.page == .Activity && !p.details { return p.table.viewport(proc_table_bounds()) }
+    let bottom = if p.hidden > 0 || p.show_system { ROOT_LIST_BOTTOM - 36.0 } else { ROOT_LIST_BOTTOM }
+    ListViewport { top: PROC_PORT_Y, h: bottom - PROC_PORT_Y, row_h: 40.0, count: p.table.order.len() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_target(p: ProcPanel, index: u64) -> Option<ProcTarget> {
+    if index >= p.table.order.len() { return .None }
+    .Some(p.targets[p.table.order[index]])
+}
+
+priv fn proc_anchor(st: LauncherState) -> Option<ProcAnchor> {
+    let target = proc_target(st.live.inspector, st.selected) ?? return .None
+    let p = st.live.inspector.scan.procs[target.source]
+    .Some(ProcAnchor { pid: p.pid, start: p.start_us, port: target.port })
+}
+
+priv fn proc_reselect(mut st: LauncherState, anchor: Option<ProcAnchor>) {
+    let lv = proc_panel_viewport(st.live.inspector)
+    if anchor is .Some(a) {
+        for i in 0..lv.count {
+            let t = proc_target(st.live.inspector, i) ?? continue
+            let p = st.live.inspector.scan.procs[t.source]
+            if p.pid == a.pid && p.start_us == a.start && (t.port == a.port || a.port == 0 || st.live.inspector.page == .Activity) {
+                st.selected = i
+                break
+            }
+        }
+    }
+    if lv.count == 0 { st.selected = 0; st.scroll_y = 0.0 }
+    else {
+        st.selected = std.num.min(st.selected, lv.count - 1)
+        st.scroll_y = lv.reveal(lv.clamp(st.scroll_y), st.selected)
+    }
+    st.dirty = true
+}
+
+priv fn proc_cpu(p: ProcFacts) -> str {
+    match p.cpu_x10 { .Some(n) => "${n / 10}.${n % 10}%", .None => "Unknown" }
+}
+
+priv fn proc_memory(p: ProcFacts) -> str {
+    let n = p.rss_bytes ?? return "Unknown"
+    // Whole megabytes, so the figures of one column line up.
+    if n >= 1_048_576 && n < 1_073_217_536 { "${(n + 524_288) / 1_048_576} MB" } else { sysmon_fmt_mem(n) }
+}
+
+priv fn proc_port_columns() -> Vec<TableColumn> {
+    [TableColumn { title: "Port", numeric: true, width: 60.0 }, TableColumn { title: "Name", width: 120.0 }, TableColumn { title: "Process", width: 100.0 }]
+}
+
+priv fn proc_columns() -> Vec<TableColumn> {
+    [TableColumn { title: "Name", width: 250.0 }, TableColumn { title: "CPU", width: 90.0, numeric: true },
+        TableColumn { title: "Memory", width: 98.0, numeric: true }, TableColumn { title: "Ports", width: 180.0, numeric: true },
+        TableColumn { title: "PID", width: 112.0, numeric: true }]
+}
+
+priv fn proc_activity_row(f: ProcFacts, ports: str, lowest: u16) -> TableRow {
+    let cpu: i64 = match f.cpu_x10 { .Some(n) => n.to_i64(), .None => -1 }
+    let memory: i64 = match f.rss_bytes { .Some(n) => std.num.min(n, std.i64.MAX.to_u64()).to_i64(), .None => -1 }
+    let listening = if f.listeners is .None { "Unknown" } else if ports.len() == 0 { "—" } else { ports.clone() }
+    TableRow { cells: [TableCell { label: f.name.clone() }, TableCell { label: proc_cpu(f), number: cpu },
+        TableCell { label: proc_memory(f), number: memory }, TableCell { label: listening, number: lowest.to_i64() },
+        TableCell { label: "${f.pid}", number: f.pid.to_i64() }] }
+}
+
+priv fn proc_panel_rows(mut p: ProcPanel) {
+    let rows: Vec<TableRow> = []
+    let search: Vec<str> = []
+    let targets: Vec<ProcTarget> = []
+    let hidden: u64 = 0
+    // The table keeps prior order on ties. Build this secondary order once
+    // per reading, not on every keystroke.
+    let sources: Vec<u64> = []
+    for i in 0..p.scan.procs.len() { sources.push(i) }
+    if p.page == .Activity {
+        sources.sort_by(|a: u64, b: u64| -> std.Ordering {
+            let x = p.scan.procs[a]
+            let y = p.scan.procs[b]
+            let cmp = std.Ord.cmp(y.rss_bytes ?? 0, x.rss_bytes ?? 0)
+            if cmp == .Equal { std.Ord.cmp(x.pid, y.pid) } else { cmp }
+        })
+    }
+    let groups: Vec<ProcGroup> = if p.page == .Activity { proc_app_groups(p.scan.procs) } else { [] }
+    let member_of = proc_group_index(groups, p.scan.procs.len())
+    let keys: Vec<str> = [proc_group_key(g.uid, g.bundle) for g in groups]
+    // A group that no longer runs forgets that it was open.
+    if p.page == .Activity { p.open_groups.retain(|k: str| -> bool { keys.contains(k) }) }
+    let closed: Vec<bool> = []
+    for k in 0..groups.len() { closed.push(groups[k].members.len() > 1 && !p.open_groups.contains(keys[k]) && !p.query_open.contains(keys[k])) }
+    for i in sources {
+        let f = p.scan.procs[i]
+        let gi = member_of[i]
+        let group: Option<ProcGroup> = if gi < groups.len() && closed[gi] { .Some(groups[gi].clone()) } else { .None }
+        if group is .Some(g) && g.lead != i { continue }
+        let ports = if group is .Some(g) { proc_group_ports(g, p.scan.procs) } else { proc_distinct_ports(f) }
+        if p.page == .Ports {
+            if !p.show_system && ((f.system ?? false) || (f.uid is .Some(uid) && uid < PROC_FIRST_USER_UID && uid != p.scan.me.uid)) {
+                hidden += ports.len()
+                continue
+            }
+            let owner = f.owner ?? "Unknown"
+            let mine = if f.uid == Option.Some(p.scan.me.uid) { " you" } else { "" }
+            if p.filter.value == 2 && (f.connections ?? 0) == 0 { continue }
+            for port in ports {
+                let alias = p.names.get_cloned(port) ?? ""
+                if p.filter.value == 1 && alias.len() == 0 { continue }
+                let label = if alias.len() > 0 { "$alias · ${f.name}" } else { f.name.clone() }
+                search.push(search_plain_words("$label $owner$mine pid ${f.pid} ${proc_project(p, f)}"))
+                rows.push(TableRow { cells: [TableCell { label: "$port", number: port.to_i64() }, TableCell { label }, TableCell { label: f.name.clone() }] })
+                targets.push(ProcTarget { source: i, port })
+            }
+        } else {
+            if p.choice.value == 1 && f.uid != Option.Some(p.scan.me.uid) { continue }
+            if p.choice.value == 2 && ports.len() == 0 { continue }
+            let label = proc_ports_label(ports, 0)
+            let lowest: u16 = if ports.len() > 0 { ports[0] } else { 0 }
+            let alias = p.names.get_cloned(lowest) ?? ""
+            let listening = if alias.len() > 0 { "$label · $alias" } else { label.clone() }
+            if group is .Some(g) {
+                // One row for the app: summed CPU and memory, the lead's pid, and how many processes.
+                // A sum of no reading is Unknown; a sum that misses a member says "at least".
+                let sum = f.clone()
+                sum.name = "${proc_group_name(g, p.scan.procs)} · ${proc_group_count(p, g)}"
+                sum.cpu_x10 = if g.cpu_known > 0 { .Some(std.num.min(g.cpu_x10, 4_000_000_000).to_u32()) } else { .None }
+                sum.rss_bytes = if g.rss_known > 0 { .Some(g.rss_bytes) } else { .None }
+                if g.members.any(|m: u64| -> bool { p.scan.procs[m].listeners is .Some }) && sum.listeners is .None { sum.listeners = .Some([]) }
+                let row = proc_activity_row(sum, listening, lowest)
+                if g.cpu_known > 0 && g.cpu_known < g.members.len() { row.cells[1].label = "≥ ${row.cells[1].label}" }
+                if g.rss_known > 0 && g.rss_known < g.members.len() { row.cells[2].label = "≥ ${row.cells[2].label}" }
+                rows.push(row)
+                let words = "${sum.name} $listening ${proc_project(p, f)}"
+                for m in g.members { words.push(" ${p.scan.procs[m].name} ${p.scan.procs[m].pid}") }
+                search.push(search_plain_words(words))
+                targets.push(ProcTarget { source: i, port: lowest, group: g.members.len() })
+                continue
+            }
+            rows.push(proc_activity_row(f, listening, lowest))
+            // A member of an open group is also found by its app's name.
+            let app = if gi < groups.len() { "${proc_group_name(groups[gi], p.scan.procs)} " } else { "" }
+            search.push(search_plain_words("$app${f.name} ${f.pid} $listening ${proc_project(p, f)}"))
+            let closes = gi < groups.len() && groups[gi].lead == i && groups[gi].members.len() > 1 && p.open_groups.contains(keys[gi])
+            targets.push(ProcTarget { source: i, port: lowest, closes })
+        }
+    }
+    p.hidden = hidden
+    p.search = search
+    p.targets = targets
+    p.table.rows = rows
+}
+
+priv fn proc_panel_filter(mut p: ProcPanel, query: str) {
+    let q = search_plain_words(std.text.trim(query))
+    let number = if q.starts_with(":") { q[1..q.len()] } else { q }
+    let exact: Option<u64> = if p.page == .Ports { parse_u64(number) } else { .None }
+    if p.page == .Activity { proc_query_open(mut p, q) }
+    let order: Vec<u64> = []
+    for i in 0..p.search.len() {
+        if exact is .Some(port) {
+            if p.targets[i].port.to_u64() == port { order.push(i) }
+        } else if q.len() == 0 || p.search[i].contains(q) { order.push(i) }
+    }
+    p.table.order = order
+    studio_filter_listener(mut p, query)
+    let col = if p.page == .Ports { p.choice.value } else { p.table.column }
+    p.table.direction = if p.page == .Activity && p.table.direction == .Descending { .Ascending } else { .None }
+    p.table.selected = 0
+    let _ = p.table.sort(col, proc_table_bounds())
+}
+
+priv fn proc_count_words(mut p: ProcPanel, t: InterfaceTexts) {
+    p.count_one = text_for(t, "1 process")
+    p.count_many = text_for(t, "$$n processes")
+}
+
+priv fn proc_panel_rebuild(mut st: LauncherState) {
+    let prior = proc_anchor(st)
+    proc_count_words(mut st.live.inspector, st.catalog.exts.strings)
+    proc_panel_rows(mut st.live.inspector)
+    proc_panel_filter(mut st.live.inspector, st.query)
+    proc_reselect(mut st, prior)
+}
+
+priv fn proc_panel_names(mut st: LauncherState) needs { Store } {
+    if !st.is_live() { return }
+    let path = port_names_path(host_config_dir(st.home))
+    let names: Option<Map<u16, str>> = match Store.read_private_checked(path) {
+        .Text { text } => port_names_parse(text)
+        .Missing => .Some(Map.new())
+        .Failed => .None
+    }
+    st.live.inspector.names_error = names is .None
+    st.live.inspector.names = names ?? Map.new()
+}
+
+priv fn proc_panel_apply(mut st: LauncherState, move reading: Option<ProcScan>, now: u64) needs { System } {
+    let prior = proc_anchor(st)
+    if prior is .Some(current) && st.live.inspector.menu_listener is .Some(a) && (a.pid != current.pid || a.start != current.start || a.port != current.port) {
+        st.live.inspector.menu_listener = .None
+    }
+    st.live.inspector.failed = reading is .None
+    // Carry verified names through row reselection; a project-only query must
+    // not go empty between reading a process and checking its markers.
+    if st.live.inspector.failed || st.demo { st.live.inspector.projects = Map.new() }
+    st.live.inspector.projects_due = st.is_live() && !st.live.inspector.failed
+    if st.demo {
+        for project in ["storefront", "docs-site", "api-server"] { st.live.inspector.projects.insert("~/dev/$project", project.clone()) }
+    }
+    st.live.inspector.due_ns = now + PROC_POLL_NS
+    st.live.inspector.sampled_ns = now
+    st.live.inspector.elapsed = 0
+    st.live.inspector.updated = if st.live.inspector.failed { "" } else { proc_read_age(0) }
+    st.live.inspector.scan = reading ?? ProcScan { me: ProcSelf { pid: 0, uid: 0 }, procs: [] }
+    if !st.live.inspector.failed && st.live.review.flow.phase == .AskedToStop && st.live.review.flow.snapshot is .Some(old) {
+        let fresh = proc_scan_find(st.live.inspector.scan, old.pid)
+        st.live.review.flow = proc_stop_drive(st.live.review.flow, StopEvent.Fresh(fresh), st.live.review.me)
+        if st.live.review.flow.phase == .Exited { app_set_toast(mut st, "The process has exited", now) } else { proc_review_still_running(mut st, now) }
+    }
+    if prior is .None { studio_listener_visibility(mut st.live.inspector) }
+    proc_count_words(mut st.live.inspector, st.catalog.exts.strings)
+    proc_panel_rows(mut st.live.inspector)
+    proc_panel_filter(mut st.live.inspector, st.query)
+    let selected = if prior is .Some { prior } else { st.live.inspector.menu_listener }
+    proc_reselect(mut st, selected)
+}
+
+/// Keep the current rows on screen while refreshing. A live refresh only asks:
+/// `proc_read_frame` walks the processes off the drawing thread. First entry is
+/// immediate for PID jumps.
+priv fn proc_panel_refresh(mut st: LauncherState, host: HostHandle, now: u64, first: bool) needs { System, Store, ProcExposure, std.sys.Clock } {
+    if st.is_live() {
+        if !st.visible || !proc_panel_exposed(host) {
+            st.live.inspector.read = .Idle
+            st.live.inspector.due_ns = now + 750_000_000
+            return
+        }
+        if !first && host.raw != 0 {
+            if st.live.inspector.read == .Idle {
+                st.live.inspector.read = .Requested
+                st.live.inspector.asked_ns = now
+                st.dirty = true
+            }
+            st.live.inspector.due_ns = now + PROC_POLL_NS
+            return
+        }
+    }
+    proc_panel_take(mut st, host, now, proc_scan())
+}
+
+/// Shows one reading: the rows change only here, so the old ones stay until it arrives.
+priv fn proc_panel_take(mut st: LauncherState, host: HostHandle, now: u64, move reading: Option<ProcScan>) needs { System, Store, std.sys.Clock } {
+    st.live.inspector.read = .Idle
+    st.live.inspector.read_at = if st.demo { PROC_DEMO_NOW } else { now_epoch_s() }
+    if st.live.inspector.page == .Activity { app_sysmon_refresh(mut st, host, now) }
+    proc_panel_names(mut st)
+    proc_panel_apply(mut st, reading, now)
+}
+
+priv fn proc_panel_start(mut st: LauncherState, host: HostHandle, page: ProcPage) needs { System, Store, ProcExposure, std.sys.Clock } {
+    let names = std.mem.replace(mut st.live.inspector.names, Map.new())
+    st.live.inspector = ProcPanel { page, names }
+    if page == .Closed { return }
+    if st.demo && st.live.inspector.names.len() == 0 {
+        st.live.inspector.names.insert(3000, "Web app")
+        st.live.inspector.names.insert(5173, "Docs site")
+        st.live.inspector.names.insert(5432, "Postgres")
+    }
+    let columns = if page == .Activity { proc_columns() } else { proc_port_columns() }
+    st.live.inspector.table = ControlTable.new(columns, [])
+    if page == .Activity {
+        st.live.inspector.table.column = 1
+        st.live.inspector.table.direction = .Descending
+        st.live.inspector.table.row_h = EMBER_FIELD_H
+    }
+    proc_panel_refresh(mut st, host, std.sys.Clock.now(), true)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_panel_polling(st: LauncherState) -> bool {
+    st.visible && st.is_live() && part_state(st.overrides.parts, st.live.inspector.page) != .Off && proc_panel_active(st) && !proc_review_open(st) && !st.overlay.actions.open &&
+        st.live.inspector.editing == 0 && st.live.inspector.choice.preview is .None
+}
+
+/// How old the shown list is, short enough to stand beside four keys in the bottom bar.
+priv fn proc_read_age(seconds: u64) -> str {
+    if seconds == 0 { "Just now" } else if seconds < 60 { "$seconds s ago" } else { "${seconds / 60} min ago" }
+}
+
+priv fn proc_panel_tick(mut st: LauncherState, host: HostHandle, now: u64) needs { System, Store, ProcExposure, std.sys.Clock, std.sys.Fs } {
+    if !proc_panel_polling(st) { return }
+    if now >= st.live.inspector.due_ns { proc_panel_refresh(mut st, host, now, false) }
+    if st.live.inspector.projects_due && proc_panel_exposed(host) { proc_panel_projects(mut st) }
+    if st.live.inspector.read_at == 0 || st.live.inspector.failed { return }
+    if now < st.live.inspector.sampled_ns { return }
+    let elapsed = (now - st.live.inspector.sampled_ns) / 1_000_000_000
+    if elapsed != st.live.inspector.elapsed {
+        st.live.inspector.elapsed = elapsed
+        st.live.inspector.updated = proc_read_age(elapsed)
+        st.dirty = true
+    }
+}
+
+/// A search that finds a closed app group opens it, so the member it found shows; a group it opened
+/// stays open while a member still matches, and closes with the query.
+priv fn proc_query_open(mut p: ProcPanel, q: str) {
+    let want: Vec<str> = []
+    if q.len() > 0 {
+        for i in 0..p.search.len() {
+            if !p.search[i].contains(q) { continue }
+            let t = p.targets[i]
+            let f = p.scan.procs[t.source]
+            let bundle = proc_app_bundle_path(f.exe ?? "")
+            if bundle.len() == 0 { continue }
+            let key = proc_group_key(f.uid, bundle)
+            if (t.group > 1 || p.query_open.contains(key)) && !want.contains(key) { want.push(key) }
+        }
+    }
+    if want.len() == p.query_open.len() && want.all(|k: str| -> bool { p.query_open.contains(k) }) { return }
+    p.query_open = want
+    proc_panel_rows(mut p)
+}

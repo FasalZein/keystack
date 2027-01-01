@@ -1,0 +1,213 @@
+/// An extension's settings in the launcher: read, saved, and which are still missing.
+namespace switchblade
+
+priv fn plugin_preferences_path(home: str, slug: str) -> str {
+    plugin_kind_path(home, slug, .Settings)
+}
+
+/// For settings UI: passwords are returned only to a guest, never to an editor or inspector.
+pub fn app_extension_settings(st: LauncherState, id: str, command: str) -> Result<Vec<plugin.SettingEntry>, str> needs { Store } {
+    for pack in st.catalog.exts.packs {
+        if pack.slug != id { continue }
+        let prefs = plugin_load_kv(plugin_preferences_path(st.home, id))
+        let trigger = plugin.Trigger.Command { name: command.clone(), arg: "" }
+        return plugin.host.settings_for(place_preferences(pack.wasm_grants), trigger, prefs, plugin.host.PluginKv.new())
+    }
+    .Err("Extension not found")
+}
+
+/// The site a setting's help page is on, as shown in "Get it at <site>"; empty when the
+/// address is not one plain https address of at most 300 bytes.
+priv fn plugin_help_site(url: str) -> str {
+    if url.len() > 300 || !url.starts_with("https://") || plugin.sanitize_text(url, false) != url { return "" }
+    let rest = url[8..url.len()]
+    let end = rest.len()
+    for i: u64 in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { end = i; break }
+    }
+    let host = rest[0..end].clone()
+    if host.is_empty() || host.contains("@") || host.contains(" ") || host.contains("\\") || !host.contains(".") { return "" }
+    let lower = std.text.lower(host)
+    if lower.starts_with("www.") { lower[4..lower.len()].clone() } else { lower }
+}
+
+/// The names of this command's settings that hold a value. A password is only
+/// tested here: its value never leaves this function.
+priv fn plugin_settings_set(st: LauncherState, slug: str, grants: plugin.Grants, command: str) -> Vec<str> needs { Store } {
+    let names: Vec<str> = []
+    if st.home.is_empty() || !ext_slug_valid(slug) { return names }
+    let prefs = plugin_load_kv(plugin_preferences_path(st.home, slug))
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, slug)) } else { plugin.host.PluginKv.new() }
+    let trigger = plugin.Trigger.Command { name: command.clone(), arg: "" }
+    let .Ok(entries) = plugin.host.settings_for(grants, trigger, prefs, secrets) else { return names }
+    for entry in entries {
+        if !entry.value.is_empty() { names.push(entry.id.clone()) }
+    }
+    names
+}
+
+/// True when this extension has settings or passwords whose file is there but cannot be read. They are not the same
+/// as no settings: nothing starts with them, and nothing is written over the file.
+priv fn plugin_settings_unread(st: LauncherState, slug: str, grants: plugin.Grants) -> bool needs { Store } {
+    if st.home.is_empty() || !ext_slug_valid(slug) { return false }
+    if grants.settings.any(|s: plugin.InputSpec| -> bool { !(s.kind is .Password) }) && plugin_load_kv(plugin_preferences_path(st.home, slug)).is_corrupt() { return true }
+    grants.secrets && grants.settings.any(|s: plugin.InputSpec| -> bool { s.kind is .Password }) && plugin_load_kv(plugin_secrets_path(st.home, slug)).is_corrupt()
+}
+
+priv const SETTINGS_UNREAD: str = "Saved settings cannot be read. Nothing was changed."
+
+/// For what starts by itself, such as a widget, a search answer or a background job. True: it must not start now. The
+/// person is told once per extension while the panel shows, and again only after the file could be read in between.
+priv fn plugin_settings_hold(mut st: LauncherState, slug: str, title: str, grants: plugin.Grants, now_ns: u64) -> bool needs { Store } {
+    if !plugin_settings_unread(st, slug, grants) {
+        if st.live.plugin_root.unread_said.contains(slug) { st.live.plugin_root.unread_said.retain(|s: str| -> bool { s != slug }) }
+        return false
+    }
+    if st.visible && !st.live.plugin_root.unread_said.contains(slug) {
+        st.live.plugin_root.unread_said.push(slug.clone())
+        app_fail_toast(mut st, "${if title.is_empty() { slug } else { title }}: $SETTINGS_UNREAD", now_ns)
+    }
+    true
+}
+
+/// The title of the empty site setting this password is for; empty when nothing has to come before it. A password is
+/// kept for its site, so without one it would be kept for nobody.
+priv fn plugin_site_missing(settings: Vec<plugin.InputSpec>, spec: plugin.InputSpec) -> str {
+    if !(spec.kind is .Password) { return "" }
+    for entry in spec.sites {
+        let name = site_setting(entry)
+        if name.is_empty() { continue }
+        for s in settings { if s.name == name { return if s.title.is_empty() { name } else { s.title.clone() } } }
+        return name
+    }
+    ""
+}
+
+priv fn plugin_site_first_words(site: str) -> str { "Enter “$site” first. This password is kept for that site only." }
+
+/// Required settings of this command that are still empty, in manifest order; before them the empty sites their
+/// passwords are for, required or not.
+priv fn plugin_missing_settings(st: LauncherState, slug: str, grants: plugin.Grants, command: str) -> Vec<plugin.InputSpec> needs { Store } {
+    let missing: Vec<plugin.InputSpec> = []
+    if !grants.settings.any(|s: plugin.InputSpec| -> bool { s.required }) { return missing }
+    let set = plugin_settings_set(st, slug, grants, command)
+    let sites: Vec<str> = []
+    for spec in grants.settings {
+        if !spec.required || (!spec.command.is_empty() && spec.command != command) || set.any(|id: str| -> bool { id == spec.name }) { continue }
+        missing.push(spec.clone())
+        if spec.kind is .Password { for entry in spec.sites { let name = site_setting(entry); if !name.is_empty() { sites.push(name) } } }
+    }
+    let first = [s.clone() for s in grants.settings if sites.contains(s.name) && (s.command.is_empty() || s.command == command)]
+    for spec in missing { if !first.any(|s: plugin.InputSpec| -> bool { s.name == spec.name && s.command == spec.command }) { first.push(spec.clone()) } }
+    first
+}
+
+/// An install, a removal or another Keystack holds the file for a moment.
+priv const SETTINGS_IN_USE: str = "In use right now. Try again."
+
+/// Passwords of the extension that are not on disk yet go first: a change beside them would not know them.
+priv fn plugin_settings_free(st: LauncherState, id: str) -> Result<(), str> {
+    let i = plugin_pending_save(st, id, true) ?? return .Ok(())
+    .Err(if plugin_wait_lock(st.live.plugin_root.pending_saves[i].wait) { SETTINGS_IN_USE } else { "Extension storage unavailable" })
+}
+
+/// Forget a saved password. The extension then reads it as not set.
+pub fn app_extension_password_forget(mut st: LauncherState, id: str, spec: plugin.InputSpec) -> Result<u64, str> needs { AppServices } {
+    let grants = for pack in st.catalog.exts.packs {
+        if pack.slug == id { break pack.wasm_grants.clone() }
+    } else { return .Err("Extension not found") }
+    let known = grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == spec.name && s.command == spec.command && s.kind is .Password })
+    if !known || !grants.secrets || !ext_slug_valid(id) || st.home.is_empty() { return .Err("Extension storage unavailable") }
+    plugin_settings_free(st, id)?
+    let secrets = plugin_load_kv(plugin_secrets_path(st.home, id))
+    let prev = secrets.rev()
+    // The value goes, nothing is written in its place.
+    let gone: Vec<plugin.StoreOp> = [plugin.StoreOp { key: plugin.host.setting_key(spec), value: .None }]
+    let .Ok(rev) = secrets.commit(gone, .None) else { return .Err("Password could not be forgotten") }
+    match plugin_save_revision(st.home, plugin_manifest(st, id), plugin_kind_file(id, .Passwords), prev, secrets) {
+        .Saved => ()
+        .Busy => return .Err(SETTINGS_IN_USE)
+        .Conflict | .Failed => return .Err("Password could not be forgotten")
+    }
+    plugin_sync_live_kv(mut st, id, 0, secrets, true)
+    .Ok(rev)
+}
+
+/// A value as it will be kept, or why it cannot be, in words for the person. Nothing is saved here.
+priv fn plugin_setting_ready(st: LauncherState, grants: plugin.Grants, command: str, entry: plugin.SettingEntry) -> Result<plugin.SettingEntry, str> needs { Extensions } {
+    for spec in grants.settings {
+        if spec.name != entry.id || spec.command != command { continue }
+        let clean = plugin.SettingEntry { id: entry.id.clone(), value: plugin_clean_value(st, spec.kind, entry.value)? }
+        let site = if clean.value.is_empty() { "" } else { plugin_site_missing(grants.settings, spec) }
+        if !site.is_empty() { return .Err(plugin_site_first_words(site)) }
+        for problem in [plugin_folder_choice_problem(st, grants, command, clean), plugin.host.setting_problem(spec, clean.value)] {
+            if !problem.is_empty() { return .Err(problem.clone()) }
+        }
+        return .Ok(move clean)
+    }
+    .Err("Invalid extension setting")
+}
+
+pub fn app_extension_setting_edit(mut st: LauncherState, host: HostHandle, id: str, command: str, entry: plugin.SettingEntry) -> Result<u64, str> needs { AppServices, std.sys.Clock } {
+    let grants = for pack in st.catalog.exts.packs {
+        if pack.slug != id { continue }
+        if ext_waits(pack) && (!st.overrides.ext_allows(ext_pack_key(id)) || !(ext_approval_review(st.home, pack) is .Some(review) && review.approved)) {
+            return .Err("Reopen the extension and review this version.")
+        }
+        break pack.wasm_grants.clone()
+    } else { return .Err("Extension not found") }
+    if !ext_slug_valid(id) || st.home.is_empty() { return .Err("Extension storage unavailable") }
+    plugin_settings_free(st, id)?
+    let clean = plugin_setting_ready(st, grants, command, entry)?
+    let prefs = plugin_load_kv(plugin_preferences_path(st.home, id))
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, id)) } else { plugin.host.PluginKv.new() }
+    if prefs.is_corrupt() || secrets.is_corrupt() { return .Err(SETTINGS_UNREAD) }
+    let prev = prefs.rev()
+    let secret_prev = secrets.rev()
+    let .Ok(rev) = plugin.host.edit_setting(place_preferences(grants), command, clean, mut prefs, mut secrets) else { return .Err("Invalid extension setting") }
+    let secret = secrets.rev() != secret_prev
+    let result = if secret { plugin_save_revision(st.home, plugin_manifest(st, id), plugin_kind_file(id, .Passwords), secret_prev, secrets) }
+        else { plugin_save_revision(st.home, plugin_manifest(st, id), plugin_kind_file(id, .Settings), prev, prefs) }
+    if result is .Busy { return .Err(SETTINGS_IN_USE) }
+    if !(result is .Saved) { return .Err("Extension setting could not be saved") }
+    // An ordinary command of the package may be open beside its places: it gets the change below, as in any package.
+    if !grants.places.is_empty() { place_changed(mut st, host, id) }
+    let site = grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == entry.id && s.command == command && s.kind is .Site })
+    if site && prefs.rev() != prev { site_changed(mut st, host, id); return .Ok(rev) }
+    if secret { plugin_sync_live_kv(mut st, id, 0, secrets, true) }
+    let now = std.sys.Clock.now()
+    if st.live.plugin.slug == id && st.live.plugin.inst is .Some && st.live.plugin.grants == grants {
+        let trigger = plugin.Trigger.Command { name: st.live.plugin.command.clone(), arg: "" }
+        let live_prefs = prefs.clone()
+        if st.live.plugin.authority is .Some(auth) && auth.choice is .Some(choice) {
+            // A manually entered path or number never inherits a previous selection. Keep
+            // that handle in other settings-change snapshots only for its owning instance.
+            if entry.id == choice.setting {
+                let updated = auth.clone()
+                updated.choice = .None
+                st.live.plugin.authority = .Some(move updated)
+            } else {
+                for spec in grants.settings {
+                    if spec.name != choice.setting { continue }
+                    let selected = plugin.SettingEntry { id: choice.setting.clone(), value: "${choice.root}" }
+                    let _ = plugin.host.edit_setting(grants, spec.command, selected, mut live_prefs, mut secrets)
+                }
+            }
+        }
+        live_prefs = plugin_filter_prefs(st.live.plugin_root, id, grants, live_prefs)
+        if plugin.host.settings_event(grants, trigger, live_prefs, secrets) is .Ok(event) {
+            app_plugin_send_event(mut st, host, event, now)
+        }
+    }
+    for i in 0..st.live.plugin_root.inline_providers.len() {
+        if i >= st.live.plugin_root.inline_providers.len() { break }
+        let p = st.live.plugin_root.inline_providers[i]
+        if p.slug != id || p.inst is .None || p.grants != grants { continue }
+        let trigger = plugin.Trigger.Inline { name: p.command.clone() }
+        if plugin.host.settings_event(grants, trigger, prefs, secrets) is .Ok(event) {
+            app_plugin_inline_send_event(mut st, host, i, event, now, true)
+        }
+    }
+    .Ok(rev)
+}

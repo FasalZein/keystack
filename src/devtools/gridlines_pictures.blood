@@ -1,0 +1,157 @@
+/// Captures for `tools/gridlines.blood`: what one frame draws, as rows of text, beside its picture.
+/// Set KS_GRID_DIR to an existing folder and KS_GRID_SCENES to a file with one scene a line:
+/// `name|flags as on the command line|query|keys` for the launcher and
+/// `name|window WxH section [light] [worst]|keys` for the settings window. Demo data only. The suite leaves this file out: name it to scripts/test.sh.
+namespace switchblade
+
+/// One line per draw: kind, rect, clip, then what that kind needs. Coordinates are points.
+priv fn grid_rect(v: simd<f32, 4>) -> str {
+    let a = std.simd.f32x4.to_array(v)
+    "${ui_fmt_f32(a[0])},${ui_fmt_f32(a[1])},${ui_fmt_f32(a[2])},${ui_fmt_f32(a[3])}"
+}
+
+priv fn grid_clip(raw: simd<f32, 4>, indexed: bool, at: u64, clips: Vec<ui.ClipRect>) -> str {
+    if !indexed { grid_rect(raw) } else if at < clips.len() { grid_rect(clips[at].rect) } else { "0,0,-1,-1" }
+}
+
+priv fn grid_lane(raw: simd<f32, 4>) -> u64 { std.simd.f32x4.to_array(raw)[0].to_bits().to_u64() }
+
+priv fn grid_dump(fb: ui.FrameBuffers, extra: Vec<ui.IconRun>, text: [u8], advances: Vec<f32>) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384)
+    for q in fb.quads {
+        let fill = std.simd.f16x4.to_array(q.fill)[3].to_f32()
+        let rim = std.simd.f16x4.to_array(q.second_ink)[3].to_f32()
+        let border = std.simd.f16x4.to_array(q.border)[0].to_f32()
+        let radius = std.simd.f16x4.to_array(q.radii)[0].to_f32()
+        if fill < 0.004 && (rim < 0.004 || border <= 0.0) { continue }
+        out.push_str("quad\t${grid_rect(q.rect)}\t${grid_clip(q.clip, (q.flags & ui.QUAD_CLIP_INDEX) != 0, (q.flags >> 16).to_u64(), fb.clips)}\t${if (q.flags & ui.QUAD_OVERLAY) != 0 { 1u64 } else { 0u64 }}\t${q.kind}\t${ui_fmt_f32(radius)}\t${ui_fmt_f32(fill * 100.0)}\n")
+    }
+    for i in 0..(fb.icons.len() + extra.len()) {
+        let ic = if i < fb.icons.len() { fb.icons[i] } else { extra[i - fb.icons.len()] }
+        if (ic.kind & 63) == ui.ICON_PREWARM || ic.byte_len == 0 { continue }
+        let from = ic.byte_off.to_u64()
+        let name = std.bytes.to_str(text[from..(from + ic.byte_len.to_u64())]) ?? ""
+        out.push_str("icon\t${grid_rect(ic.rect)}\t${grid_clip(ic.clip, (ic.kind & ui.ICON_CLIP_INDEX) != 0, grid_lane(ic.clip), fb.clips)}\t${if (ic.kind & ui.ICON_OVERLAY) != 0 { 1u64 } else { 0u64 }}\t${ic.kind & 63}\t${jstr(name)}\n")
+    }
+    for im in fb.images {
+        if std.simd.f16x4.to_array(im.tint)[3].to_f32() < 0.004 { continue }
+        out.push_str("image\t${grid_rect(im.rect)}\t${grid_clip(im.clip, (im.flags & ui.IMAGE_CLIP_INDEX) != 0, (im.flags >> 16).to_u64(), fb.clips)}\t${if (im.flags & ui.QUAD_OVERLAY) != 0 { 1u64 } else { 0u64 }}\t${im.image.to_u64()}\n")
+    }
+    for i in 0..fb.runs.len() {
+        let run = fb.runs[i]
+        if run.byte_len == 0 || run.rgba[3] == 0 { continue }
+        let from = run.byte_off.to_u64()
+        let s = std.bytes.to_str(text[from..(from + run.byte_len.to_u64())]) ?? ""
+        let sh = std.simd.f32x2.to_array(run.shift)
+        let a = std.simd.f32x4.to_array(run.rect)
+        let r = "${ui_fmt_f32(a[0] + sh[0])},${ui_fmt_f32(a[1] + sh[1])},${ui_fmt_f32(a[2])},${ui_fmt_f32(a[3])}"
+        out.push_str("text\t$r\t${grid_clip(run.clip, (run.align & ui.RUN_CLIP_INDEX) != 0, grid_lane(run.clip), fb.clips)}\t${if (run.align & RUN_OV) != 0 { 1u64 } else { 0u64 }}\t${run.align & 3}\t${ui_fmt_f32(run.size_milli.to_f32() / 16.0)}\t${run.face}\t${run.rgba[0]},${run.rgba[1]},${run.rgba[2]}\t${ui_fmt_f32(advances[i])}\t${jstr(s)}\n")
+    }
+    bytes_into_str(out)
+}
+
+/// `cmd+k`, `down`, `=text`, `wheel20` (the actions menu by 20 points), `worst` (its worst case): one word of a scene's keys.
+priv fn grid_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, word: str) needs { AppServices, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    // Some actions require the preceding content to have been painted.
+    if word == "frame" { return app_encode_frame(mut st, mut vs, SNAP_T0_NS) }
+    if word == "worst" { return ActionsMenuState.open_with(mut st.overlay.actions, glyph_worst_actions()) }
+    if word.starts_with("wheel") {
+        let _ = ActionsMenuState.scroll_by(mut st.overlay.actions, -(parse_u64(word[5..word.len()].clone()) ?? 0).to_f32())
+        return ()
+    }
+    if word.starts_with("=") {
+        app_set_query_plain(mut st, word[1..word.len()].clone())
+        if st.mode is .Root { app_refresh_results(mut st, mut vs, host) }
+        return ()
+    }
+    let parts = std.text.split(word, "+")
+    let mods: u32 = 0
+    for p in parts {
+        match p {
+            "cmd" => { mods = mods | MOD_CMD }
+            "shift" => { mods = mods | MOD_SHIFT }
+            "opt" => { mods = mods | MOD_ALT }
+            _ => ()
+        }
+    }
+    let last = parts[parts.len() - 1]
+    let key: u32 = match last {
+        "down" => KEY_DOWN, "up" => KEY_UP, "left" => KEY_LEFT, "right" => KEY_RIGHT, "tab" => KEY_TAB, "enter" => KEY_RETURN, "esc" => KEY_ESCAPE
+        _ => last.byte(0).to_u32()
+    }
+    app_handle_key(mut st, mut vs, host, key, mods, SNAP_T0_NS)
+}
+
+priv fn grid_launcher(dir: str, f: Vec<str>) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, DarwinIoPolicy, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let args: Vec<str> = ["switchblade", "--demo", "--headless-render", "x.png"]
+    for a in std.text.split(f[1], " ") { if a.len() > 0 { args.push(a.clone()) } }
+    let linux = args.any(|a: str| -> bool { a == "+linux" })
+    let windows = args.any(|a: str| -> bool { a == "+windows" })
+    let contrast = args.any(|a: str| -> bool { a == "+contrast" })
+    args.retain(|a: str| -> bool { !a.starts_with("+") })
+    let opts = parse_cli(args)
+    let .Some(host) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+    defer { host_close(host) }
+    let (st, vs) = app_boot(host, args, opts, true)
+    st.visible = true
+    st.panel.pending_show = false
+    vs.ember_ready = ember_install(host.raw, PANEL_W)
+    if contrast { st.overrides.more_contrast = .On }
+    if f[1].contains("+xlarge") { let _ = host_set_ui_scale(host, ui_scale_milli("xlarge")) }
+    if linux || windows {
+        st.platform = if linux { .Linux } else { .Windows }
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        st.catalog.cat = CatalogIndex.demo_for(st.platform)
+        vs.linux_keys = true
+        if st.mode is .Root { app_refresh_results(mut st, mut vs, host) }
+    }
+    if f.len() > 2 && f[2].len() > 0 { grid_key(mut st, mut vs, host, "=${f[2]}") }
+    if f.len() > 3 { for w in std.text.split(f[3], ",") { if w.len() > 0 { grid_key(mut st, mut vs, host, w) } } }
+    LauncherViewState.settle_motion(mut vs)
+    host_sync_glyphs(host, st, mut vs)
+    for i: u64 in 0..3 { app_encode_frame(mut st, mut vs, SNAP_T0_NS + (i + 1) * 1_000_000_000) }
+    let snap = build_ui_snapshot(st, vs)
+    let advances = ui_measure_runs(vs)
+    let body = grid_dump(vs.buffers, vs.icons, vs.text.view_of(), advances)
+    body.push("audit\t${snap.audit_warnings.len()}\n")
+    assert (try std.sys.write_text("$dir/${f[0]}.tsv", "size\t$PANEL_W,${app_target_panel_height(st)}\n$body")).is_ok()
+    assert host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, "$dir/${f[0]}.png")
+}
+
+priv fn grid_window(dir: str, f: Vec<str>) needs { AppServices, ui.WindowHost, std.os.Libc, DarwinIoPolicy, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let words = std.text.split(f[1], " ")
+    let wh = std.text.split(words[1], "x")
+    let p = KsProof { path: "$dir/${f[0]}.png", w: (parse_u64(wh[0]) ?? 0).to_f32(), h: (parse_u64(wh[1]) ?? 0).to_f32(), route: KsRoute { page: "settings", sub: words[2].clone() }, light: words.contains("light"), worst: words.contains("worst"), keys: if f.len() > 2 { std.text.split(f[2], ",") } else { [] } }
+    let (st, _) = app_boot(HostHandle { raw: 0 }, ["switchblade"], CliOptions { demo: true, headless: true, proof_appearance: if p.light { .Light } else { .Dark } }, true)
+    let shell = ks_window_proof(mut st, p)
+    let .Some(k) = move shell else { assert false; return }
+    let bytes = k.win.win.slab.v.decl.bytes.view_of()
+    let family: Vec<u8> = []
+    let advances: Vec<f32> = []
+    for run in k.sh.core.fb.runs {
+        let from = run.byte_off.to_u64()
+        advances.push(k.sh.measure_bytes(bytes[from..(from + run.byte_len.to_u64())], run.size_milli.to_f32() / 16.0, run.face, family.view_of()))
+    }
+    let body = grid_dump(k.sh.core.fb, [], bytes, advances)
+    assert (try std.sys.write_text("$dir/${f[0]}.tsv", "size\t${p.w},${p.h}\n$body")).is_ok()
+    assert k.sh.screenshot(p.path)
+    k.sh.close()
+}
+
+test "gridline captures" {
+    provide { std.sys.Host, std.os.Libc, DarwinIoPolicy, std.os.Argv } {
+        let dir = std.os.env("KS_GRID_DIR") ?? ""
+        assert dir.len() > 0
+        let list = (try std.sys.Fs.read_text(std.os.env("KS_GRID_SCENES") ?? "")).ok() ?? ""
+        assert list.len() > 0
+        provide { ui.WindowHost, switchblade_host.DesktopHost, ScriptImage, AppDemo } {
+            provide { Devices.Headless } {
+                for line in std.text.lines(list) {
+                    if line.len() == 0 || line.starts_with("#") { continue }
+                    let f = std.text.split(line, "|")
+                    if f[1].starts_with("window ") { grid_window(dir, f) } else { grid_launcher(dir, f) }
+                }
+            }
+        }
+    }
+}

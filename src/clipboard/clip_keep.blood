@@ -1,0 +1,188 @@
+/// Keep after quitting: Everything (as before), Pinned Copies (only pinned rows reach clipboard.tsv) or
+/// Nothing (rows stay in memory; clipboard.tsv is deleted at quit when no other copy wrote it since).
+/// The setting lives in overrides.tsv, which every running copy shares: a save reads it from there first,
+/// so a copy that did not see the change neither writes rows the other kept off disk nor drops them.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ClipKeep { Everything, Pinned, Nothing }
+
+pub fn ClipKeep.slug(k: ClipKeep) -> str {
+    match k { .Everything => "everything", .Pinned => "pinned", .Nothing => "nothing" }
+}
+
+/// Unknown or missing values read as Everything, so older setting files keep their history. Outer spaces
+/// and a CR do not count, so the settings loader and a save read one file the same way.
+pub fn ClipKeep.from_slug(s: str) -> ClipKeep {
+    match std.text.trim(strip_cr(s)) { "pinned" => .Pinned, "nothing" => .Nothing, _ => .Everything }
+}
+
+pub fn ClipKeep.label(k: ClipKeep) -> str {
+    match k { .Everything => "Everything", .Pinned => "Pinned Copies", .Nothing => "Nothing" }
+}
+
+/// THE rule for what may stand on disk under `keep`: Everything keeps every row; Pinned and Nothing keep
+/// only the pinned rows and pinned kept rows (Nothing then deletes the file at quit). Every writer of
+/// clipboard.tsv encodes through `clip_keep_tsv`, which applies this, and pictures follow
+/// `clip_keep_picture_may_stay`.
+priv fn clip_keep_disk_view(h: ClipboardHistory, keep: ClipKeep) -> ClipboardHistory {
+    let v = h.clone()
+    v.pinned_view = !(keep is .Everything)
+    if keep is .Everything { v.deleted = [] }
+    if !(keep is .Everything) {
+        v.items.retain(|e: ClipEntry| -> bool { e.pinned })
+        v.kept_rows.retain(|row: str| -> bool { row.starts_with("1\t") })
+    }
+    v
+}
+
+/// The row that marks a file written under Pinned Copies or Nothing.
+priv const CLIP_PINNED_VIEW_ROW: str = "#keep\tpinned"
+
+/// True when the picture of `e` may stay in clip-images under `keep` after quit.
+priv fn clip_keep_picture_may_stay(e: ClipEntry, keep: ClipKeep) -> bool {
+    keep is .Everything || e.pinned
+}
+
+/// The choice in force for a write now: the shared settings file first, else this copy's value.
+priv fn clip_keep_now(mut st: LauncherState) -> ClipKeep needs { Store } {
+    if clip_keep_on_disk(st.home) is .Some(k) { st.overrides.clip_keep = k }
+    st.overrides.clip_keep
+}
+
+/// The text every writer of clipboard.tsv stores for `h`: only the rows the choice in force allows.
+/// `keep` comes from `clip_keep_now` at the time of the write.
+priv fn clip_keep_tsv(h: ClipboardHistory, keep: ClipKeep) -> str {
+    // Every row stays, so only the two marks of the view differ: no copy of a whole history for that.
+    if keep is .Everything { return clip_encode(h, false, false) }
+    ClipboardHistory.encode_tsv(clip_keep_disk_view(h, keep))
+}
+
+/// The keep value overrides.tsv holds now; .None when it cannot be read (then this copy's value stands).
+priv fn clip_keep_on_disk(home: str) -> Option<ClipKeep> needs { Store } {
+    if home.len() == 0 { return .None }
+    let raw = match Store.read_private_bytes(host_config_path(home, "overrides.tsv")) {
+        BytesRead.Data { bytes } => bytes
+        _ => return .None
+    }
+    let text = (try std.text.from_utf8(raw)).ok() ?? return .None
+    // Read each line as the settings loader does (CR and outer spaces stripped), so both agree.
+    for line_raw in std.text.split(text, "\n") {
+        let line = std.text.trim(strip_cr(line_raw))
+        if line.starts_with("CK\t") { return .Some(ClipKeep.from_slug(line[3..line.len()])) }
+    }
+    .Some(.Everything)
+}
+
+/// After the choice changed: write what the new choice allows now, both ways (Pinned or Nothing drop the
+/// unpinned rows from the file, Everything saves the rows held in memory). A refused write says so and is
+/// tried again at quit.
+priv fn clip_keep_apply(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if !st.is_live() || st.clipboard.read_failed { return () }
+    st.clipboard.save_failed = st.clipboard.save_failed || !app_clip_save_or_tell(mut st)
+}
+
+/// At quit, for every choice: write what may stand on disk (rows a refused write held back included).
+/// Under Pinned or Nothing the pictures of unpinned rows go. Under Nothing clipboard.tsv is deleted only
+/// when it still holds what this copy last wrote; a file another running copy saved since stays (its rows
+/// are not wiped without its own question). The key stays in the keychain: another running copy may still
+/// seal with it. True when the file was deleted.
+priv fn clip_keep_quit(mut st: LauncherState) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if !st.is_live() || screen_off(st.overrides.parts, .Clipboard) { return false }
+    let keep = clip_keep_now(mut st)
+    if st.clipboard.read_failed || !clip_unlock_allows_write(st.clipboard.unlock) { return false }
+    let saved = app_save_clipboard(mut st)
+    if keep is .Everything { return false }
+    // Pictures of unpinned rows never stand on disk after quit, also when no file existed at start or
+    // the history is encrypted. A picture a pinned or kept row still names stays.
+    let img_dir = host_data_path(st.home, "clip-images")
+    let enc = clip_encrypt_active(st)
+    for e in st.clipboard.items {
+        // A file that cannot be read may name the same picture.
+        if st.clipboard.beside.len() > 0 { break }
+        if e.kind is .Image && !clip_keep_picture_may_stay(e, keep) && !clip_kept_rows_name(st.clipboard, e.image_path)
+            && !clip_keep_pinned_names(st.clipboard, e.image_path) && preview_unlink_ok(e.image_path, img_dir) {
+            if enc { KeyStore.blob_remove(e.image_path) }
+            host_unlink_file(e.image_path)
+        }
+    }
+    if !(keep is .Nothing) || !saved { return false }
+    let mine = st.clipboard.disk.clone() ?? return false
+    let now = match clip_disk_read(st.home, clip_file_name(st.clipboard), enc, st.rt.clip_enc_key.view_of(), st.clipboard.disk_gen) {
+        .Text { text } => text
+        _ => return false
+    }
+    if now != mine { return false }
+    host_unlink_file(host_data_path(st.home, clip_file_name(st.clipboard)))
+    clip_disk_met(mut st.clipboard, .None)
+    st.clipboard.persisted = .None
+    true
+}
+
+priv fn clip_keep_pinned_names(h: ClipboardHistory, path: str) -> bool {
+    for e in h.items {
+        if e.pinned && e.kind is .Image && e.image_path == path { return true }
+    }
+    false
+}
+
+/// The toast after choosing what is kept after quitting.
+priv fn clip_keep_toast(keep: ClipKeep) -> str {
+    match keep {
+        .Everything => "Clipboard history is saved"
+        .Pinned => "Only pinned clips are saved · The rest goes at quit"
+        .Nothing => "Nothing is saved · Saved history is deleted at quit"
+    }
+}
+
+/// Undo Last Import: take out of memory exactly the rows that import added (rows of `after` that `before`
+/// did not hold) and bring back the rows it pushed out (rows of `before` that `after` did not hold); keep
+/// every other clip (copied before or after it, on disk or only in memory), and write what the choice
+/// allows. False when the write was refused; memory then stays as it was.
+priv fn clip_keep_undo_import(mut st: LauncherState, now_ns: u64) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    let was = ClipboardHistory.decode_tsv(st.catalog.last_import.before)
+    let became = ClipboardHistory.decode_tsv(st.catalog.last_import.after)
+    let before_ix = clip_join_index(was.items)
+    let after_ix = clip_join_index(became.items)
+    let added: Map<str, u64> = Map.new()
+    for e in became.items {
+        let k = clip_join_key(e)
+        if clip_join_at(before_ix, k) is .None { added.insert(k, 0) }
+    }
+    let prev = st.clipboard.clone()
+    for e in prev.items {
+        if clip_join_at(added, clip_join_key(e)) is .Some { clip_queue_entry_files(mut st.clipboard.evicted_image_paths, e) }
+    }
+    st.clipboard.items.retain(|e: ClipEntry| -> bool { clip_join_at(added, clip_join_key(e)) is .None })
+    let have = clip_join_index(st.clipboard.items)
+    let back = false
+    for e in was.items {
+        let k = clip_join_key(e)
+        if clip_join_at(after_ix, k) is .None && clip_join_at(have, k) is .None {
+            let row = e.clone()
+            row.id = clip_next_id(mut st.clipboard)
+            st.clipboard.items.push(row)
+            back = true
+        }
+    }
+    if back { rc_sort_clips_newest_first(mut st.clipboard.items) }
+    clip_reconcile_paste_stack(mut st.clipboard)
+    app_commit_clipboard(mut st, move prev, now_ns)
+}
+
+/// After a writer built `next` from the file (ctl import): the rows of `mine` that are never written (a
+/// clip of this session) or that the choice kept off disk are still this copy's, so they stay in memory.
+priv fn clip_keep_rejoin_memory(mut next: ClipboardHistory, mine: ClipboardHistory, keep: ClipKeep) {
+    let have = clip_join_index(next.items)
+    let added = false
+    for e in mine.items {
+        let off_disk = e.temporary || !(keep is .Everything) && !e.pinned
+        if off_disk && clip_join_at(have, clip_join_key(e)) is .None {
+            let row = e.clone()
+            row.id = clip_next_id(mut next)
+            next.items.push(row)
+            added = true
+        }
+    }
+    if added { rc_sort_clips_newest_first(mut next.items) }
+}

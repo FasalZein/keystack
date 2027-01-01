@@ -1,0 +1,94 @@
+/// Copy Text in Image on picture file rows and screenshot rows. The request goes through the same
+/// local OCR as clipboard images; `st.overlay.ocr_copy` tags the paths a person asked for, so the
+/// one ClipOcrReady drain hands each record to whoever asked.
+namespace switchblade
+
+/// Most picture reads waiting at once; the oldest request is dropped first.
+priv const FILE_OCR_MAX: u64 = 4
+
+/// True for a picture file the local OCR can read.
+priv fn file_ocr_picture(path: str) -> bool {
+    let p = std.text.lower(path)
+    for ext in [".png", ".jpg", ".jpeg", ".heic", ".tif", ".tiff", ".gif", ".bmp", ".webp"] {
+        if p.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// Copy Text in Image on a file row. Paths the history settings leave out are never read.
+priv fn file_ocr_begin(mut st: LauncherState, host: HostHandle, path: str, now: u64) needs { Lookup } {
+    if !file_ocr_picture(path) || part_off(st.overrides.parts, PART_IMAGE_TEXT) { return }
+    if clip_should_skip_text(st.overrides, path) { return app_set_toast(mut st, "This file is excluded by your history settings", now) }
+    if !st.is_live() { return app_set_toast(mut st, "Demo: would copy the text in this image", now) }
+    if st.overlay.ocr_copy.any(|p: str| -> bool { p == path }) { return app_say(mut st, "Still reading this image", now) }
+    // On Linux the host looks for Tesseract at each reading; its answer says when there is none.
+    if !host_ocr_image(host, path) { return app_set_toast(mut st, "This system cannot read text in images", now) }
+    if st.overlay.ocr_copy.len() >= FILE_OCR_MAX { let _ = (try st.overlay.ocr_copy.remove(0)).ok() }
+    st.overlay.ocr_copy.push(path.clone())
+    app_set_toast(mut st, "Reading the text in this image", now)
+}
+
+/// One ClipOcrReady: hand the answers out and save what changed. Always drained, so no text waits in
+/// the host while the Clipboard part is off.
+priv fn app_ocr_ready(mut st: LauncherState, host: HostHandle, now: u64) needs { AppServices, std.sys.Clock } {
+    match app_ocr_records(mut st, host, host_ocr_drain(host), now) {
+        .Asked => app_after_clip_recorded(mut st, app_selected_clip_id(st))
+        .Auto => ocr_auto_save(mut st)
+        .Nothing => ()
+    }
+    // The answers made room: the next images that encryption kept from being read.
+    ocr_auto_read_next(mut st, host)
+}
+
+/// Whether a drain changed a clip, and whether a person waits for it.
+@derive(Eq, Copy)
+priv enum OcrLanded { Nothing, Auto, Asked }
+
+/// The answers of one drain. A picture file a person asked to read answers even with the Clipboard
+/// part off; clipboard images are indexed only while it is on.
+priv fn app_ocr_records(mut st: LauncherState, host: HostHandle, recs: Vec<str>, now: u64) -> OcrLanded needs { Clipboard } {
+    let clip_on = !screen_off(st.overrides.parts, .Clipboard)
+    let landed = OcrLanded.Nothing
+    for rec in recs {
+        let tab_i = find_sub_from(rec, "\t", 0) ?? continue
+        let path = rec[0..tab_i].clone()
+        let text = rec[(tab_i + 1)..rec.len()].clone()
+        ocr_note_reader(mut st, path, text)
+        if file_ocr_finish(mut st, host, path, text, now) { continue }
+        let by_itself = ocr_auto_take(mut st, path)
+        if !clip_on { continue }
+        if by_itself {
+            if ocr_auto_land(mut st, path, text) && landed is .Nothing { landed = .Auto }
+            continue
+        }
+        let shown = st.mode is .Clipboard && st.visible
+        if text == OCR_NO_READER {
+            clip_reading_stopped(mut st.clipboard, path)
+            if shown { app_set_toast(mut st, OcrEngine.Missing.missing_text(), now) }
+            continue
+        }
+        let keep = ocr_text_to_keep(st.overrides, text)
+        if clip_file_index(mut st.clipboard, path, keep) {
+            if shown { app_set_toast(mut st, if keep.is_empty() { "No searchable text found" } else { "Text is searchable" }, now) }
+            landed = .Asked
+        }
+    }
+    landed
+}
+
+/// One OCR record for `path`. False when no file row asked for it (a clipboard image did).
+priv fn file_ocr_finish(mut st: LauncherState, host: HostHandle, path: str, text: str, now: u64) -> bool needs { Clipboard } {
+    let n = st.overlay.ocr_copy.len()
+    st.overlay.ocr_copy.retain(|p: str| -> bool { p != path })
+    if st.overlay.ocr_copy.len() == n { return false }
+    if text == OCR_NO_READER {
+        app_set_toast(mut st, OcrEngine.Missing.missing_text(), now)
+    } else if ocr_text_refused(st.overrides, text) {
+        app_set_toast(mut st, "Text not copied: it matches your history settings", now)
+    } else if std.text.trim(text).is_empty() {
+        app_set_toast(mut st, "No text found in this image", now)
+    } else {
+        app_copy_to_clipboard(mut st, host, text, "Copied the text in this image", now)
+    }
+    true
+}

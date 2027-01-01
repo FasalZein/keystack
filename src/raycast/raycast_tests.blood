@@ -1,0 +1,120 @@
+namespace switchblade
+
+priv fn raycast_proof(mut st: LauncherState, name: str) needs { TextMeasure, std.sys.Env, switchblade_host.DesktopHost, ui.WindowHost, Panel } {
+    st.demo = true
+    st.headless = true
+    plugin_demo_proof(st, "raycast-$name")
+    st.demo = false
+    st.headless = false
+}
+
+priv fn ray_until_painted(mut state: RaySession, host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState,
+    mut events: [ui.HostEvent], mut clip: [u8], run: JsRun, mut broker: JsBroker, auth: PluginAuthority, mut out: plugin.host.TurnOutcome)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let started = std.sys.Clock.now()
+    loop {
+        assert std.sys.Clock.now() - started < JS_DEADLINE_NS && !js_finished(run)
+        assert ray_step(mut state, host, mut st, run, mut broker, auth, mut out) is .Ok
+        if state.phase is .Showing { .. } && st.live.plugin.script is .Idle { break }
+        app_pump_frame(host, mut st, mut vs, 4, mut events, mut clip)
+    }
+}
+
+priv fn ray_flow(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], dir: str, code: str,
+    slug: str, query: str, copied: str) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env,
+        switchblade_host.DesktopHost, ui.WindowHost, ClipboardSimControl } {
+    let .Some(auth) = plugin_current_authority(st, st.live.plugin.instance_id) else { assert false; return }
+    script_step(mut st.live.plugin, .Begin)
+    let run = JsRun.new(JsScript { binary: "$dir/keystack-raycast", file: "session.ray.js", source: code.clone(), query: "" },
+        .Query { text: "", composing: false })
+    let now = std.sys.Clock.now()
+    let state = RaySession { last_input: now, approved_at: now }
+    let empty = plugin.host.PluginKv.new()
+    let broker = JsBroker.new(auth.pack.wasm_grants, auth.pack.wasm_grants, empty, empty)
+    let out = script_empty_outcome()
+    let joined = scope {
+        let task = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+        ray_until_painted(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out)
+        raycast_proof(mut st, "$slug-open")
+        let count = st.live.plugin.flat_items.len()
+        assert count > 1 && count <= 128
+        st.query = query.clone()
+        app_plugin_on_query(mut st, host, 3)
+        ray_until_painted(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out)
+        raycast_proof(mut st, "$slug-search")
+        assert st.live.plugin.flat_items.len() > 0 && st.live.plugin.flat_items.len() < count
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 4)
+        assert st.overlay.actions.open
+        if slug == "ascii-kit" { app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 5) }
+        raycast_proof(mut st, "$slug-menu")
+        let before = ClipboardSimControl.writes().len()
+        if slug == "minecraft-color-codes" { app_handle_key(mut st, mut vs, host, 'c', MOD_CMD, 6) }
+        else { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6) }
+        ray_until_painted(mut state, host, mut st, mut vs, mut events, mut clip, run, mut broker, auth, mut out)
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == before + 1 && writes[before].value == copied
+        assert st.live.plugin.last_trap is .None && st.live.plugin.view is .List(_)
+        raycast_proof(mut st, "$slug-copy")
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 7)
+        if st.mode is .Plugin { app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 8) }
+        assert st.mode is .Root && !script_active(st.live.plugin)
+        js_abort(run, mut broker, mut out)
+        std.tasks.Task.join(move task)
+    }
+    assert joined is .Ok
+    let _ = js_finish(move run, mut broker, mut out)
+}
+
+/// The optional macOS flow uses the real registry, approval, frame pump, view
+/// decoder and keyboard routing. Only the disposable profile and simulated
+/// clipboard see effects. Samples are independently pinned in samples.sha256.
+test "Raycast commands request review, filter, dispatch copy through the action menu and return" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, ClipboardSimStore } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Clipboard.Sim, ui.WindowHost, Panel.Live } {
+            let dir = std.os.env("KS_RAYCAST_TEST_DIR") ?? ""
+            let samples = [
+                ("nato-phonetic-alphabet", "zulu", "Zulu"),
+                ("strftime-cheatsheet", "1970", "%Y"),
+                ("http-mime", "application/zip", "application/zip"),
+                ("minecraft-color-codes", "gold", "§6"),
+                ("ascii-kit", "!ra", "→"),
+            ]
+            for i in 0..samples.len() {
+                let (slug, query, copied) = samples[i]
+                let raw = std.text.replace(ext_script_manifest(slug), "main.ts", "main.raycast")
+                let manifest = std.text.replace(raw, "[[commands]]", "[capabilities]\nstore=true\nclipboard='write'\n[[commands]]")
+                let parsed = parse_ext_manifest(manifest, true)
+                assert parsed.ok
+                if dir.is_empty() { continue }
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-raycast")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                std.sys.Fs.make_dir_all("$tmp/share")?
+                let home = resolve_store_home("/Users/demo", tmp)
+                let st = test_launcher(.Root, false)
+                st.home = home.clone()
+                st.visible = true
+                st.rt.synthetic_catalog = true
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                let source = std.sys.Fs.read("$dir/raycast/samples/$slug.raycast")?
+                std.sys.Fs.write("$tmp/main.raycast", source)?
+                std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(manifest))?
+                let seen: Map<str, bool> = Map.new()
+                assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, "$tmp/switchblade.toml", "", "")
+                let cmd = st.catalog.exts.items[0].clone()
+                let pack = st.catalog.exts.packs[0].clone()
+                app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 1)
+                assert st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL && !script_active(st.live.plugin)
+                raycast_proof(mut st, "$slug-review")
+                let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+                assert !review.approved && ext_approval_approve(home, pack, review)
+                app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 2)
+                ray_flow(host, mut st, mut vs, mut events, mut clip, dir, std.sys.Fs.read_text("$tmp/main.raycast")?, slug, query, copied)
+                raycast_proof(mut st, "$slug-back")
+            }
+            if dir.is_empty() { test_left_out("running the five commands: see src/raycast/README.md") }
+        }
+    }
+}

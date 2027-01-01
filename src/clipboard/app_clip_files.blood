@@ -1,0 +1,74 @@
+/// File replay is explicit. Plain text remains the default projection for file groups.
+namespace switchblade
+
+priv fn app_clip_file_action(mut st: LauncherState, host: HostHandle, ci: u64, action: RowActionKind, now: u64) needs { AppServices } {
+    let e = st.clipboard.items[ci]
+    if clip_should_skip_source(st.overrides, e.src_bundle, e.src_name) || clip_should_skip_text(st.overrides, e.text) {
+        return app_set_toast(mut st, "This clip is excluded by your history settings", now)
+    }
+    let files = e.files && clip_file_paths_valid(e.text)
+    if action is .ClipIndexFile {
+        if e.indexing { return }
+        if e.kind is .Image && clip_encrypt_active(st) { return app_set_toast(mut st, "Text recognition is unavailable for encrypted images", now) }
+        let path = if e.kind is .Image { e.image_path.clone() }
+            else if files && clip_searchable_document(e.text) { e.text.clone() } else { return }
+        if part_off(st.overrides.parts, PART_IMAGE_TEXT) && (e.kind is .Image || file_ocr_picture(path)) { return }
+        let ok = ocr_read_asked(mut st, host, path)
+        st.clipboard.items[ci].indexing = ok
+        app_set_toast(mut st, if ok { "Reading text locally" } else { "Cannot read this file here" }, now)
+    } else if files && action is .ClipCopyPaths {
+        let ok = host_write_clipboard_as(host, e.text, .Standard)
+        let msg = if ok { "Copied paths" } else { "Could not copy paths" }
+        app_set_toast(mut st, msg, now)
+    }
+}
+
+/// File checks are metadata-only. Never follow the final symlink or rewrite
+/// what Copy as Paths returns. Numbers match the ordered paths in the preview.
+priv fn app_clip_copy_files(mut st: LauncherState, host: HostHandle, now: u64) needs { Clipboard, std.sys.Fs } {
+    let i = clip_selected_item_idx(st) ?? return
+    let e = st.clipboard.items[i]
+    if !e.files || !clip_file_paths_valid(e.text) { return }
+    if clip_should_skip_source(st.overrides, e.src_bundle, e.src_name) || clip_should_skip_text(st.overrides, e.text) {
+        return app_set_toast(mut st, "This clip is excluded by your history settings", now)
+    }
+    let (keep, missing) = app_clip_files_present(mut st, i)
+    if keep.is_empty() { return app_set_toast(mut st, "No files left · Nothing copied", now) }
+    if !host_write_clipboard_as(host, std.text.join(keep, "\n"), .Files) {
+        return app_set_toast(mut st, "Could not copy this group", now)
+    }
+    let skipped = std.text.join(missing, ", ")
+    let message = if missing.is_empty() { "Copied files" } else { "Copied ${keep.len()} · Missing $skipped" }
+    app_set_toast(mut st, message, now)
+}
+
+/// The target needs focus for the paste. Reopen only after its own timely dispatch receipt.
+priv fn app_clip_paste_stay(mut st: LauncherState, host: HostHandle, ci: u64, now: u64) needs { AppServices, std.sys.Clock } {
+    if app_paste_busy(mut st, now) { return }
+    let e = st.clipboard.items[ci].clone()
+    if st.overrides.clip_plain && !part_off(st.overrides.parts, PART_TRANSFORMS) { e.rtf = ""; e.html = "" }
+    match app_deliver_queued_clip(mut st, host, e) {
+        .Pending { ticket } => {
+            app_hide(mut st, host)
+            st.rt.pending_paste = PendingPaste { ticket: ticket.to_i32(), started_ns: now, return_after_hide: .Some(st.panel.last_hidden_ns) }
+        }
+        .Pasted => app_report(mut st, "Pasted clip", now)
+        .CopiedFallback => app_report(mut st, "Copied instead", now)
+        .PrimerOpened => ()
+        _ => app_set_toast(mut st, "Could not paste", now)
+    }
+}
+
+priv fn app_clip_paste_receipt(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, receipt: i32, partial: bool, now: u64) needs { AppServices, std.sys.Clock } {
+    let pending = st.rt.pending_paste
+    if pending.return_after_hide is .Some(hidden) && (receipt == pending.ticket || receipt == -pending.ticket) {
+        st.rt.pending_paste = PendingPaste {}
+        if st.visible || st.should_quit || hidden != st.panel.last_hidden_ns || !(st.mode is .Clipboard) || screen_off(st.overrides.parts, .Clipboard) { return }
+        if now < pending.started_ns || now - pending.started_ns > 3_000_000_000 { return }
+        app_summon(mut st, mut vs, host, now)
+        if !(st.mode is .Clipboard) { app_enter_mode(mut st, mut vs, host, .Clipboard) }
+        if partial || receipt < 0 { app_set_toast(mut st, "Check the paste before retrying", now) }
+        return
+    }
+    app_paste_dispatched(mut st, host, receipt, partial, now)
+}

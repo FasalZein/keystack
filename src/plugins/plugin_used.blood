@@ -1,0 +1,216 @@
+/// What an extension used and what it was refused: when last, how often on each of the last 7 days, and
+/// refusals of the last 30 days. Names only (libs/plugin-host/used.blood): no text of a guest reaches the file.
+/// This file holds the record and its text; plugin_used_book.blood holds the launcher's counts and saves them.
+/// Saved as PluginDataKind.Used, at most 32 KiB.
+/// Idea after Bloodcast 0.1.5 src/commands/used.blood (MIT, Copyright (c) Bloodcast authors).
+namespace switchblade
+
+priv const PLUGIN_USED_DAYS: u64 = 7
+priv const PLUGIN_USED_DAY_S: i64 = 86400
+priv const PLUGIN_USED_REFUSED_DAYS: i64 = 30
+priv const PLUGIN_USED_MAX_BYTES: u64 = 32768
+priv const PLUGIN_USED_MAX_LINES: u64 = 128
+/// Sites and programs with a line of their own; the rest of the 128 lines is for the fixed names.
+priv const PLUGIN_USED_MAX_NAMED: u64 = 88
+priv const PLUGIN_USED_COUNT_MAX: u64 = 1_000_000_000
+priv const PLUGIN_USED_HEAD: str = "keystack-used 1"
+
+/// One thing an extension used, or was refused.
+@derive(Eq)
+pub struct PluginUsedLine {
+    pub what: str
+    pub refused: bool = false
+    /// When last, in seconds since 1970.
+    pub last: i64 = 0
+    /// How often on the day of `last`, on the one before, and so on.
+    pub days: Vec<u64> = []
+}
+
+@derive(Eq)
+pub struct PluginUsed {
+    pub lines: Vec<PluginUsedLine> = []
+}
+
+/// What stands on disk. `Alone`: a newer version wrote it or it cannot be read, so it is not touched.
+@derive(Eq)
+pub enum PluginUsedFile {
+    Fresh
+    Kept(PluginUsed)
+    Alone
+}
+
+priv fn plugin_used_day(at: i64) -> i64 { if at < 0 { 0 } else { at / PLUGIN_USED_DAY_S } }
+
+/// How often on the day of `at`, on the one before, and so on: 7 counts.
+pub fn plugin_used_days_at(line: PluginUsedLine, at: i64) -> Vec<u64> {
+    let later = plugin_used_day(at) - plugin_used_day(line.last)
+    let out: Vec<u64> = Vec.with_capacity<u64>(PLUGIN_USED_DAYS)
+    for i in 0..PLUGIN_USED_DAYS {
+        let k = i.to_i64() - later
+        out.push(if k >= 0 && k < line.days.len().to_i64() { line.days[k.to_u64()] } else { 0 })
+    }
+    out
+}
+
+/// How often in the 7 days that end with the day of `at`.
+pub fn plugin_used_week(line: PluginUsedLine, at: i64) -> u64 {
+    let n: u64 = 0
+    for d in plugin_used_days_at(line, at) { n += d }
+    n
+}
+
+priv fn plugin_used_name_ok(what: str) -> bool {
+    if what.is_empty() || what.len() > plugin.host.USE_NAME_MAX { return false }
+    for i in 0..what.len() { if what.byte(i) < ' ' || what.byte(i) == 0x7f { return false } }
+    true
+}
+
+/// `line` as seen at `at`: a clock that was ahead left days in the future, and they count as today.
+priv fn plugin_used_until(line: PluginUsedLine, at: i64) -> PluginUsedLine {
+    if line.last <= at { return line.clone() }
+    let ahead = (plugin_used_day(line.last) - plugin_used_day(at)).to_u64()
+    let days: Vec<u64> = [0]
+    for k in 0..line.days.len() {
+        if k <= ahead { days[0] = std.num.min<u64>(days[0] + line.days[k], PLUGIN_USED_COUNT_MAX) } else { days.push(line.days[k]) }
+    }
+    PluginUsedLine { what: line.what.clone(), refused: line.refused, last: std.num.max<i64>(at, 0), days: move days }
+}
+
+/// Count `count` uses (or refusals) of `what` at `at`.
+pub fn plugin_used_add(mut rec: PluginUsed, what: str, refused: bool, count: u64, at: i64) {
+    if count == 0 { return () }
+    let days: Vec<u64> = [std.num.min<u64>(count, PLUGIN_USED_COUNT_MAX)]
+    plugin_used_merge(mut rec, PluginUsedLine { what: what.clone(), refused, last: std.num.max<i64>(at, 0), days: move days }, at)
+}
+
+/// Add the counts of `add` to its line, at the time `at`. In a full list a further site or program
+/// counts under the fixed phrase of its kind.
+pub fn plugin_used_merge(mut rec: PluginUsed, add: PluginUsedLine, at: i64) {
+    let named: u64 = 0
+    for line in rec.lines {
+        if line.what == add.what && line.refused == add.refused { named = 0; break }
+        if plugin.host.use_named(line.what) { named += 1 }
+    }
+    let what = plugin.host.use_room(add.what, named, PLUGIN_USED_MAX_NAMED)
+    if !plugin_used_name_ok(what) { return () }
+    let next = plugin_used_until(add, at)
+    for i in 0..rec.lines.len() {
+        if rec.lines[i].what != what || rec.lines[i].refused != add.refused { continue }
+        let old = plugin_used_until(rec.lines[i], at)
+        let last = std.num.max<i64>(old.last, next.last)
+        let a = plugin_used_days_at(old, last)
+        let b = plugin_used_days_at(next, last)
+        let days: Vec<u64> = []
+        for k in 0..PLUGIN_USED_DAYS { days.push(std.num.min<u64>(a[k] + b[k], PLUGIN_USED_COUNT_MAX)) }
+        rec.lines[i] = PluginUsedLine { what: move what, refused: add.refused, last, days: move days }
+        return ()
+    }
+    // Only a file changed by hand holds so many other names.
+    if rec.lines.len() >= PLUGIN_USED_MAX_LINES { return () }
+    next.what = move what
+    rec.lines.push(move next)
+}
+
+/// The notes of one turn, from the main thread or a worker's returned outcome alike.
+pub fn plugin_used_take(mut rec: PluginUsed, notes: Vec<plugin.UseNote>, at: i64) {
+    for note in notes { plugin_used_add(mut rec, note.what, note.refused, note.count, at) }
+}
+
+/// The file: a head line, then one line each, last used first: "LAST D0,...,D6 used|refused WHAT".
+/// Refusals older than 30 days are left out.
+pub fn plugin_used_text(rec: PluginUsed, at: i64) -> str {
+    let kept: Vec<PluginUsedLine> = []
+    for line in rec.lines {
+        if line.refused && at - line.last >= PLUGIN_USED_REFUSED_DAYS * PLUGIN_USED_DAY_S { continue }
+        kept.push(line.clone())
+    }
+    kept.sort_by { a, b => if a.last > b.last { .Less } else if a.last < b.last { .Greater } else { .Equal } }
+    let out = "$PLUGIN_USED_HEAD\n"
+    for line in kept {
+        // Days with no use at the end are left off; at least one count stays.
+        let n: u64 = line.days.len()
+        while n > 1 && line.days[n - 1] == 0 { n -= 1 }
+        let counts: Vec<str> = []
+        for k in 0..std.num.max<u64>(n, 1) { counts.push("${if k < line.days.len() { line.days[k] } else { 0 }}") }
+        out.push("${line.last} ${std.text.join(counts, ",")} ${if line.refused { "refused" } else { "used" }} ${line.what}\n")
+    }
+    out
+}
+
+/// What `plugin_used_text` wrote, as seen at `at`. A damaged line is left out; a file with another head,
+/// or a longer one, is not ours to change.
+pub fn plugin_used_read(text: str, at: i64) -> PluginUsedFile {
+    if text.is_empty() { return .Fresh }
+    if text.len() > PLUGIN_USED_MAX_BYTES { return .Alone }
+    let rec = PluginUsed {}
+    let rows = std.text.split(text, "\n")
+    if rows[0] != PLUGIN_USED_HEAD { return .Alone }
+    for i in 1..rows.len() {
+        let fields = std.text.split(rows[i], " ")
+        if fields.len() < 4 || !(fields[2] == "used" || fields[2] == "refused") { continue }
+        let last = std.num.parse_u64(fields[0]) ?? continue
+        if last > (1 << 40) { continue }
+        let counts = std.text.split(fields[1], ",")
+        if counts.is_empty() || counts.len() > PLUGIN_USED_DAYS { continue }
+        let days: Vec<u64> = []
+        for c in counts { days.push(std.num.min<u64>(std.num.parse_u64(c) ?? continue, PLUGIN_USED_COUNT_MAX)) }
+        if days.len() != counts.len() { continue }
+        let words: Vec<str> = []
+        for k in 3..fields.len() { words.push(fields[k].clone()) }
+        plugin_used_merge(mut rec, PluginUsedLine { what: std.text.join(words, " "), refused: fields[2] == "refused", last: last.to_i64(), days: move days }, at)
+    }
+    .Kept(move rec)
+}
+
+priv fn plugin_used_file(read: ConfigRead, at: i64) -> PluginUsedFile {
+    match read {
+        .Missing => .Fresh
+        .Failed => .Alone
+        .Text { text } => plugin_used_read(text, at)
+    }
+}
+
+/// The saved record of `slug` as seen at `at`.
+pub fn plugin_used_load(home: str, slug: str, at: i64) -> PluginUsedFile needs { Store } {
+    let path = plugin_kind_path(home, slug, .Used)
+    if path.is_empty() { return .Fresh }
+    plugin_used_file(Store.read_private_checked(path), at)
+}
+
+/// `keystack ext used SLUG [--json]`: what the extension used and was refused, newest first.
+priv fn ext_cli_used(args: Vec<str>, home: str) -> u8 needs { Store, std.sys.Clock, std.os.Libc } {
+    let json = args.len() == 4 && args[3] == "--json"
+    if (args.len() != 3 && !json) || !ext_slug_valid(args[2]) { return ext_test_error("usage: keystack ext used <id> [--json]", false) }
+    let at = plugin_used_now()
+    let rec = match plugin_used_load(home, args[2], at) {
+        .Alone => return ext_test_error("The record of ${args[2]} cannot be read. A newer Keystack may have written it.", json)
+        .Fresh => PluginUsed {}
+        // Written and read once more: newest first, and without refusals of more than 30 days ago.
+        .Kept(kept) => if plugin_used_read(plugin_used_text(kept, at), at) is .Kept(sorted) { sorted.clone() } else { kept.clone() }
+    }
+    if json {
+        let _ = std.os.print("${ctl_ok_json(plugin_used_json(rec, at))}\n") ?? ()
+        return 0
+    }
+    if rec.lines.is_empty() { let _ = std.os.print("${args[2]} has used nothing that is recorded.\n") ?? () }
+    for line in rec.lines {
+        let ago = std.num.max<i64>(at - line.last, 0)
+        let when = if ago < 3600 { "${ago / 60} min ago" } else if ago < 86400 { "${ago / 3600} h ago" } else { "${ago / 86400} days ago" }
+        let what = if line.refused { "refused" } else { "used" }
+        let _ = std.os.print("${what}\t${line.what}\tlast ${when}\t${plugin_used_week(line, at)} in 7 days\n") ?? ()
+    }
+    0
+}
+
+/// The record as a JSON array, newest first; `days` ends on the day of `at`.
+priv fn plugin_used_json(rec: PluginUsed, at: i64) -> str {
+    let items: Vec<str> = []
+    for line in rec.lines {
+        let days: Vec<str> = []
+        for d in plugin_used_days_at(line, at) { days.push("$d") }
+        items.push("{\"what\":${jstr(line.what)},\"refused\":${jbool(line.refused)},\"last\":${line.last},\"days\":[${std.text.join(days, ",")}]}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn plugin_used_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }

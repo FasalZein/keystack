@@ -1,0 +1,166 @@
+/// Running a block of a recipe: the next requests, or the view.
+namespace recipe
+
+priv struct Run {
+    pub k: Known
+    pub lines: Vec<Line>
+    pub answers: Vec<Answer>
+    pub used: u64 = 0
+    pub rounds: u64 = 0
+    pub requests: Vec<Request> = []
+    pub waiting: bool = false
+    pub done: bool = false
+    pub stopped: str = ""
+    pub steps: u64 = 0
+    pub max_steps: u64 = MAX_STEPS
+    pub not_json: u64 = 0
+    pub sections: Vec<plugin.Section> = []
+    pub rows: u64 = 0
+    pub cut: bool = false
+    pub dropped: bool = true
+    pub action_dropped: bool = true
+    pub page: Vec<str> = []
+    pub nothing: str = ""
+    pub more: str = ""
+}
+
+/// Run the block `[command]` of a recipe with what is known so far.
+pub fn cook(ask: Ask) -> Outcome {
+    let problems = problems_in(ask.recipe)
+    if problems.len() > 0 { return .Broken(problems) }
+    let lines = lines_of(ask.recipe)
+    let start = lines.find_index(|l: Line| -> bool { l.word == "[" && l.said == ask.command }) ?? return .Stopped("This recipe has no block [${ask.command}]")
+    let end = start + 1
+    while end < lines.len() && lines[end].word != "[" { end += 1 }
+    let run = Run {
+        k: Known { typed: ask.typed.clone(), value: ask.value.clone(), more: ask.more.clone(), now_s: ask.now_s },
+        lines: move lines,
+        answers: ask.answers.clone(),
+        max_steps: ask.max_steps,
+        sections: [plugin.Section {}],
+    }
+    run_range(mut run, start + 1, end)
+    if run.stopped.len() > 0 { return .Stopped(run.stopped.clone()) }
+    if run.waiting {
+        if run.rounds > MAX_ROUNDS { return .Stopped("This recipe asked sites more than 8 times in a row; it stops there") }
+        return .Fetch(run.requests.clone())
+    }
+    .Show(view_of(run))
+}
+
+priv fn view_of(run: Run) -> plugin.View {
+    let sections = [s.clone() for s in run.sections if s.items.len() > 0]
+    if sections.len() == 0 && run.page.len() > 0 { return plugin.detail(std.text.join(run.page, "\n")) }
+    if run.cut { sections.push(plugin.section("", [plugin.item("cut", "Only the first 128 rows are shown")])) }
+    let actions: Vec<plugin.Action> = if run.more.len() > 0 { [plugin.action("more:${run.more}", "More")] } else { [] }
+    let empty: Option<plugin.EmptyState> = if run.nothing.len() > 0 { .Some(plugin.empty(run.nothing)) } else { .None }
+    plugin.list(sections: sections, empty: empty, actions: actions)
+}
+
+/// The index of the `end` that closes the each or when at `at`.
+priv fn end_of(lines: Vec<Line>, at: u64) -> u64 {
+    let depth: u64 = 0
+    for i in at..lines.len() {
+        let w = lines[i].word
+        if w == "each" || w == "when" { depth += 1 }
+        if w == "end" {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    lines.len()
+}
+
+priv fn run_range(mut run: Run, from: u64, to: u64) {
+    let i = from
+    while i < to && !run.waiting && !run.done && run.stopped.len() == 0 {
+        run.steps += 1
+        if run.steps > run.max_steps {
+            run.stopped = "This recipe took more than ${run.max_steps} steps; it stops there"
+            return
+        }
+        let l = run.lines[i].clone()
+        match l.word {
+            "fetch" => { i = fetched(mut run, i, to); continue }
+            "each" => {
+                let end = end_of(run.lines, i)
+                each(mut run, i, end)
+                i = end + 1
+                continue
+            }
+            "when" => {
+                let end = end_of(run.lines, i)
+                when(mut run, i, end)
+                i = end + 1
+                continue
+            }
+            "let" => {
+                let (name, rest) = first_word(l.said)
+                run.k.names.push(name)
+                run.k.named.push(text_value(fill(run.k, rest, false).text))
+            }
+            "read" => {
+                let (name, rest) = first_word(l.said)
+                match (try std.json.decode<std.json.Value>(fill(run.k, rest, false).text)).ok() {
+                    .Some(v) => { run.k.names.push(name); run.k.named.push(v) }
+                    .None => { run.stopped = "Line ${l.nr}: read ${name} found no JSON there"; return }
+                }
+            }
+            _ => say(mut run, l)
+        }
+        i += 1
+    }
+}
+
+/// A fetch line, its also lines and what stands under them: ask them, or read their answers.
+priv fn fetched(mut run: Run, at: u64, to: u64) -> u64 {
+    let reqs: Vec<Request> = []
+    let fails: Vec<Vec<Line>> = []
+    let i = at
+    while i < to && (i == at || run.lines[i].word == "also" || run.lines[i].word == "method" || run.lines[i].word == "header" || run.lines[i].word == "body" || run.lines[i].word == "failed") {
+        let l = run.lines[i].clone()
+        let n = reqs.len()
+        match l.word {
+            "fetch" | "also" => { reqs.push(Request { line: l.nr, url: fill_as(run.k, l.said, way_of(l.word, l.said)).text }); fails.push([]) }
+            "method" => reqs[n - 1].method = l.said.trim().upper()
+            "header" => {
+                let at2 = std.text.find(l.said, ":") ?? 0
+                reqs[n - 1].headers.push(Header { name: l.said[0..at2].trim().clone(), value: fill(run.k, l.said[at2 + 1..].trim(), false).text })
+            }
+            "body" => reqs[n - 1].body = fill_as(run.k, l.said, way_of(l.word, l.said)).text
+            "failed" => fails[n - 1].push(l.clone())
+            _ => {}
+        }
+        i += 1
+    }
+    run.rounds += 1
+    if run.used + reqs.len() > run.answers.len() {
+        run.requests = reqs
+        run.waiting = true
+        return i
+    }
+    let got: Vec<std.json.Value> = []
+    for j in 0..reqs.len() {
+        let a = run.answers[run.used + j].clone()
+        if a.body.len() > MAX_ANSWER { run.stopped = "Line ${reqs[j].line}: the answer is larger than 1 MiB"; return i }
+        if a.status == 0 || a.status >= 400 {
+            for f in fails[j] {
+                let (code, text) = first_word(f.said)
+                if code == "*" || code == "${a.status}" {
+                    run.nothing = fill(run.k, text, false).text
+                    run.done = true
+                    return i
+                }
+            }
+            run.stopped = if a.status == 0 { "Line ${reqs[j].line}: the site did not answer" } else { "Line ${reqs[j].line}: the site answered ${a.status}" }
+            return i
+        }
+        match (try std.json.decode<std.json.Value>(a.body)).ok() {
+            .Some(v) => got.push(v)
+            .None => { got.push(text_value(a.body)); if run.not_json == 0 { run.not_json = reqs[j].line } }
+        }
+    }
+    run.used += reqs.len()
+    run.k.answers = got
+    i
+}

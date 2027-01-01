@@ -1,0 +1,79 @@
+/// ACP v1 select options are agent-defined. Resolve by category and advertised
+/// value, and do not release the prompt until the full response echoes the pick.
+namespace switchblade
+
+pub enum AgentSetup {
+    Default
+    Change { id: str, value: str, category: str }
+    Waiting { category: str, since: u64 }
+    Verified
+    Refused
+}
+
+priv fn agent_has_choice(items: buf<std.json.Value>, value: str) -> bool {
+    for i in 0..items.len() {
+        let leaf = items[i]
+        if json_str(leaf, "value") == value { return true }
+        if json_get(leaf, "options") is .Some(.List { items: group }) {
+            for j in 0..group.len() { if json_str(group[j], "value") == value { return true } }
+        }
+    }
+    false
+}
+
+priv fn agent_check_config(config: std.json.Value, model: str, after: str) -> AgentSetup {
+    if model.is_empty() { return .Default }
+    let (base, effort) = oc_split_model_ref(model)
+    let .List { items } = config else { return .Refused }
+    for category in ["model", "thought_level"] {
+        let value = if category == "model" { base } else { effort }
+        if value.is_empty() { continue }
+        let satisfied = for i in 0..items.len() {
+            let option = items[i]
+            if json_str(option, "category") != category || json_str(option, "type") != "select" { continue }
+            if json_str(option, "currentValue") == value { break true }
+            if after == category || after == "thought_level" { return .Refused }
+            let id = json_str(option, "id")
+            if id.len() > 0 && json_get(option, "options") is .Some(.List { items: leaves }) && agent_has_choice(leaves, value) {
+                return .Change { id, value: value.clone(), category: category.clone() }
+            }
+        } else { false }
+        if !satisfied { return .Refused }
+    }
+    .Verified
+}
+
+priv fn agent_setup_row(q: str) -> Option<OcModelChoice> {
+    let at = find_byte_at(q, ':', 0) ?? return .None
+    let name = q[0..at].clone()
+    let id = agent_backend(name) ?? return .None
+    if id == AcpBackendId.Pi { return .None }
+    let value = q[at + 1..q.len()].clone()
+    let (model, effort) = oc_split_model_ref(value)
+    if model.is_empty() || (value.contains("#") && effort.is_empty()) || effort.contains("#") { return .None }
+    for i in 0..value.len() { if value.byte(i) <= ' ' || value.byte(i) >= 0x7f { return .None } }
+    let label = if name == "opencode-acp" { "OpenCode ACP" } else { acp_backend(id).label }
+    .Some(OcModelChoice { assistant: name.clone(), ref_str: value.clone(), title: "$label · $value", subtitle: "Tools may run without asking" })
+}
+
+priv fn agent_setup_cycle(mut st: LauncherState, mut session: AcpSession, now: u64) -> bool needs { std.sys.Process } {
+    match st.chat.agent.setup {
+        .Default | .Verified => true
+        .Refused => {
+            agent_error(mut st, "The agent did not confirm that model or thinking level. Start a new thread.", now)
+            false
+        }
+        .Waiting { since, .. } => {
+            if now > since && now - since > 15_000_000_000 {
+                agent_error(mut st, "The agent did not answer the model request. Check the model and retry.", now)
+            }
+            false
+        }
+        .Change { id, value, category } => {
+            let input = AcpInput.SetConfig { config_id: id.clone(), value: value.clone() }
+            st.chat.agent.setup = .Waiting { category: category.clone(), since: now }
+            agent_events(mut st, acp_session_input(mut session, input), now)
+            false
+        }
+    }
+}

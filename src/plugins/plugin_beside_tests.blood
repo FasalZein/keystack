@@ -1,0 +1,283 @@
+/// Commands without a view: what one may still do once its extension is switched off, changed or refused,
+/// when it ends, and what a failed save holds back.
+namespace switchblade
+
+/// The disk as it is. Opening a link leaves a mark and takes the approval of "helper" back, in the middle of a turn.
+priv layer BesideDisk(home: str): Extensions needs { std.sys.Fs } {
+    fn read_manifest(path: str) -> str { std.sys.Fs.read_text(path) ?? "" }
+    fn read_wasm(path: str) -> Vec<u8> { std.sys.Fs.read(path) ?? [] }
+    fn stamp(_path: str) -> Option<std.sys.Stat> { .None }
+    fn approval_matches(path: str, expected: str) -> bool { ext_approval_matches(path, expected) ?? false }
+    fn publish(_home: str, _change: PluginPublication) -> plugin.host.SaveResult { .Failed }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn program_digest(_path: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(path: str) -> str {
+        let code: Vec<u8> = std.sys.Fs.read(path) ?? []
+        if code.is_empty() { "" } else { ext_digest(code.view_of()) }
+    }
+    fn approved_programs(_path: str) -> Vec<str> { [] }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(_app_path: str) -> bool { false }
+    fn resolve_exec(_bin: str, _app_path: str) -> str { "" }
+    fn run_argv(_host: HostHandle, _tag: str, _argv: Vec<str>, _mode_code: u64, _ctx: ExtRunContext) -> bool { false }
+    fn open_url(_url: str) -> bool {
+        let _ = std.sys.Fs.write(host_data_path(home, "opened"), std.bytes.of_str("yes")) ?? ()
+        let _ = std.sys.Fs.remove(ext_approval_path(home, "helper")) ?? ()
+        true
+    }
+    fn scan_scripts_raw(_dir: str, _cap: u64) -> str { "" }
+    fn run_script(_host: HostHandle, _path: str, _mode_code: u64, _ctx: ScriptRunContext) -> bool { false }
+    fn script_read(_host: HostHandle) -> str { "" }
+}
+
+/// A module whose start makes the calls of `first` and whose every later turn makes those of `second`.
+priv fn pbs_two_turns(first: Vec<plugin.HostCall>, second: Vec<plugin.HostCall>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    let a: Vec<u8> = []
+    for c in first { ptt_push_call(mut a, mut data, c) }
+    a.push(0x42); a.push(0x01)
+    let b: Vec<u8> = []
+    for c in second { ptt_push_call(mut b, mut data, c) }
+    b.push(0x41); b.push(0x00)
+    ptt_build_wasm(a, b, [0x41, 0x00], data)
+}
+
+priv fn pbs_grants() -> plugin.Grants {
+    plugin.Grants { clipboard: .Write, notify: true, store: true, http: ["images.example.org"], open_schemes: ["https"] }
+}
+
+/// A view of "notes" is open, and the approved command "helper" starts beside it.
+priv fn pbs_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, tmp: str, wasm: Vec<u8>)
+    needs { AppServices, std.sys.Clock, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    st.visible = true
+    let _ = pa_approve(mut st, tmp, "helper", pbs_grants(), wasm.view_of())?
+    let notes = pst_listed("notes")
+    notes.source = .Bundled
+    notes.wasm_grants = plugin.Grants { notify: true }
+    st.catalog.exts.packs.push(notes)
+    let view = PluginLaunchMeta { slug: "notes", title: "Notes", version: "0.1.0", command: "open", grants: plugin.Grants { notify: true } }
+    app_plugin_spawn_bytes(mut st, mut vs, host, view, pur_seq_wasm([plugin.list(items: [])]).view_of(), 1_000_000)
+    assert st.mode is .Plugin && st.live.plugin.inst is .Some
+    let meta = PluginLaunchMeta { slug: "helper", title: "Helper", version: "0.1.0", command: "open", grants: pbs_grants(), no_view: true }
+    app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 2_000_000)
+}
+
+priv fn pbs_picture(hide: bool) -> plugin.HostCall {
+    .ClipPaste { clip: plugin.Clip { image_url: "https://images.example.org/a.gif" }, hide }
+}
+
+/// The extension may not run any more, in one of four ways. None of them tells the launcher.
+priv fn pbs_end_right(mut st: LauncherState, tmp: str, why: str) needs { std.sys.Fs, Extensions, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    match why {
+        "off" => st.overrides.ext_off.push("ext:helper")
+        "withdrawn" => std.sys.Fs.remove(ext_approval_path(st.home, "helper"))?
+        _ => {
+            std.sys.Fs.write("$tmp/ext-helper/plugin.wasm", pbs_two_turns([.NotifyToast { message: "new" }], []))?
+            if why == "updated" {
+                let .Some(shown) = ext_approval_review(st.home, st.catalog.exts.packs[0]) else { assert false; return () }
+                provide { Store.Live } { assert ext_approval_approve(st.home, st.catalog.exts.packs[0], shown) }
+            }
+        }
+    }
+}
+
+test "a picture paste beside an open view stops once its extension may not run" {
+    provide { std.sys.Host, std.os.Libc, HttpSimStore, ClipboardSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+            for loading in [true, false] {
+                for why in ["off", "withdrawn", "changed", "updated"] {
+                    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                    let host = HostHandle { raw: 1 }
+                    let vs = LauncherViewState.new()
+                    let st = test_launcher(ViewMode.Root, false)
+                    let home = resolve_store_home("/Users/demo", tmp)
+                    st.home = home.clone()
+                    provide { BesideDisk(home) } {
+                        let asked = HttpSimControl.requests().len()
+                        let written = ClipboardSimControl.writes().len()
+                        pbs_start(mut st, mut vs, host, tmp, pbs_two_turns([pbs_picture(false)], [.NotifyToast { message: "Pasted" }]))?
+                        if loading {
+                            app_plugin_images_tick(mut st, host, 3_000_000)
+                            asked += 1
+                            assert HttpSimControl.requests().len() == asked
+                        }
+                        pbs_end_right(mut st, tmp, why)?
+                        if loading {
+                            HttpSimControl.push_event(pit_http_bytes(HttpSimControl.requests()[asked - 1].req_id, 200, "image/gif", gif_make_single_frame(true), 0), false)
+                            app_http_on_ready(mut st, mut vs, host, 4_000_000)
+                        } else {
+                            app_plugin_images_tick(mut st, host, 4_000_000)
+                        }
+                        assert HttpSimControl.requests().len() == asked
+                        assert ClipboardSimControl.writes().len() == written
+                        assert st.live.plugin_root.bg_plugins.is_empty() && !st.overlay.toast.contains("Pasted")
+                        assert st.live.plugin.slug == "notes" && st.live.plugin.inst is .Some
+                        app_plugin_close(mut st, host)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a command beside an open view ends when its picture is pasted, and a failed paste is told" {
+    provide { std.sys.Host, std.os.Libc, HttpSimStore, ClipboardSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+            for arrives in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let host = HostHandle { raw: 1 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, false)
+                let home = resolve_store_home("/Users/demo", tmp)
+                st.home = home.clone()
+                provide { BesideDisk(home) } {
+                    let written = ClipboardSimControl.writes().len()
+                    let later: Vec<plugin.HostCall> = if arrives { [.NotifyToast { message: "Pasted" }] } else { [] }
+                    pbs_start(mut st, mut vs, host, tmp, pbs_two_turns([pbs_picture(false)], later))?
+                    assert st.live.plugin_root.bg_plugins.len() == 1
+                    app_plugin_images_tick(mut st, host, 3_000_000)
+                    app_plugin_tick(mut st, host, 3_500_000)
+                    assert st.live.plugin_root.bg_plugins.len() == 1
+                    // The view goes; the picture belongs to the command and still comes.
+                    app_plugin_close(mut st, host)
+                    let asked = HttpSimControl.requests()
+                    HttpSimControl.push_event(pit_http_bytes(asked[asked.len() - 1].req_id, if arrives { 200 } else { 404 }, "image/gif", gif_make_single_frame(true), 0), false)
+                    app_http_on_ready(mut st, mut vs, host, 4_000_000)
+                    assert ClipboardSimControl.writes().len() == written + if arrives { 1 } else { 0 }
+                    assert st.overlay.toast.contains(if arrives { "Pasted" } else { "Couldn’t download image" })
+                    assert st.live.plugin_root.bg_plugins.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "every effect of a command beside an open view asks again whether it may" {
+    provide { std.sys.Host, std.os.Libc, HttpSimStore, ClipboardSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Http.Sim, Clipboard.Sim, PluginImgShellOk } {
+            let all: Vec<plugin.HostCall> = [pst_store_set_call("note", "x"), .ShellOpenUrl { url: "https://example.org" },
+                .ClipWrite { clip: plugin.Clip { text: "x" }, ttl_ms: 0 }, .NotifyToast { message: "Sent" }, .ShellClosePanel]
+            // The link of the first turn takes the approval away, so what follows it in the same turn must not happen.
+            // In the other case it goes between two turns, so nothing of the second happens, the link and the save neither.
+            for between in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let host = HostHandle { raw: 1 }
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Root, false)
+                let home = resolve_store_home("/Users/demo", tmp)
+                st.home = home.clone()
+                provide { BesideDisk(home) } {
+                    let written = ClipboardSimControl.writes().len()
+                    let wasm = if between { pbs_two_turns([.TimerAfter { ms: 50 }], all) } else { pbs_two_turns(all, []) }
+                    pbs_start(mut st, mut vs, host, tmp, wasm)?
+                    if between {
+                        pbs_end_right(mut st, tmp, "withdrawn")?
+                        app_plugin_tick(mut st, host, 200_000_000)
+                    }
+                    assert std.sys.Fs.exists(host_data_path(st.home, "opened"))? == !between
+                    assert std.sys.Fs.exists(plugin_kv_path(st.home, "helper"))? == !between
+                    assert ClipboardSimControl.writes().len() == written
+                    assert !st.overlay.toast.contains("Sent") && st.visible
+                    assert st.live.plugin_root.bg_plugins.is_empty()
+                    app_plugin_close(mut st, host)
+                }
+            }
+        }
+    }
+}
+
+priv layer Store.RefuseEveryWrite: Store {
+    fn write_config(_home: str, _name: str, _text: str) -> bool { false }
+    fn commit_overrides(_home: str, _base: str, _text: str) -> bool { false }
+    fn create_private(_path: str, _text: str) -> bool { false }
+    fn replace_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn rewrite_private_if_equal(_path: str, _text: str, _expected: str) -> bool { false }
+    fn write_cache(_path: str, _text: str) -> bool { false }
+    fn read_private(_path: str) -> str { "" }
+    fn read_private_checked(_path: str) -> ConfigRead { ConfigRead.Missing }
+    fn read_private_bytes(_path: str) -> BytesRead { BytesRead.Missing }
+    fn write_private(_path: str, _text: str) -> bool { false }
+    fn write_private_bytes(_path: str, _data: [u8]) -> bool { false }
+    fn unlink(_path: str) {}
+}
+
+/// "save" writes, makes the call `then`, and says "Saved" and closes the panel one turn later.
+priv fn pbs_saved(beside: bool, live: bool, then: plugin.HostCall) -> (str, bool) needs { std.sys.Host, AppServices, std.sys.Clock } {
+    let host = HostHandle { raw: 1 }
+    let vs = LauncherViewState.new()
+    let st = test_launcher(ViewMode.Root, !live)
+    st.visible = true
+    st.home = resolve_store_home("/fixture", "/tmp/ks-beside-nowrite")
+    let pack = pb2_vault()
+    pack.source = .Bundled
+    let grants = plugin.Grants { store: true, secrets: true, notify: true, clipboard: .Write }
+    pack.wasm_grants = grants.clone()
+    st.catalog.exts.packs = [pack]
+    if beside {
+        let view = PluginLaunchMeta { slug: "vault", title: "Vault", version: "0.1.0", command: "open", grants: grants.clone() }
+        app_plugin_spawn_bytes(mut st, mut vs, host, view, pur_seq_wasm([plugin.list(items: [])]).view_of(), 1_000_000)
+    }
+    let meta = PluginLaunchMeta { slug: "vault", title: "Vault", version: "0.1.0", command: "save", grants: grants.clone(), no_view: true }
+    let wasm = pbs_two_turns([pst_store_set_call("note", "hello"), then.clone()], [.NotifyToast { message: "Saved note" }, .ShellClosePanel])
+    app_plugin_spawn_bytes(mut st, mut vs, host, meta, wasm.view_of(), 2_000_000)
+    if then is .TimerAfter { .. } {
+        assert st.overlay.toast.contains("not saved") && st.visible
+        app_plugin_tick(mut st, host, 200_000_000)
+    }
+    let out = (st.overlay.toast.clone(), st.visible)
+    app_plugin_close(mut st, host)
+    out
+}
+
+test "after a failed save no later turn says Saved or closes the panel" {
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { Store.RefuseEveryWrite, Clipboard.Sim } {
+            let bad: Vec<str> = []
+            for beside in [false, true] {
+                for live in [false, true] {
+                    for hide in [false, true] {
+                        let (said, open) = pbs_saved(beside, live, .ClipPaste { clip: plugin.Clip { text: "x" }, hide })
+                        if !open || !said.contains("not saved") { bad.push("paste beside=$beside live=$live hide=$hide open=$open said=$said") }
+                    }
+                    let (said, open) = pbs_saved(beside, live, .TimerAfter { ms: 50 })
+                    if !open || !said.contains("not saved") { bad.push("timer beside=$beside live=$live open=$open said=$said") }
+                }
+            }
+            assert std.text.join(bad, "\n") == ""
+        }
+    }
+}
+
+test "a command without a view leaves its settings form and runs once" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-beside-form")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let pack = pt_approved_pack(tmp, "notify=true\n[[settings]]\nname='org'\ntitle='Organisation'\ntype='text'\nrequired=true")?
+            let wasm = pst_init_calls_wasm([.NotifyToast { message: "ran" }])
+            std.sys.Fs.write(pack.wasm_path, wasm)?
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.visible = true
+            st.catalog.exts.packs = [pack.clone()]
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            app_set_query_plain(mut st, "send")
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Send", grants: pack.wasm_grants.clone(), wasm_path: pack.wasm_path.clone(), no_view: true }
+            plugin_launch_or_prompt(mut st, mut vs, host, meta, wasm.view_of(), 1_000_000)
+            assert st.live.plugin.argument_prompt is .Some
+            app_plugin_form_insert(mut st, host, "acme", 2_000_000)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3_000_000)
+            assert st.overlay.toast.contains("Send: ran")
+            assert !(st.live.plugin.argument_prompt is .Some) && st.mode is .Root && st.query.is_empty()
+            st.overlay.toast = ""
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4_000_000)
+            assert !st.overlay.toast.contains("ran")
+        }
+    }
+}

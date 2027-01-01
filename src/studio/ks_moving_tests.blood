@@ -1,0 +1,251 @@
+namespace switchblade
+
+/// Run the window for `ms` as the event loop does: the host's time comes only while a frame is wanted.
+/// The number of frames that drew something.
+priv fn kt_run(mut k: KsWindow, ms: u64) -> u64 {
+    let sh = ui.slab.FakeShell {}
+    let wall = std.num.max(k.win.now_ns, k.app.moving.wall)
+    let end = wall + ms * KS_MS
+    let drawn: u64 = 0
+    while wall < end {
+        wall += 8 * KS_MS
+        if k.win.wants_frame() { k.win.input(mut k.app, .Tick { now_ns: wall }) }
+        ks_moving_clock(mut k, wall)
+        for _ in 0..12u64 {
+            if !(k.win.step(k.app, mut sh, ui.slab.OutlineText {}) is .Idle) { drawn += 1 }
+            if !k.after_step() { break }
+        }
+    }
+    drawn
+}
+
+priv fn kt_scene(st: LauncherState, scene: KsScene) -> KsWindow {
+    let k = kt_open(st)
+    k.win.prefer(.Instant)
+    match scene {
+        .Aliases | .Sources => ks_test_page(mut k, "search")
+        .Expansion => { ks_test_page(mut k, "extensions"); k.app.pages.settings.ext.page = .Expansion; k.win.invalidate() }
+        .Layouts => ks_test_page(mut k, "hotkeys")
+        .Clips | .Deck => ks_test_page(mut k, "clipboard")
+        .Hyperkey => ks_test_page(mut k, "labs")
+    }
+    k.input(.Resize { width: 1080.0, height: 3200.0 })
+    kt_step(mut k)
+    kt_step(mut k)
+    k.win.prefer(.Full)
+    let _ = kt_run(mut k, 1200)
+    k
+}
+
+priv fn kt_scene_state() -> LauncherState needs { std.sys.Host, std.os.Libc } {
+    let st = provide { AppTest } { test_launcher(.Root, true) }
+    st.catalog.cmds = builtin_commands_for(st.platform)
+    st.catalog.exts = ExtRegistry.demo_for(st.platform)
+    st
+}
+
+/// Put the pointer on the middle of `id`.
+priv fn kt_point(mut k: KsWindow, id: ui.Id) {
+    let node = k.win.slab.v.decl.find(id) ?? { assert false; return }
+    let r = k.win.slab.shown.presented[node.to_u64()]
+    // The host stamps every event with its own time.
+    k.win.input(mut k.app, .Tick { now_ns: std.num.max(k.win.now_ns, k.app.moving.wall) })
+    k.input(.Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 })
+}
+
+test "each picture plays once under the pointer, then rests without a frame or heap work" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        for scene in KS_SCENES {
+            let k = kt_scene(st, scene)
+            assert k.win.slab.v.decl.find(ks_moving_card(scene).child("moving")) is .Some
+            assert k.app.moving.play is .Rest
+            assert !k.win.wants_frame()
+            assert ks_moving_wait(k, 5000) == 5000
+            kt_point(mut k, ks_moving_card(scene).child("moving"))
+            let _ = kt_run(mut k, KS_MOVING_DWELL + 40)
+            assert k.app.moving.play is .Playing { beat: 0, .. }
+            assert ks_beat(k.app.moving, scene) == 0
+            assert ks_moving_wait(k, 5000) <= 700
+            let _ = kt_run(mut k, 4000)
+            assert k.app.moving.play is .Rest && ks_beat(k.app.moving, scene) == ks_beat_last(scene)
+            // The pointer is still there: nothing plays again and nothing is drawn.
+            assert ks_moving_wait(k, 5000) == 5000
+            assert !k.win.wants_frame()
+            let sh = ui.slab.FakeShell {}
+            let before = std.perf.heap_allocs()
+            for _ in 0..50u64 {
+                assert k.win.step(k.app, mut sh, ui.slab.OutlineText {}) is .Idle
+                assert !ks_moving_step(mut k)
+            }
+            assert std.perf.heap_allocs() == before
+            // Left and reached again, it plays again.
+            k.input(.Move { x: 1.0, y: 1.0 })
+            let _ = kt_run(mut k, 100)
+            kt_point(mut k, ks_moving_card(scene).child("moving"))
+            let _ = kt_run(mut k, KS_MOVING_DWELL + 40)
+            assert k.app.moving.play is .Playing { .. }
+        }
+    }
+}
+
+test "a row chosen by key plays its picture; a page arrival, Reduce Motion and the battery saver do not" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        for way in 0..4u64 {
+            let k = kt_scene(st, .Clips)
+            assert k.app.moving.play is .Rest
+            let id = ks_moving_card(.Clips).child("clear").child("hit")
+            if way == 1 { k.win.prefer(.Instant) }
+            if way == 2 { k.app.moving.saver = true }
+            if way == 3 { k.by_pointer = true }
+            k.app.focus_next = .Id { id }
+            k.win.invalidate()
+            let _ = kt_run(mut k, KS_MOVING_DWELL + 60)
+            assert k.app.focus == id
+            assert (k.app.moving.play is .Playing { .. }) == (way == 0)
+        }
+    }
+}
+
+test "a picture that scrolls out of view or goes behind a menu stops at rest" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        for menu in [false, true] {
+            let k = kt_scene(st, .Clips)
+            kt_point(mut k, ks_moving_card(.Clips).child("moving"))
+            let _ = kt_run(mut k, KS_MOVING_DWELL + 40)
+            assert k.app.moving.play is .Playing { .. }
+            if menu { kt_cmd(mut k, .Actions) } else {
+                k.input(.Resize { width: 1080.0, height: KS_MIN_H })
+                let _ = kt_run(mut k, 16)
+                // To the end of the page: the card with the picture leaves at the top.
+                assert k.win.eph.scroll_by(ks_set_list_id(), 2000.0, k.app.scroll.most, k.win.now_ns)
+                k.win.invalidate()
+            }
+            let _ = kt_run(mut k, 24)
+            assert k.app.moving.play is .Rest
+        }
+    }
+}
+
+test "the steps: a pointer passing by starts nothing, beats come in order, and a new row takes over" {
+    let rest = KsMoving {}
+    let dwell = KS_MOVING_DWELL * KS_MS
+    let waits = ks_moving_next(rest, .Some(.Clips), false, true, 0)
+    assert waits.play is .Waiting { .. }
+    assert ks_moving_next(waits, .None, false, true, dwell / 2).play is .Rest
+    for scene in KS_SCENES {
+        let s = ks_moving_next(rest, .Some(scene), false, true, 0)
+        let now = dwell
+        let beats: Vec<u64> = []
+        for _ in 0..20u64 {
+            s = ks_moving_next(s, .Some(scene), false, true, now)
+            let .Playing { beat, due, .. } = s.play else { break }
+            beats.push(beat)
+            now = due
+        }
+        assert s.play is .Rest && beats.len() == ks_beat_last(scene)
+        for i: u64 in 0..beats.len() { assert beats[i] == i }
+        // A picture is over in less than three seconds.
+        assert now - dwell < 3000 * KS_MS
+    }
+    let plays = ks_moving_next(waits, .Some(.Clips), false, true, dwell)
+    assert plays.play is .Playing { .. }
+    assert ks_moving_next(plays, .None, false, true, dwell).play is .Playing { .. }
+    assert ks_moving_next(plays, .Some(.Aliases), false, true, dwell).play is .Waiting { scene: .Aliases, .. }
+    assert ks_moving_next(plays, .Some(.Clips), true, true, dwell).play is .Rest
+    assert ks_moving_next(plays, .Some(.Clips), false, false, dwell).play is .Rest
+}
+
+test "a screen reader hears one sentence for each picture, and none of its parts" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        for scene in KS_SCENES {
+            let k = kt_scene(st, scene)
+            let box = ks_moving_card(scene).child("moving")
+            let d = k.win.slab.v.decl
+            let node = d.find(box) ?? { assert false; return }
+            let heard: u64 = 0
+            for n in k.win.a11y.curr.nodes {
+                let at = d.find(n.id) ?? continue
+                if at > node && at < d.end[node.to_u64()] { heard += 1; assert n.id == box.child("words") }
+            }
+            assert heard == 1
+        }
+    }
+}
+
+test "a row plays its picture from its title, the switches of one card count as one visit, and a press ends it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        let zones: u64 = 0
+        for scene in KS_SCENES {
+            let zone = ks_moving_zone(scene) ?? continue
+            zones += 1
+            let k = kt_scene(st, scene)
+            let node = k.win.slab.v.decl.find(zone) ?? { assert false; return }
+            let r = k.win.slab.shown.presented[node.to_u64()]
+            k.win.input(mut k.app, .Tick { now_ns: std.num.max(k.win.now_ns, k.app.moving.wall) })
+            k.input(.Move { x: r.x + 30.0, y: r.bottom() - 20.0 })
+            let _ = kt_run(mut k, KS_MOVING_DWELL + 40)
+            assert k.app.moving.play is .Playing { .. }
+        }
+        assert zones > 0
+        let k = kt_scene(st, .Sources)
+        kt_point(mut k, ks_moving_card(.Sources).child(KS_SEARCH_SOURCES[0]))
+        let _ = kt_run(mut k, 4000)
+        kt_point(mut k, ks_moving_card(.Sources).child(KS_SEARCH_SOURCES[1]))
+        let _ = kt_run(mut k, KS_MOVING_DWELL + 40)
+        assert k.app.moving.play is .Rest
+    }
+}
+
+test "a page that scrolls under a pointer that rests plays nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        let k = kt_scene(st, .Clips)
+        k.input(.Resize { width: 1080.0, height: 700.0 })
+        let _ = kt_run(mut k, 100)
+        kt_point(mut k, ks_moving_card(.Clips).child("moving"))
+        assert k.win.eph.scroll_by(ks_set_list_id(), 8.0, k.app.scroll.most, k.win.now_ns)
+        k.win.invalidate()
+        let _ = kt_run(mut k, KS_MOVING_DWELL + 200)
+        assert k.app.moving.play is .Rest
+    }
+}
+
+test "a source that is switched off has no row in the picture, and apps stand in when all are off" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        let k = kt_scene(st, .Sources)
+        let found = ks_moving_card(.Sources).child("moving").child("art").child("place").child("pane").child("rows").child("found")
+        assert k.win.slab.v.decl.find(found.child("Shipping address")) is .Some
+        for it in mut k.app.pages.settings.ext.all { if it.key == "part:root.snippets" { it.on = false } }
+        k.win.invalidate()
+        let _ = kt_run(mut k, 100)
+        assert k.win.slab.v.decl.find(found.child("Shipping address")) is .None
+        assert k.win.slab.v.decl.find(found.child("Sync photos")) is .Some
+        for it in mut k.app.pages.settings.ext.all { it.on = false }
+        k.win.invalidate()
+        let _ = kt_run(mut k, 100)
+        assert k.win.slab.v.decl.find(found.child("Sync photos")) is .None
+        assert k.win.slab.v.decl.find(found.child("Safari")) is .Some
+    }
+}
+
+test "a search, and a switched off part, leave the picture out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = kt_scene_state()
+        let k = kt_scene(st, .Clips)
+        kt_cmd(mut k, .Find)
+        kt_type(mut k, "history")
+        assert k.win.slab.v.decl.find(ks_moving_card(.Clips)) is .Some
+        assert k.win.slab.v.decl.find(ks_moving_card(.Clips).child("moving")) is .None
+        for off in [false, true] {
+            st.overrides.parts = if off { test_parts_off([screen_part(.Windows).slot]) } else { PartStates {} }
+            let page = kt_scene(st, .Layouts)
+            assert (page.win.slab.v.decl.find(ks_moving_card(.Layouts).child("moving")) is .Some) == !off
+        }
+    }
+}

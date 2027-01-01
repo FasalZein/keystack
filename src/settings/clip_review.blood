@@ -1,0 +1,366 @@
+/// Both Settings surfaces preview the ordinary expiry/eviction code on a copy.
+/// Only the victims' IDs and a hash of each live in a dialog, never the clipboard text or image paths.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum ClipChange {
+    Select { row: SettingRow, index: u64 }
+    Step { row: SettingRow, forward: bool }
+    Reset { row: SettingRow }
+    Section
+    /// No setting changes: saved clips stand past the limits as they are (clip_hold.blood).
+    Held
+}
+
+@derive(Eq)
+pub struct ClipReview {
+    pub change: ClipChange
+    pub victims: Vec<ClipId>
+    /// What each victim was when the question named it, in the same order ([[clip_named_mark]]).
+    pub marks: Vec<u64> = []
+    pub retention: ClipRetention
+    pub items: ClipMaxItems
+    pub bytes: ClipMaxBytes
+    priv effects: Vec<ConfigKey> = []
+    pub age_changed: bool
+    pub items_changed: bool
+    pub bytes_changed: bool
+}
+
+priv fn clip_limit_row(row: SettingRow) -> bool {
+    row is .ClipRetention | .ClipMaxItems | .ClipMaxBytes
+}
+
+priv fn clip_count(n: u64) -> str {
+    if n == 1 { "1 clip" } else { "${format_u64_commas(n)} clips" }
+}
+
+priv fn clip_review_content(st: LauncherState, review: ClipReview) -> DialogContent {
+    clip_review_text(review, undo_wait_open(st), st.platform)
+}
+
+/// The question; `waiting`: an earlier agreed limits change still waits, and this one replaces it.
+priv fn clip_review_text(review: ClipReview, waiting: bool, platform: Platform) -> DialogContent {
+    let count = clip_count(review.victims.len())
+    if review.change is .Held { return clip_held_text(review, waiting, platform) }
+    let section = review.change is .Section
+    let summary = ""
+    for id in review.effects {
+        match id {
+            .ClipEnabled => summary.push("Turn clipboard history back on. ")
+            .ClipLinkPreviews => summary.push("Fetch link previews over the network. ")
+            .SearchClipboard => summary.push("Show clips in search. ")
+            .ClipIgnoreSecrets => summary.push("Ignore API keys and secrets. ")
+            .ClipEnterAction => summary.push("Paste selected clips instead of copying them. ")
+            _ => ()
+        }
+    }
+    if review.age_changed { summary.push("Keep clips for ${std.text.lower(review.retention.label())}. ") }
+    if review.items_changed { summary.push("Keep up to ${review.items.label()} clips. ") }
+    if review.bytes_changed { summary.push("Limit storage to ${review.bytes.label()}. ") }
+    summary.push(if section { "Lists, shortcuts and pinned clips stay." } else { "Pinned clips stay." })
+    if review.victims.is_empty() {
+        return DialogContent { title: "Reset Clipboard settings?", summary, action: "Reset settings",
+            danger: true, symbol: "exclamationmark.triangle" }
+    }
+    // Both windows wait with the delete for its Undo time ([[clip_review_agree]]).
+    summary.push(" Press ${undo_key_drawn(platform)} right after to undo.")
+    if waiting { summary.push(" The earlier limits change still waiting is dropped: only these clips go.") }
+    DialogContent {
+        title: if section { "Reset Clipboard and delete $count?" } else { "Delete $count?" }, summary,
+        action: if section { "Reset and delete" } else if review.victims.len() == 1 { "Delete clip" } else { "Delete clips" },
+        danger: true, symbol: "trash"
+    }
+}
+
+/// The question about clips that stand past the limits.
+priv fn clip_held_text(review: ClipReview, waiting: bool, platform: Platform) -> DialogContent {
+    let limits: Vec<str> = []
+    if review.items.cap() > 0 { limits.push("${review.items.label()} clips") }
+    if review.bytes.cap() > 0 { limits.push(review.bytes.label()) }
+    let summary = "Clipboard history holds more than your limits allow (${std.text.join(limits, ", ")}). The oldest clips past them stay until you agree. To keep them for good, raise the limits in Settings. Pinned clips stay. Press ${undo_key_drawn(platform)} right after to undo."
+    if waiting { summary.push(" The earlier limits change still waiting is dropped: only these clips go.") }
+    DialogContent { title: "Delete ${clip_count(review.victims.len())} past your limits?", summary,
+        action: if review.victims.len() == 1 { "Delete clip" } else { "Delete clips" }, cancel: "Keep",
+        danger: true, symbol: "trash" }
+}
+
+priv fn clip_can_step(o: OverrideStore, row: SettingRow, forward: bool) -> bool {
+    match row {
+        .ClipRetention => o.clip_retention.step(forward) != o.clip_retention
+        .ClipMaxItems => o.clip_max_items.step(forward) != o.clip_max_items
+        .ClipMaxBytes => o.clip_max_bytes.step(forward) != o.clip_max_bytes
+        _ => true
+    }
+}
+
+/// The rows that went. The survivor list preserves order, so a linear merge recovers exactly them.
+priv fn clip_removed(before: ClipboardHistory, after: ClipboardHistory) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    let at: u64 = 0
+    for i: u64 in 0..before.items.len() {
+        if at < after.items.len() && after.items[at].id == before.items[i].id { at += 1 }
+        else { rows.push(i) }
+    }
+    rows
+}
+
+/// Writes the rows `rows` of `h` into the question.
+priv fn clip_review_name(mut review: ClipReview, h: ClipboardHistory, rows: Vec<u64>) {
+    review.victims = Vec.with_capacity(rows.len())
+    review.marks = Vec.with_capacity(rows.len())
+    for i in rows {
+        review.victims.push(h.items[i].id)
+        review.marks.push(clip_named_mark(h.items[i]))
+    }
+}
+
+/// The question about the clips that stand past the limits; None when all fit.
+priv fn clip_held_review(st: LauncherState) -> Option<ClipReview> {
+    let rows = clip_past_rows(st.clipboard)
+    if rows.is_empty() { return .None }
+    let review = ClipReview { change: .Held, victims: [], retention: st.overrides.clip_retention,
+        items: st.clipboard.max_items, bytes: st.clipboard.max_bytes, age_changed: false, items_changed: false, bytes_changed: false }
+    clip_review_name(mut review, st.clipboard, rows)
+    .Some(review)
+}
+
+priv fn clip_change_apply(mut st: LauncherState, host: HostHandle, change: ClipChange, agreed: Option<ClipReview>, now: u64) -> Option<ClipReview> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if change is .Held { return clip_held_review(st) }
+    let next = st.overrides.clone()
+    let effects: Vec<ConfigKey> = []
+    match change {
+        .Held => ()
+        .Section => {
+            let d = settings_default_overrides(st.platform)
+            for row in ks_clipboard_rows() {
+                if !(setting_is_default(row, st, d) is .Some(false)) { continue }
+                let id = ks_registry_row(row) ?? continue
+                config_reset_on_overrides(mut next, id, st.platform)
+                if !clip_limit_row(row) { effects.push(id) }
+            }
+        }
+        .Reset { row } => {
+            if !clip_limit_row(row) { return .None }
+            let id = ks_registry_row(row) ?? return .None
+            config_reset_on_overrides(mut next, id, st.platform)
+        }
+        .Select { row, index } => match row {
+            .ClipRetention => next.clip_retention = ClipRetention.from_ix(index)
+            .ClipMaxItems => next.clip_max_items = ClipMaxItems.from_ix(index)
+            .ClipMaxBytes => next.clip_max_bytes = ClipMaxBytes.from_ix(index)
+            _ => return .None
+        }
+        .Step { row, forward } => match row {
+            .ClipRetention => next.clip_retention = next.clip_retention.step(forward)
+            .ClipMaxItems => next.clip_max_items = next.clip_max_items.step(forward)
+            .ClipMaxBytes => next.clip_max_bytes = next.clip_max_bytes.step(forward)
+            _ => return .None
+        }
+    }
+    let changed = next.clip_retention != st.overrides.clip_retention || next.clip_max_items != st.overrides.clip_max_items || next.clip_max_bytes != st.overrides.clip_max_bytes
+    if changed && screen_off(st.overrides.parts, .Clipboard) {
+        app_set_toast(mut st, "Turn on Clipboard history to review affected clips before changing limits.", now)
+        return .None
+    }
+    if !changed && effects.len() == 0 { return .None }
+    let at = now_epoch_s()
+    let history = ClipboardHistory.new()
+    let save = false
+    let removed: u64 = 0
+    // ClipboardHistory.recording can be paused independently of the saved default.
+    let privacy = effects.any(|id: ConfigKey| -> bool { id is .ClipEnabled | .ClipLinkPreviews | .SearchClipboard })
+    if changed {
+        history = st.clipboard.clone()
+        save = clip_apply_limits(mut history, next, at)
+    }
+    if changed || privacy {
+        let review = ClipReview { change, victims: [],
+            effects: effects.clone(), retention: next.clip_retention, items: next.clip_max_items, bytes: next.clip_max_bytes,
+            age_changed: next.clip_retention != st.overrides.clip_retention,
+            items_changed: next.clip_max_items != st.overrides.clip_max_items,
+            bytes_changed: next.clip_max_bytes != st.overrides.clip_max_bytes }
+        if changed { clip_review_name(mut review, st.clipboard, clip_removed(st.clipboard, history)) }
+        removed = review.victims.len()
+        if (removed > 0 || privacy) && !(agreed is .Some(prior) && clip_agreed(prior, review)) { return .Some(review) }
+    }
+    let error = ks_publish_settings(mut st, host, move next, now)
+    if !error.is_empty() { app_set_toast(mut st, error, now); return .None }
+    // Saved now: an earlier agreed change still waiting is replaced, never carried out later.
+    let dropped = if changed { undo_wait_drop_limits(mut st) } else { 0 }
+    if changed {
+        st.clipboard = move history
+        app_clip_finish_limits(mut st, save, at)
+    }
+    for id in effects { ctl_config_apply_live_effect(mut st, host, id, now) }
+    host_haptic(host, HapticKind.Alignment)
+    if removed > 0 {
+        let prefix = if change is .Section { "Clipboard settings reset. " } else { "" }
+        app_set_toast(mut st, "${prefix}Deleted ${clip_count(removed)}", now)
+    } else if change is .Section { app_set_toast(mut st, "Clipboard settings reset to defaults", now) }
+    else if dropped > 0 { app_set_toast(mut st, "Clipboard limits changed; the earlier waiting change is dropped", now) }
+    else { app_clear_toast(mut st) }
+    st.dirty = true
+    .None
+}
+
+/// Whether the yes to `prior` is still the answer to what would be asked now. For a limits change the clips
+/// must be the same. For clips past the limits, all that were named must still be there, unchanged, to go.
+priv fn clip_agreed(prior: ClipReview, now: ClipReview) -> bool {
+    if !(now.change is .Held) { return prior == now }
+    if !(prior.change is .Held) || prior.items != now.items || prior.bytes != now.bytes { return false }
+    // Both lists keep the order of the history.
+    let at: u64 = 0
+    for i: u64 in 0..now.victims.len() {
+        if at < prior.victims.len() && prior.victims[at] == now.victims[i] && prior.marks[at] == now.marks[i] { at += 1 }
+    }
+    at == prior.victims.len()
+}
+
+/// The Undo time of a yes to `review` is over: delete the clips it named and no other. One that was pinned,
+/// changed, copied again or brought back since stays, and the message says how many went.
+priv fn clip_held_delete(mut st: LauncherState, review: ClipReview, now: u64) needs { AppServices, std.sys.Clock } {
+    // What another running copy did meanwhile counts too: a clip pinned there stays.
+    if !clip_beside_first(mut st, now) { return () }
+    let _ = clip_join_first(mut st)
+    let named: Map<u64, u64> = Map.with_capacity(review.victims.len() * 2)
+    for k: u64 in 0..review.victims.len() { named.insert(review.victims[k].raw.to_u64(), review.marks[k]) }
+    let gone: Vec<u64> = []
+    for i: u64 in 0..st.clipboard.items.len() {
+        let mark = (try named.get(st.clipboard.items[i].id.raw.to_u64())).ok() ?? continue
+        if !st.clipboard.items[i].pinned && mark == clip_named_mark(st.clipboard.items[i]) { gone.push(i) }
+    }
+    st.dirty = true
+    if gone.is_empty() { return app_set_toast(mut st, "Clips not deleted: clips changed meanwhile", now) }
+    let keep = app_selected_clip_id(st)
+    let prev = st.clipboard.clone()
+    for i in gone { clip_gone_note(mut st.clipboard, prev.items[i], false) }
+    clip_drop_rows(mut st.clipboard, gone)
+    if !app_commit_clipboard(mut st, move prev, now) { return () }
+    app_unlink_evicted_clip_files(mut st)
+    paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    app_refresh_clip_keep(mut st, keep)
+    app_clamp_clip_selection(mut st)
+    let rest = if gone.len() < review.victims.len() { "; the rest changed meanwhile" } else { "" }
+    app_set_toast(mut st, "Deleted ${clip_count(gone.len())}$rest", now)
+}
+
+/// In the Clipboard view, once the history is open: ask about clips past the limits, however they came.
+/// Nothing after a No to these limits, while another question is up or while an earlier yes waits.
+priv fn clip_held_ask(mut st: LauncherState, host: HostHandle, now: u64) {
+    if !(st.mode is .Clipboard) || !st.visible || !st.is_live() { return () }
+    if st.clipboard.read_failed || !clip_unlock_allows_write(st.clipboard.unlock) { return () }
+    if clip_review_open(st) || undo_wait_open(st) || clip_edit_open(st) { return () }
+    let _ = host
+    if st.panel.settings.clip_kept is .Some(kept) && kept == ClipKept.of(st.clipboard) { return () }
+    let fits = st.panel.settings.clip_fits
+    if now < fits.until_ns && fits.limits == .Some(ClipKept.of(st.clipboard)) && fits.rows == st.clipboard.items.len() && fits.next_id == st.clipboard.next_id { return () }
+    st.panel.settings.clip_review = clip_held_review(st)
+    if st.panel.settings.clip_review is .None {
+        st.panel.settings.clip_fits = ClipFits { limits: .Some(ClipKept.of(st.clipboard)), rows: st.clipboard.items.len(), next_id: st.clipboard.next_id, until_ns: now + CLIP_FITS_NS }
+        return ()
+    }
+    st.dirty = true
+}
+
+/// The clips past the limits stay, and nothing asks again in this run until the limits change.
+priv fn clip_held_keep(mut st: LauncherState) {
+    st.panel.settings.clip_kept = .Some(ClipKept.of(st.clipboard))
+}
+
+/// Also true while the question about an older or plain clipboard.tsv is up (clip_doubt.blood):
+/// both use this one question window and its key, pointer and access wiring.
+priv fn clip_review_open(st: LauncherState) -> bool {
+    if clip_doubt_open(st) || clip_about_open(st) { return true }
+    // Asked on every frame, so the review is looked at and never copied.
+    if st.panel.settings.clip_review is .None { return false }
+    if st.panel.settings.clip_review is .Some(r) && r.change is .Held { st.visible && (st.mode is .Clipboard || st.mode is .Settings) } else { st.mode is ViewMode.Settings }
+}
+
+priv fn clip_review_key(mut st: LauncherState, host: HostHandle, key: u32, bits: u32, now: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if clip_doubt_open(st) { return clip_doubt_key(mut st, key, bits) }
+    if clip_about_open(st) { clip_about_key(mut st, key, bits, now); return true }
+    if !clip_review_open(st) { return false }
+    let dialog = ControlDialog.CancelFocused
+    match dialog.key(key, bits) {
+        .Pending => ()
+        .Cancel => {
+            if st.panel.settings.clip_review is .Some(r) && r.change is .Held { clip_held_keep(mut st) }
+            st.panel.settings.clip_review = .None
+            st.dirty = true
+        }
+        .Confirm => {
+            let review = std.mem.replace(mut st.panel.settings.clip_review, .None) ?? return true
+            st.panel.settings.clip_review = clip_review_agree(mut st, host, review, now)
+            st.dirty = true
+        }
+    }
+    true
+}
+
+/// The person agreed to `review` (launcher Settings or the Settings window). It counts again against
+/// what is saved (a change still waiting is not done): a changed count is asked again (returned) and
+/// the waiting change stays as it was. Otherwise this agreement replaces any waiting limits change and
+/// its clips are deleted only after a full Undo time (undo_offer.blood); nothing is saved before.
+priv fn clip_review_agree(mut st: LauncherState, host: HostHandle, review: ClipReview, now: u64) -> Option<ClipReview> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // With nothing left to ask, this already applied the change (and dropped any waiting one).
+    let fresh = clip_change_apply(mut st, host, review.change, .None, now) ?? return .None
+    if !clip_agreed(review, fresh) { return .Some(fresh) }
+    if review.victims.is_empty() { return clip_change_apply(mut st, host, review.change, .Some(review.clone()), now) }
+    let replaced = undo_wait_drop_limits(mut st) > 0
+    let msg = "Deleting ${clip_count(review.victims.len())}${if replaced { " instead" } else { "" }}"
+    undo_offer(mut st, UndoKept.ClipLimits { review: review.clone(), base: ClipLimitsBase.of(st.overrides) }, msg, now)
+    .None
+}
+
+/// The Undo time of agreed limits is over: save them and delete the clips. When the limits were
+/// changed elsewhere meanwhile, nothing is done. When the clips changed (a new copy), the count no
+/// longer holds: ask again in Settings (unless a question is up), or keep everything.
+priv fn clip_review_finish(mut st: LauncherState, host: HostHandle, review: ClipReview, base: ClipLimitsBase, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if ClipLimitsBase.of(st.overrides) != base {
+        app_set_toast(mut st, "Clipboard limits not changed: they were changed elsewhere", now)
+        st.dirty = true
+        return ()
+    }
+    if review.change is .Held { return clip_held_delete(mut st, review, now) }
+    // What another running copy did meanwhile counts too: a clip pinned there is not one to delete.
+    if !clip_beside_first(mut st, now) { return () }
+    let _ = clip_join_first(mut st)
+    let again = clip_change_apply(mut st, host, review.change, .Some(review.clone()), now) ?? return ()
+    if st.mode is ViewMode.Settings && st.panel.settings.clip_review is .None { st.panel.settings.clip_review = .Some(again) }
+    else { app_set_toast(mut st, "Clipboard limits not changed: clips changed meanwhile", now) }
+    st.dirty = true
+}
+
+priv fn clip_review_draw(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    if clip_doubt_open(st) { return clip_doubt_draw(mut vs, st, clip) }
+    if clip_about_open(st) { return clip_about_draw(mut vs, st, clip) }
+    let review = st.panel.settings.clip_review ?? return ()
+    let contrast = vs.more_contrast
+    let _ = control_dialog_draw(mut vs, .CancelFocused, clip_review_content(st, review), clip, contrast)
+}
+
+priv fn clip_review_click(mut st: LauncherState, host: HostHandle, pc: bool, x: f32, y: f32, now: u64) needs { TextMeasure, AppServices, std.sys.Fs, std.sys.Clock } {
+    if clip_doubt_open(st) { return clip_doubt_click(mut st, pc, x, y) }
+    if clip_about_open(st) { return clip_about_click(mut st, pc, x, y, now) }
+    let review = st.panel.settings.clip_review ?? return ()
+    let layout = control_dialog_layout(clip_review_content(st, review), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+    if dialog_press_mods(layout, x, y) is .Some(mods) { let _ = clip_review_key(mut st, host, KEY_RETURN, mods, now) }
+}
+
+priv fn clip_review_elements(st: LauncherState, pc: bool, mut els: Vec<UiElement>) needs { TextMeasure } {
+    if clip_doubt_open(st) { return clip_doubt_elements(st, pc, mut els) }
+    if clip_about_open(st) { return clip_about_elements(st, pc, mut els) }
+    let review = st.panel.settings.clip_review ?? return ()
+    let content = clip_review_content(st, review)
+    let layout = control_dialog_layout(content, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+    els.push(UiElement { ref_id: "clip:limits", label: content.title.clone(), value: content.summary.clone(), role: .ModalCard, rect: layout.rect, layer: 2 })
+    els.push(UiElement { ref_id: "clip:limits:cancel", label: content.cancel.clone(), role: .Button, rect: layout.cancel, shortcut: "Esc", selected: true, layer: 3 })
+    els.push(UiElement { ref_id: "clip:limits:confirm", label: content.action.clone(), role: .Button, rect: layout.action, shortcut: if pc { "Ctrl+Enter" } else { "Cmd+Return" }, layer: 3 })
+}
+
+priv fn app_clip_change(mut st: LauncherState, host: HostHandle, change: ClipChange, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let review = clip_change_apply(mut st, host, change, .None, now)
+    st.panel.settings.clip_review = review
+    st.dirty = true
+}

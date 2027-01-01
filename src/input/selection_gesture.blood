@@ -1,0 +1,118 @@
+/// Double and triple presses, and selecting by dragging, in every text field.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum SelectionField { Actions, Alias, Note, Clip, Snippet(SnippetField), Link(QuicklinkField), Template(u64), Translation, Scratchpad }
+
+@derive(Copy)
+priv struct FieldPress {
+    field: SelectionField
+    time: u64
+    clicks: u64
+    x: f32
+    y: f32
+    held: bool = true
+    origin: ui.FieldSelection = ui.FieldSelection {}
+}
+
+/// Retain offsets only, not a second copy of private text. As in ui.TextField,
+/// a repeated press is within four points and 450 ms of the last press.
+priv fn gesture_press(mut st: LauncherState, field: SelectionField, x: f32, y: f32, shift: bool, now: u64) {
+    let clicks: u64 = 1
+    if !shift && st.input.press is .Some(p) && !p.held && p.field == field && now > p.time && now - p.time <= 450_000_000 && std.f32.abs(x - p.x) <= 4.0 && std.f32.abs(y - p.y) <= 4.0 {
+        clicks = p.clicks % 3 + 1
+    }
+    st.input.press = .Some(FieldPress { field, time: now, clicks, x, y })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gesture_span(text: str, at: u64, clicks: u64) -> ui.FieldSelection {
+    if clicks == 1 { return ui.FieldSelection { anchor: at, caret: at } }
+    let lo = editor_start(text, at)
+    let hi = editor_end(text, at)
+    if clicks == 3 { return ui.FieldSelection { anchor: lo, caret: hi } }
+    let (a, b) = ui.edit_run(text, lo, hi - lo, at - lo)
+    ui.FieldSelection { anchor: lo + a, caret: lo + b }
+}
+
+priv fn gesture_select(mut press: Option<FieldPress>, text: str, at: u64, anchor: u64, drag: bool) -> ui.FieldSelection {
+    let p = press ?? return ui.FieldSelection { anchor, caret: at }
+    let span = gesture_span(text, at, p.clicks)
+    if !drag {
+        let origin = if p.clicks == 1 { ui.FieldSelection { anchor, caret: at } } else { span }
+        press = .Some(FieldPress { origin, ..p })
+        return origin
+    }
+    if p.clicks == 1 { return ui.FieldSelection { anchor: p.origin.anchor, caret: at } }
+    if at < p.origin.start() { return ui.FieldSelection { anchor: p.origin.end(), caret: span.start() } }
+    if at > p.origin.end() { return ui.FieldSelection { anchor: p.origin.start(), caret: span.end() } }
+    p.origin
+}
+
+priv fn gesture_editor(mut press: Option<FieldPress>, mut ed: ControlEditor, x: f32, y: f32, extend: bool, drag: bool) needs { TextMeasure } {
+    if !ed.ime.marked_line.is_empty() { return }
+    let at = editor_prose_hit(note_editor_rect(), ed, x, y)
+    let span = gesture_select(mut press, ed.doc.text(), at, if extend { ed.selection.anchor } else { at }, drag)
+    ed.select(span.anchor, span.caret)
+}
+
+priv fn gesture_prose(mut st: LauncherState, field: SelectionField, x: f32, y: f32, shift: bool, time: u64, drag: bool) needs { TextMeasure } {
+    if !drag { gesture_press(mut st, field, x, y, shift, time) }
+    if field is .Clip && clip_edit_open(st) {
+        let draft = std.mem.replace(mut st.clipboard.edit, .None) ?? return ()
+        gesture_editor(mut st.input.press, mut draft.editor, x, y, shift, drag)
+        st.clipboard.edit = .Some(move draft)
+    } else if field is .Note && st.mode is .Notes && !(st.catalog.notes.page is .ReloadReview | .QuitReview) {
+        let ed = std.mem.replace(mut st.catalog.notes.editor, .None) ?? return ()
+        gesture_editor(mut st.input.press, mut ed, x, y, shift, drag)
+        st.catalog.notes.editor = .Some(move ed)
+    }
+    st.dirty = true
+}
+
+priv fn gesture_multiline(mut st: LauncherState, x: f32, y: f32, shift: bool, drag: bool) needs { TextMeasure } {
+    let pad = st.mode is .Scratchpad
+    if pad { sp_place_pointer(mut st, x, y, shift) } else { tr_place_pointer(mut st, x, y, shift) }
+    let span = gesture_select(mut st.input.press, st.query, st.input.query_cursor, st.input.query_anchor, drag)
+    st.input.query_anchor = span.anchor
+    if pad { sp_place(mut st, span.caret, extend: true) } else { tr_place(mut st, span.caret, extend: true) }
+}
+
+priv fn gesture_alias(mut st: LauncherState, x: f32, shift: bool, drag: bool) needs { TextMeasure } {
+    let lay = PopLayout.of(actions_popover_rect(st.overlay.actions))
+    let at = alias_cursor_at(st.overlay.actions.alias_ed.draft, st.overlay.actions.alias_ed.cursor, lay, x)
+    let anchor = if shift { st.overlay.actions.alias_ed.anchor } else { at }
+    let span = gesture_select(mut st.input.press, st.overlay.actions.alias_ed.draft, at, anchor, drag)
+    st.overlay.actions.alias_ed.cursor = span.caret
+    st.overlay.actions.alias_ed.anchor = span.anchor
+    st.dirty = true
+}
+
+priv fn gesture_event(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, kind: HostEventKind, ev: ui.HostEvent, now: u64) -> bool needs { TextMeasure } {
+    let _ = vs
+    let _ = host
+    if kind is .Blur | .Key | .Text | .Hotkey | .RightDown || !st.visible { st.input.press = .None; return false }
+    if !(kind is .Down | .Move | .Up) { return false }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if kind is .Down {
+        if st.input.press is .Some(previous) && previous.held { st.input.press = .None }
+        if clip_edit_open(st) && note_editor_rect().contains(x, y) {
+            gesture_prose(mut st, .Clip, x, y, (ev.mods & MOD_SHIFT) != 0, now, false)
+            return true
+        }
+        return false
+    }
+    let p = st.input.press ?? return false
+    if !p.held { return false }
+    if kind is .Up { st.input.press = .Some(FieldPress { held: false, ..p }); return false }
+    match p.field {
+        .Template | .Snippet | .Link => gesture_form(mut st, p.field, x, y, false, true)
+        .Translation => if st.mode is .Translate && st.live.translator.dragging { gesture_multiline(mut st, x, y, false, true) }
+        .Scratchpad => if st.mode is .Scratchpad && st.live.scratchpad.dragging { gesture_multiline(mut st, x, y, false, true) }
+        .Clip | .Note => gesture_prose(mut st, p.field, x, y, false, now, true)
+        .Actions => if st.overlay.actions.open { menu_select(mut st, x, false, true) }
+        .Alias => if alias_editor_open(st) { gesture_alias(mut st, x, false, true) }
+    }
+    true
+}

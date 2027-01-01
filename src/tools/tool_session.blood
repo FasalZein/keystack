@@ -1,0 +1,96 @@
+/// A running tool: one child over std.sys.spawn_io (macOS, Linux and Windows), in its own process
+/// group, with the cleaned environment of the agent children (acp_clean_env), stdin closed.
+/// The UI thread calls tool_session_pump each tick: it waits at most pump_wait_ns and reads one
+/// piece per stream, at most what the OS pipe holds, the same reading the ACP session does.
+namespace switchblade
+
+/// The program and its words. Built from a ToolRequest by tool_launch_of, or directly in tests.
+pub struct ToolLaunch {
+    pub program: str,
+    pub args: Vec<str>,
+    pub env: Vec<str>,
+    pub cwd: str,
+}
+
+pub fn tool_launch_of(program: str, r: ToolRequest) -> ToolLaunch needs { std.sys.Env } {
+    ToolLaunch { program: program.clone(), args: tool_args(r), env: acp_clean_env(std.sys.Env.vars(), [("NO_COLOR", "1")]), cwd: "" }
+}
+
+pub struct ToolSession {
+    pub run: ToolRun,
+    pub pid: u32,
+    pub pump_wait_ns: u64,
+    priv child: ChildPipe,
+}
+
+/// A session with no child: Demo and Test layers feed its run directly.
+pub fn tool_session_detached(tool: ToolId) -> ToolSession {
+    ToolSession { run: ToolRun.new(tool), pid: 0, pump_wait_ns: 0, child: ChildPipe.new() }
+}
+
+/// Starts the child. A spawn failure returns a session already Failed.
+pub fn tool_session_start(tool: ToolId, launch: ToolLaunch) -> ToolSession needs { std.sys.Process } {
+    let s = tool_session_detached(tool)
+    s.pump_wait_ns = 1_000_000
+    let _ = tool_step(mut s.run, ToolInput.Start)
+    let cmd = std.sys.command(launch.program)
+    for a in launch.args { std.sys.arg(mut cmd, a) }
+    if launch.cwd.len() > 0 { std.sys.in_dir(mut cmd, launch.cwd) }
+    if launch.env.len() > 0 { cmd.env = .Some(launch.env.clone()) }
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: true }
+    match child_pipe_spawn(mut s.child, cmd, opts) {
+        .Some(pid) => s.pid = pid
+        .None => {
+            let p = launch.program.clone()
+            let fx = tool_step(mut s.run, ToolInput.Lost { why: "Could not start $p." })
+            tool_session_apply(mut s, fx)
+        }
+    }
+    s
+}
+
+priv fn tool_session_apply(mut s: ToolSession, fx: Vec<ToolEffect>) needs { std.sys.Process } {
+    for e in fx {
+        match e {
+            ToolEffect.Kill => child_pipe_kill(mut s.child)
+        }
+    }
+}
+
+/// Reads what the child wrote and notices its exit. True when the run changed.
+pub fn tool_session_pump(mut s: ToolSession) -> bool needs { std.sys.Process } {
+    if s.child.slot.is_empty_linear() { return false }
+    let before = s.run.rev
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let (exit, _) = child_pipe_read(mut s.child, s.pump_wait_ns, mut out_buf, mut err_buf)
+    if out_buf.len() > 0 {
+        let fx = tool_step(mut s.run, ToolInput.Stdout { bytes: out_buf.into_vec() })
+        tool_session_apply(mut s, fx)
+    }
+    if err_buf.len() > 0 {
+        let fx = tool_step(mut s.run, ToolInput.Stderr { bytes: err_buf.into_vec() })
+        tool_session_apply(mut s, fx)
+    }
+    match exit {
+        .Some(code) => {
+            let fx = tool_step(mut s.run, ToolInput.Exited { code })
+            tool_session_apply(mut s, fx)
+        }
+        .None => ()
+    }
+    if tool_phase_is_over(s.run.phase) { child_pipe_kill(mut s.child) }
+    s.run.rev != before
+}
+
+/// Cancels the run and ends its child at once.
+pub fn tool_session_cancel(mut s: ToolSession) needs { std.sys.Process } {
+    let fx = tool_step(mut s.run, ToolInput.Cancel)
+    tool_session_apply(mut s, fx)
+}
+
+/// Closes the page's session: cancels a run still going and ends the child.
+pub fn tool_session_close(move s: ToolSession) needs { std.sys.Process } {
+    let _ = tool_step(mut s.run, ToolInput.Cancel)
+    child_pipe_close(move s.child)
+}

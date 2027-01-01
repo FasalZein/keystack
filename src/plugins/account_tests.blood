@@ -1,0 +1,94 @@
+namespace switchblade
+
+priv fn acct_spec() -> AccountSpec {
+    AccountSpec { sign_in: "https://auth.example.test/authorize", tokens: "https://auth.example.test/token", scopes: "read", client: "demo-client", port: 0, sites: ["auth.example.test"] }
+}
+
+test "an account setting takes only https and a tokens address among its sites" {
+    assert account_spec_problem(acct_spec()).is_empty()
+    let plain = acct_spec()
+    plain.tokens = "http://auth.example.test/token"
+    assert !account_spec_problem(plain).is_empty()
+    let elsewhere = acct_spec()
+    elsewhere.tokens = "https://other.example.test/token"
+    assert account_spec_problem(elsewhere).contains("not one of")
+    let named = acct_spec()
+    named.tokens = "https://auth.example.test@evil.example.test/token"
+    assert !account_spec_problem(named).is_empty()
+    let low = acct_spec()
+    low.port = 80
+    assert !account_spec_problem(low).is_empty()
+}
+
+test "the challenge is S256 of the verifier and the page never holds the verifier" {
+    // RFC 7636 appendix B.
+    assert account_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let verifier = account_code_word([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8])
+    assert verifier.len() == 43
+    let url = account_sign_in_url(acct_spec(), "http://127.0.0.1:5000/back", "st4te", verifier)
+    assert !url.contains(verifier) && url.contains("code_challenge_method=S256") && url.contains("state=st4te")
+}
+
+test "one good answer signs in; a wrong state or another path is ignored; a second answer is refused" {
+    let step = account_wait("good-state", "/back", 1000)
+    assert account_hear(mut step, 2000, AccountHeard { path: "/other", state: "good-state", code: "c1", error: "" }) is .Ignored
+    assert account_hear(mut step, 2000, AccountHeard { path: "/back", state: "bad-state", code: "c1", error: "" }) is .Ignored
+    assert step is .Waiting
+    let first = account_hear(mut step, 3000, AccountHeard { path: "/back", state: "good-state", code: "c1", error: "" })
+    assert first is .Code { code } && code == "c1"
+    assert account_hear(mut step, 3001, AccountHeard { path: "/back", state: "good-state", code: "c2", error: "" }) is .Ignored
+    assert step is .Answered
+}
+
+test "a closed browser times out after 5 minutes and a late answer is refused" {
+    let step = account_wait("s", "/back", 0)
+    assert !account_tick(mut step, ACCOUNT_WAIT_MS - 1)
+    assert account_tick(mut step, ACCOUNT_WAIT_MS)
+    assert account_hear(mut step, ACCOUNT_WAIT_MS + 1, AccountHeard { path: "/back", state: "s", code: "c", error: "" }) is .Ignored
+    let late = account_wait("s", "/back", 0)
+    assert account_hear(mut late, ACCOUNT_WAIT_MS, AccountHeard { path: "/back", state: "s", code: "c", error: "" }) is .Ended
+    let denied = account_wait("s", "/back", 0)
+    assert account_hear(mut denied, 1, AccountHeard { path: "/back", state: "s", code: "", error: "access_denied" }) is .Ended
+    assert denied is .Refused
+}
+
+test "two requests at once renew once; a 401 counts only for the token number it left with" {
+    let t = AccountTokens { signed_in: true, access_ends: 100_000, renewing: false }
+    assert account_before_request(mut t, 0) is .Fine
+    assert account_before_request(mut t, 100_000 - ACCOUNT_RENEW_EARLY_MS) is .Go
+    assert account_before_request(mut t, 100_000 - ACCOUNT_RENEW_EARLY_MS) is .Wait
+    // Crash before the save: renew_done is never called with ok, the old end stays.
+    account_renew_done(mut t, true, 500_000)
+    assert account_before_request(mut t, 200_000) is .Fine
+    t.gen = 1
+    account_on_ok(mut t, 1)
+    assert account_on_401(mut t, 0, 0) is .Fine
+    assert account_on_401(mut t, 1, 0) is .Go
+    assert account_on_401(mut t, 1, 0) is .Wait
+    account_renew_done(mut t, true, 900_000)
+    t.gen = 2
+    // The slower 401 to the older token does nothing.
+    assert account_on_401(mut t, 1, 0) is .Fine && t.signed_in
+    // A request that went through with the new token allows one more renewal after a 401.
+    account_on_ok(mut t, 2)
+    assert account_on_401(mut t, 2, 0) is .Go
+    account_renew_done(mut t, true, 900_000)
+    t.gen = 3
+    t.fresh_at = 1000
+    // Unused with success and refused late, or after the clock was set back: renewed.
+    for wall in [1000 + ACCOUNT_FRESH_MS, 999] {
+        let late = t
+        assert account_on_401(mut late, 3, wall) is .Go && late.signed_in
+    }
+    // A 401 right after the renewal that gave the token, unused with success: signed out.
+    assert account_on_401(mut t, 3, 999 + ACCOUNT_FRESH_MS) is .SignedOut
+    assert !t.signed_in
+    // No end named by the service: nothing renews before a 401.
+    let none = AccountTokens { signed_in: true, access_ends: 0, renewing: false }
+    assert account_before_request(mut none, 1 << 40) is .Fine
+    let r = AccountTokens { signed_in: true, access_ends: 1, renewing: false }
+    assert account_before_request(mut r, 0) is .Go
+    account_renew_done(mut r, false, 0)
+    assert account_before_request(mut r, 0) is .SignedOut
+    assert account_signed_out_note("auth.example.test").contains("refused to renew")
+}

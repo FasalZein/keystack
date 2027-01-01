@@ -1,0 +1,224 @@
+/// After the limit of a taken lock, and around it: nothing says "Saved" too early, and nothing says "not saved" of what still may be.
+namespace switchblade
+
+/// Writes down each notification and whether the values were on disk when it came.
+priv layer PslNotify(log: str, file: str): Notify needs { std.sys.Fs } {
+    fn ask(_h: HostHandle) {}
+    fn timer(_h: HostHandle, _t: str, body: str) -> bool {
+        let there = (try std.sys.Fs.lstat(file)).is_ok()
+        let _ = std.sys.Fs.write(log, std.bytes.of_str("$body disk=$there")) ?? ()
+        true
+    }
+    fn meetings_sync(_h: HostHandle, _t: str) -> bool { true }
+    fn hud_toast(_h: HostHandle, _m: str, _t: u64) {}
+    fn haptic(_h: HostHandle, _k: HapticKind) {}
+    fn announce(_h: HostHandle, _m: str) {}
+    fn set_menu_bar_title(_h: HostHandle, _t: str) {}
+    fn set_menu_bar_meeting(_h: HostHandle, _l: str) {}
+}
+
+test "a notification of an extension goes to the system after its value is on disk, and never when the save is refused" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for case in ["free", "busy", "late", "refused"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-note-save")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                std.sys.Fs.make_dir_all(host_data_dir(home))?
+                let pack = pt_approved_pack(tmp, "store=true\nnotifications=true")?
+                let bytes = pst_init_calls_wasm([pst_store_set_call("token", "one"), .Extension(.Notification { message: "Saved" })])
+                std.sys.Fs.write(pack.wasm_path, bytes)?
+                let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+                assert ext_approval_approve(home, pack, shown)
+                let st = test_launcher(ViewMode.Root, true)
+                st.home = home.clone()
+                st.demo = false
+                st.headless = false
+                st.visible = true
+                st.catalog.exts.packs = [pack.clone()]
+                let vs = LauncherViewState.new()
+                let host = HostHandle { raw: 1 }
+                let meta = PluginLaunchMeta { slug: "demo", title: "Test", command: "open", no_view: true, grants: pack.wasm_grants.clone() }
+                let path = plugin_kv_path(home, "demo")
+                let held = if case != "free" { host_try_commit_lock(home, plugin_kind_file("demo", .Values)) } else { Option<std.os.Fd>.None }
+                provide { PslNotify("$tmp/said", path) } {
+                    app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 1_000_000)
+                    let now: u64 = 1_000_000_000
+                    if held is .Some(_) {
+                        plugin_saves_step(mut st, host, now)
+                        assert Store.read_private("$tmp/said") == ""
+                    }
+                    if case == "late" { now += PLUGIN_LOCK_WAIT_NS; plugin_saves_step(mut st, host, now) }
+                    // The disk refuses what the guest was told is taken.
+                    if case == "refused" { let _ = std.sys.Fs.make_dir_all(path) ?? () }
+                    if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+                    plugin_saves_step(mut st, host, now + PLUGIN_SAVES_STEP_NS)
+                }
+                assert "$case ${Store.read_private("$tmp/said")}" == (if case == "free" || case == "busy" { "$case Saved disk=true" } else { "$case " })
+                if case == "refused" { assert st.overlay.toast.contains(PLUGIN_NOT_SAVED) }
+                if case == "late" { assert st.overlay.toast.contains(PLUGIN_NOT_YET_SAVED) && !plugin_load_kv(path).is_corrupt() && plugin_load_kv(path).len() == 1 }
+            }
+        }
+    }
+}
+
+test "the new screen comes when the value is on disk, or with the failure when it is refused, and Esc leaves while it is held back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for case in ["saved", "refused", "left"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-view-late")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let meta = PluginLaunchMeta { slug: "notes", title: "Notes", version: "0.1.0", command: "open", grants: plugin.Grants { store: true } }
+                let saved = plugin.list(items: [plugin.item("s", "Saved")])
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, pur_seq_wasm([saved.clone()]).view_of(), 1)
+                let .List(before) = plugin.list(items: [plugin.item("s", "Not yet")]) else { assert false; return }
+                before.can_go_back = true
+                let old = plugin.View.List(before)
+                st.live.plugin.view = old.clone()
+                let path = plugin_kv_path(st.home, "notes")
+                let .Some(inst) = std.mem.replace(mut st.live.plugin.inst, .None) else { assert false; return }
+                assert pst_put(mut inst, "token", "one", .None) == .Ok(1)
+                st.live.plugin.inst = .Some(move inst)
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                app_plugin_apply_outcome(mut st, host, plugin.host.TurnOutcome { dirty: true, pending_events: [], effects: [.StoreDirty] }, 1, 0)
+                let now: u64 = 1_000_000_000
+                app_plugin_tick(mut st, host, now)
+                assert st.live.plugin.view == old && !plugin_view_late(st)
+                now += PLUGIN_LOCK_WAIT_NS
+                app_plugin_tick(mut st, host, now)
+                now += PLUGIN_SAVES_STEP_NS
+                app_plugin_tick(mut st, host, now)
+                assert st.live.plugin.view == old && plugin_view_late(st) && st.overlay.toast.contains(PLUGIN_NOT_YET_SAVED)
+                assert Store.read_private_checked(path) is .Missing
+                // The message went by; the next turn says it again beside the old screen.
+                st.overlay.toast = ""
+                app_plugin_refresh_view(mut st, host, now)
+                assert st.live.plugin.view == old && st.overlay.toast.contains(PLUGIN_NOT_YET_SAVED)
+                if case == "left" { assert !app_plugin_on_escape(mut st, host, now) && st.live.plugin.suspended }
+                if case == "refused" { let _ = std.sys.Fs.make_dir_all(path) ?? () }
+                std.sys.Fs.close_quiet(move held)
+                app_plugin_tick(mut st, host, now + PLUGIN_SAVES_STEP_NS)
+                if case == "refused" { assert st.live.plugin.view == saved && st.overlay.toast.contains(PLUGIN_NOT_SAVED) }
+                else { assert plugin_load_kv(path).len() == 1 }
+                if case == "saved" { assert st.live.plugin.view == saved }
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}
+
+test "a start that met one taken lock and one refusal keeps the change that waited, whichever file came first" {
+    // On Windows no start that saves runs beside the loop (plugin_start_on_worker, tested in plugin_saved_tests).
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for locked in [PluginDataKind.Values, .Passwords] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-start-half")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                st.demo = false
+                let host = HostHandle { raw: 0 }
+                let wasm = pst_init_calls_wasm([pst_store_set_call("token", "one"), .SecretSet { key: "p", value: "x" }])
+                let ctx = plugin.InitContext { trigger: .Command { name: "open", arg: "" }, plugin: plugin.Info { slug: "notes", version: "0.1.0" } }
+                st.live.plugin.grants = plugin.Grants { features: 1, store: true, secrets: true }
+                let job = plugin_start_job(st, wasm.view_of(), plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, plugin_make_turn(st, host, 1))
+                let values = locked is .Values
+                std.sys.Fs.make_dir_all(if values { plugin_secrets_path(st.home, "notes") } else { plugin_kv_path(st.home, "notes") })?
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", locked)) else { assert false; return }
+                let res = provide { PluginStorageWorker } { plugin_storage_start(job) }
+                std.sys.Fs.close_quiet(move held)
+                let .Ok((inst, out)) = move res else { assert false; return }
+                plugin_start_left(mut st, host, job, move inst, out)
+                assert plugin_load_kv(if values { plugin_kv_path(st.home, "notes") } else { plugin_secrets_path(st.home, "notes") }).len() == 1
+                assert st.overlay.toast.contains(PLUGIN_NOT_SAVED) && st.live.plugin_root.pending_saves.is_empty()
+            }
+        }
+    }
+}
+
+test "Reset Data says what it did when one of its two files is in use" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for both in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reset-half")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let vs = LauncherViewState.new()
+                let kv = plugin.host.PluginKv.new()
+                assert kv.commit(psd_one("a", 1), .None) == .Ok(1)
+                // Without values there is nothing that could have been reset.
+                if both { assert Store.write_private(plugin_kv_path(st.home, "notes"), kv.encode_text()) }
+                assert Store.write_private(plugin_secrets_path(st.home, "notes"), kv.encode_text())
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Passwords)) else { assert false; return }
+                app_plugin_dispatch_action(mut st, mut vs, HostHandle { raw: 0 }, RowActionKind.PluginResetData, 5)
+                std.sys.Fs.close_quiet(move held)
+                let want = if both { "Only part of the extension data was reset. Try again." } else { "Extension data was not reset. Try again." }
+                assert st.overlay.toast.contains(want)
+                assert plugin_load_kv(plugin_kv_path(st.home, "notes")).len() == 0 && plugin_load_kv(plugin_secrets_path(st.home, "notes")).len() == 1
+            }
+        }
+    }
+}
+
+test "a setting changed while the lock is taken says that it is in use" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-set-lock")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+            let pack = pt_approved_pack(tmp, "secrets=true\n[[settings]]\nname='sort'\ntype='dropdown'\noptions=['a','b']\n[[settings]]\nname='pass'\ntype='password'")?
+            st.catalog.exts.packs = [pack.clone()]
+            for name in ["extensions", plugin_kind_file("demo", .Settings), plugin_kind_file("demo", .Passwords)] {
+                let .Some(held) = host_try_commit_lock(st.home, name) else { assert false; return }
+                let secret = name == plugin_kind_file("demo", .Passwords)
+                let entry = if secret { plugin.SettingEntry { id: "pass", value: "demo-only" } } else { plugin.SettingEntry { id: "sort", value: "b" } }
+                let got = app_extension_setting_edit(mut st, host, "demo", "", entry)
+                std.sys.Fs.close_quiet(move held)
+                assert got == .Err("In use right now. Try again.")
+                assert app_extension_setting_edit(mut st, host, "demo", "", entry) is .Ok(_)
+            }
+            let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("demo", .Passwords)) else { assert false; return }
+            let got = app_extension_password_forget(mut st, "demo", pack.wasm_grants.settings[1])
+            std.sys.Fs.close_quiet(move held)
+            assert got == .Err("In use right now. Try again.")
+        }
+    }
+}
+
+test "Raycast values wait for both locks, within one limit" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-lock")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let pack = pt_approved_pack(tmp, "store=true")?
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("demo"))?
+            let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, review)
+            let auth = PluginAuthority { pack, review, command: "open", instance_id: 1, inline: false }
+            let kv = plugin.host.PluginKv.new()
+            assert kv.commit(psd_one("a", 1), .None) == .Ok(1)
+            // Held for good: one limit for both, then it is not saved.
+            let .Some(held) = host_try_commit_lock(home, plugin_kind_file("demo", .Values)) else { assert false; return }
+            provide { std.sys.Clock.Test } {
+                let from = std.sys.Clock.now()
+                assert !ray_publish(home, auth, 0, kv)
+                let waited = std.sys.Clock.now() - from
+                assert waited >= PLUGIN_LOCK_WAIT_NS && waited < PLUGIN_LOCK_WAIT_NS + 10_000_000
+            }
+            // Freed during the wait: it is saved.
+            let freeing = rlt_channel(move held)
+            provide { RltFreeingClock(freeing) } { assert ray_publish(home, auth, 0, kv) }
+            std.sync.Channel.close_drain(move freeing) { move fd => std.sys.Fs.close_quiet(move fd) }
+            assert plugin_load_kv(plugin_kv_path(home, "demo")).get("a") == .Some([1u8])
+        }
+    }
+}

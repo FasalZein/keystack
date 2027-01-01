@@ -1,0 +1,247 @@
+/// What belongs together stands closer than what does not. The layout audit asks that of a drawn frame:
+/// a symbol, a tile or a shortcut stands nearer to its own word than to anything else on its line, and a
+/// label stands nearer to its own group than to the group above. It measures the drawn rects, so it
+/// holds for the launcher (`ctl inspect`) and for the Settings window.
+namespace switchblade
+
+/// A word this far away is another column, not the symbol's own word.
+priv const SPACE_REACH: f32 = 32.0
+/// The own word wins by this much, so a near tie does not read as either.
+priv const SPACE_LEAD: f32 = 2.0
+/// Share of the type size a line of text fills with ink.
+priv const SPACE_INK: f32 = 0.72
+/// From this opacity on, a card over the page hides the page's ink.
+priv const SPACE_SOLID: f32 = 0.7
+
+@derive(Copy)
+priv struct SpaceItem {
+    r: ui.Rect
+    ix: u64
+    ov: bool
+    /// A symbol or a tile.
+    mark: bool = false
+    /// An emoji, which a sentence can hold like a letter.
+    glyph: bool = false
+    word: bool = false
+    /// A card with a fill that hides what lies under it.
+    solid: bool = false
+    /// A label in the launcher's own type for labels, which starts its line: at the end of a row that type is the row's number.
+    heading: bool = false
+    /// A label in the Settings window's type, which its row titles share.
+    title: bool = false
+    /// What cuts a word off: the list it scrolls in.
+    clip: ui.Rect = ui.Rect.zero()
+}
+
+priv struct SpaceScene {
+    words: Vec<SpaceItem> = []
+    marks: Vec<SpaceItem> = []
+    /// Small filled boxes: keys, pills and buttons.
+    boxes: Vec<SpaceItem> = []
+    /// Large boxes: cards, menus and question windows.
+    panes: Vec<SpaceItem> = []
+}
+
+@budget(max_heap_allocs: 0)
+priv fn space_holds(a: ui.Rect, b: ui.Rect) -> bool {
+    b.x >= a.x - 1.0 && b.y >= a.y - 1.0 && b.right() <= a.right() + 1.0 && b.bottom() <= a.bottom() + 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn space_level(a: ui.Rect, b: ui.Rect) -> bool {
+    ((a.y + a.h * 0.5) - (b.y + b.h * 0.5)).abs() <= 4.0
+}
+
+/// The free distance between two rects on one line, or a negative number when they overlap.
+@budget(max_heap_allocs: 0)
+priv fn space_between(a: ui.Rect, b: ui.Rect) -> f32 { std.num.max(b.x - a.right(), a.x - b.right()) }
+
+@budget(max_heap_allocs: 0)
+priv fn space_clip(raw: simd<f32, 4>, indexed: bool, clips: [ui.ClipRect]) -> Option<ui.Rect> {
+    if !indexed { return .Some(uh_rect_from_simd(raw)) }
+    let i = std.simd.f32x4.to_array(raw)[0].to_bits().to_u64()
+    if i >= clips.len { .None } else { .Some(uh_rect_from_simd(clips[i].rect)) }
+}
+
+/// The part of `r` its clip lets through, when enough of it shows to judge.
+@budget(max_heap_allocs: 0)
+priv fn space_seen(r: ui.Rect, raw: simd<f32, 4>, indexed: bool, clips: [ui.ClipRect]) -> bool {
+    let c = space_clip(raw, indexed, clips) ?? return false
+    ui.slab.is_no_clip(c) || space_holds(c, r)
+}
+
+/// The ink of a one-line run: its measured words, where its alignment puts them.
+@budget(max_heap_allocs: 0)
+priv fn space_ink(run: ui.TextRun, advance: f32) -> Option<ui.Rect> {
+    let size = run.size_milli.to_f32() / 16.0
+    let r = uh_rect_from_simd(run.rect)
+    if advance <= 0.0 || r.h > size * 2.2 { return .None }
+    let w = std.num.min(advance, r.w)
+    let x = match run.align & 3 {
+        1 => r.x + (r.w - w) * 0.5
+        2 => r.right() - w
+        _ => r.x
+    }
+    let h = size * SPACE_INK
+    .Some(ui.Rect.new(x, r.y + (r.h - h) * 0.5, w, h))
+}
+
+priv fn space_add_icons(icons: [ui.IconRun], clips: [ui.ClipRect], mut s: SpaceScene) {
+    for i: u64 in 0..icons.len {
+        let ic = icons[i]
+        let r = uh_rect_from_simd(ic.rect)
+        if ic.byte_len == 0 || ic.rgba[3] == 0 || (ic.kind & 63) == ui.ICON_PREWARM || r.w > 32.0 || r.h > 32.0 { continue }
+        if space_seen(r, ic.clip, (ic.kind & ui.ICON_CLIP_INDEX) != 0, clips) { s.marks.push(SpaceItem { r, ix: i, ov: (ic.kind & ui.ICON_OVERLAY) != 0, mark: true, glyph: (ic.kind & 63) == ICON_EMOJI }) }
+    }
+}
+
+priv fn space_scene(fb: ui.FrameBuffers, extra: [ui.IconRun], advances: [f32]) -> SpaceScene {
+    let s = SpaceScene {}
+    let clips = fb.clips.view_of()
+    for i: u64 in 0..fb.runs.len() {
+        let run = fb.runs[i]
+        if run.byte_len == 0 || run.rgba[3] == 0 || i >= advances.len { continue }
+        let r = space_ink(run, advances[i]) ?? continue
+        if !space_seen(r, run.clip, (run.align & ui.RUN_CLIP_INDEX) != 0, clips) { continue }
+        s.words.push(SpaceItem { r, ix: i, ov: (run.align & RUN_OV) != 0, word: true, heading: run.face == 2 && run.size_milli.to_f32() == TYPE_CHIP * 16.0 && (run.align & 3) != 2, title: run.face == 1 && run.size_milli.to_f32() == TYPE_ROW * 16.0, clip: space_clip(run.clip, (run.align & ui.RUN_CLIP_INDEX) != 0, clips) ?? ui.Rect.zero() })
+    }
+    space_add_icons(fb.icons.view_of(), clips, mut s)
+    space_add_icons(extra, clips, mut s)
+    for i: u64 in 0..fb.images.len() {
+        let im = fb.images[i]
+        let r = uh_rect_from_simd(im.rect)
+        if r.w <= 32.0 && r.h <= 32.0 && r.w >= 8.0 && space_seen(r, im.clip, (im.flags & ui.IMAGE_CLIP_INDEX) != 0, clips) {
+            s.marks.push(SpaceItem { r, ix: i, ov: (im.flags & ui.QUAD_OVERLAY) != 0, mark: true })
+        }
+    }
+    for i: u64 in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        let r = uh_rect_from_simd(q.rect)
+        let fill = std.simd.f16x4.to_array(q.fill)[3].to_f32()
+        let frost = std.simd.f16x4.to_array(q.border)[3].to_f32()
+        if (fill <= 0.004 && ((q.flags & ui.QUAD_FROST) == 0 || frost <= 0.004)) || r.h < 14.0 || r.w < 14.0 { continue }
+        // The surface of a chosen or hovered row is the row, not a card, however tall its row is.
+        if r.x == ROOT_PILL_X && r.w == ROOT_PILL_W && (q.flags & ui.QUAD_OVERLAY) == 0 { continue }
+        if !space_seen(r, q.clip, (q.flags & ui.QUAD_CLIP_INDEX) != 0, clips) { continue }
+        let it = SpaceItem { r, ix: i, ov: (q.flags & ui.QUAD_OVERLAY) != 0, solid: fill >= SPACE_SOLID }
+        if r.h <= 40.0 && r.w <= 320.0 { s.boxes.push(it) } else if r.w >= 160.0 && r.h > 40.0 { s.panes.push(it) }
+    }
+    s
+}
+
+/// True when no card or menu edge runs between the two.
+priv fn space_together(s: SpaceScene, a: ui.Rect, b: ui.Rect) -> bool {
+    !s.panes.any(|p: SpaceItem| -> bool { space_holds(p.r, a) != space_holds(p.r, b) })
+}
+
+/// True when a card of the layer above hides the item, as the front card of a stack hides the one behind it.
+priv fn space_hidden(s: SpaceScene, it: SpaceItem) -> bool {
+    !it.ov && s.panes.any(|p: SpaceItem| -> bool { p.ov && p.solid && space_holds(p.r, it.r) })
+}
+
+/// The box an item stands in: the key, the pill or the button drawn around it.
+priv fn space_box_of(s: SpaceScene, r: ui.Rect) -> Option<SpaceItem> {
+    let best: Option<SpaceItem> = .None
+    for b in s.boxes {
+        if space_holds(b.r, r) && !space_holds(r, b.r) && (best is .None || (best is .Some(was) && b.r.w < was.r.w)) { best = .Some(b) }
+    }
+    best
+}
+
+priv fn space_is_key(s: SpaceScene, b: ui.Rect) -> bool {
+    (b.h - 20.0).abs() <= 0.5 && b.w <= 72.0 && s.words.any(|w: SpaceItem| -> bool { space_holds(b, w.r) })
+}
+
+/// Bare symbols, and the keys of one shortcut joined to one rect.
+priv fn space_marks(s: SpaceScene) -> Vec<SpaceItem> {
+    let out: Vec<SpaceItem> = []
+    for m in s.marks { if space_box_of(s, m.r) is .None { out.push(m) } }
+    let keys: Vec<SpaceItem> = []
+    for b in s.boxes {
+        if !space_is_key(s, b.r) { continue }
+        let joined = false
+        for i: u64 in 0..keys.len() {
+            let k = keys[i].r
+            if !space_level(k, b.r) || space_between(k, b.r) > GAP_KEY + 0.5 { continue }
+            let x = std.num.min(k.x, b.r.x)
+            keys[i].r = ui.Rect.new(x, k.y, std.num.max(k.right(), b.r.right()) - x, k.h)
+            joined = true
+        }
+        if !joined { keys.push(b) }
+    }
+    for k in keys { out.push(k) }
+    out
+}
+
+/// A symbol or a shortcut that stands as near to something strange as to its own word.
+priv fn space_check_marks(s: SpaceScene, mut out: Vec<ui.AuditWarning>) {
+    for m in space_marks(s) {
+        if space_hidden(s, m) { continue }
+        let own = SPACE_REACH
+        let word = ui.Rect.zero()
+        for w in s.words {
+            if w.ov != m.ov || !space_level(w.r, m.r) || space_box_of(s, w.r) is .Some || !space_together(s, w.r, m.r) { continue }
+            let d = space_between(m.r, w.r)
+            if d >= 0.0 && d < own { own = d; word = w.r }
+        }
+        if word.w <= 0.0 { continue }
+        let right = word.x > m.r.x
+        let strange = own + SPACE_LEAD
+        let other = ui.Rect.zero()
+        // Two symbols side by side, a tree's arrow and its tile, are parts of one item.
+        for list in [s.words.view_of(), s.boxes.view_of()] {
+            for n: u64 in 0..list.len {
+                let o = list[n]
+                if o.ov != m.ov || !space_level(o.r, m.r) || space_holds(o.r, m.r) || space_holds(m.r, o.r) || !space_together(s, o.r, m.r) { continue }
+                let d = space_between(m.r, o.r)
+                // The pin of a row, its own shortcut and its number are items of one group.
+                if d >= GAP_ITEM - 0.5 && (space_is_key(s, o.r) || space_box_of(s, o.r) is .Some(k) && space_is_key(s, k.r)) { continue }
+                // One space from the words on both sides, an emoji is a letter of their sentence.
+                if m.glyph && o.word && d <= GAP_INNER + 0.5 { continue }
+                if d >= 0.0 && d < strange && (o.r.x > m.r.x) != right { strange = d; other = o.r }
+            }
+        }
+        if other.w <= 0.0 { continue }
+        out.push(ui.AuditWarning {
+            kind: .LooseSpacing, ref_id: "${if m.mark { "mark" } else { "key" }}:${m.ix}"
+            detail: "stands ${strange.round()} pt from its neighbour and ${own.round()} pt from its own word"
+            rect: m.r, limit_rect: other
+        })
+    }
+}
+
+/// A label that stands as near to the group above as to its own.
+priv fn space_check_labels(s: SpaceScene, mut out: Vec<ui.AuditWarning>) {
+    for h in s.words {
+        // In the Settings window a label stands right over its card; in the launcher it has its own type.
+        let card = h.title && s.panes.any(|p: SpaceItem| -> bool { p.r.y > h.r.bottom() && p.r.y - h.r.bottom() < GAP_GROUP && p.r.x < h.r.x && p.r.x > h.r.x - GAP_GROUP && p.ov == h.ov })
+        // The word of a pill or a button names that control, not a group under it.
+        if (!h.heading && !card) || space_box_of(s, h.r) is .Some || space_hidden(s, h) { continue }
+        let above: f32 = 400.0
+        let below: f32 = 400.0
+        let near = ui.Rect.zero()
+        for list in [s.words.view_of(), s.boxes.view_of(), s.marks.view_of(), s.panes.view_of()] {
+            for n: u64 in 0..list.len {
+                let o = list[n]
+                if o.ov != h.ov || o.r.x > h.r.right() || o.r.right() < h.r.x || space_holds(o.r, h.r) { continue }
+                // Over the edge of its list stands the page's title, which a label passes while it scrolls.
+                let outside = !ui.slab.is_no_clip(h.clip) && o.r.bottom() <= h.clip.y
+                if !outside && o.r.bottom() <= h.r.y && h.r.y - o.r.bottom() < above && space_together(s, if o.r.h > 40.0 { h.r } else { o.r }, h.r) { above = h.r.y - o.r.bottom(); near = o.r }
+                if o.r.y >= h.r.bottom() { below = std.num.min(below, o.r.y - h.r.bottom()) }
+            }
+        }
+        if near.w <= 0.0 || below >= 400.0 || above >= below + SPACE_LEAD { continue }
+        out.push(ui.AuditWarning {
+            kind: .LooseSpacing, ref_id: "label:${h.ix}"
+            detail: "stands ${above.round()} pt under the group above and ${below.round()} pt over its own"
+            rect: h.r, limit_rect: near
+        })
+    }
+}
+
+/// Add a warning for every item of the frame that stands nearer to a stranger than to what it belongs to.
+priv fn spacing_audit(fb: ui.FrameBuffers, extra: [ui.IconRun], advances: [f32], mut out: Vec<ui.AuditWarning>) {
+    let scene = space_scene(fb, extra, advances)
+    space_check_marks(scene, mut out)
+    space_check_labels(scene, mut out)
+}

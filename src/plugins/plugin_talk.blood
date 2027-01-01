@@ -1,0 +1,283 @@
+/// An open extension talks to a device or a service that is no website. The line itself lives in talk_native.c, on a thread of
+/// its own; here stands who may be spoken to, and which certificate the person vouched for.
+namespace switchblade
+
+/// A question about a certificate that nobody vouches for, or about one that changed.
+@derive(Eq)
+pub struct TalkAsk {
+    pub place: str
+    /// The fingerprint to keep; empty when the old one is to be forgotten.
+    pub shown: str
+    /// Whether it is on screen, and since when: an answer counts only half a second after that.
+    priv exposure: ConfirmExposure = .Unseen { local: false }
+}
+
+/// The life of a talk, in this order. Once the extension was told how it went, the talk is gone from the list.
+@derive(Eq)
+pub enum TalkLife {
+    /// Its request is out; `site` is the "host:port" it reaches.
+    UnderWay { site: str }
+    /// Its answer is here and not handed on yet: it may stand behind a password search (plugin_pwsearch.blood).
+    Waiting
+    /// The launcher ended it while nobody looked: the extension is told when the person is back, and gets no answer any more.
+    Ended
+}
+
+/// `router_id` is the number of the launcher, which is never used twice. `req` is the one of the extension: each run of a script
+/// counts from 1 again.
+@derive(Eq)
+pub struct Talk { pub router_id: u64, pub req: u64, pub life: TalkLife }
+
+@derive(Eq)
+pub struct TalkState {
+    pub talks: Vec<Talk> = []
+    pub ask: Option<TalkAsk> = .None
+    /// Places the person said no to on this screen: not asked again until it is opened anew.
+    pub refused: Vec<str> = []
+    /// When the approval was last asked for while a talk is under way.
+    pub checked_ns: u64 = 0
+}
+
+priv const TALK_ASK: str = "keystack device"
+/// While a talk is under way the approval is asked for so often: it can be taken back in another program.
+priv const TALK_CHECK_NS: u64 = 1_000_000_000
+
+/// The one place that moves a talk on, never back. `.None`: it is over.
+priv fn talk_move(mut talk: TalkState, router_id: u64, to: Option<TalkLife>) {
+    let kept: Vec<Talk> = []
+    for t in talk.talks {
+        if t.router_id != router_id { kept.push(t.clone()); continue }
+        let life = to.clone() ?? continue
+        let on = match t.life { .UnderWay { .. } => !(life is .UnderWay { .. }), .Waiting => life is .Ended, .Ended => false }
+        kept.push(if on { Talk { router_id, req: t.req, life: move life } } else { t.clone() })
+    }
+    talk.talks = move kept
+}
+
+@budget(max_heap_allocs: 0)
+priv fn talk_under_way(talk: TalkState) -> bool { talk.talks.any(|t: Talk| -> bool { t.life is .UnderWay { .. } }) }
+
+@budget(max_heap_allocs: 0)
+priv fn talk_ended(talk: TalkState) -> bool { talk.talks.any(|t: Talk| -> bool { t.life is .Ended }) }
+
+/// The launcher ended this talk of the open extension: an answer that still waits somewhere is for nobody.
+@budget(max_heap_allocs: 0)
+priv fn plugin_talk_is_over(ps: PluginState, req: u64) -> bool { ps.talk.talks.any(|t: Talk| -> bool { t.req == req && t.life is .Ended }) }
+
+/// The extension took a request back or is handed its answer: a talk of that number is over.
+priv fn plugin_talk_done(mut ps: PluginState, req: u64) {
+    for t in ps.talk.talks { if t.req == req { talk_move(mut ps.talk, t.router_id, .None); return () } }
+}
+
+/// The address that is dialled, with the setting filled in.
+priv fn talk_resolved(address: str, preferences: plugin.host.PluginKv) -> Result<plugin.TalkPlace, plugin.Error> {
+    let place = plugin.talk_place(address) ?? return .Err(plugin.Error { kind: .Denied, detail: "this address is not listed under talk" })
+    let name = place.setting()
+    if !name.is_empty() {
+        let saved = preferences.get("setting//$name") ?? []
+        let typed = std.text.lower(std.text.trim(std.text.from_utf8_lossy(saved.view_of())))
+        if typed.is_empty() { return .Err(plugin.Error { kind: .NotFound, detail: "the setting '$name' is empty" }) }
+        if !plugin.talk_host_valid(typed) { return .Err(plugin.Error { kind: .InvalidInput, detail: "the setting '$name' is no name or number of a device" }) }
+        place.host = typed
+    }
+    if !place.encrypted() && plugin_local_scope(place.host).is_empty() { return .Err(plugin.Error { kind: .Denied, detail: TALK_PLAIN_FAR }) }
+    .Ok(move place)
+}
+
+priv fn talk_devices(st: LauncherState) -> plugin.host.PluginKv needs { Store } {
+    plugin_load_kv(plugin_kind_path(st.home, st.live.plugin.slug, .Devices))
+}
+
+/// Keeps or forgets one certificate. False: nothing was changed.
+priv fn talk_keep(st: LauncherState, place: str, shown: str) -> bool needs { Store, Extensions } {
+    let kv = talk_devices(st)
+    let before = kv.rev()
+    let value: Option<Vec<u8>> = if shown.is_empty() { .None } else { .Some(std.bytes.of_str(shown)) }
+    if kv.commit([plugin.StoreOp { key: place.clone(), value: move value }], .None) is .Err { return false }
+    plugin_save_revision(st.home, plugin_manifest(st, st.live.plugin.slug), plugin_kind_file(st.live.plugin.slug, .Devices), before, kv) is .Saved
+}
+
+/// The rule of folders and apps (plugin_later.blood), which goes by the number of a request: the copy is there, somebody looks
+/// at it, its command is switched on and its approval stands.
+priv fn talk_allowed(mut st: LauncherState) -> bool needs { Extensions } {
+    if later_away(st, .Active) { return false }
+    let id = HttpRouter.alloc_id(mut st.live.http)
+    HttpRouter.register(mut st.live.http, id, HttpOwner.Plugin { instance_id: st.live.plugin.instance_id, plugin_req_id: 0 })
+    let allowed = later_authority(st, id, .Talk) is .Some(.Ok(_))
+    HttpRouter.remove(mut st.live.http, id)
+    allowed
+}
+
+priv fn talk_refused(id: plugin.ReqId, error: plugin.Error) -> Option<plugin.Event> { .Some(.HttpDone { id, result: .Err(error.clone()) }) }
+
+/// None: the talk is under way and its answer comes as HttpDone.
+priv fn plugin_send_talk(mut st: LauncherState, host: HostHandle, h: plugin.host.OutboundHttp) -> Option<plugin.Event> needs { Http, Store, Extensions, std.sys.Clock } {
+    let slug = st.live.plugin.slug.clone()
+    if !talk_allowed(mut st) {
+        plugin_used_refused(mut st, slug, plugin.host.USE_START)
+        return talk_refused(h.req_id, plugin.Error { kind: .Denied, detail: "not approved" })
+    }
+    let place = match talk_resolved(h.url, plugin_load_kv(plugin_preferences_path(st.home, slug))) { .Ok(p) => p, .Err(e) => return talk_refused(h.req_id, e) }
+    let site = "${place.host}:${place.port}"
+    let known = talk_devices(st)
+    // A record that cannot be read may hold a certificate the person vouched for: nothing else is believed then.
+    if place.encrypted() && known.is_corrupt() { return talk_refused(h.req_id, plugin.Error { kind: .Io, detail: "the allowed devices cannot be read" }) }
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "screen", value: "${st.live.plugin.instance_id}" }]
+    if known.get(site) is .Some(pin) { headers.push(HttpHeader { name: "certificate", value: std.text.from_utf8_lossy(pin.view_of()) }) }
+    for form in h.secrets { headers.push(HttpHeader { name: "secret", value: form.clone() }) }
+    let router_id = HttpRouter.alloc_id(mut st.live.http)
+    let spec = HttpSpec { method: plugin.TALK, url: place.at(place.host), headers, timeout_ms: h.timeout_ms.to_u64() }
+    if !host_http_send(host, router_id, spec, h.body.view_of()) {
+        return talk_refused(h.req_id, plugin.Error { kind: .RateLimited, detail: "this line is busy, or four lines are open" })
+    }
+    HttpRouter.register(mut st.live.http, router_id, HttpOwner.Plugin { instance_id: st.live.plugin.instance_id, plugin_req_id: h.req_id.raw })
+    st.live.plugin.req_map.push((router_id, h.req_id.raw))
+    st.live.plugin.talk.talks.push(Talk { router_id, req: h.req_id.raw, life: .UnderWay { site } })
+    .None
+}
+
+/// Every answer to the open extension passes here. One of a talk is given on only while the approval still stands.
+/// `router_id` tells it from an answer of a web site, which writes its status and headers as it likes.
+priv fn plugin_talk_answer(mut st: LauncherState, host: HostHandle, router_id: u64, event: plugin.Event) -> plugin.Event needs { Http, Extensions } {
+    let .HttpDone { id, result } = event else { return event.clone() }
+    let place = ""
+    for t in st.live.plugin.talk.talks { if t.router_id == router_id && t.life is .UnderWay { site } { place = site.clone() } }
+    if place.is_empty() { return event.clone() }
+    talk_move(mut st.live.plugin.talk, router_id, .Some(.Waiting))
+    if !talk_allowed(mut st) {
+        talk_move(mut st.live.plugin.talk, router_id, .None)
+        plugin_talk_end(mut st, host)
+        return .HttpDone { id, result: .Err(plugin.Error { kind: .Denied, detail: "not approved" }) }
+    }
+    if result is .Ok(r) && r.status == 495 {
+        for h in r.headers {
+            if h.name != "talk" { continue }
+            if h.value == "changed" { talk_ask(mut st, place, "") }
+            else if h.value.starts_with("unknown ") && h.value.len() == 72 { talk_ask(mut st, place, h.value[8..72].clone()) }
+        }
+    }
+    event.clone()
+}
+
+/// One question at a time. The newest certificate of the same place is the one that is asked about.
+priv fn talk_ask(mut st: LauncherState, place: str, shown: str) {
+    if !st.visible || st.live.plugin.no_view || st.live.plugin.talk.refused.contains(place) { return () }
+    if st.live.plugin.talk.ask is .Some(ask) && ask.place == place && ask.shown != shown {
+        if st.live.plugin.pending_confirm is .Some(pc) && pc == talk_question(ask) { st.live.plugin.pending_confirm = .None }
+        st.live.plugin.talk.ask = .None
+    }
+    if st.live.plugin.talk.ask is .None { st.live.plugin.talk.ask = .Some(TalkAsk { place: place.clone(), shown: shown.clone() }) }
+    plugin_talk_stage(mut st.live.plugin)
+    st.dirty = true
+}
+
+/// Puts our question on screen when no other stands there. It was not drawn yet, so its wait begins anew.
+priv fn plugin_talk_stage(mut ps: PluginState) {
+    let ask = ps.talk.ask.clone() ?? return ()
+    if ps.pending_confirm is .Some { return () }
+    ask.exposure = .Unseen { local: false }
+    ps.pending_confirm = .Some(talk_question(ask))
+    ps.talk.ask = .Some(move ask)
+}
+
+/// A key or a new view takes the question of the extension away, never ours.
+priv fn plugin_question_drop(mut ps: PluginState) {
+    if ps.talk.ask is .Some(ask) && ps.pending_confirm is .Some(pc) && pc == talk_question(ask) { return () }
+    ps.pending_confirm = .None
+    plugin_talk_stage(mut ps)
+}
+
+/// A frame reached the screen (app_present). A picture for another program is none.
+priv fn plugin_talk_drawn(mut st: LauncherState, now_ns: u64) {
+    if !st.visible || !(st.mode is .Plugin) || st.overlay.actions.open || !(st.overlay.card is .None) { return () }
+    let ask = st.live.plugin.talk.ask.clone() ?? return ()
+    if !(ask.exposure is .Unseen { .. }) || !(st.live.plugin.pending_confirm is .Some(pc) && pc == talk_question(ask)) { return () }
+    exposure_drawn(mut ask.exposure, now_ns)
+    st.live.plugin.talk.ask = .Some(move ask)
+}
+
+/// A long name is cut at its front, so the fingerprint always fits: the end says who it is.
+priv fn talk_short(place: str) -> str {
+    if place.len() <= 32 { return "“$place”" }
+    "“…${place[place.len() - 30..place.len()]}”"
+}
+
+priv fn talk_question(ask: TalkAsk) -> PendingPluginConfirm {
+    if ask.shown.is_empty() {
+        return PendingPluginConfirm { action_id: TALK_ASK, item_id: ask.place.clone(), title: "This device has changed",
+            prompt: "${talk_short(ask.place)} shows another certificate than the one you allowed. Someone may stand in between. Forget the old one?" }
+    }
+    let groups = ""
+    for i: u64 in 0..16 { if i > 0 { groups.push(" ") }; groups.push(ask.shown[(i * 4)..(i * 4 + 4)]) }
+    PendingPluginConfirm { action_id: TALK_ASK, item_id: ask.place.clone(), title: "Is this device yours?",
+        prompt: "Nobody vouches for ${talk_short(ask.place)}. Its fingerprint: $groups. Allow only this certificate from now on?" }
+}
+
+/// The person confirmed `pc`, which is off the screen now. True: it was our question, and it is answered.
+priv fn plugin_talk_confirmed(mut st: LauncherState, host: HostHandle, pc: PendingPluginConfirm, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let ask = st.live.plugin.talk.ask.clone() ?? return false
+    if pc != talk_question(ask) { return false }
+    // Pressed before it could be read: it stays, and its wait goes on.
+    if !exposure_ready(ask.exposure, now_ns) { st.live.plugin.pending_confirm = .Some(pc.clone()); return true }
+    st.live.plugin.talk.ask = .None
+    if !talk_keep(st, ask.place, ask.shown) { app_set_toast(mut st, "Couldn't save the device", now_ns); return true }
+    app_plugin_send_event(mut st, host, .Refresh { reason: .User }, now_ns)
+    true
+}
+
+/// Escape on a question. Only ours is remembered as a no.
+priv fn plugin_talk_declined(mut ps: PluginState) {
+    let ask = ps.talk.ask.clone() ?? return ()
+    if ps.pending_confirm is .Some(pc) && pc.action_id != TALK_ASK { return () }
+    ps.talk.refused.push(ask.place.clone())
+    ps.talk.ask = .None
+}
+
+/// The person leaves, or the approval is gone: every talk ends here. Its line closes, its answer is forgotten also when it
+/// waits already, and the extension is told by plugin_talk_tell once it may hear again.
+priv fn plugin_talk_end(mut st: LauncherState, host: HostHandle) needs { Http } {
+    for t in st.live.plugin.talk.talks.clone() {
+        if t.life is .UnderWay { .. } {
+            let _ = plugin_remove_req(mut st.live.plugin.req_map, t.req)
+            HttpRouter.remove(mut st.live.http, t.router_id)
+        }
+        talk_move(mut st.live.plugin.talk, t.router_id, .Some(.Ended))
+    }
+    let ended = std.mem.take(mut st.live.plugin.talk.talks)
+    plugin_talk_close(mut st, host)
+    st.live.plugin.talk.talks = move ended
+}
+
+/// Tells the extension of its ended talks, so none waits for ever and none counts against its 16.
+priv fn plugin_talk_tell(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    for t in st.live.plugin.talk.talks.clone() {
+        if !(t.life is .Ended) { continue }
+        talk_move(mut st.live.plugin.talk, t.router_id, .None)
+        app_plugin_send_event(mut st, host, .HttpDone { id: plugin.ReqId { raw: t.req }, result: .Err(plugin.Error { kind: .Io, detail: "the line was closed" }) }, now_ns)
+    }
+}
+
+/// Once per tick, also in a pumped frame: the approval can go while a line waits for its device.
+priv fn plugin_talk_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if talk_ended(st.live.plugin.talk) && !later_away(st, .Active) { plugin_talk_tell(mut st, host, now_ns) }
+    if !talk_under_way(st.live.plugin.talk) || now_ns < st.live.plugin.talk.checked_ns + TALK_CHECK_NS { return () }
+    st.live.plugin.talk.checked_ns = now_ns
+    if talk_allowed(mut st) { return () }
+    plugin_talk_end(mut st, host)
+    plugin_talk_tell(mut st, host, now_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_talk_wait_ms(st: LauncherState) -> Option<u64> {
+    if talk_ended(st.live.plugin.talk) && !later_away(st, .Active) { return .Some(0) }
+    if talk_under_way(st.live.plugin.talk) { .Some(TALK_CHECK_NS / 1_000_000) } else { .None }
+}
+
+/// Quit: every line closes at once, also while something else still holds the end up.
+priv fn plugin_talk_quit(host: HostHandle) needs { Http } { let _ = host_http_cancel(host, std.u64.MAX) }
+
+/// The screen goes: its lines close and nothing of them comes back.
+priv fn plugin_talk_close(mut st: LauncherState, host: HostHandle) needs { Http } {
+    if !st.live.plugin.grants.talk.is_empty() && st.live.plugin.instance_id != 0 { let _ = host_http_cancel(host, TALK_SCREEN | st.live.plugin.instance_id) }
+    st.live.plugin.talk = TalkState {}
+}

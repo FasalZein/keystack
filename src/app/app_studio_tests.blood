@@ -1,0 +1,228 @@
+/// Studio uses the same registry, profile resolver and events as the keyboard launcher.
+namespace switchblade
+
+test "Keystack commands rank first by title and links require an explicit action" {
+    let cmds = builtin_commands_for(Platform.MacOS)
+    assert cmd_test_top_action(cmds, "keystack") is .Some(SystemAction.OpenStudio)
+    assert cmd_test_top_action(cmds, "snippet library") is .Some(SystemAction.OpenSnippetLibrary)
+    assert cmd_test_top_action(cmds, "port manager") is .Some(SystemAction.OpenPortManager)
+    assert cmd_test_top_action(cmds, "activity inspector") is .Some(SystemAction.OpenActivityInspector)
+    assert cmd_test_top_action(cmds, "extension library") is .Some(SystemAction.OpenExtensionLibrary)
+    for action in [SystemAction.OpenStudio, SystemAction.OpenSnippetLibrary, SystemAction.OpenPortManager, SystemAction.OpenActivityInspector, SystemAction.OpenExtensionLibrary] {
+        if action is SystemAction.OpenPortManager | SystemAction.OpenActivityInspector { assert cmd_support(action) is PlatformSupport.All }
+        else { assert cmd_support(action) is PlatformSupport.MacOnly }
+        let id = deep_link_cmd_id(action)
+        assert dl_parse("switchblade-studio://command/$id") == .Ok(DeepLink.StageCommand { action })
+        assert cmd_program_for(action, Platform.MacOS) == ("", [])
+    }
+}
+
+test "Studio separates the default profile while honoring custom roots and explicit preferences" {
+    let home = "/Users/fixture"
+    let root = studio_store_root(home, "")
+    assert host_config_dir(resolve_store_home(home, root)) == "/Users/fixture/.switchblade-studio/config"
+    assert studio_store_root(home, "/test") == "/test"
+    assert studio_store_root("", "") == ""
+    assert app_path_is_self("/Applications/Keystack.app", "")
+    assert app_path_is_self("/Applications/Switchblade Studio.app", "")
+    assert quit_front_is_self("local.switchblade.studio", "")
+    let fresh = OverrideStore.new()
+    studio_defaults(mut fresh, true)
+    assert !snippet_auto_expand_enabled(Platform.MacOS, fresh) && fresh.show_menu_bar_icon
+    assert OverrideStore.alias_match_tier(fresh, "cmd:clipboard", "cb") == 2
+    assert OverrideStore.alias_match_tier(fresh, "app:/System/Applications/Utilities/Activity Monitor.app", "am") == 2
+    let kept = OverrideStore.decode_tsv("# switchblade-overrides v2\nQ\t1\nA\tcb\tcmd:emoji\nB\t0\n")
+    studio_defaults(mut kept, false)
+    assert snippet_auto_expand_enabled(Platform.MacOS, kept) && !kept.show_menu_bar_icon
+    assert OverrideStore.alias_match_tier(kept, "cmd:emoji", "cb") == 2
+    assert OverrideStore.alias_match_tier(kept, "app:/System/Applications/Utilities/Activity Monitor.app", "am") == 0
+}
+
+test "Studio's menu bar switch sends explicit states that never invert when repeated" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.platform = Platform.MacOS
+            st.overrides.show_menu_bar_icon = true
+            let steps: [(i32, bool); 6] = [(1, true), (1, true), (2, false), (2, false), (1, true), (0, false)]
+            for (b, want) in steps {
+                app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: 9, a: MENU_TOGGLE_MENUBAR, b, ..host_event_zero() }, 300)
+                assert st.overrides.show_menu_bar_icon == want
+            }
+        }
+    }
+}
+
+test "Demo Studio actions never open a live workspace or read the user's snippets" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.platform = Platform.MacOS
+            let before = SnippetStore.encode_tsv(st.catalog.snippets)
+            app_run_system_action(mut st, mut vs, host, SystemAction.OpenStudio, 100)
+            assert st.overlay.toast == "The Keystack window requires the live macOS app"
+            app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: 9, a: MENU_STUDIO_SNIPPETS, ..host_event_zero() }, 200)
+            assert SnippetStore.encode_tsv(st.catalog.snippets) == before
+        }
+    }
+}
+
+test "confirmed studio commands reach the matching screen and refuse demo access" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for action in [SystemAction.OpenStudio, .OpenSnippetLibrary, .OpenExtensionLibrary] {
+            let st = ks_entry_state(.MacOS)
+            let vs = LauncherViewState.new()
+            app_run_system_action(mut st, mut vs, host, action, 10)
+            assert st.rt.settings_entry is .None && st.mode is .Root && st.overlay.toast.contains("live macOS")
+            st.demo = false
+            let id = deep_link_cmd_id(action)
+            assert app_handle_deep_link_url(mut st, mut vs, host, "switchblade-studio://command/$id", 15) == .Ok(DeepLinkOutcome.Staged)
+            assert st.mode is .Root && st.rt.settings_entry is .None && st.overlay.confirm_slug is .None
+            assert st.selected < st.rows.len() && st.rows[st.selected].uri_key == "cmd:$id"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 20)
+            if action is .OpenSnippetLibrary {
+                assert st.mode is .Snippets && st.rt.settings_entry is .None
+            } else {
+                let entry = st.rt.settings_entry ?? { assert false; return }
+                assert ks_entry_route(entry).sub == (if action is .OpenStudio { "general" } else { "extensions" })
+            }
+        }
+    }
+}
+
+test "each Keystack menu item opens its screen even with the launcher hidden" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let dir = std.os.env("KS_CONFIRM_PROOF_DIR") ?? ""
+        for b in 1..7 {
+            let st = ks_entry_state(.MacOS)
+            st.visible = false
+            let vs = LauncherViewState.new()
+            app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_MENU, a: MENU_STATUS_SETTINGS, b: b.to_i32(), mods: 1, ..host_event_zero() }, SNAP_T0_NS)
+            if b == 1 || b == 2 || b == 6 {
+                let .Some(entry) = st.rt.settings_entry else { assert false; return }
+                let route = ks_entry_route(entry)
+                let page = if b == 1 { "extensions" } else if b == 2 { "general" } else { "expansion" }
+                if b == 6 { assert route.setting is .Some(.SnippetsAutoExpand) } else { assert route.sub == page }
+                if !dir.is_empty() {
+                    provide { ui.WindowHost } {
+                        assert ks_window_render(mut st, KsProof { path: "$dir/menu-$page.png", route: route.clone(), audit: true })
+                    }
+                }
+            } else {
+                assert st.visible && st.panel.pending_show && st.rt.settings_entry is .None
+                if b == 3 { assert st.mode is .Snippets }
+                else { assert proc_panel_active(st) && st.live.inspector.page == (if b == 4 { ProcPage.Ports } else { .Activity }) }
+                st.headless = true
+                let name = if b == 3 { "snippets" } else if b == 4 { "ports" } else { "activity" }
+                provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "menu-$name") }
+            }
+        }
+    }
+}
+
+test "listener Details selects exactly one observed process and port, never an adjacent listener" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = ks_entry_state(.MacOS)
+        let vs = LauncherViewState.new()
+        let .Some(scan) = proc_wire_parse(PROC_DEMO_FACTS) else { assert false; return }
+        for f in scan.procs {
+            for port in proc_distinct_ports(f) {
+                let target = ProcAnchor { pid: f.pid, start: f.start_us, port }
+                studio_route(mut st, mut vs, host, .Listener { target }, SNAP_T0_NS)
+                assert st.live.inspector.page == .Ports && !proc_review_open(st)
+                let .Some(actual) = proc_anchor(st) else { assert false; return }
+                assert actual.pid == f.pid && actual.start == f.start_us && actual.port == port
+                if port == 5353 {
+                    assert st.live.inspector.show_system
+                    st.headless = true
+                    provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "menu-system") }
+                }
+                let .Some(next) = proc_wire_parse(PROC_DEMO_FACTS) else { assert false; return }
+                for i in 0..next.procs.len() {
+                    if next.procs[i].pid == f.pid { next.procs[i].start_us = .Some(99) }
+                }
+                proc_panel_apply(mut st, .Some(move next), SNAP_T0_NS)
+                assert proc_anchor(st) is .None && !proc_review_open(st)
+                assert proc_empty(st, false).headline.contains("no longer")
+                if port == 5353 {
+                    provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "menu-gone") }
+                }
+            }
+        }
+    }
+}
+
+test "listener Details preserves stop review, port rename and snippet drafts" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = ks_entry_state(.MacOS)
+        let vs = LauncherViewState.new()
+        let target = ProcAnchor { pid: 389, start: .Some(1767002520000000), port: 123 }
+        app_handle_menu(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_MENU, a: MENU_STATUS_SETTINGS, b: 4, ..host_event_zero() }, 1)
+        assert st.mode is .Root && st.overlay.toast.contains("profile unavailable")
+        app_enter_with_inspector(mut st, mut vs, host, .Processes, .Activity)
+        proc_review_begin(mut st, pm_ok(900, 1_000_000, 1), PM_ME, 3000, 2)
+        studio_route(mut st, mut vs, host, .Listener { target }, 3)
+        assert proc_review_open(st) && st.live.inspector.page == .Activity
+        proc_review_cancel(mut st)
+        st.live.inspector.editing = 3000
+        studio_route(mut st, mut vs, host, .Listener { target }, 4)
+        assert st.live.inspector.editing == 3000 && st.live.inspector.page == .Activity
+        app_enter_mode(mut st, mut vs, host, .Snippets)
+        app_open_snippet_editor(mut st, .None)
+        studio_route(mut st, mut vs, host, .Listener { target }, 5)
+        assert snip_editor_open(st)
+    }
+}
+
+test "a deferred first reading keeps Details even when the PID has since disappeared" {
+    provide { std.sys.Host, AppTest } {
+        let st = ks_entry_state(.MacOS)
+        let target = ProcAnchor { pid: 389, start: .Some(1767002520000000), port: 123 }
+        st.live.inspector = ProcPanel { page: .Ports, table: ControlTable.new(proc_port_columns(), []) }
+        studio_reveal_listener(mut st, target)
+        assert proc_anchor(st) is .None
+        proc_panel_apply(mut st, proc_wire_parse(PROC_DEMO_FACTS), 100)
+        assert proc_anchor(st) is .Some(a) && a.pid == 389 && a.port == 123
+        proc_panel_apply(mut st, proc_wire_parse("facts\t9000\t501\n"), 200)
+        assert proc_anchor(st) is .None && !st.live.inspector.failed
+        proc_panel_filter(mut st.live.inspector, "node")
+        assert st.live.inspector.menu_listener is .None
+    }
+}
+
+test "listener Details leaves unfinished chat and extension forms in place" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let target = ProcAnchor { pid: 389, start: .Some(1767002520000000), port: 123 }
+        for mode in [ViewMode.Chat, .Root, .Plugin] {
+            let st = ks_entry_state(.MacOS)
+            let vs = LauncherViewState.new()
+            st.mode = mode
+            if mode is .Chat { app_set_query_plain(mut st, "Unsent message") }
+            if mode is .Root {
+                develop_open(mut st, .Create)
+                dev_type(mut st, mut vs, "Local Docs")
+            }
+            if mode is .Plugin {
+                st.live.plugin.view = .Form(plugin.FormView { title: "Demo", submit_label: "Save", fields: [
+                    .Secret { id: "token", label: "Token", placeholder: "", error: "", sites: [] }
+                ] })
+                plugin_sync_form(mut st.live.plugin)
+                app_plugin_form_insert(mut st, host, "fixture", 10)
+            }
+            studio_route(mut st, mut vs, host, .Listener { target }, 20)
+            assert st.mode == mode && !proc_panel_active(st)
+            if mode is .Chat { assert st.query == "Unsent message" }
+            if mode is .Root { assert st.overlay.develop is .Some }
+            if mode is .Plugin { assert st.live.plugin.form_secrets.len() == 1 }
+        }
+    }
+}

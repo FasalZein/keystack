@@ -1,0 +1,127 @@
+/// Search owns shortcuts only after the higher-priority modal handlers decline.
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn search_keys_active(st: LauncherState) -> bool {
+    st.mode is .Root && st.overlay.card is .None && !st.overlay.actions.recording() && !alias_editor_open(st)
+        && !template_form_open(st) && !st.overlay.dev_inspect.open && st.input.active_arg is .None
+        && !st.panel.win_quicklook_open && st.overlay.confirm_slug is .None && st.live.plugin_root.inline_confirm is .None
+        && !proc_review_open(st) && !clip_review_open(st) && st.controls_gallery is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn search_normal_active(st: LauncherState) -> bool {
+    !(st.input.key_mode is .Search) && st.overrides.search_keys.neovim && !st.overlay.actions.open && search_keys_active(st)
+}
+
+/// Linux sends actual Alt shortcuts as Key events. Only enable the opted-in
+/// chords here; an Option dead-key prefix on macOS must never become text.
+priv fn search_linux_alt(st: LauncherState, key: i32, mods: u32) -> bool {
+    st.platform.is_linux() && search_keys_active(st) && key > 0 &&
+        !(search_action(st.overrides.search_keys, st.platform, .Search, key.to_u32(), mods) is .Pass)
+}
+
+priv fn search_menu_labels(st: LauncherState, mut actions: Vec<RowAction>) {
+    if !search_keys_active(st) || (st.overrides.search_keys.own.is_empty() && st.overrides.search_keys.provided.is_empty()) { return }
+    for i: u64 in 0..actions.len() {
+        if actions[i].shortcut == "↵" && !action_is_destructive(actions[i].kind) && !(actions[i].kind is .OcApprovePermission | .PluginAction { .. }) {
+            actions[i].shortcut = search_primary_label(st.overrides.search_keys, .Open, st.platform)
+        }
+    }
+}
+
+priv fn search_half_page(mut st: LauncherState, mut vs: LauncherViewState, down: bool, now_ns: u64) {
+    if focused_compact(st) && down { st.panel.labs_root_expanded = true; st.dirty = true }
+    st.live.strip_sel = .None
+    let lv = root_viewport(st)
+    if lv.count == 0 { return }
+    let top = lv.first_full_row(st.scroll_y)
+    let page = list_visible_page(lv, top, st.scroll_y)
+    let distance = std.num.max(1, page / 2)
+    let base = if st.selected < top || st.selected >= top + page { top } else { st.selected }
+    let next = if down { std.num.min(lv.count - 1, base + distance) } else if base > distance { base - distance } else { 0 }
+    app_move_selection(mut st, mut vs, lv, next, next, now_ns)
+}
+
+/// No chord can transfer a pending prefix across an intervening command.
+@budget(max_heap_allocs: 0)
+priv fn search_next_mode(mode: SearchKeyMode, neo: bool, action: SearchAction) -> SearchKeyMode {
+    if !neo || action is .Insert | .Open | .Close { return .Search }
+    if action is .Prefix { return .AfterG }
+    if action is .Back || !(mode is .Search) { .Normal } else { .Search }
+}
+
+priv fn app_search_mode_step(mut st: LauncherState, action: SearchAction) {
+    let next = search_next_mode(st.input.key_mode, st.overrides.search_keys.neovim, action)
+    if next != st.input.key_mode { st.input.key_mode = next; st.dirty = true }
+}
+
+priv fn app_search_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !search_keys_active(st) { return false }
+    let menu = st.overlay.actions.open
+    let mode = if menu { SearchKeyMode.Search } else { st.input.key_mode }
+    if key == KEY_BACKSPACE && st.query.len() == 0 { return false }
+    let action = search_action(st.overrides.search_keys, st.platform, mode, key, mods)
+    let repeated = (mods & MOD_REPEAT) != 0
+    if menu {
+        // Never translate a mapped Open into a menu Return (the highlighted row
+        // may have changed to an unrelated or dangerous action).
+        if action is .Actions {
+            if !repeated { ActionsMenuState.close(mut st.overlay.actions); st.dirty = true }
+            return true
+        }
+        if action is .Open && key != KEY_RETURN {
+            let label = search_primary_label(st.overrides.search_keys, .Open, st.platform)
+            if !repeated && label != "↵" && actions_find_shortcut(st.overlay.actions, label) is .Some(a)
+                && !action_is_destructive(a.kind) && !(a.kind is .OcApprovePermission | .PluginAction { .. }) {
+                actions_close_dispatch(mut st, mut vs, host, a.kind, a.payload_idx, now_ns)
+            }
+            return true
+        }
+        return action is .Consume && control_menu_chord(key, KeyMods.from_bits(mods))
+    }
+    if repeated && action is .Open | .Back | .Close | .Actions { return true }
+    if action is .Back && st.overlay.feedback.phase is .Failure && st.overlay.toast_until_ns == 0 && st.overlay.toast.len() > 0 {
+        app_handle_escape(mut st, mut vs, host, now_ns)
+        return true
+    }
+    let neo = st.overrides.search_keys.neovim
+    app_search_mode_step(mut st, action)
+    match action {
+        .Pass => return false
+        .Prefix | .Consume | .Insert => ()
+        .Close => app_hide(mut st, host)
+        .Back => {
+            if !neo { app_handle_escape(mut st, mut vs, host, now_ns) }
+            else if !(mode is .Search) { app_hide(mut st, host) }
+        }
+        .Actions => app_open_actions(mut st, host)
+        .HalfDown | .HalfUp => search_half_page(mut st, mut vs, action is .HalfDown, now_ns)
+        .Clear => {
+            if st.query.len() > 0 { app_commit_query_edit(mut st, mut vs, host, ("", 0, 0)) }
+            else if key == 'c' && (mods & MOD_CTRL) != 0 { app_hide(mut st, host) }
+        }
+        .DeleteWord => {
+            // Empty-query Backspace has contextual uses including Quit App. An
+            // alias for Delete Word must not inherit those side effects.
+            if st.query.len() > 0 { app_handle_backspace(mut st, mut vs, host, KeyMods { alt: true }, repeated, now_ns) }
+        }
+        .First | .Last | .PageUp | .PageDown | .Down | .Up | .Open => {
+            // Native Windows Home/End still edit a non-empty search field.
+            if st.platform.is_windows() && mode is .Search && (key == KEY_HOME || key == KEY_END) && st.query.len() > 0 { return false }
+            let nav = match action {
+                .First => KEY_HOME
+                .Last => KEY_END
+                .PageUp => KEY_PAGEUP
+                .PageDown => KEY_PAGEDOWN
+                .Down => KEY_DOWN
+                .Up => KEY_UP
+                _ => KEY_RETURN
+            }
+            let original = KeyMods.from_bits(mods)
+            if NavStep.for_key(key, original) is .Some { app_handle_mode_nav(mut st, mut vs, host, key, original, (mods & MOD_REPEAT) != 0, now_ns) }
+            else { app_handle_mode_nav(mut st, mut vs, host, nav, KeyMods {}, (mods & MOD_REPEAT) != 0, now_ns) }
+        }
+    }
+    true
+}

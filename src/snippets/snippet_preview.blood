@@ -1,0 +1,133 @@
+/// Inline help for the snippet editor: safe placeholder previews, token descriptions and quiet
+/// hints for malformed placeholders. Never reads live clipboard or selection data.
+namespace switchblade
+
+/// Editor preview using the launcher’s local wall clock. Clipboard and selection
+/// placeholders become bracketed labels, so live data never appears in the editor.
+priv fn snippet_editor_preview_line(content: str, local_s: i64) -> str {
+    let ctx = SnippetExpandContext {
+        now_s: local_s,
+        tz_offset_s: 0,
+        clipboard: "[clipboard]",
+        selection: "[selection]",
+        clip_history: ["[clipboard]", "[previous clipboard]"],
+    }
+    let spec = tpl_collect_fields(content)
+    let examples: Vec<str> = []
+    for field in spec.fields {
+        examples.push(if field.has_default { field.default_value.clone() } else { "[${field.name}]" })
+    }
+    let expanded = snippet_expand_with_args(content, ctx, spec.fields, examples).text
+    let lines = std.text.replace(std.text.replace(expanded, "\r\n", "\n"), "\r", "\n")
+    lines
+}
+
+/// What hovering placeholder chip `i` (in SNIP_ED_TOKENS order) explains.
+priv fn snippet_editor_token_help(i: u64) -> str {
+    match i {
+        0 => "Today’s date (YYYY-MM-DD)",
+        1 => "Current local time",
+        2 => "Weekday name",
+        3 => "Inserts the clipboard text when you use the snippet",
+        4 => "Inserts selected text when you use the snippet",
+        5 => "Places the caret here after inserting",
+        6 => "A new random ID each time you use the snippet",
+        7 => "Asks when used · options=\"a, b\" offers a choice",
+        8 => "Custom date format · EEE, MMM d",
+        9 => "Tomorrow · offset=+1d",
+        10 => "Ask for a name · defaults to there",
+        11 => "Insert the date and time together",
+        12 => "Previous clipboard item · offset=1",
+        13 => "Remove whitespace around the clipboard text",
+        14 => "Today’s date in French",
+        15 => "In 1 month and 2 days",
+        16 => "Insert another snippet · replace Sig with its name",
+        _ => "",
+    }
+}
+
+priv fn snip_known_placeholder(word: str) -> bool {
+    word == "date" || word == "time" || word == "day" || word == "datetime" || word == "uuid" || word == "argument" || word == "clipboard" || word == "selection" || word == "cursor"
+}
+
+/// True when `content[at..]` starts a known placeholder name followed by something that means it
+/// was meant as a placeholder (space, tab, `=`, `|`, brace or end of text), but it failed to parse.
+priv fn snip_placeholder_intent(content: str, at: u64, word: str) -> bool {
+    let end = at + 1 + word.len()
+    if !snip_known_placeholder(word) { return false }
+    if end >= content.len() { return true }
+    let b = content.byte(end)
+    b == ' ' || b == '\t' || b == '=' || b == '|' || b == '}' || b == '\n' || b == '\r'
+}
+
+/// A quiet, non-blocking note for the first malformed known placeholder in `content`, or "" when
+/// all built-in placeholders and named fields parse.
+priv fn snippet_editor_placeholder_issue(content: str) -> str {
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) != '{' {
+            i = i + 1
+            continue
+        }
+        if snippet_parse_placeholder(content, i) is .Some(p) {
+            i = p.end
+            continue
+        }
+        if tpl_parse_arg(content, i) is .Some(field) {
+            if field.options.len() > 0 && field.has_default {
+                let listed = for o in field.options { if o == std.text.trim(field.default_value) { break true } } else { false }
+                if !listed { return "default=\"${field.default_value}\" isn't one of the options, so the choice starts empty." }
+            }
+            i = field.end
+            continue
+        }
+        let j = i + 1
+        while j < content.len() && std.text.is_ascii_lower(content.byte(j)) { j = j + 1 }
+        let word = content[i + 1..j].clone()
+        if snip_placeholder_intent(content, i, word) {
+            let k = i + 1
+            while k < content.len() && k - i < 48 && content.byte(k) != '}' && content.byte(k) != '\n' && content.byte(k) != '\r' {
+                k = k + 1
+            }
+            let trunc = k < content.len() && content.byte(k) == '}' && k - i < 48
+            let end = if trunc { k + 1 } else { utf8_floor(content, k) }
+            let tok = content[i..end].clone()
+            let shown = if trunc { tok } else { "$tok…" }
+            if word == "date" || word == "time" || word == "day" || word == "datetime" {
+                return "$shown won't expand. Use format=\"…\" or offset=+1d."
+            }
+            if word == "argument" && std.text.contains(tok, "name=") && std.text.contains(tok, "options=") {
+                if std.text.contains(tok, ",,") || std.text.contains(tok, "options=\"\"") || std.text.contains(tok, ", ,") { return "Remove the empty choice: options=\"a, b\"" }
+                return "Write choices as options=\"a, b\""
+            }
+            if word == "argument" { return "Give the field a name: {argument name=\"Name\"}" }
+            if word == "clipboard" { return "$shown won't expand. Write {clipboard} or {clipboard | trim}." }
+            let exact = "{".concat(word).concat("}")
+            return "$shown won't expand. Write $exact exactly."
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn snip_preview_overflows(preview: str, start: u64) -> bool {
+    let at = start
+    for _ in 0..3 {
+        let end = find_byte_at(preview, '\n', at) ?? return false
+        at = end + 1
+    }
+    true
+}
+
+priv fn snip_preview_scroll(mut ed: SnippetEditorState, down: bool) -> bool {
+    if !snip_preview_overflows(ed.preview_line, 0) { return false }
+    if down && snip_preview_overflows(ed.preview_line, ed.preview_start) {
+        let end = find_byte_at(ed.preview_line, '\n', ed.preview_start) ?? return false
+        ed.preview_start = end + 1
+    } else if !down && ed.preview_start > 0 {
+        let at = ed.preview_start - 1
+        while at > 0 && ed.preview_line.byte(at - 1) != '\n' { at -= 1 }
+        ed.preview_start = at
+    }
+    true
+}

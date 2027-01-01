@@ -1,0 +1,524 @@
+/// Agentic Quick-Ask & Chat domain: context attachment, the typed wire-event state machine,
+/// session lifecycle and scrolling. Tab routing lives in app_chat.blood, layout in chat_md.blood,
+/// and code highlighting in chat_highlight.blood.
+namespace switchblade
+
+priv const CHAT_MAX_OUTPUT_BYTES: u64 = 262144
+priv const CHAT_IDLE_RESET_NS: u64 = 300000000000
+/// Room above a newly sent prompt when it scrolls to the top: keep the first line 22 pt below the header.
+priv const CHAT_ANCHOR_LEAD: f32 = 22.0 - CHAT_VP_PAD_TOP
+
+@derive(Eq, Copy)
+pub enum AxStatus {
+    Pending,
+    Empty,
+    Ready,
+    ExcludedSecure,
+    TimedOut,
+    NoGrant,
+    NoFocus,
+    Unsupported,
+    Changed,
+    Incomplete,
+    TooLarge,
+}
+
+pub struct ContextAttachment {
+    pub capture_seq: u64 = 0
+    pub status: AxStatus = AxStatus.Empty
+    pub app_name: str = ""
+    pub bundle_id: str = ""
+    pub window_title: str = ""
+    pub doc_path: str = ""
+    pub selected_text: str = ""
+    pub attached: bool = false
+    pub from_clipboard: bool = false
+    pub file: Option<ChatFile> = .None
+}
+
+pub fn ContextAttachment.empty() -> ContextAttachment {
+    ContextAttachment {}
+}
+
+/// An explicit clipboard attachment; the caller has already refused concealed pasteboards.
+pub fn ContextAttachment.from_clipboard_text(text: str) -> ContextAttachment {
+    ContextAttachment {
+        status: AxStatus.Ready,
+        selected_text: text.clone(),
+        attached: text.len() > 0,
+        from_clipboard: true,
+    }
+}
+
+/// Status codes from the shell's AX snapshot: 0 none, 1 loading, 2 ready, 3 no selection,
+/// 4 secure excluded, 5 no AX grant, 6 timed out, 7–11 selection failures (macOS).
+priv fn chat_ax_status_from(code: str) -> AxStatus {
+    match code {
+        "1" => AxStatus.Pending
+        "0" => AxStatus.NoFocus
+        "2" | "ready" => AxStatus.Ready
+        "4" | "secure" => AxStatus.ExcludedSecure
+        "5" | "nogrant" => AxStatus.NoGrant
+        "6" | "timeout" => AxStatus.TimedOut
+        "7" => AxStatus.NoFocus
+        "8" => AxStatus.Unsupported
+        "9" => AxStatus.Changed
+        "10" => AxStatus.Incomplete
+        "11" => AxStatus.TooLarge
+        _ => AxStatus.Empty
+    }
+}
+
+/// Parse `status\tpid\tapp\tbundle\twindow\tdoc\tsel_len[\tseq]\n<selection>` from blood_mac_ax_read_context.
+pub fn ContextAttachment.parse_wire(raw: str) -> ContextAttachment {
+    let nl: u64 = find_sub_from(raw, "\n", 0) ?? raw.len()
+    let rest = if nl < raw.len() { raw[(nl + 1)..raw.len()].clone() } else { "" }
+    let head: str = raw[0..nl].clone()
+    let cols: Vec<str> = std.text.split(head, "\t")
+    if cols.len() < 7 {
+        ContextAttachment {}
+    } else {
+        let status: AxStatus = chat_ax_status_from(std.text.trim(cols[0]))
+        let want: u64 = std.num.parse_u64(std.text.trim(cols[6])) ?? rest.len()
+        let seq = if cols.len() >= 8 { std.num.parse_u64(cols[7]) ?? 0 } else { 0 }
+        if status == AxStatus.Ready && (want > rest.len() || utf8_floor(rest, want) != want) {
+            return ContextAttachment { capture_seq: seq, status: AxStatus.Incomplete }
+        }
+        let sel: str = if status == AxStatus.Ready { rest[0..want].clone() } else { "" }
+        ContextAttachment {
+            status,
+            capture_seq: seq,
+            app_name: cols[2].clone(),
+            bundle_id: cols[3].clone(),
+            window_title: cols[4].clone(),
+            doc_path: cols[5].clone(),
+            selected_text: sel.clone(),
+            attached: status == AxStatus.Ready && sel.len() > 0,
+            from_clipboard: false,
+        }
+    }
+}
+
+/// Forgiving UTF-8-validated percent decoder: valid `%XX` sequences decode; literal `%` stays as
+/// written, and non-UTF-8 byte sequences fall back cleanly to `s` instead of collapsing to `""`.
+priv fn chat_percent_decode(s: str) -> str {
+    percent_decode_forgiving(s, false)
+}
+
+/// The directory holding the focused document (file:// URL or POSIX path), else home.
+pub fn ContextAttachment.workspace_dir(ctx: ContextAttachment, home: str) -> str {
+    let raw: str = std.text.trim(ctx.doc_path)
+    let off: u64 = if std.text.starts_with(raw, "file://localhost/") { 16 }
+        else if std.text.starts_with(raw, "file://") { 7 }
+        else { 0 }
+    let p: str = chat_percent_decode(raw[off..raw.len()].clone())
+    if p.len() == 0 || p.byte(0) != '/' { return home.clone() }
+    let end: u64 = p.len()
+    while end > 1 && p.byte(end - 1) == '/' { end = end - 1 }
+    if end < p.len() { return p[0..end].clone() }
+    let slash: u64 = 0
+    for i: u64 in 0..end { if p.byte(i) == '/' { slash = i } }
+    if slash == 0 { "/" } else { p[0..slash].clone() }
+}
+
+@derive(Eq, Copy)
+pub enum ChatPhase { Staged, WaitingFirstToken, Streaming, Complete, Failed }
+
+@derive(Eq, Copy)
+pub enum ToolState { Running, Done, Failed, NeedsApproval }
+
+pub struct ToolPill {
+    pub name: str
+    pub value: str = ""
+    pub state: ToolState
+}
+
+/// One streamed assistant text-part slot keyed by `(assistantMessageID, ordinal)`.
+/// In OpenCode V2, `ordinal` identifies the text-part block (0, 1, …), not a per-chunk sequence number.
+@derive(Eq)
+pub struct ChatTextPart {
+    pub msg_id: str = ""
+    pub ordinal: u32 = 0
+    pub text: str = ""
+}
+
+pub struct ChatTurn {
+    pub user_prompt: str
+    pub png: str = ""
+    /// Full prompt dispatched to OpenCode (including any attached `<context>` block), kept for retry.
+    pub sent_prompt: str = ""
+    pub context_label: str = ""
+    pub attachments: Vec<ChatAttachment> = []
+    pub raw_md: str = ""
+    pub parts: Vec<ChatTextPart> = []
+    /// What the status line under this prompt shows, live and once finished (`chat_status.blood`).
+    pub status: ChatStatus = ChatStatus {}
+}
+
+/// One single-line text run; text.len <= CHAT_MAX_SPAN_BYTES always, so the Metal line cache hits.
+pub struct ChatSpan {
+    pub text: str
+    pub x_pt: f32
+    pub w_pt: f32
+    pub weight: u8
+    pub ink: Ink
+    pub is_code_chip: bool
+    pub is_marker: bool = false
+    pub is_strike: bool = false
+    /// Validated `http://`, `https://`, or `mailto:` target when this span is a clickable link.
+    pub url: str = ""
+    /// Which link of the transcript this is a piece of, from 1; 0 for none.
+    pub link: u32 = 0
+}
+
+pub struct ChatLine {
+    pub y_pt: f32
+    pub h_pt: f32
+    pub turn_idx: u32
+    pub spans: Vec<ChatSpan>
+    priv paint: Vec<ChatPaint> = []
+    priv rtl: bool = false
+    pub is_user_header: bool
+    pub in_fence: bool
+    pub fence_idx: u32
+    pub is_fence_header: bool
+    pub fence_lang: str
+    /// True when the line's first strong character is RTL (spans are stored in visual LTR order).
+    /// ATX heading level (1..=6), or 0 for non-heading lines.
+    pub heading_level: u8 = 0
+    /// Blockquote nesting depth (1..=4), or 0 outside a blockquote.
+    pub quote_depth: u8 = 0
+    /// True when this line draws a 1 pt thematic break (horizontal rule) and has no text spans.
+    pub is_rule: bool = false
+    /// Task-list checkbox on the first visual line of a task item: 0 none, 1 unchecked, 2 checked.
+    pub task_state: u8 = 0
+    /// Left X of the task-list checkbox in transcript coordinates when `task_state > 0`.
+    pub task_x: f32 = 0.0
+    /// True when this line goes on where the one before it in its column was full: no line break of the text.
+    priv wrapped: bool = false
+    /// The Original (1) or the Answer (2) of an AI command's review, 0 elsewhere.
+    priv column: u8 = 0
+    /// A row of a table, its cells apart by tabs: the table draws it, this line selects it. `table_w` is the row's width.
+    priv table_row: str = ""
+    priv table_w: f32 = 0.0
+}
+
+/// The calm card behind one turn's user prompt, in transcript coordinates.
+@derive(Copy)
+pub struct ChatUserCard {
+    pub turn_idx: u32
+    pub top_y: f32
+    pub bot_y: f32
+}
+
+pub struct ChatCodeFence {
+    pub idx: u32
+    pub lang: str
+    pub code: str
+    pub top_y: f32
+    pub bot_y: f32
+}
+
+pub struct ChatState {
+    pub agent: AgentPanel = AgentPanel {}
+    /// A choice made here overrides Settings only until New Thread.
+    pub assistant_choice: str = ""
+    pub pi_no_tools: bool = false
+    pub suggest_pi: bool = false
+    pub pi_thread: Option<PiThread> = .None
+    pub archive_id: str = ""
+    pub gen: u64 = 1
+    /// True when an existing `chat-gen.txt` could not be read (blocks overwriting it).
+    pub gen_read_failed: bool = false
+    pub session_created: bool = false
+    pub adopted_sid: str = ""
+    pub adopted_title: str = ""
+    pub adopted_dir: str = ""
+    pub adopted_status: OcStatus = OcStatus.Idle
+    /// Server-minted session ID for the active quick session; "" until `POST /api/session` returns.
+    pub server_sid: str = ""
+    /// An AI command or Translate run's local handle (see `ai_run_sid`); "" for the rolling Ask AI slot.
+    pub run_sid: str = ""
+    /// The AI command whose answer this transcript shows as a result view; "" for a normal thread.
+    pub result_title: str = ""
+    /// Immutable copy for command review, independent of later context captures.
+    pub review_original: str = ""
+    pub review_pinned: bool = false
+    pub phase: ChatPhase = ChatPhase.Staged
+    pub ctx: ContextAttachment = ContextAttachment {}
+    pub attachments: Vec<ChatAttachment> = []
+    pub turns: Vec<ChatTurn> = []
+    pub lines: Vec<ChatLine> = []
+    pub fences: Vec<ChatCodeFence> = []
+    pub tables: Vec<ChatTable> = []
+    pub cards: Vec<ChatUserCard> = []
+    pub tools: Vec<ToolPill> = []
+    pub total_h: f32 = 0.0
+    /// How wide the layout breaks words, and how wide its plates, tables and code are. The chat window has its own.
+    priv prose_w: f32 = CHAT_CONTENT_W
+    priv plate_w: f32 = CHAT_WASH_W
+    /// A chat window: a table grows evenly up to the plates, without the panel's last step to their width.
+    priv even_tables: bool = false
+    pub scroll_y: f32 = 0.0
+    pub auto_scroll: bool = true
+    pub last_activity_ns: u64 = 0
+    pub ask_started_ns: u64 = 0
+    pub ttft_ms: u32 = 0
+    pub error_msg: str = ""
+    pub gap_detected: bool = false
+    pub copied_fence_idx: Option<u32> = Option<u32>.None
+    pub pending_perm_id: str = ""
+    source_call: Option<SourceCall> = .None
+    pub pending_perm_action: str = ""
+    pub pending_since_ns: u64 = 0
+    pub question: AiQuestion = AiQuestion {}
+    /// The row of the answer that was sent for this question. It counts only while its request is checked (ai_checking).
+    ai_sent_row: u64 = 0
+    /// The message that reports an answer given: it never stands at the question that comes next.
+    ai_receipt: str = ""
+    /// Fixed words a screen reader has still to be told.
+    ai_aloud: str = ""
+    pub panel_fixture: str = ""
+    pub review_answer: bool = false
+    /// What a screen reader heard last about the newest answer (chat_spoken.blood).
+    pub said: ChatSaid = ChatSaid.Silent
+    /// Earlier pending permission requests waiting behind `(pending_perm_id, pending_perm_action)`.
+    pub queued_perms: Vec<OcPendingPerm> = []
+    /// Active and retired `assistantMessageID` values so late events from an interrupted or steered
+    /// turn never bleed into the next turn.
+    pub active_msg_id: str = ""
+    pub stale_msg_ids: Vec<str> = []
+    /// Set after interrupting or steering mid-stream until a fresh (non-stale) assistant message
+    /// begins, so a trailing `Idle` or untagged `TextEnded` from the prior turn is ignored.
+    pub await_fresh_turn: bool = false
+    /// Session-selected model (`.Some("provider/id[#variant]")`, `.Some("")` for server default), or `.None` for `configured_model`.
+    pub model: Option<str> = .None
+    /// Model choice made while `POST /api/session` was still pending; sent once the session is created.
+    pub queued_model: Option<str> = .None
+    /// In-flight `POST /api/session/:id/model` ref and display title awaiting server confirmation.
+    pub pending_model_ref: str = ""
+    pub pending_model_title: str = ""
+    /// Suppresses an eager `"Stopped"` toast right after `app_chat_stop` queues a live adopted interrupt.
+    pub defer_stop_toast: bool = false
+    /// Mirror of `OverrideStore.ai_model` for rendering the Chat model badge without full launcher state.
+    pub configured_model: str = ""
+    /// Latest OpenCode server status and live model catalog snapshot.
+    pub server: OcServerStatus = OcServerStatus {}
+    /// Inline searchable model/variant picker state (`⌘M`).
+    pub picker: OcModelPicker = OcModelPicker {}
+    pub file_picker: ChatFilePicker = ChatFilePicker {}
+    /// Transcript y the newest sent prompt scrolls to (viewport top); `max_scroll` never ends above it.
+    pub anchor_y: f32 = 0.0
+    /// When the glide, entry fades and the newest completion began (`chat_scroll.blood`).
+    pub motion: ChatMotion = ChatMotion {}
+    /// Active transcript text selection (`chat_select.blood`).
+    pub sel: ChatSelection = ChatSelection {}
+    /// Pending quoted selection paired with its flattened `> ...` prefix in the composer.
+    pub quote: ChatPendingQuote = ChatPendingQuote {}
+}
+
+pub fn ChatState.new(gen: u64) -> ChatState {
+    ChatState { gen }
+}
+
+/// True while Chat is attached to an existing OpenCode session for Quick-Steer.
+pub fn ChatState.is_adopted(st: ChatState) -> bool {
+    st.adopted_sid.len() > 0
+}
+
+/// Attach Chat to an existing OpenCode session (`sid`, `title`, `dir_name`) for Quick-Steer.
+pub fn ChatState.adopt(mut st: ChatState, sid: str, title: str, dir_name: str) {
+    let server = st.server.clone()
+    let configured_model = st.configured_model.clone()
+    st = ChatState {
+        gen: st.gen,
+        gen_read_failed: st.gen_read_failed,
+        session_created: true,
+        adopted_sid: sid.clone(),
+        adopted_title: if title.len() > 0 { title.clone() } else { "OpenCode Session" },
+        adopted_dir: dir_name.clone(),
+        ctx: ContextAttachment.empty(),
+        last_activity_ns: st.last_activity_ns,
+        configured_model,
+        server,
+    }
+}
+
+/// Header chip label while steering an adopted OpenCode session (`Steering · <title>`).
+pub fn ChatState.steering_chip_label(st: ChatState) -> str {
+    if st.adopted_sid.len() == 0 { "" } else { "Steering · ${st.adopted_title}" }
+}
+
+/// Active session ID: the adopted OpenCode session when steering, the server-minted ID once
+/// created, or the local pending quick-session handle before `POST /api/session` returns.
+pub fn ChatState.session_id(st: ChatState) -> str {
+    if st.adopted_sid.len() > 0 { st.adopted_sid.clone() }
+    else if st.server_sid.len() > 0 { st.server_sid.clone() }
+    else if st.run_sid.len() > 0 { st.run_sid.clone() }
+    else { "ses_switchblade_quick_${st.gen}" }
+}
+
+/// True while a turn waits for or streams its answer.
+@budget(max_heap_allocs: 0)
+pub fn ChatState.is_live(st: ChatState) -> bool { chat_is_live(st) }
+
+/// True while the active or adopted session is paused waiting for tool permission approval.
+pub fn ChatState.needs_permission(st: ChatState) -> bool {
+    st.adopted_status is OcStatus.Permission
+        || st.pending_perm_id.len() > 0
+        || st.tools.any(|t: ToolPill| -> bool { t.state == ToolState.NeedsApproval })
+}
+
+/// Resolve one pending permission request locally (or the active one when `perm_id == ""`) after an
+/// inline Approve (`approve == true`) or Deny (`false`), keeping `Permission` while others wait.
+pub fn ChatState.resolve_permission(mut st: ChatState, perm_id: str, approve: bool, now_ns: u64) {
+    let target = if perm_id.is_empty() { st.pending_perm_id.clone() } else { perm_id.clone() }
+    let _ = chat_sync_perm_fields(mut st, OcStatus.Busy, target, "", AiQuestion {}, now_ns)
+    if st.pending_perm_id.len() > 0 {
+        if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Permission }
+        let lbl = oc_perm_pill_label(st.pending_perm_action)
+        for i in 0..st.tools.len() {
+            if st.tools[i].state == ToolState.NeedsApproval { st.tools[i].name = lbl.clone() }
+        }
+    } else {
+        if st.adopted_sid.len() > 0 && st.adopted_status is OcStatus.Permission { st.adopted_status = OcStatus.Busy }
+        let next_tool = if approve { ToolState.Done } else { ToolState.Failed }
+        for i in 0..st.tools.len() {
+            if st.tools[i].state == ToolState.NeedsApproval { st.tools[i].state = next_tool }
+        }
+    }
+    chat_status_tools(mut st, now_ns)
+    st.last_activity_ns = now_ns
+}
+
+priv fn chat_retire_active_msgs(mut st: ChatState) {
+    if st.active_msg_id.len() > 0 {
+        let prev = st.active_msg_id.clone()
+        oc_push_stale_msg(mut st.stale_msg_ids, prev)
+        st.active_msg_id = ""
+    }
+    if st.turns.len() > 0 {
+        let li = st.turns.len() - 1
+        for i in 0..st.turns[li].parts.len() {
+            let mid = st.turns[li].parts[i].msg_id.clone()
+            if mid.len() > 0 { oc_push_stale_msg(mut st.stale_msg_ids, mid) }
+        }
+    }
+}
+
+priv fn chat_msg_is_stale(st: ChatState, msg_id: str) -> bool {
+    if msg_id.len() == 0 { return false }
+    for i in 0..st.stale_msg_ids.len() {
+        if st.stale_msg_ids[i] == msg_id { return true }
+    }
+    false
+}
+
+/// Finalize a live adopted turn locally before steer (no `/interrupt` RPC) and retire its message IDs.
+pub fn ChatState.finalize_for_steer(mut st: ChatState, now_ns: u64) {
+    if chat_is_live(st) {
+        chat_retire_active_msgs(mut st)
+        chat_status_finish(mut st, "Stopped", now_ns)
+        st.phase = ChatPhase.Complete
+        st.await_fresh_turn = true
+        st.last_activity_ns = now_ns
+    }
+}
+
+/// Finalize the live turn after `/interrupt`: keeps existing text and retires its message IDs.
+pub fn ChatState.interrupt(mut st: ChatState, now_ns: u64) {
+    let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.question, mut st.queued_perms)
+    if chat_is_live(st) {
+        chat_retire_active_msgs(mut st)
+        chat_status_finish(mut st, "Stopped", now_ns)
+        st.phase = ChatPhase.Complete
+        st.await_fresh_turn = true
+        st.last_activity_ns = now_ns
+        for i in 0..st.tools.len() {
+            if st.tools[i].state == ToolState.Running || st.tools[i].state == ToolState.NeedsApproval {
+                st.tools[i].state = ToolState.Failed
+            }
+        }
+    }
+}
+
+priv fn chat_arm_turn_wait(mut st: ChatState, now_ns: u64) {
+    let _ = oc_perm_clear(mut st.pending_perm_id, mut st.pending_perm_action, mut st.question, mut st.queued_perms)
+    st.phase = ChatPhase.WaitingFirstToken
+    st.review_answer = false
+    st.ask_started_ns = now_ns
+    st.last_activity_ns = now_ns
+    st.ttft_ms = 0
+    st.error_msg = ""
+    st.gap_detected = false
+    st.tools = []
+    if st.turns.len() > 0 { st.turns[st.turns.len() - 1].status = ChatStatus { born_ns: now_ns } }
+    st.auto_scroll = true
+    ChatMotion.arm_turn(mut st.motion)
+    chat_relayout(mut st)
+}
+
+/// Start a turn: returns the full prompt to send (context block included) and detaches the
+/// context so follow-up turns don't resend it.
+pub fn ChatState.begin_turn(mut st: ChatState, user_prompt: str, now_ns: u64) -> str {
+    let was_live = chat_is_live(st)
+    chat_retire_active_msgs(mut st)
+    if was_live {
+        chat_status_finish(mut st, "Stopped", now_ns)
+        st.await_fresh_turn = true
+    }
+    let sent: str = ContextAttachment.build_prompt(st.ctx, user_prompt)
+    let label: str = if st.ctx.attached { ContextAttachment.chip_label(st.ctx) } else { "" }
+    let png = if st.ctx.attached && st.ctx.file is .Some(.Png(data)) { data.clone() } else { "" }
+    let attachments = std.mem.take(mut st.attachments)
+    st.turns.push(ChatTurn { user_prompt: user_prompt.clone(), sent_prompt: sent.clone(), context_label: label, png, attachments })
+    st.ctx.file = .None
+    st.ctx.attached = false
+    if st.adopted_sid.len() > 0 { st.adopted_status = OcStatus.Busy }
+    chat_arm_turn_wait(mut st, now_ns)
+    st.motion.user_born_ns = now_ns
+    st.anchor_y = chat_turn_anchor_y(st.cards)
+    sent
+}
+
+/// Scroll target that puts the newest prompt card just under the top fade, or 0 for the first turn.
+priv fn chat_turn_anchor_y(cards: Vec<ChatUserCard>) -> f32 {
+    let n: u64 = cards.len()
+    if n < 2 { 0.0 } else { std.num.max(cards[n - 1].top_y - CHAT_ANCHOR_LEAD, 0.0) }
+}
+
+/// Reset the newest turn for retry and return its full dispatched prompt (preserving any attached
+/// `<context>` block), or `.None` when no turn exists.
+pub fn ChatState.retry_last_turn(mut st: ChatState, now_ns: u64) -> Option<str> {
+    let n: u64 = st.turns.len()
+    if n == 0 { return .None }
+    chat_retire_active_msgs(mut st)
+    let li: u64 = n - 1
+    let prompt: str = if st.turns[li].sent_prompt.len() > 0 {
+        st.turns[li].sent_prompt.clone()
+    } else {
+        st.turns[li].user_prompt.clone()
+    }
+    st.turns[li].raw_md = ""
+    st.turns[li].parts = []
+    st.await_fresh_turn = false
+    chat_arm_turn_wait(mut st, now_ns)
+    .Some(prompt)
+}
+
+/// Raw Markdown of the newest turn's answer, for paste-back and copy.
+pub fn ChatState.has_assistant_text(st: ChatState) -> bool {
+    let n: u64 = st.turns.len()
+    n > 0 && st.turns[n - 1].raw_md.len() > 0
+}
+
+pub fn ChatState.last_assistant_text(st: ChatState) -> str {
+    let n: u64 = st.turns.len()
+    if n == 0 { "" } else { st.turns[n - 1].raw_md.clone() }
+}
+
+/// Raw code of fence idx for its Copy keycap, or "" when out of range.
+pub fn ChatState.fence_code(st: ChatState, idx: u32) -> str {
+    let i: u64 = idx.to_u64()
+    if i < st.fences.len() { st.fences[i].code.clone() } else { "" }
+}

@@ -1,0 +1,434 @@
+/// What opens over the window: the searchable action menu and the confirm dialog. Both sit on the
+/// engine's overlay layer, which blocks the controls behind them. The dialog's structure (scrim that
+/// dismisses, centered panel, Escape) follows `ui.kit.dialog` in anomalyco/blood (MIT), written
+/// against the UI revision this repository pins.
+namespace switchblade
+
+priv fn ks_send_menu(move c: ui.FieldChange) -> KsMsg { .MenuEdit { change: move c } }
+
+priv fn ks_overlays(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    match m.overlay {
+        .Recorder => ks_recorder_dialog(m, c, mut v)
+        .None => ()
+        .Edit { field, error } => ks_edit_dialog(m, c, mut v, KsEditText { title: field.title.clone(), placeholder: if field.target is .Model { "provider/model" } else { field.title.clone() }, hint: field.hint.clone() }, error)
+        .Alias { item, error } => ks_alias_dialog(m, c, mut v, item, error)
+        .Actions { sel } => ks_action_menu(m, c, mut v, sel)
+        .Ask { ask } => ks_ask_dialog(m, c, mut v, ask)
+    }
+}
+
+/// The scrim. A press on it does what Esc does.
+priv fn ks_scrim(mut v: ui.slab.View<KsMsg>, fill: ui.Color) -> ui.slab.Group {
+    let over = v.stack("overlay", .Fill, .Fill)
+    v.style(ui.slab.Style { overlay: true, blocks_input: true, fill_color: .Some(fill) })
+    v.button_box("backdrop", "", .Fill, .Fill, ks_type_body(), .Escape)
+    v.style(ui.slab.Style { fill_color: .Some(ui.Color.clear()) })
+    v.decorative()
+    over
+}
+
+priv fn ks_panel_style(c: KsColors, pad: ui.slab.Insets) -> ui.slab.Style {
+    ui.slab.Style {
+        pad, radius: KS_RADIUS_SHEET, squircle: true, fill_color: .Some(ui.Color { a: 1.0, ..c.sheet }), border_w: KS_RULE, border_color: .Some(c.rim)
+        shadow_blur: KS_SHEET_SHADOW.0, shadow_dy: KS_SHEET_SHADOW.1, shadow_alpha: KS_SHEET_SHADOW.2
+    }
+}
+
+/// Rows inside the menu: plate on 4, icon and keys on 10, names on 38, as in the launcher's ⌘K menu.
+priv const KS_MENU_PAD: f32 = POP_SPINE_X - POP_PAD
+
+/// The launcher dialog's padding, so a question reads the same in both windows.
+priv fn ks_dialog_style(m: KsModel, c: KsColors) -> ui.slab.Style {
+    let panel = ks_menu_style(m, c, ks_preview_palette(m).mode == .Light)
+    let pad = ui.slab.Insets { left: CONTROL_DIALOG_PAD, top: CONTROL_DIALOG_TOP, right: CONTROL_DIALOG_PAD, bottom: CONTROL_DIALOG_FOOT }
+    ui.slab.Style { pad, radius: EMBER_DIALOG_RADIUS, ..panel }
+}
+
+/// A menu of an extension's setting where a row has a second line: the folder of an app whose name another app has too.
+priv fn ks_menu_two_lines(m: KsModel) -> bool { m.picker is .Preference { .. } && m.choices.any(|a: KsAction| -> bool { !a.hint.is_empty() }) }
+
+priv fn ks_menu_pitch(m: KsModel) -> f32 {
+    if m.picker is .Assistant || ks_menu_two_lines(m) { KS_MENU_ROW_H + KS_LINE_SMALL } else if ks_dropdown(m.picker) { KS_NAV_ROW_H } else { KS_MENU_ROW_H }
+}
+
+priv fn ks_menu_empty(m: KsModel) -> str {
+    match m.picker {
+        .Assistant => if m.menu.value.len() <= 18 { "No assistants match “${m.menu.value}”" } else { "No matching assistants" }
+        .ExcludedApp => "No matching apps with an ID"
+        .Commands => "No matching commands"
+        .Currency => if m.menu.value.len() <= 10 { "No currencies match “${m.menu.value}”" } else { "No matching currencies" }
+        .Actions => "No matching actions"
+        _ => if m.menu.value.len() <= 10 { "No options match “${m.menu.value}”" } else { "No matching options" }
+    }
+}
+
+/// Closest Solar shapes for the window's own commands. An unfamiliar setting
+/// still gets the settings glyph, not a different icon style in the same menu.
+@budget(max_heap_allocs: 0)
+priv fn ks_action_cell(symbol: str, danger: bool) -> Option<u64> {
+    if glyph_cell(symbol, danger) is .Some(i) { return .Some(i) }
+    let mapped = match symbol {
+        "sidebar.left" => "rectangle.split.2x1"
+        "rectangle" | "macwindow.on.rectangle" | "dock.rectangle" | "menubar.rectangle" => "macwindow"
+        "chevron.right" | "arrow.right.to.line" | "return" | "arrow.turn.down.right" => "arrow.right"
+        "info.circle" => "doc.text"
+        "escape" => "xmark"
+        "tag" => "bookmark"
+        "switch.2" | "slider.horizontal.3" => "line.3.horizontal.decrease"
+        "capslock" | "key" => "keyboard"
+        "eye.slash.circle" => "eye.slash"
+        "arrow.down.circle" => "arrow.down.to.line"
+        "tray.full" => "doc.on.clipboard"
+        "clock.arrow.circlepath" => "clock"
+        "hand.raised.slash" => "nosign"
+        "sun.max" => "circle.lefthalf.filled"
+        "textformat.size" => "textformat"
+        "app.badge" => "square.grid.2x2"
+        _ => if danger { "trash" } else { "gear" }
+    }
+    glyph_cell(mapped, danger)
+}
+
+/// This is also the reveal allowance in ks_focus. The divider belongs to
+/// the dangerous row, not the scroll extent: every keyboard step is one row.
+priv const KS_MENU_EDGE: f32 = 6.0
+
+priv fn ks_menu_room(m: KsModel, a: KsAction) -> f32 {
+    let room = std.num.min(KS_MENU_W, m.vw - KS_MENU_MARGIN) - POP_TEXT_X - POP_SPINE_X
+    if a.chord is .Some(k) {
+        room -= 12.0
+        let caps = k.caps(m.platform)
+        for label in caps {
+            let n = std.text.char_count(label)
+            room -= if n == 1 { KS_CAP_H } else { 12.0 + 8.0 * n.to_f32() }
+        }
+        if caps.len() > 1 { room -= 3.0 * (caps.len() - 1).to_f32() }
+    }
+    room
+}
+
+/// A name either sets the menu width or meets the left edge of the window.
+priv fn ks_popup_title_room(m: KsModel) -> f32 {
+    let extra: f32 = if m.picker is .Currency { 96.0 } else { 56.0 }
+    let right = std.num.max(KS_PAD_ROW_X, m.vw - m.anchor.x - m.anchor.w + KS_PAD_ROW_X)
+    std.num.max(240.0, m.vw - right - KS_PAD_ROW_X) - extra
+}
+
+/// Anchor to the presented row: descriptions wrap and its list scrolls.
+priv fn ks_popup_bounds(m: KsModel, items: Vec<KsAction>, pitch: f32) -> (f32, f32, ui.slab.Insets) {
+    let a = m.anchor
+    let width: f32 = if m.picker is .Assistant { KS_MENU_W } else if m.picker is .ExtShow { 160.0 } else { 240.0 }
+    for item in items {
+        let extra: f32 = if m.picker is .Currency { 96.0 } else { 56.0 }
+        width = std.num.max(width, ks_map_width(m, item.title, 0.0) + extra)
+    }
+    // A row's control ends one padding before the row does; a pop-up button is its own anchor.
+    let right = std.num.max(KS_PAD_ROW_X, m.vw - a.x - a.w + (if m.picker is .ExtShow { 0.0 } else { KS_PAD_ROW_X }))
+    let room = std.num.max(240.0, m.vw - right - KS_PAD_ROW_X)
+    let edge = 2.0 * KS_MENU_EDGE + (if ks_query_visible(m) { KS_FOOT_H + KS_RULE } else { 0.0 })
+    let cy = a.y + a.h * 0.5
+    let gap = (if m.picker is .ExtShow { a.h } else { KS_BUTTON_H }) * 0.5 + 4.0
+    let below = m.vh - KS_FOOT_H - KS_RULE - cy - gap - KS_PAD_ROW_X
+    let above = cy - gap - KS_PAD_ROW_X
+    let count = std.num.clamp(items.len().to_f32(), 1.0, 5.0)
+    let up = below < count * pitch + edge && above > below
+    let space = if up { above } else { below }
+    let fit = (space - edge) / pitch
+    let rows = std.num.max(1.0, std.num.min(count, fit.floor()))
+    // A list that goes on ends in the middle of its next row's letters; the list's own padding shows part of that row already.
+    let more = 0.5 - KS_MENU_EDGE / pitch
+    if items.len().to_f32() > rows { if fit >= rows + more { rows += more } else if rows > 1.0 { rows -= 1.0 - more } }
+    let bottom = if up { m.vh - cy + gap } else { m.vh - cy - gap - edge - rows * pitch }
+    (std.num.min(width, room), rows, ui.slab.Insets { left: 0.0, top: 0.0, right, bottom })
+}
+
+/// One choice of a pop-up: its mark or icon, its name, and the code or folder that tells it apart.
+priv fn ks_menu_popup_row(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, a: KsAction, i: u64, on: bool, pitch: f32) {
+    let checked = !a.symbol.is_empty()
+    let value = a.hint.clone()
+    let row = ks_row_begin(m, c, mut v, "$i", a.title, value, .Fixed { pt: pitch }, ui.slab.Insets.zero(), on, .MenuPick { ix: i })
+    if checked { v.describe(ui.slab.CHECKED, "") }
+    let line = v.aligned("content", .Fill, .Fill, 10.0, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_GAP_TILE, 0.0) })
+    v.decorative()
+    if checked { v.sf_symbol("check", a.symbol, 16.0, 13.0, 1, .Color { color: c.ink }) }
+    else if m.picker is .ExcludedApp {
+        if !a.app_icon.is_empty() && !m.demo { v.icon("app", a.app_icon, ui.slab.Size { w: 16.0, h: 16.0 }, ui.slab.IconSpec { kind: .File, tint: .Native {} }) }
+        else if !ember_slab(mut v, m, "ember.app", 16.0) { v.sf_symbol("app", "macwindow", 16.0, 12.0, 1, .Color { color: c.quiet }) }
+    } else { v.spacer("mark", .Fixed { pt: 16.0 }, .Fixed { pt: KS_RULE }) }
+    if ks_menu_two_lines(m) {
+        let words = v.col("words", .Fill, .Hug, 2.0)
+        ks_label(mut v, "title", a.title, ks_type_small_strong(), c.title)
+        if !a.hint.is_empty() { ks_label(mut v, "folder", a.hint, ks_type_small(), if on { c.quiet } else { c.secondary }) }
+        v.end(move words)
+        v.end(move line)
+        v.end(move row)
+        return ()
+    }
+    let room = ks_popup_title_room(m)
+    v.text_box("title", ks_fit(m, a.title, room, ks_type_small_strong()), .Fill, .Fixed { pt: KS_LINE_SMALL }, ks_type_small_strong())
+    v.style(ui.slab.Style { ink_color: .Some(c.title) })
+    if !a.hint.is_empty() {
+        v.text_box("code", a.hint, .Hug, .Fixed { pt: KS_LINE_SMALL }, ks_type_small())
+        v.style(ui.slab.Style { ink_color: .Some(if on { c.title } else { c.quiet }) })
+    }
+    v.end(move line)
+    v.end(move row)
+}
+
+/// One command of the Actions menu. `apart` draws the line above the first dangerous one.
+priv fn ks_menu_action_row(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, a: KsAction, i: u64, on: bool, pitch: f32, apart: bool) {
+    let ink = if a.danger { c.danger } else { c.ink }
+    let keys = if a.chord is .Some(k) { k.text(m.platform) } else { "" }
+    let row = ks_row_begin(m, c, mut v, "$i", ks_action_said(m, a), keys, .Fixed { pt: pitch }, ui.slab.Insets.zero(), on, .MenuPick { ix: i })
+    if apart {
+        let gap = v.col("divide", .Fill, .Fill, 0.0)
+        v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_MENU_PAD, 0.0) })
+        let line = v.col("line", .Fill, .Fixed { pt: KS_RULE }, 0.0)
+        v.style(ui.slab.Style { fill_color: .Some(c.line) })
+        v.end(move line)
+        v.spacer("below", .Fill, .Fill)
+        v.end(move gap)
+    }
+    let lay = v.aligned("content", .Fill, .Fill, GAP_PART, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets { left: KS_MENU_PAD, top: 0.0, right: KS_MENU_PAD, bottom: 0.0 } })
+    v.decorative()
+    if m.picker is .Actions && m.glyphs is .Ready(_) && ks_action_cell(a.symbol, a.danger) is .Some(cell) {
+        v.image_region("icon", ui.slab.Size { w: GLYPH_SIDE, h: GLYPH_SIDE }, ui.ImageId { raw: GLYPH_IMAGE.to_u32() }, glyph_region(cell))
+    } else {
+        v.sf_symbol("icon", a.symbol, GLYPH_SIDE, 12.5, 1, .Color { color: if a.danger { c.danger } else { c.quiet } })
+    }
+    let name = v.row("name", .Fill, .Hug, 0.0)
+    v.style(ui.slab.Style { clip_children: true })
+    let said = ks_action_said(m, a)
+    let title = if m.picker is .Actions { ks_fit(m, said, ks_menu_room(m, a), ks_type_body()) } else { ks_plain(said) }
+    // One line of a fixed height: a name cut to the room exactly must not break into two.
+    v.text_box("title", title, .Fill, .Fixed { pt: 18.0 }, ks_type_body())
+    v.style(ui.slab.Style { ink_color: .Some(ink) })
+    v.end(move name)
+    if a.chord is .Some(k) { ks_caps(m, c, mut v, "caps", k) }
+    v.end(move lay)
+    v.end(move row)
+}
+
+priv fn ks_action_menu(m: KsModel, base: KsColors, mut v: ui.slab.View<KsMsg>, sel: u64) {
+    let light = ks_preview_palette(m).mode == .Light
+    let c = if m.more_contrast || m.th.colors is .Some { base } else {
+        KsColors { select: ember_wash(light, KS_WASH_CHOSEN), hover: ember_wash(light, KS_WASH_HOVER)
+            quiet: color_from_rgb(if light { SMOKE_QUIET_LIGHT } else { SMOKE_MENU_QUIET_DARK }), ..base }
+    }
+    let over = ks_scrim(mut v, ui.Color.clear())
+    let items = ks_menu_items(m)
+    let pitch = ks_menu_pitch(m)
+    let most = ((m.vh - KS_MENU_LEAVES) / pitch).floor()
+    let rows = std.num.clamp(items.len().to_f32(), 1.0, std.num.max(std.num.min(most, KS_MENU_ROWS_MOST), KS_MENU_ROWS_LEAST))
+    let w = std.num.min(KS_MENU_W, m.vw - KS_MENU_MARGIN)
+    let popup = ks_dropdown(m.picker)
+    let pad = ui.slab.Insets { left: 0.0, top: 0.0, right: ks_page_pad(m), bottom: KS_FOOT_H + KS_MENU_LIFT }
+    if popup {
+        let (width, count, place) = ks_popup_bounds(m, items, pitch)
+        w = width
+        rows = count
+        pad = place
+    }
+    let col = v.col("place", .Fill, .Fill, 0.0)
+    v.style(ui.slab.Style { pad })
+    v.spacer("above", .Fill, .Fill)
+    let line = v.row("line", .Fill, .Hug, 0.0)
+    v.spacer("before", .Fill, .Fixed { pt: 1.0 })
+    let panel = v.col("panel", .Fixed { pt: w }, .Hug, 0.0)
+    v.style(ks_menu_style(m, c, light))
+    if popup { v.describe_role(.Menu) } else { v.describe_dialog() }
+    let list = v.scroll("list", .Fill, .Fixed { pt: rows * pitch + KS_MENU_EDGE * 2.0 }, 0.0)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(if popup { KS_MENU_EDGE } else { POP_PAD }, KS_MENU_EDGE), clip_children: true })
+    if items.len() == 0 {
+        let empty = v.aligned("empty", .Fill, .Fixed { pt: pitch }, 0.0, .Center)
+        v.style(ui.slab.Style { pad: if popup { ui.slab.Insets { left: 34.0, top: 0.0, right: 4.0, bottom: 0.0 } } else { ui.slab.Insets.xy(KS_MENU_PAD, 0.0) } })
+        ks_text(mut v, "text", ks_menu_empty(m), ks_type_small(), c.quiet)
+        v.end(move empty)
+    }
+    // Virtualize the command and currency pickers. Their backing collections
+    // can exceed the number of nodes reserved by Slab for the whole window.
+    let first = std.num.max(0.0, (m.menu_scroll / pitch).floor() - 4.0).to_u64()
+    let lo = std.num.min(first, items.len())
+    let hi = std.num.min(items.len(), lo + rows.to_u64() + 9)
+    if lo > 0 { v.spacer("before", .Fill, .Fixed { pt: lo.to_f32() * pitch }) }
+    for i: u64 in lo..hi {
+        let a = items[i]
+        if m.picker is .Assistant { ks_ai_option(m, c, mut v, a, i, sel); continue }
+        if popup { ks_menu_popup_row(m, c, mut v, a, i, i == sel, pitch); continue }
+        ks_menu_action_row(m, c, mut v, a, i, i == sel, pitch, a.danger && i > 0 && !items[i - 1].danger)
+    }
+    if hi < items.len() { v.spacer("after", .Fill, .Fixed { pt: (items.len() - hi).to_f32() * pitch }) }
+    v.end(move list)
+    if ks_query_visible(m) {
+        let rule = v.col("rule", .Fill, .Fixed { pt: KS_RULE }, 0.0)
+        v.style(ui.slab.Style { fill_color: .Some(c.line) })
+        v.end(move rule)
+        let hint = if m.picker is .ExcludedApp { "Search installed apps" } else if m.picker is .Assistant { "Search assistants" } else if m.picker is .Currency { "Search currencies" } else if m.picker is .Commands { "Search commands" } else if ks_dropdown(m.picker) { "Search options" } else { "Search actions" }
+        v.field_in("query", ks_say(m, hint), .Fill, .Fixed { pt: KS_FOOT_H }, ks_type_body(), m.menu, ks_send_menu)
+        // The caret shows where typing goes; a ring around the panel's own edge would only double it.
+        v.style(ui.slab.Style {
+            pad: if popup { ui.slab.Insets { left: KS_MENU_EDGE + KS_GAP_TILE + 26.0, top: 11.0, right: 10.0, bottom: 11.0 } } else { ui.slab.Insets.xy(POP_SPINE_X, 11.0) }, fill_color: .Some(ui.Color.clear())
+            ink_color: .Some(if m.menu.value.len() == 0 { c.quiet } else { c.ink })
+            focus_for: ks_no_ring()
+        })
+    }
+    v.end(move panel)
+    v.end(move line)
+    v.end(move col)
+    v.end(move over)
+}
+
+/// The tile with the question's icon, drawn from the same parts in the same order as the launcher's (view_dialog_badge).
+priv fn ks_ask_badge(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, symbol: str, danger: bool) {
+    if ember_slab(mut v, m, ember_role(symbol), CONTROL_DIALOG_BADGE) { return () }
+    let badge = v.stack("badge", .Fixed { pt: CONTROL_DIALOG_BADGE }, .Fixed { pt: CONTROL_DIALOG_BADGE })
+    v.decorative()
+    if !ember_slab(mut v, m, "ember.neutral", CONTROL_DIALOG_BADGE) {
+        let ground = v.col("ground", .Fill, .Fill, 0.0)
+        v.style(ui.slab.Style { radius: RADIUS_INNER, fill_color: .Some(c.tile), border_w: KS_RULE, border_color: .Some(c.tile_edge) })
+        v.end(move ground)
+    }
+    let middle = v.aligned("middle", .Fill, .Fill, 0.0, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy((CONTROL_DIALOG_BADGE - CONTROL_DIALOG_GLYPH) * 0.5, 0.0) })
+    if m.glyphs is .Ready(_) && glyph_cell(symbol, danger) is .Some(cell) {
+        v.image_region("icon", ui.slab.Size { w: CONTROL_DIALOG_GLYPH, h: CONTROL_DIALOG_GLYPH }, ui.ImageId { raw: GLYPH_IMAGE.to_u32() }, glyph_region(cell))
+    } else {
+        v.sf_symbol("icon", symbol, CONTROL_DIALOG_GLYPH, TYPE_HEADLINE, 1, .Color { color: if danger { c.danger } else { c.title } })
+    }
+    v.end(move middle)
+    v.end(move badge)
+}
+
+/// Only the reached answer takes the orange of a main button. Dangerous actions always keep their
+/// warning treatment, even when reached by Tab.
+priv fn ks_answer(m: KsModel, mut v: ui.slab.View<KsMsg>, key: str, label: str, main: bool, danger: bool, move msg: KsMsg) {
+    let hint = dialog_hint(msg is .Escape, !m.platform.is_macos())
+    ks_caption_button(m, mut v, key, label, hint, main, danger, true, move msg)
+}
+
+priv fn ks_caption_button(m: KsModel, mut v: ui.slab.View<KsMsg>, key: str, label: str, hint: str, main: bool, danger: bool, enabled: bool, move msg: KsMsg) {
+    let compact = m.overlay is .Recorder || key == "undo"
+    let box = v.stack(key, .Hug, .Fixed { pt: if compact { REC_BUTTON } else { CONTROL_BUTTON_H } })
+    let id = v.last_id().child("hit")
+    let hover = m.hover == id
+    // The orange answer reached from the keyboard takes the held look, as ks_main_button does.
+    let held = hover && m.press == id || main && !danger && m.ringed(id)
+    let style = dialog_button(m.th, m.more_contrast, main, danger, !compact && m.ringed(id) && (!main || m.more_contrast), hover, held)
+    if !enabled {
+        if style.ink_color is .Some(ink) { style.ink_color = .Some(ui.Color { a: ink.a * 0.45, ..ink }) }
+        if style.fill_color is .Some(fill) { style.fill_color = .Some(ui.Color { a: fill.a * 0.45, ..fill }) }
+    }
+    v.style(style)
+    // The two labels size the plate. Only the full plate is a button, named
+    // by the action rather than by the glyphs beside it.
+    let line = v.aligned("caption", .Hug, .Fill, if compact { REC_HINT } else { DIALOG_GAP }, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(if compact { REC_INSET } else { DIALOG_INSET }, 0.0) })
+    v.decorative()
+    v.text_box("label", label, .Hug, .Fixed { pt: KS_CAP_H }, ks_type_button())
+    v.style(ui.slab.Style { ink_color: style.ink_color })
+    if key != "remove" || m.platform.is_macos() {
+        v.text_box("hint", hint, .Hug, .Fixed { pt: KS_CAP_H }, ks_type_body())
+        v.style(ui.slab.Style { ink_color: style.ink_color })
+    }
+    v.end(move line)
+    v.button_box("hit", label, .Fill, .Fill, ks_type_button(), move msg)
+    if compact { v.describe(if enabled { 0u8 } else { ui.slab.DISABLED }, hint) }
+    // Gradient quads cannot carry a colored border. Put focus on the
+    // matching transparent hit plate, never outside the control.
+    v.style(ui.slab.Style {
+        fill_color: .Some(ui.Color.clear()), ink_color: .Some(ui.Color.clear()), focus_for: ks_no_ring()
+        radius: style.radius, border_w: if main { style.border_w } else { 0.0 }, border_color: style.border_color
+    })
+    v.end(move box)
+}
+
+/// A push button with a text label. A see-through fill (the control wash)
+/// is a secondary button: it takes the launcher's key caps, a light top
+/// edge on a hairline, so it reads as glass. Under the pointer it lights at once, and more while held or reached from the keyboard. An opaque fill (the accent) is
+/// the one main action of a view and stays flat.
+pub fn ks_button(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, fill: ui.Color, ink: ui.Color, move msg: KsMsg) {
+    v.button_box(key, label, .Hug, .Fixed { pt: KS_FIELD_H }, ks_type_button(), move msg)
+    let id = v.last_id()
+    let caps = fill.a > 0.0 && fill.a < 0.5
+    let (hot, held) = (m.hover == id, ks_held(m, id))
+    let shade = if hot { ks_lit_fill(m, c, held) } else if m.ringed(id) { ks_lit_fill(m, c, true) } else { fill }
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets.xy(KS_PAD_ROW_X, 6.0), radius: KS_RADIUS_BUTTON
+        fill_color: .Some(shade), ink_color: .Some(if held || !hot && m.ringed(id) { ks_held_ink(c, ink) } else { ink }), focus_for: ks_no_ring()
+        gradient: if caps && !hot && !m.ringed(id) { c.key_gradient } else { .None }
+        border_w: if m.more_contrast && m.ringed(id) { KS_RING } else if hot || m.ringed(id) || (caps && c.glass) { KS_RULE } else { 0.0 }
+        border_color: .Some(if m.more_contrast { c.ring } else { c.rim })
+    })
+}
+
+/// The one main action of a view: the orange of the launcher's main
+/// button (views/main_button.blood), darker while held or reached.
+pub fn ks_main_button(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, move msg: KsMsg) {
+    v.button_box(key, label, .Hug, .Fixed { pt: KS_FIELD_H }, ks_type_button(), move msg)
+    let id = v.last_id()
+    // Reached from the keyboard it takes the held look; a line around it only in More contrast.
+    let g = main_lit(m.th, m.hover == id, ks_held(m, id) || m.ringed(id))
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets.xy(KS_PAD_ROW_X, 6.0), radius: KS_RADIUS_BUTTON
+        fill_color: .Some(g.from), gradient: .Some(g), ink_color: .Some(color_from_rgb(main_ink(m.th)))
+        focus_for: if m.more_contrast && m.ringed(id) { ui.NO_KEY } else { ks_no_ring() }
+    })
+}
+
+priv fn ks_ask_badged(ask: KsAsk) -> bool { !ask.symbol.is_empty() || ask.shortcut_only }
+
+/// The room of a question's words, beside the icon when it has one.
+priv fn ks_ask_width(m: KsModel, ask: KsAsk) -> f32 {
+    let inner = std.num.min(CONTROL_DIALOG_W, m.vw - 32.0) - 2.0 * CONTROL_DIALOG_PAD
+    inner - (if ks_ask_badged(ask) { CONTROL_DIALOG_SPINE - CONTROL_DIALOG_PAD } else { 0.0 }) - 1.0
+}
+
+priv fn ks_ask_dialog(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, ask: KsAsk) {
+    let over = ks_scrim(mut v, c.scrim)
+    let col = v.col("place", .Fill, .Fill, 0.0)
+    v.spacer("above", .Fill, .Fill)
+    let line = v.row("line", .Fill, .Hug, 0.0)
+    v.spacer("before", .Fill, .Fixed { pt: 1.0 })
+    let panel = v.col("panel", .Fixed { pt: std.num.min(CONTROL_DIALOG_W, m.vw - 32.0) }, .Hug, 6.0)
+    v.style(ks_dialog_style(m, c))
+    v.describe_dialog()
+    // One head for every question, as in the launcher: the icon in its tile stands beside the words, which share one edge.
+    let head = v.row("heading", .Fill, .Hug, CONTROL_DIALOG_SPINE - CONTROL_DIALOG_PAD - CONTROL_DIALOG_BADGE)
+    let symbol = if ask.symbol.is_empty() && ask.shortcut_only { "trash" } else { ask.symbol.clone() }
+    if !symbol.is_empty() { ks_ask_badge(m, c, mut v, symbol, ask.danger || ask.shortcut_only) }
+    let words = v.col("words", .Fill, .Hug, CONTROL_DIALOG_LINE - KS_LINE_SMALL)
+    ks_text(mut v, "title", ask.title, ks_type_head(), c.title)
+    let quiet = if m.more_contrast { c.secondary } else { slab_ink(m.th, Ink.Quiet, State.Rest) }
+    let sentences = dialog_sentences(ask.body)
+    for i in 0..sentences.len() {
+        let whole = ks_fit(m, sentences[i], ks_ask_width(m, ask), ks_type_body()).to_owned()
+        let lines = std.text.split(whole, "\n")
+        if lines.len() < 2 { ks_text(mut v, "body $i", sentences[i], ks_type_body(), quiet); continue }
+        // Its lines stand as far apart as two sentences; a screen reader gets the whole sentence once.
+        let sentence = v.stack("body $i", .Fill, .Hug)
+        let rows = v.col("lines", .Fill, .Hug, CONTROL_DIALOG_LINE - KS_LINE_SMALL)
+        for j in 0..lines.len() { ks_label(mut v, "line $j", lines[j], ks_type_body(), quiet) }
+        v.end(move rows)
+        v.text_box("said", sentences[i], .Fill, .Fill, ks_type_body())
+        v.style(ui.slab.Style { ink_color: .Some(ui.Color.clear()) })
+        v.end(move sentence)
+    }
+    v.end(move words)
+    v.end(move head)
+    // The panel's two gaps stand beside this one; half of what a line has over its letters hangs below the last.
+    v.spacer("gap", .Fill, .Fixed { pt: CONTROL_DIALOG_FOOT - 12.0 + (CONTROL_DIALOG_LINE - KS_LINE_SMALL) * 0.5 })
+    let row = v.aligned("answers", .Fill, .Hug, DIALOG_GAP, .Center)
+    v.spacer("lead", .Fill, .Fixed { pt: 1.0 })
+    let approve = !ask.shortcut_only && !ask.danger && !ask.yes.is_empty() && m.ringed(ks_overlay_id().child("place").child("line").child("panel").child("answers").child("yes").child("hit"))
+    ks_answer(m, mut v, "no", if ask.yes.is_empty() { "Close" } else { "Cancel" }, !approve, false, .Escape)
+    if !ask.yes.is_empty() { ks_answer(m, mut v, "yes", ask.yes, approve, ask.danger || ask.shortcut_only, .Agree) }
+    v.end(move row)
+    v.end(move panel)
+    v.spacer("after", .Fill, .Fixed { pt: 1.0 })
+    v.end(move line)
+    v.spacer("below", .Fill, .Fill)
+    v.end(move col)
+    v.end(move over)
+}

@@ -1,0 +1,100 @@
+namespace switchblade
+
+test "one live save may swap two own chords without a transient conflict" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let host = HostHandle { raw: 0 }
+        let before = "[keys.map]\nmove-down=['f8']\nmove-up=['f9']"
+        let after = "[keys.map]\nmove-down=['f9']\nmove-up=['f8']"
+        for i: u64 in 0..6 {
+            let down = if i % 2 == 0 { KEY_F8 } else { KEY_F9 }
+            let up = if i % 2 == 0 { KEY_F9 } else { KEY_F8 }
+            assert settings_file_apply(mut st, host, if i % 2 == 0 { before } else { after }, 1 + i) is .Ok
+            assert search_action(st.overrides.search_keys, st.platform, .Search, down, 0) == SearchAction.Down
+            assert search_action(st.overrides.search_keys, st.platform, .Search, up, 0) == SearchAction.Up
+        }
+        // A bad replacement keeps its own last good chord; a different action
+        // can't take that key just by appearing earlier in this file.
+        assert settings_file_apply(mut st, host, "[keys.map]\nopen=['f8']\nmove-up=['unknown']\nmove-down=['f7']", 10) is .Err
+        assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F8, 0) == SearchAction.Up
+        assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F7, 0) == SearchAction.Down
+    }
+}
+
+test "MCP registry accepts search settings without extending any named agent grant" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let host = HostHandle { raw: 0 }
+        for key in ["keys.preset", "keys.map.move-down"] {
+            let value = if key == "keys.preset" { "\"neovim\"" } else { "[\"f9\"]" }
+            for op in ["set", "get", "reset"] {
+                let args = json_parse(if op == "set" { "{\"key\":\"$key\",\"value\":$value}" } else { "{\"key\":\"$key\"}" }) ?? std.json.Value.Null
+                let tool = "switchblade_config_$op"
+                for level in [McpAccess.Stopped, McpAccess.Read, McpAccess.Organize, McpAccess.Act, McpAccess.Manage] {
+                    assert mcp_call("", "no-daemon", level, tool, args) is .Err(e) && e.starts_with("Permission denied:")
+                }
+                let request = mcp_build_ctl_request(tool, args) ?? ""
+                let req = json_parse(request) ?? std.json.Value.Null
+                let reply = ctl_config_dispatch_live(mut st, host, control_parse_op(json_str(req, "op")), req, 100)
+                assert ctl_response_is_ok(reply)
+                if op != "reset" { assert reply.contains("\"value\":$value") }
+            }
+        }
+        assert !st.overrides.search_keys.neovim && st.overrides.search_keys.own.len() == 0
+    }
+}
+
+test "live settings reload replaces local keys without dropping a valid sibling or the last good map" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_keys")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(.Root, true)
+            let host = HostHandle { raw: 0 }
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            let input = "[keys]\npreset = 'neovim'\n[keys.map]\nmove-down = ['f8'] # mine\n"
+            assert host_write_config_text(st.home, SETTINGS_FILE, input)
+            assert settings_file_poll(mut st, host, 1) && st.overrides.search_keys.neovim
+            assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F8, 0) == SearchAction.Down
+            let path = settings_file_path(st.home)
+            st.input.key_mode = .AfterG
+            std.sys.write_text("$tmp/edit", std.text.replace(input, "f8", "f9"))?
+            std.sys.Fs.rename("$tmp/edit", path)?
+            assert settings_file_poll(mut st, host, 2) && st.input.key_mode is .Search
+            assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F8, 0) == SearchAction.Pass
+            assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F9, 0) == SearchAction.Down
+            assert host_write_config_text(st.home, SETTINGS_FILE, "[keys.map]\nmove-down = ['bad-key']\nopen = ['f8']")
+            assert settings_file_poll(mut st, host, 3) && settings_file_last_error(st).contains("settings.toml:2:")
+            assert settings_file_last_error(st).contains("bad-key")
+            assert search_action(st.overrides.search_keys, st.platform, .Search, KEY_F8, 0) == SearchAction.Open
+            assert host_write_config_text(st.home, SETTINGS_FILE, "[keys]\npreset = 'default'\nbroken")
+            assert settings_file_poll(mut st, host, 4) && settings_file_last_error(st).contains("settings.toml:3:")
+            assert st.overrides.search_keys.neovim && search_action(st.overrides.search_keys, st.platform, .Search, KEY_F9, 0) == SearchAction.Down
+        }
+    }
+}
+
+test "offline registry checks TOML-only owners and preserves comments on set and reset" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_keys_offline")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = settings_file_path(home)
+            let input = "[keys]\npreset = 'neovim'\n[keys.map]\nmove-down = ['f8'] # mine\n"
+            assert host_write_config_text(home, SETTINGS_FILE, input)
+            let conflict = ctl_dispatch_offline(home, cfg_test_set_req("keys.map.move-up", "[\"f8\"]"))
+            assert !ctl_response_is_ok(conflict) && conflict.contains("move-down") && conflict.contains("move-up")
+            assert std.sys.Fs.read_text(path)? == input
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("keys.map.move-up", "[\"f9\"]")))
+            assert ctl_dispatch_offline(home, cfg_test_get_req("keys.map.move-up")).contains("[\"f9\"]")
+            assert std.sys.Fs.read_text(path)?.contains("[keys.map]\nmove-up = [\"f9\"]\nmove-down = ['f8'] # mine")
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"key\":\"keys.map.move-down\"}"))
+            assert std.sys.Fs.read_text(path)?.contains("move-down = [] # mine")
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"all\":true}"))
+            assert std.sys.Fs.read_text(path)?.contains("preset = \"default\"")
+            assert load_override_store(home).search_keys.own.len() == 0
+        }
+    }
+}

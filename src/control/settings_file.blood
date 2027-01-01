@@ -1,0 +1,280 @@
+/// Optional, private second face of the control registry. Only create on explicit request.
+namespace switchblade
+
+priv fn settings_file_path(home: str) -> str {
+    if home.len() == 0 { "" } else { host_config_path(home, SETTINGS_FILE) }
+}
+
+priv fn settings_file_exists(home: str) -> bool needs { std.sys.Fs } {
+    home.len() > 0 && (std.sys.Fs.exists(settings_file_path(home)) ?? false)
+}
+
+priv fn settings_file_stat(home: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    if home.len() == 0 { return .Ok(.None) }
+    let meta = try { std.sys.Fs.lstat(settings_file_path(home))? } catch {
+        std.sys.IoError { kind, .. } => return if kind is std.sys.IoKind.NotFound { .Ok(.None) } else { .Err("cannot inspect $SETTINGS_FILE") }
+    }
+    if !(meta.kind is std.sys.FileKind.File) { return .Err("$SETTINGS_FILE must be a regular file") }
+    if meta.len > SETTINGS_FILE_LIMIT { return .Err("$SETTINGS_FILE exceeds 1 MiB") }
+    .Ok(.Some(meta))
+}
+
+priv fn settings_read(home: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    if home.len() == 0 { return .Ok(.None) }
+    match host_read_bounded(settings_file_path(home), BoundedHow { limit: SETTINGS_FILE_LIMIT }) {
+        .Text { text } => .Ok(.Some(text))
+        .Missing => .Ok(.None)
+        .NotOpened => .Err("cannot open $SETTINGS_FILE")
+        .NotInspected => .Err("cannot inspect $SETTINGS_FILE")
+        .NotFile => .Err("$SETTINGS_FILE must be a regular file")
+        .TooLarge => .Err("$SETTINGS_FILE exceeds 1 MiB")
+        .Changed => .Err("$SETTINGS_FILE changed during read")
+        .NotRead | .LooseMode => .Err("cannot read $SETTINGS_FILE")
+        .NotUtf8 => .Err("cannot read $SETTINGS_FILE as UTF-8")
+    }
+}
+
+priv fn settings_accept(mut snap: ConfigSnapshot, idx: u64, val: std.json.Value) -> Result<(), str> {
+    let spec = CONFIG_SPECS[idx]
+    let kind_ok = match spec.kind {
+        ConfigType.Bool => val is std.json.Value.Bool
+        ConfigType.Int => val is std.json.Value.Number
+        ConfigType.Enum | ConfigType.String => val is std.json.Value.Str
+        ConfigType.List => val is std.json.Value.List
+    }
+    if !kind_ok { return .Err("${spec.key}: expected ${config_type_name(spec.kind)}") }
+    if spec.id is ConfigKey.OpenCodeAiModel && val is std.json.Value.Str { value } && value.len() == 0 {
+        config_reset_on_overrides(mut snap.ov, spec.id, snap.platform)
+        return .Ok(())
+    }
+    match spec.store {
+        ConfigStoreKind.ReadOnly => .Err(CFG_PASSWORD_HINT)
+        ConfigStoreKind.Gif => {
+            if !(spec.id is .GifProvider) { return .Err("GIF keys must stay in the private provider store") }
+            let cfg = GifConfig {}
+            config_set_on_gif(mut cfg, spec.id, spec.key, val, snap.platform)?
+            snap.gif_provider = cfg.provider
+            .Ok(())
+        }
+        ConfigStoreKind.LoginItem => { snap.login_item = cfg_parse_bool(spec.key, val)?; .Ok(()) }
+        ConfigStoreKind.Glass => config_set_on_glass(mut snap.glass, spec.id, val, snap.ov.appearance.theme(true), snap.platform)
+        ConfigStoreKind.Overrides => config_set_on_overrides(mut snap.ov, idx, val, snap.platform)
+    }
+}
+
+priv fn settings_allowed(spec: ConfigSpec, platform: Platform) -> str {
+    match spec.kind {
+        ConfigType.Bool => "true or false"
+        ConfigType.Enum => std.text.join(config_allowed(spec.id, platform), ", ")
+        ConfigType.String => "quoted string"
+        ConfigType.List => "array of quoted strings"
+        ConfigType.Int => "integer"
+    }
+}
+
+/// A whole-file edit can swap two chords. Release only the assignments being
+/// replaced, then validate them together. Every rejection restores a last-good
+/// owner, so recheck the remaining proposals (at most one round per action).
+priv fn settings_map_overlay(mut snap: ConfigSnapshot, doc: SettingsDocument) -> str {
+    let error = doc.map_error.clone()
+    let rejected: Vec<u64> = []
+    let initial = snap.ov.search_keys.clone()
+    while true {
+        let count = rejected.len()
+        snap.ov.search_keys = initial.clone()
+        for row in doc.rows {
+            if CONFIG_SPECS[row.idx].id is .KeysMap { action } && !rejected.contains(row.idx) {
+                search_reset_keys(mut snap.ov.search_keys, action)
+            }
+        }
+        for row in doc.rows {
+            let spec = CONFIG_SPECS[row.idx]
+            if !(spec.id is .KeysMap { .. }) || rejected.contains(row.idx) { continue }
+            let value = json_parse(row.value) ?? std.json.Value.Null
+            if settings_accept(mut snap, row.idx, value) is .Err(detail) {
+                rejected.push(row.idx)
+                // Local chord errors include only registry names and bounded tokens.
+                if error.len() == 0 { error = settings_error(row.line, "${spec.key}: $detail") }
+            }
+        }
+        if rejected.len() == count { break () }
+    }
+    error
+}
+
+priv fn settings_overlay(mut snap: ConfigSnapshot, doc: SettingsDocument) -> str {
+    let error = settings_map_overlay(mut snap, doc)
+    for row in doc.rows {
+        let spec = CONFIG_SPECS[row.idx]
+        if spec.id is .KeysMap { .. } { continue }
+        let val = json_parse(row.value) ?? std.json.Value.Null
+        if settings_accept(mut snap, row.idx, val) is .Err && error.len() == 0 {
+            // CLI validation errors can quote input. Use only trusted registry text for logs.
+            error = settings_error(row.line, "invalid value for ${spec.key}: expected ${settings_allowed(spec, snap.platform)}. ${spec.desc}")
+        }
+    }
+    error
+}
+
+priv fn settings_template(list: std.json.Value, platform: Platform) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("# Keystack settings. Uncomment a default to override it. Save to apply.\n")
+    let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform, login_item: false, oc_password_set: false }
+    if list is std.json.Value.List { items } && items.len() == CONFIG_SPEC_COUNT {
+        for i: u64 in 0..CONFIG_SPEC_COUNT {
+            let spec = CONFIG_SPECS[i]
+            if spec.store is ConfigStoreKind.ReadOnly || settings_secret(spec.key) { continue }
+            let entry = items[i]
+            if json_str(entry, "key") != spec.key { return .Err("config registry version mismatch") }
+            let allowed = settings_allowed(spec, platform)
+            let val = json_get(entry, "value") ?? return .Err("missing registry value")
+            let def = config_default_json(spec.id, platform)
+            // Non-registry states (e.g. custom glass slots) stay in their original store.
+            let value = if settings_accept(mut snap, i, val) is .Ok { std.json.encode<std.json.Value>(val) } else { def.clone() }
+            out.push_str("\n# ${spec.desc} ($allowed)\n")
+            if value == def { out.push_str("# ") }
+            out.push_str("${spec.key} = $value\n")
+        }
+        .Ok(bytes_into_str(out))
+    } else { .Err("cannot read settings registry") }
+}
+
+priv fn settings_create_from_list(home: str, list: std.json.Value, platform: Platform) -> Result<str, str> needs { Store, std.sys.Fs } {
+    if home.len() == 0 { return .Err("no config home directory configured") }
+    let path = settings_file_path(home)
+    if settings_file_stat(home)? is .Some { return .Ok(path) }
+    let seed = settings_template(list, platform)?
+    let _ = settings_parse(seed)?
+    if !(try std.sys.Fs.make_dir_all(host_config_dir(home))).is_ok() { return .Err("cannot create config directory") }
+    if !save_config_if_unchanged(home, SETTINGS_FILE, .None, seed) && !settings_file_exists(home) {
+        return .Err("cannot create $SETTINGS_FILE")
+    }
+    .Ok(path)
+}
+
+priv fn settings_file_create(st: LauncherState) -> Result<str, str> needs { Store, std.sys.Fs } {
+    let list = json_parse(config_list_json(ctl_config_live_snapshot(st))) ?? return .Err("cannot read settings registry")
+    settings_create_from_list(st.home, list, st.platform)
+}
+
+priv fn settings_file_cli(home: str, sock: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    // An existing file must remain easy to locate even if its syntax is broken.
+    if settings_file_stat(home) is .Ok(.Some) {
+        let _ = std.os.print("${settings_file_path(home)}\n") ?? ()
+        return 0
+    }
+    let reply = ctl_send_to_or_offline(home, sock, ctl_op_req_json("config.list"))
+    let envelope = json_parse(reply) ?? std.json.Value.Null
+    if !ctl_response_is_ok(reply) {
+        let _ = std.os.eprint("${json_str(envelope, "error")}\n") ?? ()
+        return 1
+    }
+    let list = json_get(envelope, "data") ?? std.json.Value.Null
+    match settings_create_from_list(home, list, Platform.detect()) {
+        .Ok(path) => { let _ = std.os.print("$path\n") ?? (); 0 }
+        .Err(e) => { let _ = std.os.eprint("$e\n") ?? (); 1 }
+    }
+}
+
+priv struct SettingsChange {
+    idx: u64
+    value: str
+}
+
+/// Rebase just the requested changes if another publisher replaced the source.
+/// Return both digests: suppress our echo only when the input was already applied.
+priv fn settings_publish(home: str, source: str, changes: Vec<SettingsChange>, platform: Platform) -> Result<(u64, u64), str> needs { Store, std.sys.Fs } {
+    // Rebase stale input before committing. Once an editor wins the exchange,
+    // never retry over that edit: report the conflict to the caller.
+    let fresh = settings_read(home)? ?? return .Err("$SETTINGS_FILE was removed")
+    let current = if fresh == source { source.clone() } else { fresh }
+    let next = current.clone()
+    for change in changes { next = settings_edit(next, change.idx, change.value, platform)? }
+    let _ = settings_parse(next)?
+    if save_config_if_unchanged(home, SETTINGS_FILE, .Some(current.clone()), next) {
+        return .Ok((std.hash.fnv1a(current), std.hash.fnv1a(next)))
+    }
+    .Err("cannot update $SETTINGS_FILE (file busy or changed)")
+}
+
+/// Keep the legacy offline transaction (including its locks) and report the effective previous
+/// value, not the possibly stale copy in the TSV. Use only registry-normalized output in TOML.
+priv fn settings_offline_publish(home: str, source: str, doc: SettingsDocument, before: ConfigSnapshot, reply: str) -> str needs { Store, std.sys.Fs } {
+    let result = json_parse(reply) ?? return ctl_err_json("invalid config result")
+    let data = json_get(result, "data") ?? return ctl_err_json("missing config result")
+    let changes: Vec<SettingsChange> = []
+    let response = reply.clone()
+    if json_str(data, "reset") == "all" {
+        // Mirror the actual legacy transaction, not a separately inferred reset result.
+        let (_, ov) = match ctl_config_read_overrides(home) {
+            .Ok(pair) => pair
+            .Err(e) => return ctl_err_json(e)
+        }
+        let (_, glass) = match ctl_config_read_glass(home, ov.appearance.theme(true)) {
+            .Ok(pair) => pair
+            .Err(e) => return ctl_err_json(e)
+        }
+        let stored = ConfigSnapshot { ov, glass, platform: before.platform, login_item: before.login_item, oc_password_set: false }
+        let names: Vec<str> = []
+        if json_get(data, "changed_keys") is .Some(std.json.Value.List { items }) {
+            for i: u64 in 0..items.len() { names.push(json_as_str(items[i]) ?? "") }
+        }
+        for row in doc.rows {
+            let spec = CONFIG_SPECS[row.idx]
+            if spec.store is ConfigStoreKind.LoginItem || spec.store is ConfigStoreKind.ReadOnly { continue }
+            let value = config_value_json(spec.id, stored)
+            if value != row.value {
+                changes.push(SettingsChange { idx: row.idx, value })
+                if !names.contains(spec.key) { names.push(spec.key.clone()) }
+            }
+        }
+        response = ctl_config_reset_all_reply(names, names.len() > 0 || json_bool(data, "changed", false))
+    } else {
+        let key = json_str(data, "key")
+        let idx = config_find_idx(key) ?? return ctl_err_json("missing config key")
+        let val = json_get(data, "value") ?? return ctl_err_json("missing config value")
+        let next = std.json.encode<std.json.Value>(val)
+        if settings_secret(key) { return reply.clone() }
+        let prev = config_value_json(CONFIG_SPECS[idx].id, before)
+        response = ctl_config_change_reply(key, next, prev, next != prev)
+        changes.push(SettingsChange { idx, value: next })
+    }
+    if changes.len() > 0 && settings_publish(home, source, changes, before.platform) is .Err(e) { return ctl_err_json(e) }
+    response
+}
+
+/// The two older command names keep their own validation and reply formats. A read (or a
+/// failed command) never rewrites the file. No password command reaches this adapter.
+priv fn settings_legacy_command(home: str, op: ControlOp, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
+    let (_, ov) = match ctl_config_read_overrides(home) {
+        .Ok(pair) => pair
+        .Err(e) => return ctl_err_json(e)
+    }
+    let source = match settings_read(home) {
+        .Ok(text) => text ?? ""
+        .Err(e) => return ctl_err_json(e)
+    }
+    let doc = match settings_parse(source) {
+        .Ok(parsed) => parsed
+        .Err(e) => return ctl_err_json(e)
+    }
+    let platform = Platform.detect()
+    let snap = ConfigSnapshot { ov, glass: GlassConfig {}, platform, login_item: false, oc_password_set: false }
+    let _ = settings_overlay(mut snap, doc)
+    let model = op is ControlOp.AiModel
+    let idx = config_find_idx(if model { "opencode.ai_model" } else { "opencode.url" }) ?? return ctl_err_json("missing config key")
+    let id = CONFIG_SPECS[idx].id
+    let prev = config_value_json(id, snap)
+    let reply = if model {
+        ctl_apply_ai_model(mut snap.ov, req, home)
+    } else {
+        let (_, _, result) = ctl_apply_opencode_url(mut snap.ov, req, home)
+        result
+    }
+    let value = config_value_json(id, snap)
+    if ctl_response_is_ok(reply) && value != prev {
+        let changes: Vec<SettingsChange> = [SettingsChange { idx, value }]
+        if settings_publish(home, source, changes, platform) is .Err(e) { return ctl_err_json(e) }
+    }
+    reply
+}

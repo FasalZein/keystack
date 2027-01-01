@@ -1,0 +1,106 @@
+/// Inline script commands run by themselves only as strictly as Raycast allows, and show their last line.
+namespace switchblade
+
+priv fn inline_test_cat() -> ScriptCatalog {
+    let cat = ScriptCatalog.new()
+    let heads = [
+        "# @raycast.title Battery\n# @raycast.mode inline\n# @raycast.refreshTime 1m\n",
+        "# @raycast.title NoRefresh\n# @raycast.mode inline\n",
+        "# @raycast.mode inline\n# @raycast.refreshTime 5s\n# @raycast.needsConfirmation true\n",
+        "# @raycast.mode inline\n# @raycast.refreshTime 10s\n# @raycast.argument1 {\"type\":\"text\"}\n",
+        "# @raycast.mode inline\n# @raycast.refreshTime 10s\n# @raycast.argument1 {\"type\":\"text\",\"optional\":true}\n",
+    ]
+    for i in 0..heads.len() { cat.items.push(parse_script_metadata(ScriptId { raw: i.to_u32() }, "/s/s$i.sh", heads[i])) }
+    cat
+}
+
+test "refreshTime is required, read as s m h d with a 10 s floor; without it the script runs on Return as Compact" {
+    assert script_refresh_s("1m") == 60 && script_refresh_s("12h") == 43200 && script_refresh_s("1d") == 86400
+    assert script_refresh_s("5s") == 10 && script_refresh_s("10s") == 10
+    for bad in ["", "m", "0s", "10", "10x", "-5s", "1.5m", "99999999m"] { assert script_refresh_s(bad) == 0 }
+    let cat = inline_test_cat()
+    assert cat.items[0].mode is .Inline && cat.items[0].inline_every_s == 60
+    assert cat.items[1].mode is .Compact
+}
+
+test "refreshTime above one week or with a sign is no automatic run, says so in the row, and never overflows" {
+    assert script_refresh_s("7d") == 604_800 && script_refresh_s("168h") == 604_800 && script_refresh_s("10080m") == 604_800
+    for bad in ["8d", "169h", "999999d", "9999999h", "9999999s", "+5s", "1e3s"] { assert script_refresh_s(bad) == 0 }
+    let sc = parse_script_metadata(ScriptId { raw: 0 }, "/s/a.sh", "# @raycast.title A\n# @raycast.mode inline\n# @raycast.refreshTime 999999d\n")
+    assert sc.mode is .Compact && sc.inline_every_s == 0
+    assert row_from_script(sc, RowBuildFlags {}, RankReceipt {}).subtitle == "Runs only on Return · refresh time must be 10s to 7d"
+    assert parse_script_metadata(ScriptId { raw: 1 }, "/s/b.sh", "# @raycast.mode inline\n").inline_line == ""
+    // Even a value set past the range elsewhere is bounded when the next run is computed.
+    let cat = ScriptCatalog.new()
+    cat.items.push(parse_script_metadata(ScriptId { raw: 0 }, "/s/a.sh", "# @raycast.title A\n# @raycast.mode inline\n# @raycast.refreshTime 7d\n"))
+    cat.items[0].inline_ns = 5
+    cat.items[0].inline_every_s = 999999 * 86400
+    let ov = OverrideStore { pins: [], aliases: [], hidden: [] }
+    assert scripts_inline_due(cat, ov, 10).len() == 0
+    assert scripts_inline_due(cat, ov, 5 + SCRIPT_INLINE_MAX_S * 1_000_000_000) == [0]
+}
+
+test "only allowed inline scripts run by themselves: no question first, no required argument, shown, one run at a time" {
+    let cat = inline_test_cat()
+    let ov = OverrideStore { pins: [], aliases: [], hidden: [] }
+    assert scripts_inline_due(cat, ov, 5) == [0, 4]
+    cat.items[0].inline_ns = 5
+    cat.items[0].inline_run = .Auto(5)
+    // Still running: never a second copy, even after the interval; a lost result frees it after 120 s.
+    assert !(scripts_inline_due(cat, ov, 5 + 61_000_000_000).contains(0))
+    assert scripts_inline_due(cat, ov, 5 + SCRIPT_INLINE_LOST_NS).contains(0)
+    let res = ScriptCatalog.parse_result_wire("0\t4\t/s/s0.sh\tcharging\\n 87%  \\n\\n") ?? ScriptRunResult { exit_code: 1, mode: .Compact, path: "", output: "" }
+    assert scripts_inline_finish(mut cat, res)
+    assert cat.items[0].inline_run is .Idle && cat.items[0].inline_line == "87%"
+    assert !(scripts_inline_due(cat, ov, 6).contains(0)) && scripts_inline_due(cat, ov, 5 + 60_000_000_000).contains(0)
+    assert script_outcome(res, "Battery") is ScriptOutcome.StayHidden
+    assert row_from_script(cat.items[0], RowBuildFlags {}, RankReceipt {}).subtitle == "87%"
+    let bad = ScriptRunResult { exit_code: 2, mode: .Inline, path: "/s/s0.sh", output: "boom" }
+    assert scripts_inline_finish(mut cat, bad) && cat.items[0].inline_line == "Script error: boom"
+    assert !scripts_inline_finish(mut cat, ScriptRunResult { exit_code: 0, mode: .Compact, path: "/s/s1.sh", output: "x" })
+    // A hidden row never runs by itself.
+    let hidden = OverrideStore { pins: [], aliases: [], hidden: [] }
+    let _ = OverrideStore.hide(mut hidden, cat.items[4].uri_key)
+    assert !(scripts_inline_due(cat, hidden, 5).contains(4))
+}
+
+test "inline scripts run only while the launcher is open" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.catalog.scripts = inline_test_cat()
+        st.visible = false
+        app_scripts_inline_run(mut st, HostHandle { raw: 0 }, 5)
+        assert st.catalog.scripts.items[0].inline_ns == 0
+        assert scripts_inline_wait_ms(st, 30000, 5) == 30000
+        st.visible = true
+        assert scripts_inline_wait_ms(st, 30000, 5) == 1
+    }
+}
+
+test "an automatic and a manual run each hold their own mark and never run at once" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, false)
+        st.catalog.scripts = inline_test_cat()
+        st.visible = true
+        let ov = OverrideStore { pins: [], aliases: [], hidden: [] }
+        let sc = st.catalog.scripts.items[0].clone()
+        // A manual run blocks the automatic one until its result comes back.
+        assert app_inline_claim(mut st, sc, 5)
+        assert st.catalog.scripts.items[0].inline_run is .Manual
+        assert !(scripts_inline_due(st.catalog.scripts, ov, 6).contains(0))
+        assert !app_inline_claim(mut st, sc, 7)
+        let res = ScriptRunResult { exit_code: 0, mode: .Inline, path: "/s/s0.sh", output: "x" }
+        assert scripts_inline_finish(mut st.catalog.scripts, res)
+        assert scripts_inline_due(st.catalog.scripts, ov, 8).contains(0)
+        // An automatic run blocks a manual one; a manual run that did not start leaves no mark.
+        st.catalog.scripts.items[0].inline_run = .Auto(9)
+        assert !app_inline_claim(mut st, sc, 10)
+        assert st.catalog.scripts.items[0].inline_run is .Auto
+        scripts_inline_unclaim(mut st.catalog.scripts, "/s/s0.sh")
+        assert st.catalog.scripts.items[0].inline_run is .Auto
+        st.catalog.scripts.items[0].inline_run = .Idle
+        assert app_inline_claim(mut st, sc, 11)
+        scripts_inline_unclaim(mut st.catalog.scripts, "/s/s0.sh")
+        assert st.catalog.scripts.items[0].inline_run is .Idle
+    }
+}

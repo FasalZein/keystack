@@ -1,0 +1,176 @@
+namespace switchblade
+
+priv fn recipe_turn_manifest() -> str {
+    "schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'recipe.txt'\n[needs]\ninternet = ['api.example.org']\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n"
+}
+
+test "a recipe waits 120 ms after a key, needs its approval, and a revoked approval stops it before the helper starts" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-recipe-turn")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let st = test_launcher(.Root, false)
+            st.home = home.clone()
+            st.visible = true
+            st.rt.synthetic_catalog = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let manifest = "$tmp/switchblade.toml"
+            std.sys.Fs.write(manifest, std.bytes.of_str(recipe_turn_manifest()))?
+            std.sys.Fs.write("$tmp/recipe.txt", std.bytes.of_str("[open]\nfetch https://api.example.org/q={typed}\nrow {name}\n"))?
+            let parsed = parse_ext_manifest(recipe_turn_manifest(), true)
+            assert parsed.ok
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, manifest, "", "")
+            let cmd = st.catalog.exts.items[0].clone()
+            let pack = st.catalog.exts.packs[0].clone()
+            assert ext_script_file(pack.wasm_path) == "recipe.txt"
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 1)
+            assert st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL && !script_active(st.live.plugin)
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 2)
+            assert st.live.plugin.script is .Queued(.Query { .. })
+            // No helper here: the turn waits for the typing pause first, then reports the missing helper.
+            let started = std.sys.Clock.now()
+            script_run_at(host, mut st, mut vs, mut events, mut clip, "")
+            assert std.sys.Clock.now() - started >= SCRIPT_RECIPE_WAIT_NS
+            assert st.live.plugin.last_trap.is_some()
+            // Revoked between two keys: the next turn stops before the helper starts.
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 3)
+            assert st.live.plugin.script is .Queued(_)
+            assert ext_approval_revoke(home, shown.id)
+            st.query = "next"
+            app_plugin_on_query(mut st, host, 4)
+            script_run_at(host, mut st, mut vs, mut events, mut clip, "/nonexistent/keystack-js")
+            assert st.live.plugin.last_trap is .Some(trap) && trap.reason.contains("approval")
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+priv fn rt_recipe() -> str { "[s]\nfetch https://api.example.org/q?p={more}\neach items\n  row {name}\nend\nmore {next}\n" }
+
+/// A page as the engine makes it: ids row-1, row-2 ... on every page.
+priv fn rt_page(more: str, body: str) -> plugin.View {
+    let shown = recipe.cook(recipe.Ask { recipe: rt_recipe(), command: "s", more: more.clone(), answers: [recipe.Answer { body: body.clone() }] })
+    let .Show(view) = shown else { assert false; return plugin.detail("") }
+    view
+}
+
+priv fn rt_titles(st: LauncherState) -> str { std.text.join([it.title.clone() for it in st.live.plugin.flat_items], ",") }
+
+test "engine pages get ids of their own, one page per EndReached, the next only after new rows and a move" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let one = rt_page("", "{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"},{\"name\":\"c\"}],\"next\":\"2\"}")
+        let two = rt_page("2", "{\"items\":[{\"name\":\"d\"},{\"name\":\"e\"},{\"name\":\"f\"}],\"next\":\"3\"}")
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.mode = .Plugin
+        st.live.plugin.wasm_path = "/tmp/demo/recipe.txt"
+        st.live.plugin.script = .Idle
+        plugin_present_view(mut st, one, "")
+        st.selected = 2
+        recipe_end_reached(mut st)
+        assert st.live.plugin.script is .Queued(.Action { id, .. }) && id == "more:2"
+        st.live.plugin.script = .Idle
+        recipe_end_reached(mut st)
+        assert st.live.plugin.script is .Idle
+        let merged = recipe_append(st.live.plugin.view, two, "more:2")
+        plugin_present_view(mut st, merged, "row-3")
+        assert rt_titles(st) == "a,b,c,d,e,f" && st.selected == 2
+        assert recipe_more_id(st.live.plugin.view) == .Some("more:3")
+        // The same page again gives the same ids: nothing is added twice, and such a page ends the list.
+        let again = recipe_append(st.live.plugin.view, two, "more:2")
+        assert again is .List(l) && l.sections.len() == 1 && l.sections[0].items.len() == 6 && l.actions.is_empty()
+        // Not near the end yet; then near the end but not moved since the last ask: no request.
+        recipe_end_reached(mut st)
+        assert st.live.plugin.script is .Idle
+        st.selected = 4
+        recipe_end_reached(mut st)
+        assert st.live.plugin.script is .Queued(.Action { id, .. }) && id == "more:3"
+    }
+}
+
+test "a failed next page keeps the list and the chosen row and says so in one row that asks again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.mode = .Plugin
+        st.live.plugin.wasm_path = "/tmp/demo/recipe.txt"
+        st.live.plugin.script = .Idle
+        plugin_present_view(mut st, rt_page("", "{\"items\":[{\"name\":\"a\"},{\"name\":\"b\"}],\"next\":\"2\"}"), "")
+        st.selected = 1
+        recipe_end_reached(mut st)
+        st.live.plugin.script = .Idle
+        plugin_present_view(mut st, recipe_more_failed(st.live.plugin.view, "more:2"), "row-2")
+        assert rt_titles(st) == "a,b,More rows could not be loaded" && st.selected == 1
+        assert st.live.plugin.flat_items[2].actions == [plugin.action("more:2", "Try Again")]
+        // The failed page is not asked again by itself; trying again replaces the row with the page.
+        st.selected = 2
+        recipe_end_reached(mut st)
+        assert st.live.plugin.script is .Idle
+        let page = recipe_append(st.live.plugin.view, rt_page("2", "{\"items\":[{\"name\":\"c\"}]}"), "more:2")
+        plugin_present_view(mut st, page, "row-2")
+        assert rt_titles(st) == "a,b,c"
+    }
+}
+
+test "a more action that warns or asks is no page: when it fails nothing offers to send it again unasked" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-more-asks")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.visible = true
+            st.rt.synthetic_catalog = true
+            let raw = ext_script_manifest("demo")
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(raw))?
+            std.sys.Fs.write("$tmp/main.ts", std.bytes.of_str("function main(): View { return {kind:'list',items:[]}; }"))?
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(raw, true).manifest, .UserExt, "$tmp/switchblade.toml", "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return }
+            assert ext_approval_approve(st.home, pack, shown)
+            let cmd = st.catalog.exts.items[0].clone()
+            for guarded in [true, false] {
+                app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 1)
+                st.live.plugin.script = .Idle
+                let more = plugin.action("more:wipe", "Wipe", confirm: if guarded { "Wipe everything?" } else { "" })
+                plugin_present_view(mut st, plugin.list(items: [plugin.item("a", "A")], actions: [more]), "")
+                app_plugin_trigger_action(mut st, host, "more:wipe", "", "", 2)
+                assert st.live.plugin.pending_confirm.is_some() == guarded
+                if guarded { app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 3) }
+                assert st.live.plugin.script is .Queued(.Action { id, .. }) && id == "more:wipe"
+                // No helper there: the turn fails.
+                script_run_at(host, mut st, mut vs, mut events, mut clip, "/nonexistent/keystack-js")
+                if guarded {
+                    assert st.live.plugin.last_trap is .Some
+                    st.live.plugin.last_trap = .None
+                } else {
+                    assert st.live.plugin.last_trap is .None && rt_titles(st) == "A,More rows could not be loaded"
+                    st.selected = 1
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4)
+                    assert st.live.plugin.script is .Queued(.Action { id, .. }) && id == "more:wipe"
+                    app_plugin_close(mut st, host)
+                }
+            }
+            // Should the list's action warn by then, its second try warns too.
+            let warned = plugin.list(items: [plugin.item("a", "A")], actions: [plugin.action("more:wipe", "Wipe", confirm: "Wipe everything?")])
+            st.live.plugin.script = .Idle
+            plugin_present_view(mut st, recipe_more_failed(warned, "more:wipe"), "")
+            app_plugin_trigger_action(mut st, host, "more:wipe", RECIPE_MORE_FAILED, "", 5)
+            assert st.live.plugin.pending_confirm is .Some && st.live.plugin.script is .Idle
+        }
+    }
+}

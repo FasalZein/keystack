@@ -1,0 +1,163 @@
+/// The question about an older or a plain clipboard.tsv in place of the encrypted history,
+/// drawn by the existing question window. "Use it" takes the file;
+/// "Keep it aside" moves it with its pictures into a dated folder and starts a new history. Nothing is deleted.
+namespace switchblade
+
+priv fn clip_doubt_open(st: LauncherState) -> bool {
+    st.visible && st.mode is ViewMode.Clipboard && st.clipboard.unlock is .Doubt { .. } && !st.clipboard.doubt_hidden
+}
+
+priv fn clip_doubt_content(older: bool) -> DialogContent {
+    if older {
+        return DialogContent { title: "This clipboard history is older than the last saved one",
+            summary: "It may be a restored backup. Use it, or keep it aside and start a new history. Nothing is deleted.",
+            action: "Use it", cancel: "Keep it aside", symbol: "clock.arrow.circlepath" }
+    }
+    DialogContent { title: "Clipboard history is not encrypted",
+        summary: "An unencrypted clipboard.tsv is in place of the encrypted one. Use it (it will be encrypted), or keep it aside and start a new history. Nothing is deleted.",
+        action: "Use it", cancel: "Keep it aside", symbol: "lock.open" }
+}
+
+priv fn clip_doubt_older(st: LauncherState) -> bool {
+    st.clipboard.unlock is .Doubt { older: true, .. }
+}
+
+/// Escape closes the question without choosing; Return keeps the file aside; Cmd Return uses it.
+priv fn clip_doubt_key(mut st: LauncherState, key: u32, bits: u32) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !clip_doubt_open(st) { return false }
+    if key == KEY_ESCAPE && (bits & MOD_REPEAT) == 0 {
+        st.clipboard.doubt_hidden = true
+        st.dirty = true
+        return true
+    }
+    let dialog = ControlDialog.CancelFocused
+    match dialog.key(key, bits) {
+        .Pending => ()
+        .Cancel => clip_doubt_decide(mut st, false)
+        .Confirm => clip_doubt_decide(mut st, true)
+    }
+    true
+}
+
+priv fn clip_doubt_draw(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    let contrast = vs.more_contrast
+    let _ = control_dialog_draw(mut vs, .CancelFocused, clip_doubt_content(clip_doubt_older(st)), clip, contrast)
+}
+
+priv fn clip_doubt_click(mut st: LauncherState, pc: bool, x: f32, y: f32) needs { TextMeasure, AppServices, std.sys.Fs, std.sys.Clock } {
+    let layout = control_dialog_layout(clip_doubt_content(clip_doubt_older(st)), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+    if layout.cancel.contains(x, y) { clip_doubt_decide(mut st, false) }
+    else if layout.action.contains(x, y) { clip_doubt_decide(mut st, true) }
+}
+
+priv fn clip_doubt_elements(st: LauncherState, pc: bool, mut els: Vec<UiElement>) needs { TextMeasure } {
+    let content = clip_doubt_content(clip_doubt_older(st))
+    let layout = control_dialog_layout(content, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), pc)
+    els.push(UiElement { ref_id: "clip:doubt", label: content.title.clone(), value: content.summary.clone(), role: .ModalCard, rect: layout.rect, layer: 2 })
+    els.push(UiElement { ref_id: "clip:doubt:aside", label: content.cancel.clone(), role: .Button, rect: layout.cancel, shortcut: if pc { "Enter" } else { "Return" }, selected: true, layer: 3 })
+    els.push(UiElement { ref_id: "clip:doubt:use", label: content.action.clone(), role: .Button, rect: layout.action, shortcut: if pc { "Ctrl+Enter" } else { "Cmd+Return" }, layer: 3 })
+}
+
+priv const CLIP_ASIDE_PREFIX: str = "clipboard-aside-"
+priv const CLIP_ASIDE_PARTIAL: str = ".partial"
+priv const CLIP_ASIDE_DIR_MODE: u32 = 0o700
+
+priv fn clip_aside_pad2(v: i64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+/// Local date and time for a folder name, e.g. "2026-12-31 17.40.05" (no colons: Finder shows them as slashes).
+priv fn clip_aside_stamp(local_s: i64) -> str {
+    let days = local_s / 86400
+    let secs = local_s - days * 86400
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year-${clip_aside_pad2(month)}-${clip_aside_pad2(day)} ${clip_aside_pad2(secs / 3600)}.${clip_aside_pad2(secs / 60 % 60)}.${clip_aside_pad2(secs % 60)}"
+}
+
+/// One rename; false when it failed (the caller decides whether that matters).
+priv fn clip_aside_move(from: str, to: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.rename(from, to)).is_ok()
+}
+
+priv fn clip_aside_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+/// Moves clipboard.tsv and the clip-images folder together, by rename (names unchanged, so the pictures
+/// still open), into a new 0700 folder "clipboard-aside-<local date and time>" beside the history.
+/// The move runs in "<name>.partial" and is renamed at the end; clip_aside_recover finishes or undoes a
+/// half-done one. Nothing is deleted.
+priv fn clip_doubt_set_aside(home: str, local_s: i64) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    clip_aside_recover(home)
+    let data = host_data_dir(home)
+    let base = "$data/$CLIP_ASIDE_PREFIX${clip_aside_stamp(local_s)}"
+    let dest = base.clone()
+    let k: u64 = 1
+    while clip_aside_exists(dest) || clip_aside_exists("$dest$CLIP_ASIDE_PARTIAL") {
+        if k > 99 { return false }
+        dest = "$base-$k"
+        k += 1
+    }
+    let part = "$dest$CLIP_ASIDE_PARTIAL"
+    if !(try std.sys.Fs.create_dir_mode(part, CLIP_ASIDE_DIR_MODE)).is_ok() { return false }
+    let tsv = host_data_path(home, "clipboard.tsv")
+    let imgs = host_data_path(home, "clip-images")
+    let has_imgs = clip_aside_exists(imgs)
+    if has_imgs && !(try std.sys.Fs.rename(imgs, "$part/clip-images")).is_ok() { return false }
+    if !(try std.sys.Fs.rename(tsv, "$part/clipboard.tsv")).is_ok() {
+        if has_imgs && !clip_aside_move("$part/clip-images", imgs) { clip_aside_recover(home) }
+        return false
+    }
+    // Both are inside now; a failed last rename is finished by clip_aside_recover at the next start.
+    let _ = clip_aside_move(part, dest)
+    // Pictures copied meanwhile are stored into a fresh folder.
+    if has_imgs { let _ = (try std.sys.Fs.create_dir_mode(imgs, CLIP_ASIDE_DIR_MODE)).is_ok() }
+    true
+}
+
+/// A half-done move aside: with clipboard.tsv inside it is finished (renamed to its final name);
+/// without it the pictures go back where they were, unless something new is there (then it stays as it is).
+priv fn clip_aside_recover(home: str) needs { std.sys.Fs } {
+    if home.len() == 0 { return () }
+    let data = host_data_dir(home)
+    let imgs = host_data_path(home, "clip-images")
+    for e in (std.sys.Fs.list(data) ?? []) {
+        if !(e.kind is std.sys.FileKind.Dir) || !e.name.starts_with(CLIP_ASIDE_PREFIX) || !std.text.ends_with(e.name, CLIP_ASIDE_PARTIAL) { continue }
+        let part = "$data/${e.name}"
+        let dest = part[0..part.len() - CLIP_ASIDE_PARTIAL.len()].clone()
+        if clip_aside_exists("$part/clipboard.tsv") {
+            if !clip_aside_exists(dest) { let _ = clip_aside_move(part, dest) }
+        } else if clip_aside_exists("$part/clip-images") && !clip_aside_exists(imgs) {
+            let _ = clip_aside_move("$part/clip-images", imgs)
+        }
+    }
+}
+
+/// Carries out the choice, then reads the history again the way a start does and joins the copies made meanwhile.
+priv fn clip_doubt_decide(mut st: LauncherState, use_it: bool) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let .Doubt { older, file_gen } = st.clipboard.unlock else { return () }
+    let now = std.sys.Clock.now()
+    let done = if !use_it { clip_doubt_set_aside(st.home, now_epoch_s() + host_tz_offset_s()) }
+        else if older { clip_gen_store(st.home, file_gen) }
+        else { clip_migrate_marker_write(st.home, true) }
+    st.dirty = true
+    if !done {
+        app_set_toast(mut st, if use_it { "Couldn’t take this clipboard history · Try again" } else { "Couldn’t keep clipboard.tsv aside · Try again" }, now)
+        return ()
+    }
+    if !clip_unlock_begin(mut st.clipboard) { return () }
+    let ov = st.overrides.clone()
+    let (history, key, note) = clip_boot_load_and_recover(st.home, mut ov)
+    let answer = ClipUnlockAnswer { ticket: st.clipboard.unlock_ticket, history, key, note, encrypt: ov.clip_encrypt }
+    let _ = clip_unlock_apply(mut st, move answer)
+    app_set_toast(mut st, if use_it { "Clipboard history taken" } else { "Kept aside in a clipboard-aside folder · New history started" }, now)
+}

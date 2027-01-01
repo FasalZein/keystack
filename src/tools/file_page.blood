@@ -1,0 +1,181 @@
+/// Only the frame loop owns the child. A generation binds its output to one query and folder, even after re-entry in a single event batch.
+namespace switchblade
+
+pub struct FilePage {
+    pub run: ToolRun = ToolRun.new(.Bgrep)
+    pub generation: u64 = 0
+    pub query: str = ""
+    pub root: str = ""
+    pub regex: bool = false
+    pub hidden: bool = false
+    pub folder_edit: bool = false
+    pub errors_open: bool = false
+    pub fixture: Option<u64> = .None
+    pub announced: ToolPhase = ToolPhase.Idle
+    pub started: u64 = 0
+    pub elapsed: u64 = 0
+    pub preview: FilePreview = FilePreview {}
+    pub groups: Vec<FileGroup> = []
+    pub tree: FileTree = FileTree {}
+}
+
+pub struct FileGroup {
+    pub start: u64
+    pub count: u64
+    pub path: str
+}
+
+pub struct FilePreview {
+    pub path: str = ""
+    pub line: u64 = 0
+    pub first: u64 = 1
+    pub lines: Vec<str> = []
+    pub size: str = ""
+    pub modified: str = ""
+    pub folder: bool = false
+}
+
+priv fn file_title(tool: ToolId) -> str {
+    match tool { .Bgrep => "Search Text", .Bfd => "Find Files", .Bdu => "Disk Usage" }
+}
+
+priv fn file_home(st: LauncherState) -> str {
+    if st.is_live() { st_user_home(st) } else { "/demo" }
+}
+
+priv fn file_enter(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, tool: ToolId) needs { AppServices, std.sys.Clock } {
+    if screen_refused(mut st, .FileTools) { return }
+    let generation = st.files.generation + 1
+    let root = if st.is_live() { file_home(st) } else { "/demo/dev" }
+    st.files = FilePage { generation, root, run: ToolRun.new(tool) }
+    app_enter_mode(mut st, mut vs, host, ViewMode.FileTools)
+}
+
+priv fn file_path(bytes: Vec<u8>) -> str {
+    (try std.text.from_utf8_slice(bytes[0..bytes.len()])).ok() ?? ""
+}
+
+priv fn file_hit_path(hit: ToolHit) -> str {
+    match hit { .Grep { m } => file_path(m.path), .File { path } => file_path(path) }
+}
+
+priv fn file_line(p: FilePage, i: u64) -> u64 {
+    if i < p.run.hits.len() && p.run.hits[i] is ToolHit.Grep { m } { m.line } else { 0 }
+}
+
+priv fn file_selected(p: FilePage, i: u64) -> str {
+    if p.errors_open { return "" }
+    if p.run.du is .Some(d) && i < p.tree.visible.len() { return file_path(d.entries[p.tree.visible[i]].path) }
+    if i < p.run.hits.len() { file_hit_path(p.run.hits[i]) } else { "" }
+}
+
+priv fn file_short(path: str, root: str) -> str {
+    if path == root { return "~" }
+    if root.len() > 0 && (path.starts_with("$root/") || path.starts_with("$root\\")) { return "~${path[root.len()..path.len()]}" }
+    path.clone()
+}
+
+priv fn file_absolute(path: str) -> bool {
+    (path.starts_with("/") || windows_path_absolute(path)) && !path.contains("://") && !path.contains("\n") && !path.contains("\r")
+}
+
+priv fn file_request(p: FilePage) -> ToolRequest {
+    ToolRequest { tool: p.run.tool, root: p.root.clone(), query: p.query.clone(), literal: !p.regex, ignore_case: std.text.lower(p.query) == p.query, include_hidden: p.hidden }
+}
+
+priv fn file_cancel(mut p: FilePage) {
+    if p.run.phase == ToolPhase.Running { let _ = tool_step(mut p.run, ToolInput.Cancel) }
+}
+
+priv fn file_expand(raw: str, home: str) -> str {
+    if raw == "~" { return home.clone() }
+    if raw.starts_with("~/") || raw.starts_with("~\\") { return "$home${raw[1..raw.len()]}" }
+    raw.clone()
+}
+
+/// Clear the projection at the request boundary, not on first output. Duplicate refreshes are not new searches.
+priv fn file_refresh(mut st: LauncherState, force: bool, now: u64) {
+    if st.files.folder_edit { return () }
+    if !force && st.files.query == st.query { return () }
+    file_cancel(mut st.files)
+    let tool = st.files.run.tool
+    let root = if tool == ToolId.Bdu { file_expand(st.query, file_home(st)) } else if st.files.root.len() == 0 { file_home(st) } else { st.files.root.clone() }
+    st.files = FilePage { run: ToolRun.new(tool), generation: st.files.generation + 1, query: st.query.clone(), root, regex: st.files.regex, hidden: st.files.hidden, started: now }
+    st.selected = 0
+    st.scroll_y = 0.0
+    st.dirty = true
+    if st.query.len() == 0 { return () }
+    let _ = tool_step(mut st.files.run, ToolInput.Start)
+    if !file_absolute(st.files.root) {
+        let _ = tool_step(mut st.files.run, ToolInput.Lost { why: "Enter an absolute folder path or start with ~." })
+    } else if !st.is_live() {
+        file_demo(mut st.files, "")
+        file_project(mut st.files, 0)
+    }
+}
+
+priv fn file_project(mut p: FilePage, previous: u64) {
+    if p.run.tool == ToolId.Bgrep {
+        for i in previous..p.run.hits.len() {
+            let path = file_hit_path(p.run.hits[i])
+            let n = p.groups.len()
+            if n == 0 || p.groups[n - 1].path != path { p.groups.push(FileGroup { start: i, count: 1, path }) }
+            else { p.groups[n - 1].count += 1 }
+        }
+    }
+    if p.run.du is .Some(d) { p.tree = file_tree(d) }
+}
+
+priv fn file_current(st: LauncherState, generation: u64) -> bool {
+    st.mode is ViewMode.FileTools && st.visible && !st.should_quit && st.files.generation == generation && st.files.run.phase == ToolPhase.Running
+}
+
+/// Swap output (including parser state) rather than copy an ever-growing result set per tick.
+priv fn file_publish(mut st: LauncherState, mut session: ToolSession, generation: u64, previous: u64, now: u64) -> bool {
+    if !file_current(st, generation) { return false }
+    std.mem.swap(mut session.run, mut st.files.run)
+    file_project(mut st.files, previous)
+    st.files.elapsed = now - st.files.started
+    st.dirty = true
+    true
+}
+
+priv struct FileJob {
+    generation: u64
+    session: ToolSession
+}
+
+/// Run after the host event batch: edits, cancellation and hide win before any read.
+/// The page owns the accumulated parser state between frames; only the loop owns the pipe.
+priv fn file_frame(mut st: LauncherState, mut slot: Vec<FileJob>) needs { Tools, std.sys.Clock } {
+    let generation = st.files.generation
+    let active = st.is_live() && file_current(st, generation)
+    if slot.is_empty_linear() {
+        if !active || std.sys.Clock.now() < st.files.started + 120_000_000 { return () }
+        let session = Tools.start(file_request(st.files))
+        let _ = file_publish(mut st, mut session, generation, 0, std.sys.Clock.now())
+        slot.push_linear(move FileJob { generation, session })
+    }
+    let _ = try {
+        let job = slot.pop_linear()?
+        let current = active && job.generation == generation
+        if current && file_current(st, generation) {
+            let previous = st.files.run.hits.len()
+            std.mem.swap(mut job.session.run, mut st.files.run)
+            if Tools.pump(mut job.session) {
+                let _ = file_publish(mut st, mut job.session, generation, previous, std.sys.Clock.now())
+            } else { std.mem.swap(mut job.session.run, mut st.files.run) }
+        }
+        if current && file_current(st, generation) { slot.push_linear(move job) }
+        else { Tools.close(move job.session) }
+        true
+    } catch { NotFound {} => false }
+}
+
+priv fn file_wait(st: LauncherState, wait_ms: u64) -> u64 {
+    if st.mode is ViewMode.FileTools && st.visible && st.is_live() {
+        if st.dirty { return 0 }
+        if file_current(st, st.files.generation) { return std.num.min(wait_ms, 8) }
+    }
+    wait_ms
+}

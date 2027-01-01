@@ -1,0 +1,166 @@
+/// Apple Reminders has its own permissions, ids, list and save flow. It is never
+/// serialized in TimersState's local timer file or scheduled by the launcher.
+namespace switchblade
+
+pub struct AppleItem {
+    pub id: str
+    pub rev: str
+    pub list: str
+    pub title: str
+    pub due: str
+}
+
+pub enum ApplePhase {
+    Idle,
+    Fetching,
+    Browsing,
+    Review { query: str, wire: str, card: ScheduleResponse },
+}
+
+pub struct AppleDesk {
+    pub phase: ApplePhase = .Idle
+    pub lists: Vec<AgendaCalendar> = []
+    pub items: Vec<AppleItem> = []
+    pub card: ScheduleResponse = ScheduleResponse {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apple_query(q: str) -> bool {
+    q.len() >= 9 && (q.len() == 9 || q.byte(9) == ' ') && q[0..9].eq_ignore_ascii_case("reminders")
+}
+
+priv fn apple_list_name(desk: AppleDesk, id: str) -> str {
+    for list in desk.lists { if list.id == id { return list.name.clone() } }
+    "Unknown list"
+}
+
+priv fn apple_browse(mut desk: AppleDesk, note: str) {
+    let lines: Vec<str> = ["After reminders type add 1 pay rent friday 9am, edit 2 1 pay rent friday 9am or done 2"]
+    for i: u64 in 0..desk.lists.len() { lines.push("List ${i + 1} · ${desk.lists[i].name}") }
+    for i: u64 in 0..desk.items.len() {
+        let item = desk.items[i]
+        lines.push("${i + 1} · ${item.title} · ${apple_list_name(desk, item.list)} · ${item.due}")
+    }
+    if desk.items.len() == 0 { lines.push("No open reminders") }
+    desk.phase = .Browsing
+    desk.card = ScheduleResponse { choice: "tasks", headline: "Apple Reminders · $note", lines }
+}
+
+priv fn apple_decode(raw: str) -> AppleDesk {
+    let desk = AppleDesk {}
+    let note = "Open"
+    for line in std.text.split(raw, "\n") {
+        let f = std.text.split(line, "\t")
+        if f.len() == 2 && f[0] == "ERROR" {
+            desk.card = ScheduleResponse { headline: "Apple Reminders", lines: [f[1].clone()] }
+            return desk
+        }
+        if f.len() == 2 && f[0] == "NOTE" { note = f[1].clone() }
+        if f.len() == 3 && f[0] == "L" { desk.lists.push(AgendaCalendar { id: f[1].clone(), name: f[2].clone() }) }
+        if f.len() == 6 && f[0] == "R" {
+            desk.items.push(AppleItem { id: f[1].clone(), rev: f[2].clone(), list: f[3].clone(), title: f[4].clone(), due: f[5].clone() })
+        }
+    }
+    apple_browse(mut desk, note)
+    desk
+}
+
+priv fn apple_stage(desk: AppleDesk, q: str, now: i64, zone: i64, fmt: LocaleFormat) -> Option<ApplePhase> {
+    if q.len() > 512 || q != sched_sanitize_field(q) { return .None }
+    let words = cal_words(q)
+    let low = cal_lows(q, words)
+    if low.len() < 3 { return .None }
+    let op = low[1]
+    let index: u64 = if op == "add" { 2 } else { 3 }
+    let id = ""
+    let rev = ""
+    if op == "done" || op == "edit" {
+        let n = parse_u64(low[2]) ?? return .None
+        if n == 0 || n > desk.items.len() { return .None }
+        let item = desk.items[n - 1]
+        id = item.id.clone()
+        rev = item.rev.clone()
+        if op == "done" {
+            if low.len() != 3 { return .None }
+            let card = ScheduleResponse { choice: "apple", headline: "Complete Apple reminder?", lines: [item.title.clone(), apple_list_name(desk, item.list), item.due.clone()] }
+            return .Some(.Review { query: q.clone(), wire: "done\t$id\t$rev", card })
+        }
+    } else if op != "add" { return .None }
+    if words.len() <= index + 1 { return .None }
+    let which = parse_u64(low[index]) ?? return .None
+    if which == 0 || which > desk.lists.len() { return .None }
+    let list = desk.lists[which - 1]
+    let body = q[words[index + 1].0..q.len()]
+    let spans = CalSpans {}
+    let d = cal_parse_input(body, now, zone, mut spans) ?? return .None
+    if spans.date.end == 0 && spans.time.end == 0 { return .None }
+    if spans.invalid_time || spans.invalid_date || spans.duration.end > 0 || spans.repeats.end > 0 { return .None }
+    let day = days_from_civil(d.year, d.month, d.day)
+    let minute = if spans.time.end == 0 { 540 } else { (d.hour * 60 + d.minute).to_i64() }
+    let local = day * DT_DAY_S + minute * 60
+    if local <= now + zone { return .None }
+    let due = "${dt_long_date_in(day, fmt)} · ${dt_hm24(minute * 60)}"
+    let wire = "$op\t$id\t$rev\t${list.id}\t${d.title}\t$local\t$due"
+    let card = ScheduleResponse { choice: "apple", headline: "Apple Reminders · $op", lines: [d.title.clone(), list.name.clone(), due] }
+    .Some(.Review { query: q.clone(), wire, card })
+}
+
+priv fn apple_demo(desk: AppleDesk, wire: str) -> AppleDesk {
+    if wire == "list" && desk.lists.len() == 0 {
+        return apple_decode("L\twork\tWork\nL\thome\tHome\nR\tfirst\t1\twork\tOrder notebooks\tNo date\n")
+    }
+    let next = AppleDesk { lists: desk.lists.clone(), items: desk.items.clone() }
+    let f = std.text.split(wire, "\t")
+    if f.len() == 3 { next.items.retain(|it: AppleItem| -> bool { it.id != f[1] }) }
+    if f.len() == 7 {
+        let it = AppleItem { id: f[1].clone(), rev: "1", list: f[3].clone(), title: f[4].clone(), due: f[6].clone() }
+        if f[0] == "add" {
+            let id: u64 = 1
+            for old in next.items { id = std.num.max(id, (parse_u64(old.id) ?? 0) + 1) }
+            it.id = "$id"
+            next.items.push(it)
+        } else {
+            for i: u64 in 0..next.items.len() {
+                if next.items[i].id == f[1] { next.items[i] = it.clone() }
+            }
+        }
+    }
+    apple_browse(mut next, "Demo")
+    next
+}
+
+priv fn apple_submit(mut st: LauncherState, host: HostHandle, wire: str, now_ns: u64) needs { Calendar } {
+    if !st.is_live() { st.live.timers.apple = apple_demo(st.live.timers.apple, wire) }
+    else if Calendar.reminders_request(host, wire) {
+        st.live.timers.apple = AppleDesk { phase: .Fetching, card: ScheduleResponse { headline: "Waiting for Apple Reminders…" } }
+    } else { return app_set_toast(mut st, "Apple Reminders unavailable", now_ns) }
+    app_set_query_plain(mut st, "reminders")
+    st.dirty = true
+}
+
+priv fn apple_key(mut st: LauncherState, host: HostHandle, key: u32, mods: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    if !(st.mode is .Timers) || !apple_query(st.query) || st.overlay.actions.open { return false }
+    if key == KEY_DOWN || key == KEY_UP {
+        let p = st.live.timers.apple.card.page
+        if key == KEY_DOWN && (p + 1) * AGENDA_PAGE < st.live.timers.apple.card.lines.len() { st.live.timers.apple.card.page = p + 1 }
+        if key == KEY_UP && p > 0 { st.live.timers.apple.card.page = p - 1 }
+        st.dirty = true
+        return true
+    }
+    if key != KEY_RETURN { return mods.cmd && (key == 'k' || key == 'r' || key == KEY_BACKSPACE || (key >= '1' && key <= '6')) }
+    if !st.platform.is_macos() {
+        app_set_toast(mut st, "Apple Reminders needs macOS. Use Keystack reminders here.", now_ns)
+        return true
+    }
+    if st.live.timers.apple.phase is .Fetching { return true }
+    if st.query.len() == 9 || st.live.timers.apple.phase is .Idle {
+        apple_submit(mut st, host, "list", now_ns)
+    } else if mods.only_cmd() && st.live.timers.apple.phase is .Review { query, wire, .. } && query == st.query {
+        let request = wire.clone()
+        apple_submit(mut st, host, request, now_ns)
+    } else if apple_stage(st.live.timers.apple, st.query, now_epoch_s(), st.rt.tz_offset_s, st.rt.locale) is .Some(review) {
+        st.live.timers.apple.phase = review.clone()
+        st.dirty = true
+    } else { app_set_toast(mut st, "Check the reminder number, list and future due time", now_ns) }
+    true
+}

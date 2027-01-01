@@ -1,0 +1,632 @@
+/// Local control protocol for Keystack: request verbs, shared replies and live LauncherState dispatch.
+namespace switchblade
+
+@derive(std.Json) priv struct CtlReadinessWire { ready: bool, socket: str, pid: u32, mode: str, demo: bool, headless: bool, viewport: Vec<u32> }
+@derive(std.Json) priv struct CtlQuicklinkWire { keyword: str, name: str, url: str, symbol: str, app: str, @std.Json(omit_empty: true) label: str = "", takes_query: bool, builtin: bool }
+@derive(std.Json) priv struct CtlSnippetWire { keyword: str, name: str, content: str, symbol: str }
+@derive(std.Json) priv struct CtlRowWire { kind: str, title: str, subtitle: str, url: str, copy_text: str, key: str }
+@derive(std.Json) priv struct CtlActiveTabWire { found: bool, url: str, title: str, browser: str }
+
+pub fn ctl_ok_json(data_json: str) -> str {
+    "{\"ok\":true,\"data\":$data_json}"
+}
+
+priv fn ctl_ok_encode<T: std.Json>(val: T) -> str {
+    ctl_ok_json(std.json.encode<T>(val))
+}
+
+pub fn ctl_err_json(msg: str) -> str {
+    "{\"ok\":false,\"error\":${jstr(msg)}}"
+}
+
+/// True when `resp` carries a complete top-level `{"ok":true,...}` control envelope.
+priv fn ctl_response_is_ok(resp: str) -> bool {
+    let t = std.text.trim(resp)
+    if !std.text.starts_with(t, "{\"ok\":true") || !std.text.ends_with(t, "}") { return false }
+    match json_parse(t) {
+        .Some(v) => json_bool(v, "ok", false)
+        .None => false
+    }
+}
+
+/// Format the 1-line JSON readiness banner emitted on `stdout` once `--headless-daemon` binds its socket and renders frame 0.
+pub fn ctl_readiness_json(sock: str, pid: u32, mode: ViewMode, flags: SessionFlags) -> str {
+    std.json.encode<CtlReadinessWire>(CtlReadinessWire {
+        ready: true, socket: sock.clone(), pid, mode: ctl_mode_name(mode), demo: flags.demo, headless: flags.headless, viewport: [750, 460, 2],
+    })
+}
+
+priv fn ctl_mode_name(m: ViewMode) -> str { screen_part(m).canonical }
+
+/// Parse a `ViewMode` name or alias shared across CLI `--mode`, `ctl mode`, MCP, and `dev-session.tsv`.
+pub fn ViewMode.parse(raw: str) -> Option<ViewMode> {
+    match std.text.lower(std.text.trim(raw)) {
+        "root" | "main" | "home" => .Some(ViewMode.Root), "clipboard" | "clip" => .Some(ViewMode.Clipboard),
+        "gif" | "gifs" => .Some(ViewMode.Gif),
+        "speedtest" => .Some(ViewMode.Speedtest),
+        "emoji" => .Some(ViewMode.Emoji), "camera" | "cam" | "mirror" => .Some(ViewMode.Camera),
+        "processes" | "proc" | "procs" | "kill" => .Some(ViewMode.Processes), "weather" => .Some(ViewMode.Weather),
+        "dictionary" | "dict" | "define" | "thesaurus" | "etymology" | "etym" => .Some(ViewMode.Dictionary),
+        "timers" | "timer" | "countdown" => .Some(ViewMode.Timers), "tabs" | "tab" => .Some(ViewMode.Tabs),
+        "windows" | "window" | "win" | "switcher" => .Some(ViewMode.Windows),"menu_items" | "menu-items" | "menuitems" | "menus" | "menu" => .Some(ViewMode.MenuItems),
+        "calc-history" | "calc_history" | "calchistory" => .Some(ViewMode.CalcHistory),
+        "schedule" | "calendar" | "cal" => .Some(ViewMode.Schedule), "contacts" | "contact" | "people" | "addressbook" => .Some(ViewMode.Contacts), "monitor" | "system-monitor" | "system_monitor" | "sysmon" => .Some(ViewMode.SystemMonitor), "translate" | "translator" | "translation" => .Some(ViewMode.Translate), "chat" | "opencode" | "ask" => .Some(ViewMode.Chat),
+        "file-tools" => .Some(ViewMode.FileTools), "bookmarks" => .Some(ViewMode.Bookmarks),
+        "scratchpad" | "note" | "quick-note" | "quick_note" => .Some(ViewMode.Scratchpad),
+        "storage" | "disk" => .Some(ViewMode.Storage),
+        "widgets" | "widget" => .Some(ViewMode.Widgets), "audio" | "sound" | "volume" => .Some(ViewMode.Audio),
+        "bluetooth" | "bt" => .Some(ViewMode.Bluetooth),
+        "notes" => .Some(ViewMode.Notes),
+        "snippets" | "snippet" | "snip" => .Some(ViewMode.Snippets), "quicklinks" | "quicklink" | "ql" => .Some(ViewMode.Quicklinks),
+        "settings" | "prefs" | "preferences" => .Some(ViewMode.Settings),
+        "studio3d" | "3d" | "app-icon" | "app_icon" | "icon" => .Some(ViewMode.AppIcon),
+        "onboarding" | "welcome" | "tour" => .Some(ViewMode.Onboarding),
+        "plugin" | "plugins" => .Some(ViewMode.Plugin), _ => .None,
+    }
+}
+
+/// The control protocol's request verbs, parsed once from the JSON `op`.
+@derive(Eq, Copy)
+pub enum ControlOp {
+    Status, Inspect, Screenshot, LogsTail, Quit, Show, Hide, Pin, ReloadShaders, Reload, DevSet,
+    Mode, Toast, ActiveTab, Search, Run, OpenUrl, Commands,
+    QuicklinksList, QuicklinksAdd, QuicklinksRemove, QuicklinksSaveTab,
+    SnippetsList, SnippetsAdd, SnippetsRemove, Import, OpenCodeUrl, OpenCodePassword, AiModel,
+    ConfigList, ConfigGet, ConfigSet, ConfigReset, ExtReload, Unknown,
+}
+
+/// Map a control request's `op` string onto the verb it names; anything else is `Unknown`.
+priv fn control_parse_op(op: str) -> ControlOp {
+    match op {
+        "status" | "state" => ControlOp.Status, "inspect" | "tree" => ControlOp.Inspect,
+        "screenshot" => ControlOp.Screenshot, "logs.tail" | "logs" => ControlOp.LogsTail,
+        "quit" => ControlOp.Quit, "show" => ControlOp.Show, "hide" => ControlOp.Hide,
+        "pin" => ControlOp.Pin, "reload_shaders" | "reload-shaders" => ControlOp.ReloadShaders,
+        "reload" => ControlOp.Reload, "dev.set" => ControlOp.DevSet, "mode" => ControlOp.Mode,
+        "toast" => ControlOp.Toast, "active_tab" => ControlOp.ActiveTab, "search" => ControlOp.Search,
+        "run" => ControlOp.Run, "open_url" | "open-url" | "open" => ControlOp.OpenUrl,
+        "commands" => ControlOp.Commands, "quicklinks.list" => ControlOp.QuicklinksList,
+        "quicklinks.add" => ControlOp.QuicklinksAdd, "quicklinks.remove" => ControlOp.QuicklinksRemove,
+        "quicklinks.save_tab" => ControlOp.QuicklinksSaveTab, "snippets.list" => ControlOp.SnippetsList,
+        "snippets.add" => ControlOp.SnippetsAdd, "snippets.remove" => ControlOp.SnippetsRemove,
+        "import" => ControlOp.Import, "ext_reload" => ControlOp.ExtReload,
+        "config.list" => ControlOp.ConfigList, "config.get" => ControlOp.ConfigGet,
+        "config.set" => ControlOp.ConfigSet, "config.reset" => ControlOp.ConfigReset,
+        "ai_model" | "ai-model" => ControlOp.AiModel,
+        "opencode_url" | "opencode-url" | "opencode.url" => ControlOp.OpenCodeUrl,
+        "opencode_password" | "opencode-password" | "opencode.password" => ControlOp.OpenCodePassword,
+        _ => ControlOp.Unknown,
+    }
+}
+
+priv fn ctl_quicklink_wire(link: Quicklink) -> CtlQuicklinkWire {
+    CtlQuicklinkWire {
+        keyword: link.keyword.clone(), name: link.name.clone(), url: link.url.clone(),
+        symbol: link.symbol.clone(), app: link.app.clone(), label: link.label.clone(), takes_query: quicklink_takes_query(link), builtin: quicklink_is_builtin(link.keyword_lower),
+    }
+}
+
+priv fn ctl_quicklinks_list_json(links: Vec<Quicklink>) -> str {
+    let out: Vec<CtlQuicklinkWire> = Vec.with_capacity(links.len())
+    for l in links { out.push(ctl_quicklink_wire(l)) }
+    std.json.encode<Vec<CtlQuicklinkWire>>(out)
+}
+
+priv fn ctl_snippet_wire(s: Snippet) -> CtlSnippetWire {
+    CtlSnippetWire { keyword: s.keyword.clone(), name: s.name.clone(), content: s.content.clone(), symbol: s.symbol.clone() }
+}
+
+priv fn ctl_snippets_list_json(store: SnippetStore) -> str {
+    let out: Vec<CtlSnippetWire> = Vec.with_capacity(store.items.len())
+    for s in store.items { out.push(ctl_snippet_wire(s)) }
+    std.json.encode<Vec<CtlSnippetWire>>(out)
+}
+
+priv fn ctl_row_kind_name(k: DisplayRowKind) -> str {
+    match k {
+        DisplayRowKind.App => "app", DisplayRowKind.Entry => "file", DisplayRowKind.Command => "command",
+        DisplayRowKind.Pane => "settings_pane", DisplayRowKind.Quicklink => "quicklink",
+        DisplayRowKind.Snippet => "snippet", DisplayRowKind.Script => "script",
+        DisplayRowKind.Extension => "extension", DisplayRowKind.Calc => "calculator",
+        DisplayRowKind.Convert => "convert", DisplayRowKind.Stock => "stock",
+        DisplayRowKind.DateTime => "datetime", DisplayRowKind.Dictionary => "dictionary",
+        DisplayRowKind.Timer => "timer", DisplayRowKind.BrowserTab => "tab", DisplayRowKind.Bookmark => "bookmark",
+        DisplayRowKind.SshHost => "ssh_host", DisplayRowKind.RecentProject => "recent_project",
+        DisplayRowKind.Color => "color", DisplayRowKind.Process => "process",
+        DisplayRowKind.Emoji => "emoji", DisplayRowKind.Clipboard => "clipboard",
+        DisplayRowKind.Transform => "transform", DisplayRowKind.OpenCodeSession => "opencode_session", DisplayRowKind.Contact => "contact",
+        DisplayRowKind.CalendarCreate => "calendar_create",
+        DisplayRowKind.PluginInline => "plugin_inline",
+    }
+}
+
+priv fn ctl_rows_json(rows: Vec<DisplayRow>) -> str {
+    let out: Vec<CtlRowWire> = Vec.with_capacity(rows.len())
+    let win = std.os.windows()
+    for r in rows {
+        let is_path_row = r.kind is DisplayRowKind.Entry || r.kind is DisplayRowKind.App || r.kind is DisplayRowKind.Script || (r.kind is DisplayRowKind.Command && r.uri_key == DIRECT_PATH_URI_KEY)
+        let copy_text = if r.sensitive && random_can_repeat(r) { "" } else if win && is_path_row { win_normalize_fs_path(r.copy_text) } else { r.copy_text.clone() }
+        let key = if r.uri_key.len() > 0 {
+            r.uri_key.clone()
+        } else if r.kind is DisplayRowKind.Quicklink {
+            r.quicklink_key.clone()
+        } else {
+            ""
+        }
+        out.push(CtlRowWire {
+            kind: ctl_row_kind_name(r.kind), title: if r.uri_key == NOTE_URI { "Quick Notes" } else { r.title.clone() }, subtitle: r.subtitle.clone(),
+            url: r.url.clone(), copy_text, key,
+        })
+    }
+    std.json.encode<Vec<CtlRowWire>>(out)
+}
+
+priv fn ctl_active_tab_wire(tab: Option<ActiveBrowserTab>) -> CtlActiveTabWire {
+    match tab {
+        .Some(t) => CtlActiveTabWire { found: true, url: t.url.clone(), title: t.title.clone(), browser: t.browser.clone() }
+        .None => CtlActiveTabWire { found: false, url: "", title: "", browser: "" }
+    }
+}
+
+priv fn ctl_find_quicklink(links: Vec<Quicklink>, kw: str) -> Option<Quicklink> {
+    let idx = quicklink_named_idx(links, std.text.trim(kw)) ?? return .None
+    .Some(links[idx].clone())
+}
+
+
+priv fn ctl_ok_saved_quicklink(links: Vec<Quicklink>, kw: str) -> str {
+    match ctl_find_quicklink(links, kw) {
+        .Some(saved) => ctl_ok_encode(ctl_quicklink_wire(saved))
+        .None => ctl_ok_json("{\"saved\":true}")
+    }
+}
+
+priv fn ctl_ok_saved_snippet(store: SnippetStore, id: SnippetId) -> str {
+    match SnippetStore.index_of(store, id) {
+        .Some(idx) => ctl_ok_encode(ctl_snippet_wire(store.items[idx]))
+        .None => ctl_ok_json("{\"saved\":true}")
+    }
+}
+
+priv struct CtlQuicklinkMutation {
+    ok: bool = false
+    reply: str = ""
+    next: Vec<Quicklink> = []
+    select_kw: str = ""
+    toast_kw: str = ""
+    removed_kw: str = ""
+    renamed: Option<(str, str)> = Option<(str, str)>.None
+}
+
+priv fn ctl_opt_str(req: std.json.Value, key: str, fallback: str) -> str {
+    match json_get(req, key) {
+        .Some(std.json.Value.Str { value }) => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn ctl_mutate_quicklinks(
+    links: Vec<Quicklink>,
+    op: ControlOp,
+    req: std.json.Value,
+    home: str,
+    persist: bool,
+    host: HostHandle,
+    mode: RunMode,
+) -> CtlQuicklinkMutation needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let renamed: Option<(str, str)> = .None
+    let removed_kw: str = ""
+    let (next, select_kw, toast_kw, reply) = match op {
+        ControlOp.QuicklinksAdd => {
+            let kw = json_str(req, "keyword")
+            let orig = json_str(req, "orig_keyword")
+            let prev = if std.text.trim(orig).len() > 0 { ctl_find_quicklink(links, orig) } else { Option<Quicklink>.None }
+            let (nm_in, sym_in, app_in, lbl_in, tags_in) = match prev {
+                .Some(old) => (
+                    ctl_opt_str(req, "name", old.name),
+                    ctl_opt_str(req, "symbol", old.symbol),
+                    ctl_opt_str(req, "app", old.app),
+                    ctl_opt_str(req, "label", old.label),
+                    ctl_opt_str(req, "tags", old.tags),
+                )
+                .None => (json_str(req, "name"), json_str(req, "symbol"), json_str(req, "app"), json_str(req, "label"), json_str(req, "tags"))
+            }
+            let orig_kw = match prev { .Some(old) => old.keyword.clone(), .None => orig.clone() }
+            let nm = if std.text.trim(nm_in).len() > 0 { nm_in } else { kw.clone() }
+            if ctl_quicklink_taken(links, orig_kw, kw) { return CtlQuicklinkMutation { reply: ctl_taken_err(kw) } }
+            let (nx, err) = quicklinks_upsert(links, orig_kw, QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: json_str(req, "url"), symbol: sym_in, app: app_in, label: lbl_in, tags: tags_in })
+            if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
+            if prev is .Some { renamed = quicklink_rename_pair(orig_kw, kw) }
+            let rep = if prev is .Some { ctl_ok_updated_quicklink(nx, kw, req) } else { ctl_ok_saved_quicklink(nx, kw) }
+            (nx, kw, "", rep)
+        }
+        ControlOp.QuicklinksRemove => {
+            let kw = json_trimmed(req, "keyword")
+            if kw.len() == 0 { return CtlQuicklinkMutation { reply: ctl_err_json("keyword is required") } }
+            let .Some(found) = ctl_find_quicklink(links, kw) else {
+                return CtlQuicklinkMutation { reply: ctl_err_json("quicklink not found: $kw") }
+            }
+            removed_kw = ctl_trash_quicklink(home, links, found.keyword, persist) ?? return CtlQuicklinkMutation { reply: ctl_err_json("could not move the quicklink to the Trash") }
+            (quicklinks_delete(links, found.keyword), "", "", ctl_ok_json("{\"removed\":${jstr(kw)}}"))
+        }
+        ControlOp.QuicklinksSaveTab => {
+            let tab = host_read_active_browser_tab(host, mode) ?? return CtlQuicklinkMutation { reply: ctl_err_json("no active browser tab found") }
+            let (sug_kw, sug_nm, sug_url, sug_sym) = quicklink_suggest_from_page(tab.url, tab.title, links)
+            let kw_in = json_trimmed(req, "keyword")
+            let nm_in = json_trimmed(req, "name")
+            let kw = if kw_in.len() > 0 { kw_in } else { sug_kw }
+            let nm = if nm_in.len() > 0 { nm_in } else { sug_nm }
+            if ctl_quicklink_taken(links, "", kw) { return CtlQuicklinkMutation { reply: ctl_taken_err(kw) } }
+            let (nx, err) = quicklinks_upsert(links, "", QuicklinkInput { keyword: kw.clone(), name: nm.clone(), url: sug_url.clone(), symbol: sug_sym.clone(), app: "" })
+            if err.len() > 0 { return CtlQuicklinkMutation { reply: ctl_err_json(err) } }
+            let rep = ctl_ok_saved_quicklink(nx, kw)
+            (nx, kw.clone(), kw, rep)
+        }
+        _ => return CtlQuicklinkMutation { reply: ctl_err_json("unsupported quicklink mutation") }
+    }
+    if persist && !save_quicklink_change(home, links, next) {
+        return CtlQuicklinkMutation { reply: ctl_err_json("failed to persist quicklinks") }
+    }
+    CtlQuicklinkMutation { ok: true, reply, next, select_kw, toast_kw, removed_kw, renamed }
+}
+
+/// Switch to `raw_mode` (any `ViewMode` alias or onboarding step), returning its canonical mode name.
+priv fn ctl_enter_named_mode(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw_mode: str,
+    reveal: bool,
+    now_ns: u64,
+) -> Option<str> needs { AppServices, std.sys.Clock } {
+    let low = std.text.lower(std.text.trim(raw_mode))
+    if onb_parse_mode_step(low) is .Some(step) {
+        if reveal && !st.visible { app_summon_mode(mut st, mut vs, host, ViewMode.Onboarding, now_ns) }
+        else { app_enter_mode(mut st, mut vs, host, ViewMode.Onboarding) }
+        app_onboarding_go(mut st, step)
+        .Some("onboarding")
+    } else {
+        let m = ViewMode.parse(raw_mode) ?? return .None
+        if reveal && !st.visible { app_summon_mode(mut st, mut vs, host, m, now_ns) }
+        else { app_enter_mode(mut st, mut vs, host, m) }
+        if dict_tab_for_mode_alias(low) is .Some(tab) { app_dict_select_tab(mut st, tab) }
+        .Some(ctl_mode_name(st.mode))
+    }
+}
+
+priv fn ctl_search_limit(req: std.json.Value) -> u64 {
+    let raw = json_u64(req, "limit", 10)
+    if raw == 0 { 10 } else if raw > 50 { 50 } else { raw }
+}
+
+priv fn ctl_find_exact_cmd(cmds: Vec<SystemCmd>, query: str) -> Option<(CmdId, bool)> {
+    let low = std.text.lower(std.text.trim(query))
+    for i: u64 in 0..cmds.len() {
+        let c = cmds[i]
+        let by_slug = cmd_key_matches(std.text.lower(c.slug), low)
+        if by_slug || c.title_lower == low || (low == "keystack window (preview)" && c.action is .OpenSettings) || (low == "welcome tour" && c.action is .OpenOnboarding) {
+            return .Some((CmdId { raw: i.to_u32() }, by_slug))
+        }
+    }
+    .None
+}
+
+priv fn ctl_live_root_rows(st: LauncherState, q: str, limit: u64, for_run: bool) -> Vec<DisplayRow> needs { Lookup, std.sys.Clock, std.sys.Random } {
+    let now_s = now_epoch_s()
+    let allow_priv = !st.redacts_private()
+    let memo = if allow_priv { st.input.dt_memo.clone() } else { DevToolMemo {} }
+    dt_sync_memo(mut memo, q)
+    let ctx = RootQueryContext { shell_rows: [], ..app_build_root_query_ctx(st, q, SearchScope.Root, limit, now_s, memo) } // `> command` rows: never to ctl or MCP
+    if !allow_priv {
+        ctx.context_sel = ""
+        if fact_phrase(std.text.trim(q)) is .Some(fact) && (fact is .Ip | .Hostname) { ctx.fact_value = "" }
+    }
+    // Search without --allow-private builds only from sources that are never private; run builds
+    // everything so its caller can refuse a private top row instead of running the next one.
+    let rows = if allow_priv {
+        build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, st.catalog.snippets.items, st.catalog.scripts.items, st.live.procs, st.catalog.panes, st.live.oc_sessions, st.catalog.exts.items, st.catalog.exts.units, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx)
+    } else if for_run {
+        build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, [], st.catalog.scripts.items, st.live.procs, st.catalog.panes, [], st.catalog.exts.items, st.catalog.exts.units, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx)
+    } else {
+        ctl_public_rows(build_root_rows_borrowed(st.catalog.cat, SearchIndex.from_entries([]), st.catalog.cmds, st.catalog.emojis, [], [], [], st.live.procs, st.catalog.panes, [], st.catalog.exts.items, st.catalog.exts.units, st.live.rates.table, st.catalog.usage, st.overrides, q, SearchScope.Root, ctx))
+    }
+    if allow_priv && !for_run && !finish_scope_rows(mut rows, st.clipboard, q, now_s, limit) {
+        inject_root_clipboard_hits(mut rows, st.clipboard, root_clips_on(st.overrides), q, now_s, limit)
+        inject_root_contact_hits(mut rows, st.live.contacts, root_contacts_on(st.overrides), st.platform, q, limit)
+        if firefox_root_enabled(st) { inject_root_bookmark_hits(mut rows, st.live.firefox_bookmarks, st.catalog.usage, q, now_s, limit) }
+        inject_root_ssh_hits(mut rows, st.live.ssh_hosts, st.catalog.usage, q, now_s, limit)
+        inject_root_project_hits(mut rows, st.live.projects, st.catalog.usage, q, now_s, limit)
+    }
+    rows
+}
+
+priv fn ctl_run_reply_json(row: DisplayRow, visible: bool) -> str {
+    let kind = if (row.kind is DisplayRowKind.App) && (row.app_lifecycle is .Some) {
+        "app_lifecycle"
+    } else {
+        ctl_row_kind_name(row.kind)
+    }
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"ran\":${jstr(row.title)},\"kind\":${jstr(kind)}")
+    if row.uri_key.len() > 0 { out.push_str(",\"key\":${jstr(row.uri_key)}") }
+    if row.url.len() > 0 { out.push_str(",\"url\":${jstr(row.url)}") }
+    if (row.kind is DisplayRowKind.OpenCodeSession) && row.copy_text.len() > 0 {
+        out.push_str(",\"session_id\":${jstr(row.copy_text)}")
+    }
+    out.push_str(",\"visible\":${jbool(visible)}}")
+    ctl_ok_json(bytes_into_str(out))
+}
+
+/// Inspect and screenshot encode buffers but do not present a frame to the user.
+priv fn ctl_encode_preview(mut st: LauncherState, mut vs: LauncherViewState, now_ns: u64) needs { TextMeasure, std.sys.Clock } {
+    let exposure = vs.confirm_exposure
+    let sight = vs.ai_sight.clone()
+    let review = vs.ai_review
+    app_encode_frame(mut st, mut vs, now_ns)
+    vs.confirm_exposure = exposure
+    vs.ai_sight = sight
+    vs.ai_review = review
+}
+
+priv fn ctl_link_op(op: ControlOp) -> bool {
+    op is .QuicklinksList | .QuicklinksAdd | .QuicklinksRemove | .QuicklinksSaveTab
+}
+
+/// Dispatch one JSON control request against the live running `LauncherState`.
+priv fn ctl_dispatch_live(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    raw_json: str,
+    now_ns: u64,
+) -> str needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let req = json_parse(raw_json) ?? return ctl_err_json("invalid json request")
+    let op_str = json_str(req, "op")
+    if clean_busy(st) { return ctl_err_json("Finish the current Storage question first.") }
+    if op_str == "storage.review" { return clean_stage(mut st, raw_json) }
+    if op_str == "mcp.extension" { return source_control(mut st, req, now_ns) }
+    let parsed_op = control_parse_op(op_str)
+    if (parsed_op is .SnippetsList | .SnippetsAdd | .SnippetsRemove) && screen_off(st.overrides.parts, .Snippets) { return ctl_err_json("Snippets is turned off") }
+    if ctl_link_op(parsed_op) && screen_off(st.overrides.parts, .Quicklinks) { return ctl_err_json("Quicklinks is turned off") }
+    if ctl_privacy_refusal(parsed_op, st.redacts_private(), true) is .Some(msg) { return ctl_err_json(msg) }
+    match parsed_op {
+        ControlOp.Status => {
+            let mode = ctl_mode_name(st.mode)
+            let summon = summon_hotkey_status_slug(st)
+            ctl_ok_json("{\"running\":true,\"version\":${jstr(SWITCHBLADE_VERSION)},\"channel\":${jstr(SWITCHBLADE_BUILD_CHANNEL)},\"socket\":${jstr(st.rt.ctl_sock)},\"demo\":${jbool(st.demo)},\"headless\":${jbool(st.headless)},\"visible\":${jbool(st.visible)},\"pinned\":${jbool(st.rt.pin_dev)},\"shader_reload_gen\":${st.rt.dev_session.ui_watch.reload_gen},\"mode\":${jstr(mode)},\"summon_hotkey\":${jstr(summon)},\"summon_hotkey_bound\":${jbool(st.panel.active_hotkey_registered)},\"quicklinks\":${st.catalog.quicklinks.len()},\"snippets\":${st.catalog.snippets.items.len()},\"apps\":${st.catalog.cat.apps.len()},\"files\":${SearchIndex.len(st.idx)},\"clipboard_count\":${st.clipboard.items.len()}}")
+        }
+        ControlOp.Inspect => {
+            let m_opt = json_trimmed(req, "mode")
+            if disabled_mode(st.overrides.parts, m_opt) is .Some(reason) { return ctl_err_json(reason) }
+            if !ask_on(st.overrides) && ViewMode.parse(m_opt) is .Some(ViewMode.Chat) { return ctl_err_json(OC_DISABLED_TOAST) }
+            if m_opt.len() > 0 && (ctl_enter_named_mode(mut st, mut vs, host, m_opt, false, now_ns) is .None) {
+                return ctl_err_json("unknown mode: $m_opt")
+            }
+            host_sync_glyphs(host, st, mut vs)
+            if st.dirty || !st.visible { ctl_encode_preview(mut st, mut vs, now_ns) }
+            let snap = build_ui_snapshot(st, vs)
+            ctl_ok_json(ui_snapshot_json(snap))
+        }
+        ControlOp.Screenshot => {
+            let path = json_trimmed(req, "path")
+            if path.len() == 0 { return ctl_err_json("path is required") }
+            let redact = st.redacts_private()
+            if redact && (ui_mode_redacts(st) || root_has_private_row(st) || st.query.len() > 0 || st.overlay.paste_deck.open || template_form_open(st) || script_output_open(st) || root_has_staged_create_event(st) || st.overlay.dev_inspect.open) {
+                return ctl_err_json(PRIVACY_GATE_MSG)
+            }
+            let masked_root_clip = redact && (st.mode is ViewMode.Root || st.mode is ViewMode.Widgets)
+            let saved_widgets: Vec<ActiveWidget> = if masked_root_clip { st.live.root_widgets.clone() } else { [] }
+            if masked_root_clip {
+                for wi in 0..st.live.root_widgets.len() {
+                    let wk = st.live.root_widgets[wi].kind
+                    if ui_widget_redacts(wk) {
+                        // Replace the entire private card, including its timer, image and live trail.
+                        st.live.root_widgets[wi] = ActiveWidget { kind: wk, symbol: widget_kind_symbol(wk), title: REDACTED_CLIP, detail: REDACTED_CLIP }
+                    }
+                }
+            }
+            let saved_toast = if redact && st.overlay.toast.len() > 0 { st.overlay.toast.clone() } else { "" }
+            if saved_toast.len() > 0 { st.overlay.toast = REDACTED_CLIP }
+            host_weather_sync(host, mut st, now_ns)
+            host_sync_glyphs(host, st, mut vs)
+            ctl_encode_preview(mut st, mut vs, now_ns)
+            if !host_sync_large_tiles(host, mut vs) { ctl_encode_preview(mut st, mut vs, now_ns) }
+            let snap = build_ui_snapshot(st, vs)
+            let ok = host_render_screenshot(host, mut vs.buffers, mut vs.icons, mut vs.text, path)
+            if masked_root_clip { st.live.root_widgets = saved_widgets }
+            if saved_toast.len() > 0 { st.overlay.toast = saved_toast }
+            st.dirty = true
+            if !ok {
+                ctl_err_json("failed to save screenshot: $path")
+            } else {
+                let png = std.sys.Fs.read(path) ?? []
+                let (w, h) = ctl_png_dimensions(png) ?? (1500, 920)
+                ctl_ok_json("{\"path\":${jstr(path)},\"w\":${w},\"h\":${h},\"quads\":${snap.stats.quads},\"icons\":${snap.stats.icons},\"text_runs\":${snap.stats.text_runs},\"warnings\":${ui_warnings_json(snap.audit_warnings)}}")
+            }
+        }
+        ControlOp.LogsTail => {
+            let lim_raw = json_u64(req, "limit", 50)
+            let limit: u64 = if lim_raw == 0 { 50 } else { lim_raw }
+            let out = log_ring_json(st.logs, limit)
+            if json_bool(req, "clear", false) { LogRing.clear(mut st.logs) }
+            ctl_ok_json(out)
+        }
+        ControlOp.Quit => {
+            if background_quit_reason(st, host) is .Some(reason) { return ctl_err_json(reason) }
+            st.should_quit = true
+            ctl_ok_json("{\"quitting\":true}")
+        }
+        ControlOp.Show => {
+            if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            ctl_ok_json("{\"visible\":true}")
+        }
+        ControlOp.Hide => {
+            if st.visible { app_hide(mut st, host) }
+            ctl_ok_json("{\"visible\":false}")
+        }
+        ControlOp.Pin => ctl_apply_pin(mut st, json_str(req, "mode"), now_ns),
+        ControlOp.Reload => ctl_err_json("reload requires the resident dev host"),
+        ControlOp.ExtReload => match app_extension_refresh(mut st, host, json_str(req, "id")) {
+            .Ok(message) => ctl_ok_json("{\"message\":${jstr(message)}}")
+            .Err(reason) => ctl_err_json(reason)
+        }
+        ControlOp.ReloadShaders => ctl_apply_reload_shaders(mut st, host, json_str(req, "dir")),
+        ControlOp.DevSet => ctl_apply_dev_set(mut st, mut vs, host, req),
+        ControlOp.Mode => {
+            let mname = json_str(req, "mode")
+            if disabled_mode(st.overrides.parts, mname) is .Some(reason) { return ctl_err_json(reason) }
+            if !ask_on(st.overrides) && ViewMode.parse(mname) is .Some(ViewMode.Chat) { return ctl_err_json(OC_DISABLED_TOAST) }
+            match ctl_enter_named_mode(mut st, mut vs, host, mname, json_bool(req, "reveal", false), now_ns) {
+                .None => ctl_err_json("unknown mode: $mname")
+                .Some(canonical) => ctl_ok_json("{\"mode\":${jstr(canonical)},\"visible\":${jbool(st.visible)}}")
+            }
+        }
+        ControlOp.Toast => {
+            let msg = json_trimmed(req, "message")
+            if msg.len() == 0 { return ctl_err_json("message is required") }
+            if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            app_show_from(mut st, CTL_SENDER, msg, now_ns)
+            ctl_ok_json("{\"toast\":${jstr(msg)},\"visible\":${jbool(st.visible)}}")
+        }
+        ControlOp.ActiveTab => ctl_ok_encode(ctl_active_tab_wire(host_read_active_browser_tab(host, st.run_mode()))),
+        ControlOp.Search => {
+            let q = json_str(req, "query")
+            if !st.redacts_private() { let _ = app_clip_prune_expired(mut st, now_epoch_s()) }
+            app_prepare_root_sources(mut st, host, q, now_ns)
+            ctl_search_reply(ctl_rows_json(ctl_live_root_rows(st, q, ctl_search_limit(req), false)), st.redacts_private())
+        }
+        ControlOp.Run => {
+            let target = json_trimmed(req, "command")
+            let q_target = if target.len() > 0 { target } else { json_trimmed(req, "query") }
+            if q_target.len() == 0 { return ctl_err_json("command or query is required") }
+            let low = std.text.lower(q_target)
+            if part_result_off(st.overrides.parts, low) { return ctl_err_json("This result source is turned off") }
+            if shell_typed(q_target) is .Some(_) && shell_allowed(st.overrides.parts, st.overrides.shell_on) { return ctl_err_json(SHELL_KEY_ONLY) }
+            if st.overrides.off_commands.lookup(low) is .Some(title) { return ctl_err_json("$title is turned off") }
+            let audio = audio_is_cmd_slug(low) || (st.platform.is_macos() && (low.starts_with("input: ") || low.starts_with("output: ")))
+            if device_part_off(st.overrides.parts, low) is .Some(title) { return ctl_err_json("$title is turned off") }
+            if audio && !root_audio_on(st.overrides.parts) { return ctl_err_json("Audio devices is turned off") }
+            if audio && st.platform.is_macos() && st.is_live() {
+                app_audio_reload(mut st)
+                if st.mode is ViewMode.Root {
+                    let keep_uri = root_selected_uri(st)
+                    app_refresh_root_selection(mut st, host, keep_uri)
+                }
+            }
+            let resolved: Option<(DisplayRow, str)> = if ctl_find_exact_cmd(st.catalog.cmds, q_target) is .Some((cid, by_slug)) {
+                let c = st.catalog.cmds[cid.raw.to_u64()]
+                if st.overrides.off_commands.lookup(c.slug) is .Some(title) { return ctl_err_json("$title is turned off") }
+                if oc_command_off(st.overrides, c.slug) { return ctl_err_json(OC_DISABLED_TOAST) }
+                let row = row_from_cmd_rc(st.catalog.cmds, cid, OverrideStore.is_pinned(st.overrides, c.slug), RankReceipt {})
+                .Some((row, if by_slug { "" } else { q_target.clone() }))
+            } else if audio {
+                return ctl_err_json("Audio device unavailable")
+            } else if low.starts_with("cmd:") {
+                if deep_link_find_action(low[4..low.len()]) is .Some(act) && !deep_link_action_available(act, st.platform) {
+                    return ctl_err_json("$q_target: ${st.platform.unavailable()}")
+                }
+                return ctl_err_json("unknown command: $q_target")
+            } else if ExtRegistry.find_uri(st.catalog.exts, q_target) is .Some(ecmd) {
+                if ext_cmd_blocked(st.overrides, ecmd) { return ctl_err_json(OC_DISABLED_TOAST) }
+                if !OverrideStore.ext_allows(st.overrides, q_target) {
+                    return ctl_err_json("extension command is disabled: $q_target")
+                }
+                if part_ext_off(st.overrides.parts, ecmd) { return ctl_err_json(part_ext_reason(st.overrides.parts, ecmd)) }
+                if ext_cmd_is_inline(ecmd) { return ctl_err_json("inline search provider cannot be run directly: $q_target") }
+                let row = row_from_ext(ecmd, RowBuildFlags { pinned: OverrideStore.is_pinned(st.overrides, ecmd.uri_key), has_sel: app_script_selection(st).len() > 0 }, RankReceipt {})
+                .Some((row, ""))
+            } else if low.starts_with("ext:") {
+                return ctl_err_json("unknown extension command: $q_target")
+            } else {
+                app_prepare_root_sources(mut st, host, q_target, now_ns)
+                let rows = ctl_live_root_rows(st, q_target, 5, true)
+                if rows.len() == 0 { .None } else { .Some((rows[0].clone(), q_target.clone())) }
+            }
+            let (top, aff_q) = resolved ?? return ctl_err_json("no matching command, app, or quicklink for: $q_target")
+            if st.redacts_private() && ui_root_row_redacts(top) { return ctl_err_json(PRIVACY_GATE_MSG) }
+            if (top.uri_key == "cmd:quit" || top.uri_key == "cmd:update_install") && background_quit_reason(st, host) is .Some(reason) {
+                return ctl_err_json(reason)
+            }
+            if json_bool(req, "reveal", false) && !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+            if top.uri_key == "cmd:paste_recent" { return ctl_err_json("Use the launcher or your shortcut to paste recent copies") }
+            if top.uri_key == NOTE_URI { return ctl_err_json("Use Return in the launcher for Quick Notes") }
+            let snap = top.clone()
+            app_exec_ctl_root_row(mut st, mut vs, host, top, aff_q, now_ns)
+            ctl_run_reply_json(snap, st.visible)
+        }
+        ControlOp.OpenUrl => ctl_open_url_reply(mut st, mut vs, host, json_str(req, "url"), now_ns),
+        ControlOp.Commands => ctl_ok_json(parts_link_catalog(st.platform, SWITCHBLADE_URL_SCHEME, st.overrides.parts)),
+        ControlOp.QuicklinksList => ctl_ok_json(ctl_quicklinks_list_json(st.catalog.quicklinks)),
+        ControlOp.QuicklinksAdd | ControlOp.QuicklinksRemove | ControlOp.QuicklinksSaveTab => {
+            let m = ctl_mutate_quicklinks(st.catalog.quicklinks, parsed_op, req, st.home, st.is_live(), host, st.run_mode())
+            if m.ok {
+                let before_hk = active_quicklink_hotkeys(st)
+                st.catalog.quicklinks = m.next
+                if m.renamed is .Some(pair) { app_migrate_quicklink_key(mut st, host, move pair) }
+                if m.removed_kw.len() > 0 { app_remove_quicklink_bindings(mut st, host, m.removed_kw) }
+                else if !st.overlay.actions.recording() && before_hk != active_quicklink_hotkeys(st) { let _ = app_sync_custom_hotkeys(st, host) }
+                app_refresh_catalog_targets(mut st, host, now_ns)
+                if st.mode is ViewMode.Quicklinks { app_refilter_quicklinks(mut st, m.select_kw) }
+                if m.toast_kw.len() > 0 && st.visible { app_set_toast(mut st, "Saved quicklink “${m.toast_kw}”", now_ns) }
+                st.dirty = true
+            }
+            m.reply
+        }
+        ControlOp.SnippetsList => ctl_ok_json(ctl_snippets_list_json(st.catalog.snippets)),
+        ControlOp.SnippetsAdd | ControlOp.SnippetsRemove => {
+            let m = ctl_mutate_snippets(st.catalog.snippets.clone(), parsed_op, req, st.home, st.is_live())
+            if m.ok {
+                snip_feedback_clear(mut st)
+                st.overlay.snip_panel.review = .None
+                let before_hk = active_snippet_hotkeys(st)
+                st.catalog.snippets = m.next
+                if m.removed_key.len() > 0 { app_remove_snippet_bindings(mut st, host, m.removed_key) }
+                else if !st.overlay.actions.recording() && before_hk != active_snippet_hotkeys(st) { let _ = app_sync_custom_hotkeys(st, host) }
+                app_refresh_catalog_targets(mut st, host, now_ns)
+                app_sync_snippet_expander(st, host)
+                if st.mode is ViewMode.Snippets { app_refilter_snippets(mut st, m.select_id) }
+                st.dirty = true
+            }
+            m.reply
+        }
+        ControlOp.Import => ctl_import_live(mut st, host, req, now_ns),
+        ControlOp.ConfigList | ControlOp.ConfigGet | ControlOp.ConfigSet | ControlOp.ConfigReset => {
+            ctl_config_dispatch_live(mut st, host, parsed_op, req, now_ns)
+        }
+        ControlOp.AiModel => {
+            let previous = st.overrides.ai_model.clone()
+            let reply = ctl_apply_ai_model(mut st.overrides, req, st.home)
+            if previous != st.overrides.ai_model {
+                app_sync_ai_model_page(mut st)
+                st.dirty = true
+            }
+            reply
+        }
+        ControlOp.OpenCodeUrl => {
+            let (ok, mutated, reply) = ctl_apply_opencode_url(mut st.overrides, req, st.home)
+            if ok && mutated {
+                if st.is_live() { let url = st.overrides.opencode_url.clone(); let _ = app_oc_set_url(mut st, host, url, now_ns) }
+                if st.visible {
+                    let eff = opencode_effective_url(st.overrides.opencode_url)
+                    app_set_toast(mut st, if st.overrides.opencode_url.len() > 0 { "OpenCode URL set to $eff" } else { "OpenCode URL reset to auto-discovery" }, now_ns)
+                }
+                st.dirty = true
+            }
+            reply
+        }
+        ControlOp.OpenCodePassword => {
+            let (ok, mutated, configured, reply) = ctl_apply_opencode_password(st.home, req, st.is_live())
+            if ok && mutated {
+                st.panel.oc_password_set = configured
+                st.live.http.oc_pw_cached = configured
+                if st.is_live() { app_oc_on_password_changed(mut st, host, now_ns) }
+                if st.visible {
+                    app_set_toast(mut st, if configured { "OpenCode password saved" } else { "OpenCode password cleared" }, now_ns)
+                }
+                st.dirty = true
+            }
+            reply
+        }
+        ControlOp.Unknown => ctl_err_json("unknown op: $op_str"),
+    }
+}

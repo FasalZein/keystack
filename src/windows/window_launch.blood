@@ -1,0 +1,158 @@
+/// Opt-in launch targets are distinct from frame restoration. A layout shortcut
+/// opens the same review as the menu. Nothing opens while paging through it.
+namespace switchblade
+
+priv const WIN_LAUNCH_MAX: u64 = 8
+priv const WIN_LAUNCH_BYTES: u64 = 240
+
+@derive(Eq, Copy)
+pub enum WinLaunchKind { App, File, Link }
+
+pub struct WinLaunch {
+    pub kind: WinLaunchKind
+    pub target: str
+}
+
+priv fn win_launch_valid(target: str) -> bool {
+    if target.len() == 0 || target.len() > WIN_LAUNCH_BYTES || target != std.text.trim(target) { return false }
+    if draft_append_capped("", target, WIN_LAUNCH_BYTES) != target { return false }
+    if target.contains("://") {
+        return !target.contains("{") && !target.contains("}") && mig_url_safe(target) is .Some && open_url_allowed(target)
+    }
+    if target.starts_with("//") || target.starts_with("\\") { return false }
+    target.starts_with("/") || (is_win_drive_prefix(target) && windows_path_absolute(target))
+}
+
+priv fn win_launch_edit(mut st: LauncherState, idx: u64) {
+    if idx >= st.live.win_layout.saved.items.len() || st.live.win_layout.saved.items[idx].slots.len() == 0 { return }
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.live.windows.layout_ed = WinLayoutEditorState { open: true, step: .AddLaunch { idx } }
+    st.dirty = true
+}
+
+priv fn win_launch_change(mut st: LauncherState, idx: u64, action: RowActionKind, target: str, now_ns: u64) needs { Store, std.sys.Fs } {
+    let next = st.live.win_layout.saved.clone()
+    if idx >= next.items.len() || next.items[idx].slots.len() == 0 { return }
+    if action is RowActionKind.WinLayoutAdd {
+        if !win_launch_valid(target) { return app_win_layout_set_draft(mut st, target, true, "Use an absolute local path or an HTTP or HTTPS URL") }
+        if next.items[idx].open.len() >= WIN_LAUNCH_MAX { return app_win_layout_set_draft(mut st, target, true, "Eight items per layout") }
+        if wl_has_str(next.items[idx].open, target) { return app_win_layout_set_draft(mut st, target, true, "Already in this layout") }
+        next.items[idx].open.push(target.clone())
+    } else if action is RowActionKind.WinLayoutStart {
+        next.items[idx].start_apps = !next.items[idx].start_apps
+    } else if action is RowActionKind.WinLayoutClear {
+        next.items[idx].open = []
+    } else { return }
+    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+        st.live.win_layout.saved.loaded = false
+        app_set_toast(mut st, win_save_failure(next), now_ns)
+        return
+    }
+    st.live.win_layout.saved = next
+    app_close_win_layout_editor(mut st)
+    app_set_toast(mut st, "Updated layout launch settings", now_ns)
+}
+
+priv fn win_launch_app(st: LauncherState, slot: WinLayoutSlot) -> Option<str> {
+    let found = ""
+    for app in st.catalog.cat.apps {
+        let matches = if st.platform.is_macos() { std.text.eq_ignore_ascii_case(app.bundle_id, slot.bundle) }
+            else { std.text.eq_ignore_ascii_case(app.title, slot.app) }
+        if !matches { continue }
+        if app.is_running || found.len() > 0 || app.path.contains("://") || app.path.len() > WIN_LAUNCH_BYTES { return .None }
+        found = app.path.clone()
+    }
+    if found.len() == 0 { .None } else { .Some(found) }
+}
+
+priv fn win_launch_plan(st: LauncherState, lay: SavedWindowLayout, snap: WinLayoutSnapshot) -> Vec<WinLaunch> {
+    let out: Vec<WinLaunch> = []
+    if lay.start_apps {
+        let seen: Vec<str> = []
+        for w in snap.windows { seen.push(std.text.lower(w.bundle)) }
+        for slot in lay.slots {
+            let key = std.text.lower(slot.bundle)
+            if wl_has_str(seen, key) || wl_has_str(snap.incomplete, key) { continue }
+            seen.push(key)
+            let target = win_launch_app(st, slot) ?? continue
+            out.push(WinLaunch { kind: .App, target })
+        }
+    }
+    for target in lay.open {
+        if !win_launch_valid(target) { continue }
+        out.push(WinLaunch { kind: if target.contains("://") { .Link } else { .File }, target: target.clone() })
+    }
+    out
+}
+
+priv fn win_review_page(mut st: LauncherState, idx: u64, items: Vec<WinLaunch>, page: u64) {
+    let item = items[page]
+    let summary = match item.kind {
+        WinLaunchKind.App => "Start missing app"
+        WinLaunchKind.File => if item.target.ends_with("/") || item.target.ends_with("\\") { "Open folder" } else { "Open document or folder" }
+        WinLaunchKind.Link => "Open link (sends a request)"
+    }
+    ActionsMenuState.close(mut st.overlay.actions)
+    let key = st.platform.mod_symbol()
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start < item.target.len() {
+        let end = utf8_floor(item.target, std.num.min(start + 40, item.target.len()))
+        lines.push(item.target[start..end].clone())
+        start = end
+    }
+    st.live.windows.layout_ed = WinLayoutEditorState {
+        open: true, summary, review_lines: lines, step: .Review { idx, items: items.clone(), page },
+        note: if page + 1 == items.len() { "$key Return to apply and open all reviewed items" } else { "Return to review the next item. Nothing has opened yet." },
+    }
+    st.dirty = true
+}
+
+priv fn win_launch_one(st: LauncherState, item: WinLaunch) -> bool needs { Shell, Apps, std.sys.Fs } {
+    if !st.is_live() { return true }
+    if item.kind is WinLaunchKind.App {
+        for app in st.catalog.cat.apps {
+            if app.path == item.target && !app.is_running { return host_open_app_url_ok(app.path) }
+        }
+        return false
+    }
+    if !win_launch_valid(item.target) { return false }
+    if item.kind is WinLaunchKind.Link { return open_url_opened(item.target) }
+    if st.platform.is_windows() != windows_path_absolute(item.target) { return false }
+    let (path, kind) = file_open_plan(item.target, st.platform, 0) ?? return false
+    if path != file_item_path(item.target, st.platform) { return false }
+    match kind {
+        FileTarget.Editor => { open_in_editor(path); true }
+        FileTarget.Viewer => file_show(st.platform, path, false)
+        FileTarget.Folder => file_show(st.platform, if st.platform.is_linux() && !path.ends_with("/") { "$path/" } else { path }, false)
+        _ => false
+    }
+}
+
+priv fn app_win_review_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if key == KEY_ESCAPE { return app_close_win_layout_editor(mut st) }
+    let step = st.live.windows.layout_ed.step.clone()
+    if step is LayoutEditStep.Review { idx, items, page } {
+        if key == KEY_LEFT && page > 0 { return win_review_page(mut st, idx, items, page - 1) }
+        if key != KEY_RETURN { return }
+        if page + 1 < items.len() { return win_review_page(mut st, idx, items, page + 1) }
+        if !m.only_cmd() { return }
+        app_close_win_layout_editor(mut st)
+        if idx >= st.live.win_layout.saved.items.len() || screen_off(st.overrides.parts, .Windows) { return }
+        let snap = app_win_layout_read_snap(st, host) ?? { app_fail_toast(mut st, "Can't read windows. Nothing opened.", now_ns); return }
+        let lay = st.live.win_layout.saved.items[idx].clone()
+        let plan = win_layout_plan_apply(lay, snap)
+        if plan is WinLayoutApplyPlan.Ambiguous { .. } | WinLayoutApplyPlan.DisplayMismatch { .. } {
+            app_set_toast(mut st, "Windows or displays changed. Nothing opened.", now_ns)
+            return
+        }
+        app_win_layout_apply_snap(mut st, host, idx, snap, now_ns)
+        let count: u64 = 0
+        let current = win_launch_plan(st, lay, snap)
+        for item in items {
+            if current.any(|row: WinLaunch| -> bool { row.kind == item.kind && row.target == item.target }) && win_launch_one(st, item) { count = count + 1 }
+        }
+        let failed = items.len() - count
+        app_notify_hud(mut st, host, "$count requested, $failed skipped. Use Arrange Only after apps open.", AUDIO_TOAST_TTL_MS, now_ns)
+    }
+}

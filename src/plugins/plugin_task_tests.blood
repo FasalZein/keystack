@@ -1,0 +1,81 @@
+namespace switchblade
+
+test "unprivileged WASM init yields the launch turn and keeps the same fuel trap" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } { provide { switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-task-fuel")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let vs = LauncherViewState.new()
+        let meta = PluginLaunchMeta { slug: "looper", title: "Looper", command: "spin" }
+        let bytes = pt_build_wasm([0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x01], [0x41, 0x00], [])
+        let reference = test_launcher(.Root, true)
+        app_plugin_spawn_bytes(mut reference, mut vs, host, meta, bytes.view_of(), 2_000_000)
+        let .Some(trap) = reference.live.plugin.last_trap else { assert false; return }
+        let st = test_launcher(.Root, false)
+        st.rt.synthetic_catalog = true
+        pa_spawn(mut st, mut vs, host, tmp, meta, bytes.view_of(), 2_000_000)?
+        assert st.mode is .Root && st.live.plugin.last_trap is .None
+        app_plugin_run_start(host, mut st, mut vs, mut events, mut clip)
+        let .Some(actual) = st.live.plugin.last_trap else { assert false; return }
+        assert actual.reason == trap.reason && actual.fuel_used == trap.fuel_used
+        assert st.mode is .Plugin && st.live.plugin.inst is .None
+    } }
+}
+
+test "a replaced or invalidated start cannot publish a late result" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } { provide { switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-task-late")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let vs = LauncherViewState.new()
+        let st = test_launcher(.Root, false)
+        st.rt.synthetic_catalog = true
+        let meta = PluginLaunchMeta { slug: "sample", title: "Sample", command: "open" }
+        let bytes = pt_reload_guest("Demo")
+        let _ = pa_approve(mut st, tmp, meta.slug, meta.grants, bytes.view_of())?
+        for i in 0..6 {
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 1_000_000)
+            let .Some(work) = plugin_start_step(mut st.live.plugin, .Begin) else { assert false; return }
+            assert plugin_start_current(st, work)
+            // Typing ahead must not cancel an extension the user just opened.
+            if i == 0 {
+                st.query = "edited"
+                assert plugin_start_current(st, work)
+                continue
+            }
+            if i == 1 { st.panel.last_hidden_ns += 1 }
+            if i == 2 { st.should_quit = true }
+            if i == 3 { let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:sample/open", false) }
+            if i == 4 { app_plugin_close(mut st, host) }
+            if i == 5 { app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 2_000_000) }
+            assert !plugin_start_current(st, work)
+            st.should_quit = false
+            let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:sample/open", true)
+        }
+        assert st.live.plugin.start_job is .Queued(_)
+        app_plugin_run_start(host, mut st, mut vs, mut events, mut clip)
+        assert st.live.plugin.inst is .Some && st.mode is .Plugin && st.live.plugin.view is .List(_)
+        app_plugin_close(mut st, host)
+        assert st.live.plugin.start_job is .Idle && st.live.plugin.inst is .None
+    } }
+}
+
+test "only capability-free guests join the existing storage worker path" {
+    let st = test_launcher(.Root, false)
+    for features in [0u32, 1u32] {
+        assert plugin_start_on_worker(st, plugin.Grants { features })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, rights: [.SnippetsRead] })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, notify: true })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, selection: true })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, clipboard: .ReadWrite })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, http: ["example.org"] })
+        assert !plugin_start_on_worker(st, plugin.Grants { features, open_schemes: ["https"] })
+        assert plugin_start_on_worker(st, plugin.Grants { features, store: true }) == (!std.os.windows() && features == 1)
+    }
+    st.demo = true
+    assert !plugin_start_on_worker(st, plugin.Grants {})
+}

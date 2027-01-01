@@ -1,0 +1,200 @@
+/// A Delete From the Last N span is an event applied once, and a pinned clip
+/// deleted under Pinned leaves a mark without text so the other running copy deletes it too.
+namespace switchblade
+
+priv fn ke_set(home: str, keep: ClipKeep) needs { Store, std.sys.Fs } {
+    let ov = load_override_store(home)
+    ov.clip_keep = keep
+    assert try_save_override_store(home, mut ov)
+}
+
+priv fn ke_disk(home: str, enc: bool) -> Vec<str> needs { std.sys.Fs, KeyStore, crypto.Crypto } {
+    let (h, _) = load_clipboard_history_with_key(home, enc)
+    let out: Vec<str> = []
+    for e in h.items { out.push(e.text.clone()) }
+    out
+}
+
+/// The plain bytes of clipboard.tsv (only meaningful without encryption).
+priv fn ke_raw(home: str) -> str needs { Store } {
+    match Store.read_private_bytes(host_data_path(home, "clipboard.tsv")) {
+        BytesRead.Data { bytes } => (try std.text.from_utf8(bytes)).ok() ?? ""
+        _ => ""
+    }
+}
+
+priv fn ke_first(home: str, enc: bool) -> LauncherState needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    let a = test_launcher(ViewMode.Clipboard, false)
+    a.home = home.clone()
+    a.overrides = load_override_store(home)
+    a.clipboard = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut a.clipboard, true)
+    if enc { assert app_set_clip_encrypt(mut a, true) is .Ok(true) }
+    a
+}
+
+priv fn ke_second(home: str, enc: bool) -> LauncherState needs { KeyStore, crypto.Crypto, std.sys.Fs } {
+    let b = test_launcher(ViewMode.Clipboard, false)
+    b.home = home.clone()
+    b.overrides = load_override_store(home)
+    let (hb, key) = load_clipboard_history_with_key(home, enc)
+    b.clipboard = hb
+    if enc { b.rt.clip_enc_key = key }
+    ClipboardHistory.set_recording(mut b.clipboard, true)
+    b
+}
+
+test "rv39 K: a clip pinned during Delete From the Last N and unpinned later, or copied later with an old time, survives the next joins" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            for keep in [ClipKeep.Everything, ClipKeep.Pinned] {
+                let td = std.r#test.TempDir.with_prefix("ke-k")?
+                let home = resolve_store_home("/unused", td.path().clone())
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                    let now: i64 = 1_000_000
+                    ke_set(home, keep)
+                    let a = ke_first(home, enc)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic old", now - 90_000)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic keep", now - 120)
+                    assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic secret", now - 60)
+                    assert app_save_clipboard(mut a)
+                    let b = ke_second(home, enc)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic secret", now - 60)
+                    // A: Delete Entries From the Last 5 Min (the pinned clip stays), then the person unpins it.
+                    assert ClipboardHistory.delete_since(mut a.clipboard, now, 300) == 1
+                    assert app_save_clipboard(mut a)
+                    let ix = clip_find_text(a.clipboard.items, "synthetic keep") ?? 999
+                    assert ix != 999
+                    assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[ix].id)
+                    // A clip that arrives later with a copy time inside the span (an import) is not deleted.
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic imported", now - 100)
+                    assert app_save_clipboard(mut a)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic later", now + 10)
+                    assert app_save_clipboard(mut b)
+                    // B met the span once: its own row inside went, A's rows stayed.
+                    assert clip_find_text(b.clipboard.items, "synthetic secret") is .None
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic later2", now + 20)
+                    assert app_save_clipboard(mut a)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic later3", now + 30)
+                    assert app_save_clipboard(mut b)
+                    assert app_save_clipboard(mut a)
+                    for st in [a.clone(), b.clone()] {
+                        assert clip_find_text(st.clipboard.items, "synthetic keep") is .Some
+                        assert clip_find_text(st.clipboard.items, "synthetic secret") is .None
+                    }
+                    // Under Pinned the unpinned import stays off disk, so only A holds it.
+                    assert clip_find_text(a.clipboard.items, "synthetic imported") is .Some
+                    assert (clip_find_text(b.clipboard.items, "synthetic imported") is .Some) == (keep is .Everything)
+                    if keep is .Everything {
+                        let disk = ke_disk(home, enc)
+                        assert disk.contains("synthetic keep") && disk.contains("synthetic imported")
+                        assert !disk.contains("synthetic secret")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "Delete From the Last N also takes a row the other copy copied in the window before the delete and this copy had not read yet" {
+    provide { std.sys.Host, AppTest } {
+        for keep in [ClipKeep.Everything, ClipKeep.Pinned] {
+            let td = std.r#test.TempDir.with_prefix("ke-own")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let now: i64 = 1_000_000
+                ke_set(home, keep)
+                let a = ke_first(home, false)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic old", now - 90_000)
+                assert app_save_clipboard(mut a)
+                let b = ke_second(home, false)
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic from b", now - 30)
+                assert app_save_clipboard(mut b)
+                assert ClipboardHistory.delete_since(mut a.clipboard, now, 300) == 0
+                assert app_save_clipboard(mut a)
+                assert clip_find_text(a.clipboard.items, "synthetic from b") is .None
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic later", now + 10)
+                assert app_save_clipboard(mut b)
+                assert clip_find_text(b.clipboard.items, "synthetic from b") is .None
+                assert !ke_disk(home, false).contains("synthetic from b")
+            }
+        }
+    }
+}
+
+test "rv39 L: a pinned clip deleted in one copy under Pinned goes in the other and does not come back under Everything" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("ke-l")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                ke_set(home, .Pinned)
+                let a = ke_first(home, enc)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned a", 1000)
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned gone", 1100)
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned loose", 1200)
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                assert app_save_clipboard(mut a)
+                let b = ke_second(home, enc)
+                assert b.clipboard.items.len() == 3
+                // A: Delete Entry on one pinned clip, Unpin on another.
+                let ix = clip_find_text(a.clipboard.items, "synthetic pinned gone") ?? 999
+                assert ix != 999
+                assert ClipboardHistory.delete_at(mut a.clipboard, a.clipboard.items[ix].id, 5000)
+                let jx = clip_find_text(a.clipboard.items, "synthetic pinned loose") ?? 999
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[jx].id)
+                assert app_save_clipboard(mut a)
+                assert ke_disk(home, enc) == ["synthetic pinned a"]
+                if !enc {
+                    // The mark holds the two times only: no text, length or hash of it.
+                    let raw = ke_raw(home)
+                    assert raw.contains("#deleted\t1100\t5000\n")
+                    assert !raw.contains("gone") && !raw.contains("loose")
+                }
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic from b", 2000)
+                assert app_save_clipboard(mut b)
+                assert clip_find_text(b.clipboard.items, "synthetic pinned gone") is .None
+                let lx = clip_find_text(b.clipboard.items, "synthetic pinned loose") ?? 999
+                assert lx != 999 && !b.clipboard.items[lx].pinned
+                // Back to Everything (as clip_keep_apply would), B saves: the mark goes, the unpinned row is written.
+                ke_set(home, .Everything)
+                assert app_save_clipboard(mut b)
+                let disk = ke_disk(home, enc)
+                assert !disk.contains("synthetic pinned gone")
+                assert disk.contains("synthetic pinned loose") && disk.contains("synthetic from b") && disk.contains("synthetic pinned a")
+                assert b.clipboard.deleted.len() == 0
+                if !enc { assert !ke_raw(home).contains("#deleted") }
+                // A joins B's Everything file: nothing it deleted comes back, nothing is lost.
+                assert app_save_clipboard(mut a)
+                assert clip_find_text(a.clipboard.items, "synthetic pinned gone") is .None
+                assert clip_find_text(a.clipboard.items, "synthetic from b") is .Some
+            }
+        }
+    }
+}
+
+test "a delete mark is read back, kept within its bound, and only a pinned delete leaves one" {
+    let h = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    assert ClipboardHistory.record(mut h, "synthetic a", 100)
+    assert ClipboardHistory.record(mut h, "synthetic b", 200)
+    assert ClipboardHistory.toggle_pin(mut h, h.items[0].id)
+    assert ClipboardHistory.delete_at(mut h, h.items[1].id, 300)
+    assert h.deleted.len() == 0
+    assert ClipboardHistory.delete_at(mut h, h.items[0].id, 400)
+    assert h.deleted == ["#deleted\t200\t400"]
+    let back = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(h))
+    assert back.deleted == ["#deleted\t200\t400"] && back.items.len() == 0 && back.skipped_rows == 0
+    for i: i64 in 0..40 {
+        assert ClipboardHistory.record(mut h, "synthetic n$i", 1000 + i)
+        assert ClipboardHistory.toggle_pin(mut h, h.items[0].id)
+        assert ClipboardHistory.delete_at(mut h, h.items[0].id, 2000 + i)
+    }
+    assert h.deleted.len() == 16
+}

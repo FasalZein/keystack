@@ -1,0 +1,423 @@
+/// Ember Ask AI. The question and decision rows stay in the same place while text streams.
+namespace switchblade
+
+/// TextRun uses unpremultiplied sRGB bytes; AccentText is a linear P3 quad role.
+priv fn ai_accent_text(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, text: str, size: f32) {
+    let c = form_color(vs, .AccentText)
+    let rgb = std.simd.f16x4.to_array(uh_p3_to_srgb_premul(uh_half4(c.r, c.g, c.b, c.a)))
+    let red = (linear_to_srgb(rgb[0].to_f32()) * 255.0).round().to_u8()
+    let green = (linear_to_srgb(rgb[1].to_f32()) * 255.0).round().to_u8()
+    let blue = (linear_to_srgb(rgb[2].to_f32()) * 255.0).round().to_u8()
+    let (off, len) = view_push_text(mut vs.text, text)
+    encode_text_run(mut vs.buffers, r, clip, off, len, size, 2, 0, red, green, blue, view_fade_a8(255, vs.fade))
+}
+
+priv fn ai_tile(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, name: str) {
+    view_emit_ext_icon(mut vs, r, clip, "", name, .Accent, pack: true)
+}
+
+priv fn ai_prompt(chat: ChatState) -> str {
+    if chat.turns.len() == 0 { return chat.adopted_title.clone() }
+    let raw = chat.turns[chat.turns.len() - 1].user_prompt
+    oc_tsv_sanitize(raw, 512)
+}
+
+/// The header while no assistant answers. Every other page of Ask AI has the one of the transcript.
+priv fn ai_offline_header(mut vs: LauncherViewState, st: LauncherState, opts: FrameOptions, clip: ui.Rect) needs { TextMeasure } {
+    let chip = ui.Rect.new(ROOT_SPINE_X, 15.0, 82.0, 28.0)
+    view_layer_box(mut vs, chip, clip, LAYER_BASE, EMBER_FIELD_RADIUS, EMBER_RING_W, form_wash(vs, .TokenChip), form_wash(vs, .TokenRing))
+    ai_tile(mut vs, ui.Rect.new(chip.x + 6.0, chip.y + 5.0, 18.0, 18.0), clip, "ember.ai")
+    ai_accent_text(mut vs, chip.offset(32.0, 0.0).with_w(48.0), clip, "Ask AI", TYPE_LABEL)
+    let model_r = ai_model_rect(vs.linux_keys)
+    let local = !chat_uses_oc(st.chat)
+    let hover = !local && view_track_hover(mut vs, model_r)
+    if hover || st.chat.picker.open { view_emit_hover_surface(mut vs, model_r, EMBER_MENU_ITEM_RADIUS, clip) }
+    let edge = ROOT_PILL_X + ROOT_PILL_W - 10.0
+    let key_x = if local { edge + 8.0 } else { view_emit_root_keys(mut vs, edge, 19.0, "⌘M", clip, LAYER_BASE) }
+    let model = chat_model_pill_label(st.chat)
+    let badge = if local { agent_label(st.chat) } else if model.len() > 0 { "OpenCode · $model" } else { "OpenCode · default" }
+    let label = ui.Rect.new(model_r.x + PAD_INNER, 19.0, key_x - model_r.x - PAD_INNER - 8.0, 20.0)
+    view_text(mut vs, label, clip, view_fit_text(badge, label.w, TYPE_BODY, 0), size: TYPE_BODY, align: 2, ink: Ink.Quiet)
+    let x = chip.right() + ROOT_GAP
+    let input = ui.Rect.new(x, 11.0, model_r.x - x - ROOT_GAP, 34.0)
+    vs.mode_search = .Some(input)
+    if st.query.len() > 0 {
+        view_emit_search_input(mut vs, st.query, st.input.query_w, "", input.x, input.w,
+            SearchInputOptions { sel_all: opts.query_sel_all, hide_caret: st.overlay.actions.open || st.chat.picker.open || opts.headless }, clip)
+    } else {
+        let kept = st.chat.turns.len() > 0
+        let ph = if kept { ai_prompt(st.chat) } else { "Ask a question" }
+        view_text(mut vs, input, clip, view_fit_text(ph, input.w, TYPE_SEARCH, 0), size: TYPE_SEARCH, ink: if kept { Ink.Title } else { Ink.Quiet })
+    }
+    view_emit_header_rule(mut vs, clip)
+}
+
+priv fn ai_row_label(chat: ChatState, kind: AiPanel, i: u64) -> str {
+    if kind == AiPanel.Offline {
+        return if i == 0 { "Start OpenCode" } else if i == 1 { "Choose model" } else { "Open AI settings" }
+    }
+    if i == 0 { return "Deny" }
+    if chat.agent.ask is .Some(ask) {
+        // What the row does comes first, in our words: the agent's own name for it could say anything.
+        if agent_choice(ask, if i == 1 { "once" } else { "always" }) is .Some(o) {
+            let does = if i == 1 { "Allow once" } else { "Always allow" }
+            let low = std.text.lower(std.text.trim(o.name))
+            return if low == "allow" || low == std.text.lower(does) { does } else { "$does · ${o.name}" }
+        }
+        return ai_unavailable(i)
+    }
+    if i == 1 { return "Allow once" }
+    if ai_named_tool(chat.pending_perm_action) { "Always allow for ${chat.pending_perm_action}" } else { "Always allow" }
+}
+
+priv fn ai_row_keys(kind: AiPanel, i: u64, pc: bool) -> str {
+    if i == 0 { return if pc { "Enter" } else { "↵" } }
+    if kind == AiPanel.Offline { return if i == 1 { "⌘M" } else { "⌘," } }
+    if pc { if i == 1 { "⌘Enter" } else { "⌘⇧Enter" } }
+    else if i == 1 { "⌘↵" } else { "⌘⇧↵" }
+}
+
+priv fn ai_row_icon(chat: ChatState, kind: AiPanel, i: u64) -> str {
+    if kind == AiPanel.Offline { return if i == 0 { "ember.terminal" } else if i == 1 { "cpu" } else { "ember.general" } }
+    if i == 0 { "ember.deny" } else if i == 2 && chat.pending_perm_action == "Ports" { "ember.ports" } else if i == 1 { "checkmark" } else { "checkmark.seal.fill" }
+}
+
+priv fn ai_unavailable(i: u64) -> str {
+    if i == 1 { "Allow unavailable" } else { "Always allow unavailable" }
+}
+
+priv fn ai_row_disabled(chat: ChatState, kind: AiPanel, i: u64, pc: bool) -> bool needs { TextMeasure } {
+    if kind == AiPanel.Permission && chat.agent.backend is .Some {
+        if !agent_can_choose(chat, if i == 0 { "reject" } else if i == 1 { "once" } else { "always" }) { return true }
+        if i == 0 { return false }
+        // Use the same keycap widths as view_emit_root_keys. Never authorize an ellipsis.
+        let keys = shortcut_keycap_labels(ai_row_keys(kind, i, pc))
+        let w = ROOT_PILL_X + ROOT_PILL_W - 10.0 - ROOT_TEXT_X - ROOT_GAP
+        for k in 0..keys.len() {
+            if k > 0 { w -= GAP_KEY }
+            w -= root_keycap_w(view_key_label(pc, keys[k]))
+        }
+        return view_text_w(ai_row_label(chat, kind, i), TYPE_ROW, 1) > w
+    }
+    kind == AiPanel.Permission && (!oc_strict_perm_id_is_valid(chat.pending_perm_id)
+        || (i != 0 && !ai_command_fits(chat)) || (i == 2 && !ai_named_tool(chat.pending_perm_action)))
+}
+
+priv fn ai_offline_hint(chat: ChatState, i: u64) -> str {
+    if i == 2 { return "Server address and models" }
+    if i == 1 { return "" }
+    if chat.server.install is OcInstallKind.App { .. } { "Open the app" } else { "opencode serve --service" }
+}
+
+priv fn ai_rows(mut vs: LauncherViewState, st: LauncherState, kind: AiPanel, clip: ui.Rect) needs { TextMeasure } {
+    // With words in the field Return is not Deny any more, and the row does not say so.
+    let words = kind == AiPanel.Permission && ai_has_words(st)
+    let checks = kind == AiPanel.Permission && ai_checking(st) is .Some
+    let menu = st.overlay.actions.open
+    vs.ai_rows_off = 0
+    for i in 0..3 { if checks || ai_row_disabled(st.chat, kind, i, vs.linux_keys) || (kind == AiPanel.Permission && i > 0 && !ai_review_ready(vs)) { vs.ai_rows_off |= 1u8 << i.to_u8() } }
+    // A message stands at the end of an answer's row, or why Return does nothing now and the two ways on.
+    let note = ai_note(vs, st, kind)
+    vs.ai_note = note.words.clone()
+    vs.ai_note_row = note.row
+    for i in 0..3 {
+        let r = ai_row_rect(vs.ai_review, kind, i)
+        let unavailable = ai_row_disabled(st.chat, kind, i, vs.linux_keys)
+        let disabled = ai_row_shut(vs, i)
+        let state = if disabled { State.Disabled } else { State.Rest }
+        // Return follows the open menu, so the page marks no row then.
+        if !disabled && i == 0 && !words && !menu { view_emit_selection_surface(mut vs, st.panel.glass, r, 10.0, clip) }
+        else if !disabled && view_track_hover(mut vs, r) { view_emit_hover_surface(mut vs, r, 10.0, clip) }
+        let fade = vs.fade
+        if disabled { vs.fade = fade * view_off_fade(vs) }
+        let tile = ui.Rect.new(ROOT_ICON_X, r.y + 8.0, 24.0, 24.0)
+        if disabled && i > 0 && !checks {
+            vs.fade = fade
+            view_fill(mut vs, tile, clip, EMBER_MENU_ITEM_RADIUS, form_color(vs, .Field))
+            view_emit_icon(mut vs, tile.inset(4.0), clip, "lock.fill", ICON_SF_SYMBOL, 1, TYPE_BODY, IconTint.Role { ink: Ink.Quiet, state: State.Disabled })
+        } else if kind == AiPanel.Permission && i > 0 && !(i == 2 && st.chat.pending_perm_action == "Ports") {
+            view_fill(mut vs, tile, clip, EMBER_MENU_ITEM_RADIUS, form_color(vs, .Accent))
+            view_emit_icon(mut vs, tile.inset(4.0), clip, ai_row_icon(st.chat, kind, i), ICON_SF_SYMBOL, 1, TYPE_ROW, IconTint.Role { ink: Ink.OnAccent, state: State.Rest })
+        } else { ai_tile(mut vs, tile, clip, ai_row_icon(st.chat, kind, i)) }
+        vs.fade = fade
+        let keys = ai_row_keys(kind, i, vs.linux_keys)
+        let right = if disabled || (i == 0 && (words || menu)) { r.right() - 10.0 } else { view_emit_root_keys(mut vs, r.right() - 10.0, r.y + 10.0, keys, clip, LAYER_BASE) }
+        if i == note.row && note.words.len() > 0 {
+            view_text(mut vs, note.rect, clip, view_fit_text(note.words, note.rect.w, TYPE_LABEL, note.weight.to_u64()), size: TYPE_LABEL, weight: note.weight, align: 2, ink: if note.lit { Ink.Title } else { Ink.Quiet })
+            right = note.rect.x
+        }
+        let line = ui.Rect.new(ROOT_TEXT_X, r.y + (r.h - 20.0) * 0.5, right - ROOT_TEXT_X - ROOT_GAP, 20.0)
+        // What cannot be shown has its reason above the rows, so they keep their names.
+        let name = if unavailable && i > 0 && ai_command_fits(st.chat) { ai_unavailable(i) } else { ai_row_label(st.chat, kind, i) }
+        view_text(mut vs, line, clip, view_fit_text(name, line.w, TYPE_ROW, 1), size: TYPE_ROW, weight: 1, ink: Ink.Title, state: state)
+        if kind == AiPanel.Offline {
+            let dx = view_text_w(name, TYPE_ROW, 1) + ROOT_GAP
+            view_text(mut vs, line.offset(dx, 0.0).with_w(line.w - dx), clip, ai_offline_hint(st.chat, i), size: TYPE_LABEL, ink: Ink.Quiet)
+        }
+    }
+}
+
+priv const AI_OFFLINE_TITLE: str = "The assistant isn’t running"
+
+/// The message a question's page shows: only one of Keystack itself. Words of others wait (app_words_wait).
+priv fn ai_toast(st: LauncherState) -> str { if st.overlay.feedback.from.is_empty() { st.overlay.toast.clone() } else { "" } }
+
+/// The line at the end of an answer's row, and where it stands.
+priv struct AiNote {
+    words: str = ""
+    lit: bool = false
+    weight: u8 = 0
+    row: u64 = 0
+    rect: ui.Rect = ui.Rect.zero()
+}
+
+/// While a question waits every message stands here, so the footer keeps its words: that an answer is checked in the row
+/// of that answer, all others at Deny. What the page says already (scroll to the end) is not said twice, and what was
+/// answered before is not said at the next question. Without a message: why Return does nothing with words in the
+/// field, lit after such a Return.
+priv fn ai_note(vs: LauncherViewState, st: LauncherState, kind: AiPanel) -> AiNote needs { TextMeasure } {
+    if kind != AiPanel.Permission || st.chat.review_answer { return AiNote {} }
+    let typed = ai_has_words(st)
+    let toast = ai_toast(st)
+    let sent = ai_checking(st)
+    let said = !toast.is_empty() && toast != AI_CHECKING && toast != st.chat.ai_receipt && !(toast == AI_READ_MORE && vs.ai_review.total > AI_PAGE)
+    let checks = !said && (sent is .Some || toast == AI_CHECKING)
+    if !said && !checks && (!typed || ai_row_shut(vs, 0)) { return AiNote {} }
+    let words = if said { toast.clone() } else if checks { AI_CHECKING.clone() } else { AI_ANSWER_FIRST.clone() }
+    let lit = said || checks || (vs.ai_refused != 0 && vs.ai_refused == ai_refused_key(st))
+    let weight: u8 = if said || checks { 1 } else { 0 }
+    let row: u64 = if checks { sent ?? st.chat.ai_sent_row } else { 0 }
+    let r = ai_row_rect(vs.ai_review, .Permission, row)
+    let right = r.right() - 10.0
+    if !ai_row_shut(vs, row) && !(row == 0 && (typed || st.overlay.actions.open)) {
+        for key in view_name_keycaps(vs.linux_keys, shortcut_keycap_labels(ai_row_keys(kind, row, vs.linux_keys))) { right -= root_keycap_w(key) + GAP_KEY }
+        right -= GAP_ITEM - GAP_KEY
+    }
+    let most = right - ROOT_TEXT_X - view_text_w(ai_row_label(st.chat, kind, row), TYPE_ROW, 1) - GAP_GROUP
+    let w = std.num.min(view_text_w(words, TYPE_LABEL, weight.to_u64()).ceil() + 2.0, std.num.max(most, 120.0))
+    AiNote { words, lit, weight, row, rect: ui.Rect.new(right - w, r.y + (r.h - 20.0) * 0.5, w, 20.0) }
+}
+
+/// What to do when no assistant answers: start it on this Mac, or check a configured remote address.
+priv fn ai_offline_explanation(endpoint: str) -> str {
+    let local = endpoint.len() == 0 || endpoint == "http://127.0.0.1:49374" || endpoint == "http://127.0.0.1:4096"
+    if local { "Start OpenCode on this Mac, then retry." }
+    else { "Keystack couldn’t reach the configured OpenCode server. Check the server address in AI settings." }
+}
+
+priv fn ai_offline(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    ai_tile(mut vs, ui.Rect.new(SPINE_X, 76.5, ROW_ICON_SIZE, ROW_ICON_SIZE), clip, "exclamationmark.triangle")
+    let title = ui.Rect.new(ROW_TEXT_X, 78.0, 520.0, 21.0)
+    view_text(mut vs, title, clip, AI_OFFLINE_TITLE, size: EMBER_EMPTY_TITLE, weight: 2, ink: Ink.Title)
+    let explanation = ai_offline_explanation(st.chat.server.endpoint)
+    let kept = if st.chat.turns.len() > 0 || st.query.len() > 0 { " Your question is kept." } else { "" }
+    let y: f32 = 103.0
+    for line in dialog_wrap("$explanation$kept", TYPE_LABEL, 0, title.w, 2) {
+        view_text(mut vs, ui.Rect.new(title.x, y, title.w, 19.0), clip, line, size: TYPE_LABEL, ink: Ink.Quiet)
+        y = y + 19.0
+    }
+    ai_rows(mut vs, st, .Offline, clip)
+}
+
+priv fn ai_permission_block(mut vs: LauncherViewState, st: LauncherState, layout: AiQuestionLayout, now: u64, clip: ui.Rect) needs { TextMeasure } {
+    let q = st.chat.question
+    let block = ai_request_rect(vs.ai_review)
+    ai_tile(mut vs, ui.Rect.new(ROOT_ICON_X, block.y + 6.0, 24.0, 24.0), clip, "ember.shield")
+    let title = block.with_h(AI_LINE)
+    ai_accent_text(mut vs, title, clip, layout.title, TYPE_BODY)
+    let first = ai_review_first(vs.ai_review)
+    let end = std.num.min(first + AI_PAGE, layout.total)
+    let code_start = layout.continuation.len()
+    let impact_start = code_start + layout.command.len()
+    let code_first = std.num.max(first, code_start)
+    let code_end = std.num.min(end, impact_start)
+    if code_first < code_end {
+        let widest: f32 = 0.0
+        for i in code_first..code_end {
+            let w = view_text_w(layout.command[i - code_start], TYPE_CODE, ui.FACE_MONO.to_u64())
+            let marker: f32 = if i + 1 < impact_start { 16.0 } else { 0.0 }
+            widest = std.num.max(widest, w + marker)
+        }
+        let y = title.bottom() + (code_first - first).to_f32() * AI_LINE
+        let h = (code_end - code_first).to_f32() * AI_LINE
+        let box = ui.Rect.new(title.x + 34.0, y + 1.0, widest + 10.0, h - 2.0)
+        view_fill(mut vs, box, clip, 4.0, form_color(vs, .Key))
+        view_text(mut vs, ui.Rect.new(title.x, y, 36.0, AI_LINE), clip, if q.target { "For" } else { "Runs" }, size: TYPE_LABEL, ink: Ink.Quiet)
+    }
+    for i in first..end {
+        let line = title.offset(0.0, (i - first + 1).to_f32() * AI_LINE)
+        if i < code_start { ai_accent_text(mut vs, line, clip, layout.continuation[i], TYPE_BODY) }
+        else if i >= impact_start {
+            view_text(mut vs, line, clip, layout.impact[i - impact_start], size: TYPE_LABEL, ink: Ink.Title)
+        } else {
+            let part = layout.command[i - code_start]
+            let w = view_text_w(part, TYPE_CODE, ui.FACE_MONO.to_u64())
+            let code = ui.Rect.new(line.x + 34.0, line.y + 1.0, w + 10.0, AI_LINE - 2.0)
+            if i + 1 < impact_start {
+                view_text(mut vs, ui.Rect.new(code.right(), line.y, 16.0, AI_LINE), clip, "↩", size: TYPE_CODE, ink: Ink.Quiet)
+            }
+            view_text(mut vs, code.inset_xy(4.0, 0.0), clip, part, size: TYPE_CODE, weight: ui.FACE_MONO, ink: Ink.Title)
+            if i + 1 == impact_start && layout.inline_impact {
+                let impact = ui.Rect.new(code.right(), line.y, line.right() - code.right(), line.h)
+                view_text(mut vs, impact, clip, q.impact, size: TYPE_LABEL, ink: Ink.Title)
+            }
+        }
+    }
+    // Only the Actions menu keeps the time already stood. The keys of anything else over the page may be those of an answer.
+    if ai_page_blocked(st) { ai_sight_step(mut vs, .Away) }
+    else if first <= vs.ai_review.seen && !st.overlay.actions.open { ai_sight_step(mut vs, .Drawn { end, now }) }
+    else { ai_sight_step(mut vs, .Covered { now }) }
+    if layout.total > AI_PAGE {
+        let status = title.offset(0.0, block.h - AI_LINE)
+        if !ai_review_ready(vs) {
+            // A refused Allow lights the line that says what is missing.
+            view_text(mut vs, status.with_w(300.0), clip, "↓  $AI_READ_MORE", size: TYPE_LABEL, weight: 1, ink: if ai_toast(st) == AI_READ_MORE { Ink.Title } else { Ink.Quiet })
+        }
+        let end = if ai_command_cut(st.chat, vs.ai_review) { chat_cut_hint(mut vs, status.y - 0.5, ai_copy_hint(), clip) - GAP_GROUP } else { status.right() }
+        view_text(mut vs, ui.Rect.new(end - 190.0, status.y, 190.0, status.h), clip, ai_review_counter(vs.ai_review), size: TYPE_LABEL, weight: WEIGHT_TABULAR, align: 2, ink: Ink.Quiet)
+    } else if ai_command_cut(st.chat, vs.ai_review) {
+        let _ = chat_cut_hint(mut vs, title.y + layout.total.to_f32() * AI_LINE - 0.5, ai_copy_hint(), clip)
+    }
+    ai_rows(mut vs, st, .Permission, clip)
+}
+
+priv fn ai_copy_hint() -> FooterHint { FooterHint { label: "Copy command", keys: ["⌘", "C"] } }
+
+/// The line that "Read full answer" takes under an answer that is cut at its end.
+priv const AI_CUT_H: f32 = 32.0
+
+/// The lowest place of the three answers under a question.
+priv const AI_ROWS_LOW: f32 = LIST_BOTTOM - 3.0 * ROOT_ROW_H
+
+priv fn ai_transcript_part(mut vs: LauncherViewState, chat: ChatState, top: f32, area: ui.Rect, sy: f32, still: ChatClock) needs { TextMeasure } {
+    chat_emit_cards(mut vs, chat, top, area, sy, still)
+    chat_emit_fences(mut vs, chat, top, area, sy, still)
+    chat_emit_tables(mut vs, chat, top, area, sy, still)
+    chat_emit_lines(mut vs, chat, top, area, sy, still)
+    chat_emit_statuses(mut vs, chat, top, area, sy, still, true)
+}
+
+/// What stands above a question: the transcript as it was the moment before, at the same scroll, so that nothing the
+/// person reads moves. In a short room the text gives way and the status line stays; an answer that is longer than the
+/// page and was followed to its end keeps its last lines. Whole lines only; the rest is behind Read full answer.
+priv fn ai_transcript(mut vs: LauncherViewState, chat: ChatState, clip: ui.Rect, clock: ChatClock) needs { TextMeasure } {
+    if chat_has_context_bar(chat) { chat_emit_context_chip(mut vs, chat, clip) }
+    if chat.attachments.len() > 0 { chat_emit_attachment_chips(mut vs, chat, clip) }
+    let n = chat.cards.len()
+    let top = chat_viewport_top(chat)
+    let room = ai_request_rect(vs.ai_review).h + 16.0
+    vs.ai_line_first = 0
+    vs.ai_line_end = 0
+    if n == 0 {
+        if vs.ai_review.seen == 0 { vs.ai_review.row_top = std.num.max(top + 12.0, 133.0) + room - 8.0 }
+        return ()
+    }
+    let card = chat.cards[n - 1]
+    let sy = ChatState.shown_scroll_y(chat, clock.t_ns)
+    if chat.auto_scroll && !ChatState.gliding(chat, clock.t_ns) { sy = std.num.max(sy, chat.anchor_y) }
+    let long = sy > card.top_y
+    let status_end = card.bot_y + CHAT_STATUS_TOP + CHAT_STATUS_TEXT_H
+    let floor = AI_ROWS_LOW - room
+    if !long { sy = std.num.max(sy, status_end - (floor - top)) }
+    else if chat.auto_scroll { sy = std.num.max(sy, chat.total_h - (floor - top)) }
+    // Settle the row targets once, then shrink a streaming answer rather
+    // than moving a button under a stationary pointer.
+    if vs.ai_review.seen == 0 {
+        let y = top + status_end - sy
+        for line in chat.lines {
+            let bottom = top + line.y_pt - sy + line.h_pt
+            // A cut answer needs one more line, for the way to the rest.
+            if bottom > floor { y += AI_CUT_H - 4.0; break () }
+            y = std.num.max(y, bottom)
+        }
+        vs.ai_review.row_top = if long { AI_ROWS_LOW } else { std.num.min(AI_ROWS_LOW, std.num.max(y + 12.0, 133.0) + room - 8.0) }
+    }
+    let limit = ai_request_rect(vs.ai_review).y - 8.0
+    let end = std.num.clamp(top + status_end - sy, top, limit)
+    let clipped = long
+    for line in chat.lines { if top + line.y_pt - sy + line.h_pt > limit + 0.5 { clipped = true } }
+    // The top of a long answer is cut, else its end: the line to the rest takes the place of the text there.
+    let text_end = if clipped && !long { limit - AI_CUT_H + 4.0 } else { limit }
+    for line in chat.lines {
+        let bottom = top + line.y_pt - sy + line.h_pt
+        if bottom > text_end + 0.5 { break () }
+        end = std.num.max(end, bottom)
+    }
+    let status_y = top + CHAT_VP_PAD_TOP + card.bot_y - snap_scroll_y(sy) + CHAT_STATUS_TOP
+    // At the cut: beside the fading first line of a long answer, or under its last line. With no line of the answer in
+    // view, at the end of the status line.
+    let more = FooterHint { label: "Read full answer", keys: ["⌘", "Y"] }
+    let first: f32 = top + 2.0
+    for line in chat.lines { let y = top + line.y_pt - sy + line.h_pt * 0.5; if y >= top + 11.0 { first = std.num.min(y, top + 34.0) - 10.0; break () } }
+    let more_y = if long { first } else if end + 4.0 <= limit - 20.0 && end > status_y + CHAT_STATUS_TEXT_H { end + 4.0 } else { std.num.min(status_y, limit - 20.0) }
+    let area = ui.Rect.new(0.0, top, PANEL_W, end - top)
+    // At rest: it waits for the person, so nothing fades in and no light runs over the line.
+    let still = ChatClock {}
+    let split = top
+    if clipped && long {
+        // The lines beside it end before it.
+        split = end
+        for line in chat.lines { let y = top + line.y_pt - sy; if y >= more_y + 19.0 { split = std.num.min(split, y) } }
+        let side = ui.Rect.new(0.0, top, chat_cut_x(vs, more) - GAP_GROUP, split - top)
+        ai_transcript_part(mut vs, chat, top, side, sy, still)
+    }
+    ai_transcript_part(mut vs, chat, top, ui.Rect.new(0.0, split, PANEL_W, end - split), sy, still)
+    for i: u64 in 0..chat.lines.len() {
+        let y = top + chat.lines[i].y_pt - sy
+        if y < split - 0.5 || y + chat.lines[i].h_pt > end + 0.5 { continue }
+        if vs.ai_line_end == 0 { vs.ai_line_first = i }
+        vs.ai_line_end = i + 1
+    }
+    view_scroll_ink(mut vs, area, sy, sy)
+    if clipped { let _ = chat_cut_hint(mut vs, more_y.round(), more, clip) }
+}
+
+priv fn ai_footer(mut vs: LauncherViewState, st: LauncherState, kind: AiPanel, clip: ui.Rect) needs { TextMeasure } {
+    if kind == AiPanel.Permission {
+        let ask = FooterAsk { on: true, full: st.chat.review_answer }
+        return chat_emit_footer(mut vs, st.chat, ai_toast(st), std.text.trim(st.query).is_empty() && st.chat.attachments.is_empty(), clip, ask)
+    }
+    view_root_footer_bar(mut vs, clip)
+    let enter = if st.platform.is_macos() { "↵" } else { "Enter" }
+    let left = view_emit_footer_hints(mut vs, [FooterHint { label: "Start OpenCode", keys: [enter], primary: true }, FooterHint { label: "Back", keys: ["Esc"] }], clip)
+    let r = ui.Rect.new(FOOTER_TEXT_X, ROOT_CAP_Y, left - FOOTER_TEXT_X - FOOTER_CLEAR, 20.0)
+    view_text(mut vs, r, clip, view_fit_text(st.overlay.toast, r.w, TYPE_LABEL, 0), size: TYPE_LABEL, ink: Ink.Quiet, align: RUN_OV)
+}
+
+priv fn render_ai_panel(mut vs: LauncherViewState, st: LauncherState, opts: FrameOptions, clock: ChatClock, clip: ui.Rect) -> bool needs { TextMeasure } {
+    let kind = ai_panel(st.chat)
+    let layout = AiQuestionLayout {}
+    if kind != AiPanel.Permission {
+        ai_sight_step(mut vs, .Gone)
+    } else if st.chat.review_answer { ai_sight_step(mut vs, .Away) }
+    else {
+        layout = ai_question_layout(st.chat)
+        ai_sight_step(mut vs, .Asked { key: ai_sight_key(st), total: layout.total })
+    }
+    if kind == AiPanel.Transcript {
+        return render_chat_view(mut vs, st.chat, st.query, st.input.query_w, opts, st.overlay.actions, st.overlay.toast, clock, clip)
+    }
+    if kind == AiPanel.Offline { ai_offline_header(mut vs, st, opts, clip) }
+    else { chat_emit_header(mut vs, st.chat, st.query, st.input.query_w, opts, st.overlay.actions.open, clip) }
+    if st.chat.review_answer && kind != AiPanel.Offline {
+        let sy = ChatState.shown_scroll_y(st.chat, clock.t_ns)
+        let top = chat_viewport_top(st.chat)
+        let said = if kind == AiPanel.Permission { ai_toast(st) } else { st.overlay.toast.clone() }
+        let vp = chat_page_clip(st.chat, top, sy, said, false)
+        chat_emit_cards(mut vs, st.chat, top, vp, sy, clock)
+        chat_emit_fences(mut vs, st.chat, top, vp, sy, clock)
+        chat_emit_tables(mut vs, st.chat, top, vp, sy, clock)
+        chat_emit_lines(mut vs, st.chat, top, vp, sy, clock)
+        chat_emit_statuses(mut vs, st.chat, top, vp, sy, clock, kind == AiPanel.Permission)
+        chat_emit_scrollbar(mut vs, st.chat, top, clip, sy)
+        if kind == AiPanel.Permission { chat_emit_said(mut vs, said, false, clip) }
+    } else if kind == AiPanel.Offline { ai_offline(mut vs, st, clip) }
+    else {
+        ai_transcript(mut vs, st.chat, clip, clock)
+        ai_permission_block(mut vs, st, layout, clock.t_ns, clip)
+    }
+    if !st.chat.review_answer && ai_fixture_shown(vs.ai_review, kind) && ai_fixture_index(st.chat.panel_fixture) is .Some(idx) { ai_fixture_toggle(mut vs, idx, clip) }
+    ai_footer(mut vs, st, kind, clip)
+    if st.chat.picker.open { chat_emit_model_picker(mut vs, st.chat, clip) }
+    kind != AiPanel.Offline && ChatState.gliding(st.chat, clock.t_ns)
+}

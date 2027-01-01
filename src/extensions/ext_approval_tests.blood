@@ -1,0 +1,360 @@
+namespace switchblade
+
+test "approval is bound to exact code, manifest and permission lines for each level-one right" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-approval")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        let home = resolve_store_home("/Users/demo", tmp)
+        let path = ext_approval_path(home, "demo")
+        let manifest = "$tmp/switchblade.toml"
+        let module_path = "$tmp/plugin.wasm"
+        let fields = ["snippets_read=true", "snippets_add=true", "programs=['/usr/bin/printf']", "notifications=true",
+            "ask_ai=true", "start_command=true", "search_ranked=true", "search_fallback=true", "pick=true", "read_choice=true",
+            "background=true\n[[background]]\ncommand='open'\nevery_s=60"]
+        for field in fields {
+            let prefix = feature_manifest("features=1\n[capabilities]\n$field")
+            let raw = "$prefix\nmode='no-view'"
+            let parsed = parse_ext_manifest(raw, false)
+            assert parsed.ok
+            let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt,
+                manifest_path: manifest.clone(), app_bundle_id: "", app_path: "", cmd_count: 1,
+                wasm_path: module_path.clone(), wasm_grants: parsed.manifest.wasm_grants.clone() }
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            std.sys.Fs.write(module_path, std.bytes.of_str("abc"))?
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert !shown.approved && shown.permissions.len() > 0
+            assert pack.wasm_grants.rights.len() == 1
+            let right = pack.wasm_grants.rights[0]
+            if right is .SnippetsRead | .Pick | .ReadChoice { assert pack.wasm_grants.sensitive }
+            let auth = PluginAuthority { pack: pack.clone(), review: shown.clone(), command: "open", instance_id: 1, inline: false }
+            assert !plugin_authorized(home, auth, right)
+            assert shown.module_digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            assert ext_approval_approve(home, pack, shown)
+            let rows = ext_approval_list(home, ExtRegistry { packs: [pack.clone()] })
+            assert rows.len() == 1 && rows[0].approved
+            auth.review = rows[0].clone()
+            assert plugin_authorized(home, auth, right)
+            let wider = pack.clone()
+            wider.wasm_grants.rights.push(.Notification)
+            assert ext_approval_review(home, wider) is .None
+            std.sys.Fs.write(module_path, std.bytes.of_str("abd"))?
+            assert ext_approval_review(home, pack) is .Some(changed) && !changed.approved
+            assert !ext_approval_approve(home, pack, shown)
+            assert !plugin_authorized(home, auth, right)
+            std.sys.Fs.write(module_path, std.bytes.of_str("abc"))?
+            std.sys.Fs.write(manifest, std.bytes.of_str("# edited\n$raw"))?
+            assert ext_approval_review(home, pack) is .Some(edited) && !edited.approved
+            assert !plugin_authorized(home, auth, right)
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            if !std.os.windows() {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 420)?
+                assert ext_approval_review(home, pack) is .Some(loose) && !loose.approved
+            }
+            assert Store.write_private(path, "corrupt")
+            assert ext_approval_review(home, pack) is .Some(corrupt) && !corrupt.approved
+            assert !plugin_authorized(home, auth, right)
+            assert ext_approval_revoke(home, pack.slug)
+        }
+    }
+}
+
+test "CLI requires review digest even when wasm bytes stay the same" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-cli-review")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let dir = "${host_extensions_dir(home)}/demo"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let pack = pt_approved_pack(dir, "notifications=true")?
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+            let .Some(old) = ext_approval_review(home, pack) else { assert false; return }
+            let wider = pt_approved_pack(dir, "notifications=true\nask_ai=true")?
+            let .Some(row) = ext_approval_review(home, wider) else { assert false; return }
+            for digest in [ext_review_digest(old), old.module_digest.clone()] {
+                assert ext_cli_approve(["ext", "approve", "demo", "--digest", digest.clone()], home) != 0
+            }
+            assert ext_cli_approve(["ext", "approve", "demo", "--digest", ext_review_digest(row)], home) == 0
+            assert ext_approval_review(home, wider) is .Some(saved) && saved.approved
+        }
+    }
+}
+
+test "text packages from the person's folders that run programs or read the selection wait for approval of their manifest" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-text-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let manifest = "$tmp/text.toml"
+            let gated = "schema = 1\nslug = \"demo\"\ntitle = \"Demo\"\n[[commands]]\nname = \"run\"\ntitle = \"Run\"\nargv = [\"/usr/bin/true\"]\n[[commands]]\nname = \"look\"\ntitle = \"Look\"\nurl = \"https://example.com/?q={selection}\"\n"
+            let plain = "schema = 1\nslug = \"demo\"\ntitle = \"Demo\"\n[[commands]]\nname = \"look\"\ntitle = \"Look\"\nurl = \"https://example.com/\"\n"
+            for source in [ExtSourceKind.UserExt, ExtSourceKind.ProvidersD, ExtSourceKind.Bundled] {
+                for raw in [gated.clone(), plain.clone()] {
+                    std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+                    let parsed = parse_ext_manifest(raw, false)
+                    assert parsed.ok
+                    let st = test_launcher(ViewMode.Root, true)
+                    st.home = home.clone()
+                    st.visible = true
+                    st.demo = false
+                    st.headless = false
+                    let seen: Map<str, bool> = Map.new()
+                    st.catalog.exts = ExtRegistry.new()
+                    assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, source, manifest, "", "")
+                    let pack = st.catalog.exts.packs[0].clone()
+                    let wants = raw == gated && !(source is .Bundled)
+                    assert pack.runs_text == wants && ext_reviewable(pack) == wants
+                    for cmd in st.catalog.exts.items { assert ext_text_allowed(st, cmd) == !wants }
+                    if !wants { continue }
+                    let host = HostHandle { raw: 0 }
+                    let vs = LauncherViewState.new()
+                    st.rt.settings_entry = .None
+                    app_launch_ext_cmd(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "", 1_000_000)
+                    assert st.rt.settings_entry == .Some(KsEntry.Extensions)
+                    let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+                    assert !shown.approved && shown.permissions.len() == 2 && shown.permissions[0].contains("/usr/bin/true")
+                    assert ext_approval_approve(home, pack, shown)
+                    for cmd in st.catalog.exts.items { assert ext_text_allowed(st, cmd) }
+                    std.sys.Fs.write(manifest, std.bytes.of_str(raw.replace("/usr/bin/true", "/usr/bin/false")))?
+                    for cmd in st.catalog.exts.items { assert !ext_text_allowed(st, cmd) }
+                    assert ext_approval_revoke(home, "demo")
+                }
+            }
+        }
+    }
+}
+
+test "ext dev carries an approval to its own next build only when the rights did not grow" {
+    let old = ExtApproval { id: "demo", manifest_digest: "m1", module_digest: "c1", permissions: ["Network: example.com", "Notifications"], programs: ["p1"], approved: true }
+    let same = ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: ["Notifications", "Network: example.com"], programs: ["p1"] }
+    let fewer = ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: ["Notifications"] }
+    let more = ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: ["Notifications", "Clipboard"] }
+    let program = ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: ["Notifications"], programs: ["p2"] }
+    let other = ExtApproval { id: "other", manifest_digest: "m2", module_digest: "c2", permissions: [] }
+    let mine = ExtDevBuild { review: old, ours: true }
+    assert ext_dev_carry(.Some(mine.clone()), ExtDevBuild { review: same }) && ext_dev_carry(.Some(mine.clone()), ExtDevBuild { review: fewer.clone() })
+    assert !ext_dev_carry(.Some(mine.clone()), ExtDevBuild { review: more }) && !ext_dev_carry(.Some(mine.clone()), ExtDevBuild { review: program })
+    assert !ext_dev_carry(.Some(mine.clone()), ExtDevBuild { review: other })
+    assert !ext_dev_carry(.None, ExtDevBuild { review: fewer.clone() })
+    let unapproved = mine.clone()
+    unapproved.review.approved = false
+    assert !ext_dev_carry(.Some(unapproved), ExtDevBuild { review: fewer.clone() })
+    let elsewhere = mine.clone()
+    elsewhere.ours = false
+    assert !ext_dev_carry(.Some(elsewhere), ExtDevBuild { review: fewer.clone() })
+}
+
+fn dev_carry_grants(old: ExtDevBuild, grants: plugin.Grants, hooks: ExtHooks) -> bool {
+    ext_dev_carry(.Some(old.clone()), ExtDevBuild { review: ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: [] }, grants: grants.clone(), hooks: hooks })
+}
+
+test "ext dev compares every right as data, not the shown lines" {
+    let base = plugin.Grants { http: ["api.example.org"], secrets: true, notify: true,
+        settings: [plugin.InputSpec { name: "token", kind: .Password, sites: ["api.example.org"] }] }
+    let old = ExtDevBuild { review: ExtApproval { id: "demo", manifest_digest: "m1", module_digest: "c1", permissions: [], approved: true }, grants: base.clone(), ours: true }
+    assert dev_carry_grants(old, base, ExtHooks {})
+    let site = base.clone()
+    site.http.push("exfil.example.net")
+    let clip = base.clone()
+    clip.clipboard = .ReadWrite
+    let sel = base.clone()
+    sel.selection = true
+    let store = base.clone()
+    store.store = true
+    let scheme = base.clone()
+    scheme.open_schemes.push("https")
+    let readable = base.clone()
+    readable.settings[0].sites = []
+    let wider = base.clone()
+    wider.settings[0].sites.push("exfil.example.net")
+    let bg = base.clone()
+    bg.background.push(plugin.Subscription { command: "open", every_s: 60 })
+    let memory = base.clone()
+    memory.memory_mb = 64
+    for grown in [site, clip, sel, store, scheme, readable, wider, bg, memory] { assert !dev_carry_grants(old, grown, ExtHooks {}) }
+    assert !dev_carry_grants(old, base, ExtHooks { on_show: true })
+    let fewer = base.clone()
+    fewer.http = []
+    fewer.settings = []
+    assert dev_carry_grants(old, fewer, ExtHooks {})
+}
+
+test "a program command in a package with a module waits for the module's own yes from Return" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-mixed-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let base = feature_manifest("features=1\n[capabilities]\nnotifications=true")
+            let raw = "$base\n[[commands]]\nname = \"run\"\ntitle = \"Run\"\nargv = [\"/usr/bin/true\", \"{selection}\"]\n"
+            let parsed = parse_ext_manifest(raw, false)
+            assert parsed.ok
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(raw))?
+            std.sys.Fs.write("$tmp/plugin.wasm", std.bytes.of_str("abc"))?
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, ExtSourceKind.UserExt, "$tmp/switchblade.toml", "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            assert st.is_live() && pack.runs_text && !pack.wasm_path.is_empty()
+            let found = false
+            for cmd in st.catalog.exts.items {
+                if !(cmd.exec is .Argv { .. }) { continue }
+                found = true
+                assert !ext_text_allowed(st, cmd)
+                let vs = LauncherViewState.new()
+                st.rt.settings_entry = .None
+                app_launch_ext_cmd(mut st, mut vs, HostHandle { raw: 0 }, cmd.clone(), "", 1_000_000)
+                assert st.rt.settings_entry == .Some(KsEntry.Extensions)
+            }
+            assert found
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert !shown.approved && shown.permissions.any(|l: str| -> bool { l.contains("/usr/bin/true") })
+            assert ext_approval_approve(home, pack, shown)
+            for cmd in st.catalog.exts.items { assert ext_text_allowed(st, cmd) }
+        }
+    }
+}
+
+test "a headless daemon without --demo keeps the approval gate; only a --demo session is free of it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-headless-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let raw = "schema = 1\nslug = \"demo\"\ntitle = \"Demo\"\n[[commands]]\nname = \"run\"\ntitle = \"Run\"\nargv = [\"/usr/bin/true\"]\n"
+            std.sys.Fs.write("$tmp/text.toml", std.bytes.of_str(raw))?
+            let parsed = parse_ext_manifest(raw, false)
+            assert parsed.ok
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.demo = false
+            st.headless = true
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, ExtSourceKind.UserExt, "$tmp/text.toml", "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            assert !st.is_live() && !ext_text_allowed(st, st.catalog.exts.items[0]) && !plugin_still_allowed(st, "demo")
+            assert !plugin_pack_allowed(st, pack, [])
+            st.demo = true
+            assert ext_text_allowed(st, st.catalog.exts.items[0]) && plugin_still_allowed(st, "demo")
+        }
+    }
+}
+
+test "the review names public sites, clipboard, selection, storage and the other compared rights" {
+    let g = plugin.Grants { http: ["api.example.org", "localhost:8080"], clipboard: .ReadWrite, selection: true, store: true, secrets: true, open_schemes: ["https"] }
+    let lines = ext_right_words(ext_rights(ExtManifest { wasm_grants: g }))
+    for word in ["api.example.org", "clipboard", "selected", "own data", "passwords", "https links"] {
+        assert lines.any(|l: str| -> bool { l.contains(word) })
+    }
+    assert lines.any(|l: str| -> bool { l == "Can contact localhost:8080 on this computer" })
+    assert ext_rights(ExtManifest {}).is_empty()
+}
+
+test "a widget is a right: ext dev does not carry a build that adds one, and the approval page names it" {
+    let old = ExtDevBuild { review: ExtApproval { id: "demo", manifest_digest: "m1", module_digest: "c1", permissions: [], approved: true }, ours: true }
+    let next = ExtApproval { id: "demo", manifest_digest: "m2", module_digest: "c2", permissions: [] }
+    assert ext_dev_carry(.Some(old.clone()), ExtDevBuild { review: next.clone() })
+    assert !ext_dev_carry(.Some(old.clone()), ExtDevBuild { review: next.clone(), widgets: ["top"] })
+    let had = old.clone()
+    had.widgets = ["top"]
+    assert ext_dev_carry(.Some(had.clone()), ExtDevBuild { review: next.clone(), widgets: ["top"] })
+    assert !ext_dev_carry(.Some(had), ExtDevBuild { review: next, widgets: ["top", "more"] })
+    assert ext_right_words(ext_rights(ExtManifest { widgets: [ExtWidgetSpec { name: "top", title: "Top story" }, ExtWidgetSpec { name: "bare" }] }))
+        == ["Runs by itself when the panel shows: widget “Top story”", "Runs by itself when the panel shows: widget “bare”"]
+}
+
+test "a record written with the older words is read but never taken as approved, so the package asks once" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-oldwords")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        let home = resolve_store_home("/Users/demo", tmp)
+        let manifest = "$tmp/switchblade.toml"
+        let raw = "${feature_manifest("features=1\n[capabilities]\nnotifications=true")}\nmode='no-view'"
+        let parsed = parse_ext_manifest(raw, false)
+        assert parsed.ok
+        let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt,
+            manifest_path: manifest.clone(), app_bundle_id: "", app_path: "", cmd_count: 1,
+            wasm_path: "$tmp/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+        std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+        std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+        let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+        assert shown.permissions == ["Can show notifications"]
+        let old = shown.clone()
+        old.permissions = ["Show notifications attributed to this extension."]
+        assert Store.write_private(ext_approval_path(home, "demo"), ext_approval_record(old))
+        assert ext_approval_review(home, pack) is .Some(again) && !again.approved
+        assert !ext_approval_approve(home, pack, old)
+        assert ext_approval_approve(home, pack, shown)
+        assert ext_approval_review(home, pack) is .Some(now) && now.approved
+    }
+}
+
+test "a record written by the base for a password package asks once after the words changed, then stays approved" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-basewords")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        let home = resolve_store_home("/Users/demo", tmp)
+        let manifest = "$tmp/switchblade.toml"
+        let raw = "${feature_manifest("features=1\n[capabilities]\nsecrets=true\n[[settings]]\nname='token'\ntitle='Token'\ntype='password'")}\nmode='no-view'"
+        let parsed = parse_ext_manifest(raw, false)
+        assert parsed.ok
+        let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt,
+            manifest_path: manifest.clone(), app_bundle_id: "", app_path: "", cmd_count: 1,
+            wasm_path: "$tmp/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+        std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+        std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+        let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+        assert shown.permissions.contains("Can read your password: “Token”") && shown.rights.len() == shown.permissions.len()
+        // The words 4e31efcf wrote for this package.
+        let base = shown.clone()
+        base.permissions = ["Can read your password “Token”", "Can keep passwords you give it"]
+        assert Store.write_private(ext_approval_path(home, "demo"), ext_approval_record(base))
+        assert ext_approval_review(home, pack) is .Some(first) && !first.approved
+        assert ext_approval_approve(home, pack, shown)
+        for _ in 0..3 { assert ext_approval_review(home, pack) is .Some(next) && next.approved }
+    }
+}
+
+test "an approved schema 1 or 2 package keeps its approval and rights after schema 3 came" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-keep")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        let home = resolve_store_home("/Users/demo", tmp)
+        let manifest = "$tmp/switchblade.toml"
+        let raw = "${feature_manifest("features=1\n[capabilities]\nnotifications=true\nstore=true")}\nmode='no-view'"
+        let parsed = parse_ext_manifest(raw, false)
+        assert parsed.ok && parsed.manifest.schema == 2
+        let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt,
+            manifest_path: manifest.clone(), app_bundle_id: "", app_path: "", cmd_count: 1,
+            wasm_path: "$tmp/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+        std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+        std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+        let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+        assert ext_approval_approve(home, pack, shown)
+        // Read again as after an update of Keystack: the same grants, the same words, still approved.
+        let again = parse_ext_manifest(raw, false)
+        assert again.manifest.wasm_grants == parsed.manifest.wasm_grants && ext_rights(again.manifest) == ext_rights(parsed.manifest)
+        let fresh = pack.clone()
+        fresh.wasm_grants = again.manifest.wasm_grants.clone()
+        assert ext_approval_review(home, fresh) is .Some(now) && now.approved && now.permissions == shown.permissions
+        // Schema 1: no schema 3 path touches it.
+        let one = "schema = 1\nslug = 'old'\ntitle = 'Old'\n[[commands]]\nname = 'o'\ntitle = 'O'\nargv = ['/usr/bin/printf', 'x']\n"
+        assert ext_v3_text(one) is .None && parse_ext_manifest(one, false).ok
+    }
+}

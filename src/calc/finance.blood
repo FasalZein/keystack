@@ -1,0 +1,319 @@
+/// Tax, discounts, interest and loan payments in whole cents.
+namespace switchblade
+
+/// Amounts and percentage points both use two decimal places. The largest
+/// supported product, 10^13 cents times 110000, fits in signed 64 bits.
+priv fn finance_rate(word: str) -> Option<i64> {
+    if !word.ends_with("%") || word.starts_with("$") { return .None }
+    let bps = bill_cents(word[0..word.len() - 1]) ?? return .None
+    if bps > 100000 { return .None }
+    .Some(bps)
+}
+
+priv fn finance_answer(expr: str, amount: str, cents: i64, label: str) -> Option<CalcAnswer> {
+    let symbol = if amount.starts_with("$") { "$" } else { "" }
+    let formatted = "${bill_text(cents, symbol)}$label"
+    .Some(CalcAnswer { expr: expr.clone(), formatted, raw_value: cents.to_f64() / 100.0 })
+}
+
+/// A complete "add 8% tax to 100" is not a request to append to a note.
+/// Leave every other add-to phrase on the normal Notes path.
+priv fn calc_tax_question(lower: str, parts: PartStates) -> bool {
+    lower.starts_with("add ") && !part_off(parts, PART_CALC) && finance_add_tax(lower) is .Some
+}
+
+/// Check the full question before Notes takes ownership. Return only the
+/// amount's offset, its cents and the total so routing never formats an answer.
+@budget(max_heap_allocs: 0)
+priv fn finance_add_tax(s: str) -> Option<(u64, i64, i64)> {
+    let (_, end) = question_bounds(s)
+    if end <= 4 { return .None }
+    let start = skip_spaces(s, 4)
+    let pct = std.text.find_sub_in(s, start, end, "% ") ?? return .None
+    let rate = finance_rate(s[start..pct + 1]) ?? return .None
+    let word = skip_spaces(s, pct + 2)
+    if dt_starts_ci(s, word, "sales ") { word = skip_spaces(s, word + 6) }
+    if !dt_starts_ci(s, word, "tax ") && !dt_starts_ci(s, word, "vat ") { return .None }
+    let to = skip_spaces(s, word + 4)
+    if !dt_starts_ci(s, to, "to ") { return .None }
+    let pos = skip_spaces(s, to + 3)
+    if pos >= end { return .None }
+    let cents = bill_cents(s[pos..end]) ?? return .None
+    if cents > 10000000000000 { return .None }
+    .Some((pos, cents, (cents * (10000 + rate) + 5000) / 10000))
+}
+
+priv fn finance_adjust(s: str, expr: str) -> Option<CalcAnswer> {
+    let pct = std.text.find_sub_in(s, 0, s.len(), "% ") ?? return .None
+    let after = pct + 2
+    let tail = s[after..s.len()]
+    if s.starts_with("add ") {
+        let (pos, cents, total) = finance_add_tax(s) ?? return .None
+        return finance_tax_answer(expr, s[pos..s.len()], cents, total, false)
+    }
+    let remove = s.starts_with("remove ")
+    let start: u64 = if remove { 7 } else { 0 }
+    if start > pct { return .None }
+    let before = s[start..pct + 1]
+    if tail == "vat" || tail == "tax" || tail == "sales tax" {
+        if start != 0 { return .None }
+        let sep = std.text.find_sub_in(before, 0, before.len(), " ") ?? return .None
+        let amount = before[0..sep]
+        let rest = before[sep + 1..before.len()]
+        let subtract = rest.starts_with("before ")
+        let rate = dt_suffix(rest, if subtract { "before " } else { "plus " }) ?? return .None
+        return finance_tax(expr, amount, rate, subtract)
+    }
+    if tail.starts_with("discount on ") || tail.starts_with("off $") {
+        if start != 0 { return .None }
+        let skip: u64 = if tail.starts_with("off ") { 4 } else { 12 }
+        let amount = tail[skip..tail.len()]
+        let cents = bill_cents(amount) ?? return .None
+        let rate = finance_rate(before) ?? return .None
+        if rate > 10000 || cents > 10000000000000 { return .None }
+        return finance_answer(expr, amount, (cents * (10000 - rate) + 5000) / 10000, "")
+    }
+    let tax = dt_suffix(tail, "sales tax ") ?? (dt_suffix(tail, "tax ") ?? (dt_suffix(tail, "vat ") ?? return .None))
+    let amount = dt_suffix(tax, if remove { "from " } else { "on " }) ?? return .None
+    finance_tax(expr, amount, before, remove)
+}
+
+priv fn finance_tax(expr: str, amount: str, rate: str, remove: bool) -> Option<CalcAnswer> {
+    let cents = bill_cents(amount) ?? return .None
+    if cents > 10000000000000 { return .None }
+    let factor = 10000 + (finance_rate(rate) ?? return .None)
+    let total = if remove { (cents * 10000 + factor / 2) / factor } else { (cents * factor + 5000) / 10000 }
+    finance_tax_answer(expr, amount, cents, total, remove)
+}
+
+/// Same shape as finance_vat: the title is the amount, the note names the tax.
+priv fn finance_tax_answer(expr: str, amount: str, cents: i64, total: i64, remove: bool) -> Option<CalcAnswer> {
+    let sym = if amount.starts_with("$") { "$" } else { "" }
+    .Some(if remove {
+        vat_answer(expr, total, sym, "Before tax · Tax ${vat_two(cents - total, sym)}")
+    } else {
+        vat_answer(expr, total, sym, "With tax · Tax ${vat_two(total - cents, sym)}")
+    })
+}
+
+priv fn finance_term(s: str) -> Option<i64> {
+    let n = dt_parse_digits(s, 0) ?? return .None
+    if n.value < 1 || n.value > 1200 { return .None }
+    match s[n.end..s.len()] {
+        " month" | " months" | " mo" => .Some(n.value),
+        " year" | " years" | " yr" | " yrs" => if n.value <= 100 { .Some(n.value * 12) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Nominal annual rate. Loan payments and recurring deposits fall at month
+/// end. Lump sums compound annually unless another period is explicit.
+priv fn finance_growth(s: str, expr: str) -> Option<CalcAnswer> {
+    let at = std.text.find_sub_in(s, 0, s.len(), " at ") ?? return .None
+    let left = s[0..at]
+    let i = at + 4
+    let end = std.text.find_sub_in(s, i, s.len(), " ") ?? return .None
+    let rate = finance_rate(s[i..end]) ?? return .None
+    let rest = s[end + 1..s.len()]
+    let term = dt_suffix(rest, "for ") ?? (dt_suffix(rest, "over ") ?? return .None)
+    let monthly = term.ends_with(" compounded monthly")
+    let term_end = if monthly { term.len() - 19 } else { term.len() }
+    let months = finance_term(term[0..term_end]) ?? return .None
+    let recurring = left.ends_with(" monthly") || left.ends_with(" a month") || left.ends_with(" per month")
+    let named = left.ends_with(" loan") || left.ends_with(" mortgage")
+    if named && !left.starts_with("monthly payment on ") { return .None }
+    let amount_end = if left.ends_with(" monthly") || left.ends_with(" a month") { left.len() - 8 }
+        else if left.ends_with(" loan") { left.len() - 5 }
+        else if named { left.len() - 9 } else if recurring { left.len() - 10 } else { left.len() }
+    let pos = std.text.find_sub_in(left, 0, amount_end, "$") ?? amount_end
+    let start: u64 = 0
+    while start < pos && !dt_digit(left.byte(start)) { start = start + 1 }
+    if start >= amount_end { return .None }
+    let amount = left[start..amount_end]
+    finance_value(expr, left[0..start], amount, rate, months, monthly, recurring)
+}
+
+priv fn finance_leading_interest(s: str, expr: str) -> Option<CalcAnswer> {
+    let pct = std.text.find_sub_in(s, 0, s.len(), "% ") ?? return .None
+    let rate = finance_rate(s[0..pct + 1]) ?? return .None
+    let start = pct + 2
+    let on = std.text.find_sub_in(s, start, s.len(), " on ") ?? return .None
+    let kind = s[start..on + 4]
+    if kind != "interest on " && kind != "simple interest on " && kind != "compound interest on " { return .None }
+    let end = std.text.find_sub_in(s, on + 4, s.len(), " for ") ?? return .None
+    let months = finance_term(s[end + 5..s.len()]) ?? return .None
+    finance_value(expr, kind, s[on + 4..end], rate, months, false, false)
+}
+
+priv fn finance_value(expr: str, kind: str, amount: str, rate: i64, months: i64, monthly: bool, recurring: bool) -> Option<CalcAnswer> {
+    let principal: f64 = (bill_cents(amount) ?? return .None).to_f64()
+    let loan = match kind {
+        "loan " | "mortgage " | "mortgage payment on " | "loan payment on " | "monthly payment on "
+        | "loan payment " | "mortgage payment " | "monthly payment on a " => true,
+        "interest on " | "simple interest on " | "compound interest on " | "savings " | "savings of " | "growth of " | "save " => false,
+        _ => return .None,
+    }
+    if recurring && kind != "save " && kind != "savings " { return .None }
+    let r: f64 = rate.to_f64() / 120000.0
+    let total: f64 = 0.0
+    let label = ""
+    if loan || recurring {
+        // Sum discounted payments instead of dividing by a near-zero rate.
+        for _i in 0..months.to_u64() {
+            total = if loan { (total + 1.0) / (1.0 + r) } else { total * (1.0 + r) + principal }
+        }
+        if loan { total = principal / total; label = " per month" }
+        else { label = " saved" }
+    } else if kind == "simple interest on " || kind == "interest on " {
+        if monthly { return .None }
+        total = principal * months.to_f64() * r
+        label = " interest"
+    } else {
+        if !monthly && months % 12 != 0 { return .None }
+        let periods = if monthly { months } else { months / 12 }
+        total = principal * pow_u64(1.0 + if monthly { r } else { rate.to_f64() / 10000.0 }, periods.to_u64())
+        if kind == "compound interest on " { total = total - principal }
+        label = if monthly { " · monthly compounding" } else { " · annual compounding" }
+    }
+    if !is_finite_f64(total) || total > 10000000000000.0 { return .None }
+    finance_answer(expr, amount, (total + 0.5).to_i64(), label)
+}
+
+/// What a tax question asks for: the price before tax, the price with tax,
+/// the tax inside a price or the tax on a price before tax.
+@derive(Copy)
+priv enum VatWay {
+    Net,
+    Gross,
+    Share,
+    Part,
+}
+
+/// `either`: a bare "remove 19% from 119" may also mean a discount.
+priv struct VatAsk { cents: i64, rate: i64, rate_text: str, symbol: str, way: VatWay, either: bool }
+
+priv fn vat_symbol(word: str) -> str {
+    match word {
+        "eur" | "euro" | "euros" => "€",
+        "usd" | "dollar" | "dollars" => "$",
+        "gbp" => "£",
+        _ => "",
+    }
+}
+
+/// A currency sign may stand before or after the amount.
+priv fn vat_amount(word: str) -> Option<(i64, str)> {
+    for sign in ["$", "€", "£"] {
+        if word.starts_with(sign) { return .Some((bill_cents(word[sign.len()..word.len()]) ?? return .None, sign.clone())) }
+        if word.ends_with(sign) { return .Some((bill_cents(word[0..word.len() - sign.len()]) ?? return .None, sign.clone())) }
+    }
+    .Some((bill_cents(word) ?? return .None, ""))
+}
+
+/// Read one amount, one rate and the words around them in any order. A
+/// minus, plus, in or of needs a tax word; incl, without and the like do not.
+priv fn finance_vat_ask(s: str) -> Option<VatAsk> {
+    let words: Vec<str> = std.text.split(s, " ")
+    let cents: i64 = -1
+    let rate: i64 = -1
+    let rate_text = ""
+    let symbol = ""
+    let taxed = false
+    let strong = false
+    let verb = false
+    let weak = false
+    let gross = false
+    let share = ""
+    let i: u64 = 0
+    for raw in words {
+        let w = if raw.ends_with(".") || raw.ends_with(",") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if w.ends_with("%") {
+            if rate >= 0 { return .None }
+            rate = finance_rate(w) ?? return .None
+            rate_text = w.clone()
+        } else {
+            match w {
+                "vat" | "tax" | "gst" | "mwst" | "sales" => taxed = true,
+                "incl" | "including" | "inclusive" | "included" | "excl" | "excluding" | "ex" | "without" | "before" => strong = true,
+                "remove" | "take" | "deduct" => if i == 0 { verb = true } else { return .None },
+                "-" | "minus" | "less" => weak = true,
+                "+" | "plus" | "with" | "on" => gross = true,
+                "in" | "of" => if share == "" { share = w.clone() } else { return .None },
+                "from" | "the" | "price" => (),
+                _ => {
+                    let sign = vat_symbol(w)
+                    if sign == "" {
+                        if cents >= 0 { return .None }
+                        let (c, found) = vat_amount(w) ?? return .None
+                        cents = c
+                        sign = found
+                    }
+                    if sign != "" {
+                        if symbol != "" && symbol != sign { return .None }
+                        symbol = sign.clone()
+                    }
+                },
+            }
+        }
+        i = i + 1
+    }
+    if cents < 0 || rate < 0 || cents > 10000000000000 { return .None }
+    let way = if strong || verb { VatWay.Net }
+        else if !taxed || (weak && gross) { return .None }
+        else if weak { VatWay.Net }
+        else if gross { VatWay.Gross }
+        else if share == "in" { VatWay.Share }
+        else if share == "of" { VatWay.Part }
+        else { return .None }
+    .Some(VatAsk { cents, rate, rate_text, symbol, way, either: verb && !taxed && !strong })
+}
+
+priv fn vat_two(cents: i64, symbol: str) -> str {
+    let frac = cents % 100
+    let zero = if frac < 10 { "0" } else { "" }
+    "$symbol${cents / 100}.$zero$frac"
+}
+
+priv fn vat_answer(expr: str, cents: i64, symbol: str, move note: str) -> CalcAnswer {
+    CalcAnswer { expr: expr.clone(), formatted: bill_text(cents, symbol), raw_value: cents.to_f64() / 100.0, note }
+}
+
+/// The amount is the answer; the note says what was done and names the tax.
+priv fn finance_vat(s: str, expr: str) -> Option<CalcAnswer> {
+    let ask = finance_vat_ask(s) ?? return .None
+    let factor = 10000 + ask.rate
+    let net = (ask.cents * 10000 + factor / 2) / factor
+    let sym = ask.symbol.clone()
+    let total = (ask.cents * factor + 5000) / 10000
+    let part = (ask.cents * ask.rate + 5000) / 10000
+    .Some(match ask.way {
+        VatWay.Net => vat_answer(expr, net, sym, "Before tax · Tax ${vat_two(ask.cents - net, sym)}"),
+        VatWay.Gross => vat_answer(expr, total, sym, "With tax · Tax ${vat_two(total - ask.cents, sym)}"),
+        VatWay.Share => vat_answer(expr, ask.cents - net, sym, "Tax in the price · Before tax ${vat_two(net, sym)}"),
+        VatWay.Part => vat_answer(expr, part, sym, "Tax on the amount · Total ${vat_two(ask.cents + part, sym)}"),
+    })
+}
+
+/// The discount reading of "remove 19% from 119", shown under the tax one.
+priv fn finance_second_reading(query: str) -> Option<CalcAnswer> {
+    let trimmed = std.text.trim(query)
+    let (start, end) = question_bounds(trimmed)
+    let ask = finance_vat_ask(dt_squash(trimmed[start..end])) ?? return .None
+    if !ask.either || ask.rate > 10000 { return .None }
+    let kept = (ask.cents * (10000 - ask.rate) + 5000) / 10000
+    .Some(vat_answer(trimmed, kept, ask.symbol, "Minus ${ask.rate_text} · You save ${vat_two(ask.cents - kept, ask.symbol)}"))
+}
+
+priv fn calc_answer_row(ans: CalcAnswer, fmt: LocaleFormat) -> DisplayRow {
+    let copy = if ans.no_copy { "" } else if ans.copy != "" { ans.copy.clone() } else if ans.note == "" { ans.formatted.clone() } else { format_calc_number(ans.raw_value) }
+    row_inline(DisplayRowKind.Calc, calc_display_in(ans.formatted, fmt), "Calculator", copy, subtitle: ans.note.clone(), answer_from: ans.expr.clone(), sf_symbol: "equal")
+}
+
+/// The calculator row, and under a tax reading the discount reading when the
+/// words allow both. Copy gives the number alone.
+priv fn calc_pin_answers(mut rows: Vec<DisplayRow>, query: str, fmt: LocaleFormat) {
+    if eval_calc_in(query, fmt) is .Some(ans) {
+        rows.push(calc_answer_row(ans, fmt))
+        if ans.note != "" && finance_second_reading(query) is .Some(other) { rows.push(calc_answer_row(other, fmt)) }
+    }
+}

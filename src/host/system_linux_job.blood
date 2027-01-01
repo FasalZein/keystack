@@ -1,0 +1,129 @@
+/// Linux system steps run off the drawing thread: an event queues one `LinuxJob`, the main loop runs it
+/// in a fork while frames go on, and its end (done or failed) is told in a toast.
+namespace switchblade
+
+/// One Linux step for the worker.
+pub enum LinuxJob {
+    /// Run `argv`. `done` and `fail` are the words for its end ("" says nothing); `wifi` opens Wi-Fi Settings when it fails.
+    Run { argv: Vec<str>, done: str, fail: str, timeout_ms: u64, wifi: bool }
+    /// Dark Mode: read it, then set `want`, or flip it when `want` is .None.
+    Dark { want: Option<bool> }
+    /// Eject All Disks: unmount and power off the removable disks (system_linux_eject.blood).
+    Eject
+}
+
+/// How a job ended.
+pub struct LinuxJobEnd {
+    pub text: str = ""
+    pub failed: bool = false
+    pub wifi_settings: bool = false
+}
+
+/// A large trash takes as long as it takes: up to an hour. Every other step gets 20 s.
+priv const LINUX_TRASH_MS: u64 = 3_600_000
+priv const LINUX_STEP_MS: u64 = 20_000
+
+/// The job for a Linux action step, with the words for its end.
+priv fn linux_action_job(act: SystemAction, argv: Vec<str>) -> LinuxJob {
+    let trash = act is SystemAction.EmptyTrash
+    LinuxJob.Run {
+        argv: argv.clone(),
+        done: if trash { "Trash is empty" } else { "" },
+        fail: if trash { "Couldn't empty the Trash" } else { "Couldn't run ${argv[0]}" },
+        timeout_ms: if trash { LINUX_TRASH_MS } else { LINUX_STEP_MS },
+        wifi: false,
+    }
+}
+
+/// The job that sets Wi-Fi (`wifi`) or Bluetooth power, or why it cannot run here.
+priv fn linux_radio_job(d: LinuxDesk, wifi: bool, on: bool) -> Result<LinuxJob, str> {
+    let word = if on { "on" } else { "off" }
+    let name = if wifi { "Wi-Fi" } else { "Bluetooth" }
+    match linux_radio_step(wifi, on, d) {
+        LinuxStep.Missing { why } => .Err(why.clone()),
+        LinuxStep.Run { argv } => .Ok(LinuxJob.Run { argv: argv.clone(), done: "${name} is ${word}", fail: "Couldn't turn ${name} ${word}", timeout_ms: LINUX_STEP_MS, wifi }),
+    }
+}
+
+/// Run one argv and wait at most `timeout_ms`: its output when it exited 0.
+priv fn linux_job_exec(argv: Vec<str>, timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+    if argv.len() == 0 { return .None }
+    let cmd = std.sys.command(argv[0])
+    for a in argv[1..argv.len()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    try {
+        Option<str>.Some(std.sys.Process.run(cmd)?.stdout.clone())
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.sys.Nonzero { .. } => .None
+    }
+}
+
+/// The end of a Dark Mode job after its read.
+priv fn linux_dark_end(next: LinuxDarkNext, set_ok: bool) -> LinuxJobEnd {
+    match next {
+        LinuxDarkNext.Set { on, .. } => if set_ok { LinuxJobEnd { text: if on { "Dark Mode is on" } else { "Dark Mode is off" } } } else { LinuxJobEnd { text: "Couldn't change Dark Mode", failed: true } },
+        LinuxDarkNext.Already { on } => LinuxJobEnd { text: if on { "Dark Mode is already on" } else { "Dark Mode is already off" } },
+        LinuxDarkNext.Unknown { why } => LinuxJobEnd { text: why.clone(), failed: true },
+    }
+}
+
+/// The worker's part: runs the job and touches no shared state.
+priv fn linux_job_work(job: LinuxJob, d: LinuxDesk) -> LinuxJobEnd needs { std.sys.Fs, std.sys.Process } {
+    match job {
+        LinuxJob.Run { argv, done, fail, timeout_ms, wifi } => {
+            if linux_job_exec(argv, timeout_ms) is .Some { LinuxJobEnd { text: done.clone() } }
+            else { LinuxJobEnd { text: fail.clone(), failed: true, wifi_settings: wifi } }
+        }
+        LinuxJob.Dark { want } => {
+            let read = match linux_dark_read_step(d) {
+                LinuxStep.Run { argv } => linux_job_exec(argv, LINUX_STEP_MS),
+                LinuxStep.Missing { why } => return LinuxJobEnd { text: why.clone(), failed: true },
+            }
+            let next = linux_dark_next(d, read, want)
+            let set_ok = if next is .Set { argv, .. } { linux_job_exec(argv, LINUX_STEP_MS) is .Some } else { false }
+            linux_dark_end(next, set_ok)
+        }
+        LinuxJob.Eject => linux_eject_work(LINUX_STEP_MS),
+    }
+}
+
+/// Queue a step for the worker; the main loop runs it after this event.
+priv fn linux_job_ask(mut st: LauncherState, move job: LinuxJob) {
+    st.live.linux_desk.queued = .Some(job)
+}
+
+/// Tell how a job ended. A Wi-Fi step that failed opens Wi-Fi Settings and leaves the direct row.
+priv fn linux_job_land(mut st: LauncherState, end: LinuxJobEnd, now_ns: u64) needs { System, Apps } {
+    if end.wifi_settings {
+        st.live.sys_cmds.wifi_direct = false
+        return app_wifi_settings(mut st, now_ns)
+    }
+    if end.failed { app_fail_toast(mut st, end.text, now_ns) } else if end.text.len() > 0 { app_show_words(mut st, end.text, now_ns) }
+}
+
+/// Runs the queued step. Called once per loop turn from the main loop, never from `app_pump_frame`,
+/// so the frames pumped while it runs cannot start a second one.
+priv fn linux_job_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let job = (st.live.linux_desk.queued ?? return ()).clone()
+    st.live.linux_desk.queued = .None
+    if st.should_quit || !st.is_live() { return }
+    let d = st.live.linux_desk.clone()
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let task = fork {
+            let end = linux_job_work(job, d)
+            done.notify_all()
+            end
+        }
+        join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    let end = match result { .Ok(e) => e, .Err(_) => LinuxJobEnd { text: "Couldn't finish that step", failed: true } }
+    if st.should_quit { return }
+    let now = std.sys.Clock.now()
+    linux_job_land(mut st, end, now)
+    st.dirty = true
+    if st.visible { app_present(host, mut st, mut vs, now) }
+}

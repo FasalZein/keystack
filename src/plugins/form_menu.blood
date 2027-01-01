@@ -1,0 +1,336 @@
+/// The menu under a dropdown, app or browser field of an extension's form. The host owns it: the extension
+/// learns only what was chosen. While it is open the field is a search box for the menu.
+namespace switchblade
+
+/// One row of a menu. `note` is its second line: the folder of an app whose name another app has too, or its
+/// file when they share the folder.
+priv struct MenuChoice {
+    value: str
+    label: str
+    note: str = ""
+    hidden: bool = false
+}
+
+/// The name where only one line is: with the folder when the name alone is not enough.
+priv fn menu_choice_name(c: MenuChoice) -> str { if c.note.is_empty() { c.label.clone() } else { "${c.label} · ${c.note}" } }
+
+priv struct PluginFormMenu {
+    /// The field it belongs to, by id: another form or a field that is gone closes it.
+    id: str
+    options: Vec<MenuChoice> = []
+    /// The height of every row, also while typing narrows the menu.
+    row_h: f32 = EMBER_MENU_ITEM_H
+    /// Places in options that match the typed text, in order.
+    shown: Vec<u64> = []
+    typed: str = ""
+    sel: u64 = 0
+}
+
+priv const FORM_PICK_ROWS: u64 = 6
+/// A row with a second line.
+priv const FORM_PICK_TALL_H: f32 = 44.0
+
+/// Browsers by the start of their name: the same on all three systems, and no list the system has to give.
+priv const BROWSER_NAMES: [str; 22] = ["safari", "google chrome", "chrome", "chromium", "ungoogled chromium", "firefox", "mozilla firefox",
+    "zen", "zen browser", "arc", "dia", "brave", "brave browser", "microsoft edge", "vivaldi", "opera", "orion", "helium", "librewolf",
+    "duckduckgo", "tor browser", "floorp"]
+
+priv fn app_is_browser(title: str) -> bool {
+    let low = std.text.lower(title)
+    for name in BROWSER_NAMES {
+        if low == name { return true }
+        // "Firefox Developer Edition", "Google Chrome Canary"; never "Archive Utility" or "Chrome Remote Desktop".
+        for tail in [" developer edition", " nightly", " beta", " dev", " canary", " technology preview", " gx", " stable"] { if low == "$name$tail" { return true } }
+    }
+    false
+}
+
+/// Where the last separator of a path stands; 0 without one.
+priv fn app_path_cut(path: str) -> u64 {
+    let end: u64 = 0
+    for i: u64 in 0..path.len() { if path.byte(i) == '/' || path.byte(i) == '\\' { end = i } }
+    end
+}
+
+/// The folder an app stands in, the person's own as "~"; empty for an app that has no folder to show.
+priv fn app_folder(home: str, path: str) -> str {
+    if path.starts_with("shell:") { return "" }
+    let end = app_path_cut(path)
+    let dir = path[0..end].clone()
+    if !home.is_empty() && dir.starts_with(home) && (dir.len() == home.len() || dir.byte(home.len()) == '/' || dir.byte(home.len()) == '\\') { return "~${dir[home.len()..dir.len()]}" }
+    dir
+}
+
+/// The file of an app, without its folder.
+priv fn app_file(path: str) -> str {
+    let cut = app_path_cut(path)
+    if cut == 0 { path.clone() } else { path[cut + 1..path.len()].clone() }
+}
+
+/// All installed apps by name. The value is what an extension gets: the bundle id on macOS, else the path the launcher opens.
+priv fn app_names(st: LauncherState) -> Vec<MenuChoice> {
+    let out: Vec<MenuChoice> = []
+    let paths: Vec<str> = []
+    let at: Map<str, u64> = Map.new()
+    for a in st.catalog.cat.apps {
+        let value = if a.bundle_id.is_empty() { a.path.clone() } else { a.bundle_id.clone() }
+        if value.is_empty() || a.title.is_empty() { continue }
+        let choice = MenuChoice { value: value.clone(), label: a.title.clone(), hidden: OverrideStore.is_hidden(st.overrides, "app:${a.path}") }
+        if at.lookup(value) is .Some(i) {
+            // Two copies of one app are one choice, shown while one of them is.
+            if out[i].hidden && !choice.hidden { out[i] = move choice; paths[i] = a.path.clone() }
+            continue
+        }
+        at.insert(move value, out.len())
+        out.push(move choice)
+        paths.push(a.path.clone())
+    }
+    let home = st_user_home(st)
+    let folders = [app_folder(home, p) for p in paths]
+    // How many apps have this name, and how many have it in this folder.
+    let named: Map<str, u64> = Map.new()
+    for i: u64 in 0..out.len() {
+        let name = std.text.lower(out[i].label)
+        for key in [name.clone(), "$name\n${folders[i]}"] { named.insert(key.clone(), (named.lookup(key) ?? 0) + 1) }
+    }
+    for i: u64 in 0..out.len() {
+        let name = std.text.lower(out[i].label)
+        if (named.lookup(name) ?? 0) < 2 { continue }
+        let alone = (named.lookup("$name\n${folders[i]}") ?? 0) < 2
+        out[i].note = if alone { folders[i].clone() } else { app_file(paths[i]) }
+    }
+    out.sort_by(|a: MenuChoice, b: MenuChoice| -> std.Ordering { std.Ord.cmp("${std.text.lower(a.label)}\n${a.note}", "${std.text.lower(b.label)}\n${b.note}") })
+    out
+}
+
+/// The rows of a menu of apps: a hidden app only when it is the value chosen already.
+priv fn app_choices(all: Vec<MenuChoice>, browsers: bool, current: str) -> Vec<MenuChoice> {
+    [c.clone() for c in all if (!browsers || app_is_browser(c.label)) && (!c.hidden || c.value == current)]
+}
+
+/// Names of apps for the fields of the form on screen; read once when it is shown, not per frame.
+priv fn plugin_form_load_apps(mut st: LauncherState) {
+    let wanted = st.live.plugin.view is .Form(fv) && fv.fields.any(|f: plugin.FormField| -> bool { f is .Choose { kind, .. } && kind is .App | .Browser })
+    st.live.plugin.form_apps = if wanted { app_names(st) } else { [] }
+}
+
+priv fn plugin_app_label(ps: PluginState, value: str) -> str {
+    for o in ps.form_apps { if o.value == value { return menu_choice_name(o) } }
+    value.clone()
+}
+
+priv fn plugin_form_field(ps: PluginState, i: u64) -> Option<plugin.FormField> {
+    match ps.view { .Form(fv) => if i < fv.fields.len() { .Some(fv.fields[i].clone()) } else { .None }, _ => .None }
+}
+
+/// Whether a field is filled from a menu.
+priv fn plugin_field_opens(field: plugin.FormField) -> bool {
+    match field { .Dropdown { .. } => true, .Choose { kind, .. } => kind is .App | .Browser, _ => false }
+}
+
+priv fn plugin_field_value(ps: PluginState, field: plugin.FormField) -> str {
+    let (id, start) = match field {
+        .Text { id, value, .. } | .TextArea { id, value, .. } | .Choose { id, value, .. } | .Dropdown { id, value, .. } => (id.clone(), value.clone()),
+        _ => return "",
+    }
+    match plugin_form_get_value(ps, id) { .Some(.Text(s)) | .Some(.Choice(s)) => s, _ => start }
+}
+
+priv fn plugin_menu_filter(mut menu: PluginFormMenu) {
+    let want = std.text.lower(std.text.trim(menu.typed))
+    menu.shown = []
+    // Names that start with the typed text come first.
+    for pass: u64 in 0..2 {
+        for i: u64 in 0..menu.options.len() {
+            let low = std.text.lower(menu.options[i].label)
+            if low.starts_with(want) == (pass == 0) && low.contains(want) { menu.shown.push(i) }
+        }
+    }
+    menu.sel = 0
+}
+
+priv fn plugin_menu_open(mut st: LauncherState, typed: str) {
+    let field = plugin_form_field(st.live.plugin, st.live.plugin.form_focus) ?? return ()
+    if !plugin_field_opens(field) { return () }
+    let current = plugin_field_value(st.live.plugin, field)
+    let options: Vec<MenuChoice> = match field {
+        .Dropdown { options: given, .. } => [MenuChoice { value: o.value.clone(), label: o.label.clone() } for o in given]
+        .Choose { kind, .. } => app_choices(st.live.plugin.form_apps, kind is .Browser, current)
+        _ => []
+    }
+    let row_h = if options.any(|o: MenuChoice| -> bool { !o.note.is_empty() }) { FORM_PICK_TALL_H } else { EMBER_MENU_ITEM_H }
+    let menu = PluginFormMenu { id: plugin.field_id(field), options: move options, row_h, typed: typed.clone() }
+    plugin_menu_filter(mut menu)
+    if typed.is_empty() { for i: u64 in 0..menu.shown.len() { if menu.options[menu.shown[i]].value == current { menu.sel = i } } }
+    st.live.plugin.form_menu = .Some(move menu)
+    st.dirty = true
+}
+
+priv fn plugin_menu_close(mut st: LauncherState) { st.live.plugin.form_menu = .None; st.dirty = true }
+
+/// Keep the chosen row. The form's own buttons stay untouched: Return in a menu never submits.
+priv fn plugin_menu_pick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let menu = st.live.plugin.form_menu ?? return ()
+    let picked = if menu.sel < menu.shown.len() { Option<str>.Some(menu.options[menu.shown[menu.sel]].value.clone()) } else { Option<str>.None }
+    let id = menu.id.clone()
+    let field = plugin_form_field(st.live.plugin, st.live.plugin.form_focus)
+    plugin_menu_close(mut st)
+    let .Some(value) = picked else { return () }
+    let next: plugin.FieldValue = if field is .Some(.Dropdown { .. }) { .Choice(value) } else { .Text(value) }
+    plugin_form_set_value(mut st.live.plugin, id, next.clone())
+    plugin_form_problem_drop(mut st.live.plugin, id)
+    app_plugin_send_event(mut st, host, .FieldChange { id, value: next }, now_ns)
+}
+
+/// The form on screen is the extension's own, not one the launcher asks with (app_plugin_send_event_depth).
+priv fn plugin_form_guest(st: LauncherState) -> bool { st.live.plugin.picking is .None && st.live.plugin.asking is .None && st.live.plugin.argument_prompt is .None }
+
+priv fn plugin_menu_key(mut st: LauncherState, host: HostHandle, key: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let menu = st.live.plugin.form_menu.clone() ?? return false
+    let n = menu.shown.len()
+    if key == KEY_RETURN { plugin_menu_pick(mut st, host, now_ns); return true }
+    if key == KEY_TAB { plugin_menu_close(mut st); return false }
+    if n > 0 {
+        let sel = menu.sel
+        if key == KEY_DOWN { sel = (sel + 1) % n }
+        else if key == KEY_UP { sel = if sel == 0 { n - 1 } else { sel - 1 } }
+        else if key == KEY_PAGEDOWN { sel = std.num.min(n - 1, sel + FORM_PICK_ROWS) }
+        else if key == KEY_PAGEUP { sel = if sel > FORM_PICK_ROWS { sel - FORM_PICK_ROWS } else { 0 } }
+        else if key == KEY_HOME { sel = 0 }
+        else if key == KEY_END { sel = n - 1 }
+        menu.sel = sel
+        st.live.plugin.form_menu = .Some(move menu)
+        st.dirty = true
+    }
+    true
+}
+
+/// Text or Backspace while the menu is open narrows it. True when the menu took it.
+priv fn plugin_menu_typed(mut st: LauncherState, text: str, back: bool) -> bool {
+    let menu = st.live.plugin.form_menu.clone() ?? return false
+    if back {
+        if menu.typed.is_empty() { return true }
+        menu.typed = menu.typed[0..ti_prev_char(menu.typed, menu.typed.len())].clone()
+    } else if text != " " || !menu.typed.is_empty() { menu.typed.push(text) }
+    plugin_menu_filter(mut menu)
+    st.live.plugin.form_menu = .Some(move menu)
+    st.dirty = true
+    true
+}
+
+/// The menu's rect, its first row and how many rows it draws. Drawing and pointer read the same.
+@budget(max_heap_allocs: 0)
+priv fn plugin_menu_place(ps: PluginState) -> Option<(ui.Rect, u64, u64)> {
+    let (count, sel, row_h) = match ps.form_menu { .Some(menu) => (menu.shown.len(), menu.sel, menu.row_h), .None => return .None }
+    let anchor = match ps.view {
+        .Form(fv) if ps.form_focus >= ps.form_first && ps.form_focus < fv.fields.len() => plugin_form_box(plugin_form_rect(fv, ps.form_first, ps.form_focus))
+        _ => return .None
+    }
+    let n = std.num.clamp(count, 1, FORM_PICK_ROWS)
+    let first = if sel >= n { sel - n + 1 } else { 0 }
+    let h = n.to_f32() * row_h + 2.0 * FORM_MENU_INSET
+    let below = anchor.bottom() + 4.0
+    let y = if below + h <= ROOT_FOOTER_TOP { below } else { anchor.y - h - 4.0 }
+    .Some((ui.Rect.new(anchor.x, std.num.max(y, 4.0), anchor.w, h), first, n))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_menu_row(menu: ui.Rect, row_h: f32, i: u64) -> ui.Rect {
+    menu.inset(FORM_MENU_INSET).with_h(row_h).offset(0.0, i.to_f32() * row_h)
+}
+
+priv fn plugin_menu_draw(mut vs: LauncherViewState, ps: PluginState, clip: ui.Rect) needs { TextMeasure } {
+    let menu = ps.form_menu ?? return ()
+    let (rect, first, n) = plugin_menu_place(ps) ?? return ()
+    view_smoke(mut vs, rect, clip, EMBER_MENU_RADIUS, vs.buffers.quads.len(), SMOKE_DROP)
+    if menu.shown.is_empty() {
+        let row = plugin_menu_row(rect, menu.row_h, 0).inset_xy(10.0, 0.0)
+        view_text(mut vs, form_line_rect(row), clip, "Nothing found", size: TYPE_LABEL, align: RUN_OV, ink: .Quiet)
+        return ()
+    }
+    let current = match plugin_form_field(ps, ps.form_focus) { .Some(f) => plugin_field_value(ps, f), .None => "" }
+    for i: u64 in 0..n {
+        if first + i >= menu.shown.len() { break }
+        let row = plugin_menu_row(rect, menu.row_h, i)
+        let option = menu.options[menu.shown[first + i]]
+        if first + i == menu.sel { form_menu_selection(mut vs, row, clip) }
+        if option.value == current { view_text(mut vs, form_line_rect(row.with_w(24.0)), clip, "✓", size: TYPE_LABEL, align: 1 | RUN_OV) }
+        let title = ui.Rect { x: row.x + 24.0, w: row.w - 32.0, ..row }
+        if !option.note.is_empty() {
+            view_text(mut vs, form_line_rect(title.with_h(26.0)), clip, view_fit_text(option.label, title.w, TYPE_BODY, 0), align: RUN_OV)
+            view_text(mut vs, form_line_rect(title.with_h(20.0).offset(0.0, 21.0)), clip, view_fit_text(option.note, title.w, TYPE_CHIP, 0), size: TYPE_CHIP, align: RUN_OV, ink: .Quiet)
+            continue
+        }
+        view_text(mut vs, form_line_rect(title), clip, view_fit_text(option.label, title.w, TYPE_BODY, 0), align: RUN_OV)
+    }
+}
+
+/// A press while the menu is open: a row is chosen, anywhere else closes it. True when it took the press.
+priv fn plugin_menu_press(mut st: LauncherState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let menu = st.live.plugin.form_menu.clone() ?? return false
+    if plugin_menu_place(st.live.plugin) is .Some((rect, first, n)) {
+        for i: u64 in 0..n {
+            if first + i < menu.shown.len() && plugin_menu_row(rect, menu.row_h, i).contains(px, py) {
+                menu.sel = first + i
+                st.live.plugin.form_menu = .Some(move menu)
+                plugin_menu_pick(mut st, host, now_ns)
+                return true
+            }
+        }
+    }
+    plugin_menu_close(mut st)
+    true
+}
+
+priv fn ui_emit_plugin_menu(ps: PluginState, mut els: Vec<UiElement>) {
+    let menu = ps.form_menu ?? return ()
+    let (rect, first, n) = plugin_menu_place(ps) ?? return ()
+    for i: u64 in 0..n {
+        if first + i >= menu.shown.len() { break }
+        els.push(UiElement { ref_id: "plugin:option:${first + i}", role: .Row, layer: 1, label: menu.options[menu.shown[first + i]].label.clone(),
+            subtitle: menu.options[menu.shown[first + i]].note.clone(), rect: plugin_menu_row(rect, menu.row_h, i), selected: first + i == menu.sel })
+    }
+}
+
+priv fn plugin_form_problem(ps: PluginState, id: str) -> str {
+    for p in ps.form_problems { if p.0 == id { return p.1.clone() } }
+    ""
+}
+
+priv fn plugin_form_problem_drop(mut ps: PluginState, id: str) { ps.form_problems.retain(|p: (str, str)| -> bool { p.0 != id }) }
+
+/// Each problem stands under its field, and the first of them gets the focus. True when there is none.
+priv fn plugin_form_passes(mut st: LauncherState, problems: Vec<(str, str)>) -> bool {
+    st.live.plugin.form_problems = problems.clone()
+    st.dirty = true
+    let .Form(fv) = st.live.plugin.view.clone() else { return problems.is_empty() }
+    for i: u64 in 0..fv.fields.len() {
+        if plugin_form_problem(st.live.plugin, plugin.field_id(fv.fields[i])).is_empty() { continue }
+        st.live.plugin.form_focus = i
+        plugin_form_ensure_visible(mut st.live.plugin, fv)
+        return false
+    }
+    true
+}
+
+/// Before a form is sent: addresses and paths as they are kept.
+priv fn plugin_form_check(mut st: LauncherState) -> bool {
+    let .Form(fv) = st.live.plugin.view.clone() else { return true }
+    let problems: Vec<(str, str)> = []
+    for i: u64 in 0..fv.fields.len() {
+        let .Choose { id, kind, .. } = fv.fields[i] else { continue }
+        match plugin_clean_value(st, kind, plugin_field_value(st.live.plugin, fv.fields[i])) {
+            .Ok(value) => plugin_form_set_value(mut st.live.plugin, id, .Text(value))
+            .Err(why) => problems.push((id.clone(), why))
+        }
+    }
+    plugin_form_passes(mut st, problems)
+}
+
+/// What an empty field of a kind says.
+priv fn plugin_kind_hint(kind: plugin.InputKind) -> str {
+    match kind {
+        .App => "Choose an app", .Browser => "Choose a browser", .Site => "photos.example.org",
+        .File => "Full path of a file", .Folder => "Full path of a folder", _ => "",
+    }
+}

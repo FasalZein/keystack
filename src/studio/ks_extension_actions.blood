@@ -1,0 +1,188 @@
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum KsFileOp { Show, CopyPath, OpenFolder, CopyError, CopyChmod }
+
+/// No shell is invoked. POSIX single-quote escaping keeps the complete path a
+/// single argument even if the script was named by an untrusted third party.
+priv fn ks_chmod(f: ExtFile) -> str {
+    if !(f.state is .NotExecutable) || !f.path.starts_with("/") || plugin.sanitize_text(f.path, false) != f.path { return "" }
+    let quoted = std.text.replace(f.path, "'", "'\\''")
+    "chmod u+x '$quoted'"
+}
+
+priv fn ks_file_action(row: KsExtRow, op: KsFileOp, name: str, symbol: str) -> KsAction {
+    KsAction { title: name.clone(), symbol: symbol.clone(), msg: ks_ext_msg(.File { key: row.key.clone(), op }) }
+}
+
+priv fn ks_reveal_label(platform: Platform) -> str {
+    if platform.is_windows() { "Show in File Explorer" } else { file_reveal_label(platform) }
+}
+
+priv fn ks_file_actions(m: KsModel, row: KsExtRow, mut out: Vec<KsAction>) {
+    let f = row.file ?? return ()
+    let label = ks_reveal_label(m.platform)
+    let show = ks_file_action(row, .Show, label, "folder")
+    show.chord = .Some(KsChord { key: .Enter, mods: ui.slab.Mods { cmd: true } })
+    out.push(move show)
+    out.push(ks_file_action(row, .CopyPath, "Copy Path", "doc.on.doc"))
+    out.push(ks_file_action(row, .OpenFolder, "Open Folder", "folder"))
+    if !f.error.is_empty() { out.push(ks_file_action(row, .CopyError, "Copy Error", "doc.on.doc")) }
+    if !m.platform.is_windows() && !ks_chmod(f).is_empty() { out.push(ks_file_action(row, .CopyChmod, "Copy chmod command", "terminal")) }
+}
+
+/// A list row is one Tab stop, its name. The chevron, switch, alias and hotkey
+/// answer Right/Left, Space, ⌘R and the actions menu, and the pointer.
+priv fn ks_ext_side_stop(k: KsWindow, node: u64, id: ui.Id) -> bool {
+    if !ks_ext_list(k.app) || id == k.win.eph.focus { return false }
+    let d = k.win.slab.v.decl
+    let p = d.parent[node]
+    if p == ui.NO_NODE { return false }
+    let t = d.id[p.to_u64()]
+    if d.find(t.child("hit")) is .None { return false }
+    id == t.child("arrow") || id == t.child("toggle") || id == t.child("alias") || id == t.child("hotkey")
+}
+
+/// An installed package's folder, its logs and its removal. Review and Approve
+/// is the row's Space action. Remove is dangerous, so the menu puts it last.
+priv fn ks_pack_actions(m: KsModel, row: KsExtRow, mut out: Vec<KsAction>) {
+    if !row.installed || !row.parent.is_empty() || row.file is .Some { return () }
+    if !row.folder.is_empty() {
+        let label = ks_reveal_label(m.platform)
+        out.push(KsAction { title: label, symbol: "folder", msg: ks_ext_msg(.File { key: row.key.clone(), op: .Show }) })
+    }
+    out.push(KsAction { title: "Show logs", symbol: "doc.text", msg: ks_ext_msg(.Logs { key: row.key.clone() }) })
+    let facts = m.pages.settings.ext.facts
+    let open = facts.key == row.key
+    if !open || !facts.whole && facts.kept.is_empty() { out.push(KsAction { title: "Remove…", symbol: "trash", danger: true, msg: ks_ext_msg(.Remove { key: row.key.clone() }) }) }
+    if open && facts.kept.is_empty() { out.push(KsAction { title: "Remove with data…", symbol: "trash", danger: true, msg: ks_ext_msg(.Remove { key: row.key.clone(), data: true }) }) }
+}
+
+/// Opens the extension's Logs page.
+priv fn ks_pack_open(m: KsModel, mut st: LauncherState, key: str, now: u64) needs { Extensions, Store, std.sys.Fs } {
+    let row = ks_ext_row(m, key) ?? return ()
+    let slug = for p in st.catalog.exts.packs { if ext_pack_key(p.slug) == row.key { break p.slug.clone() } } else { "" }
+    if slug.is_empty() { app_set_toast(mut st, "${row.title} is not in the extensions folder. Reload Extensions.", now); return () }
+    develop_open_logs(mut st, slug)
+}
+
+priv fn ks_file_apply(m: KsModel, mut st: LauncherState, host: HostHandle, key: str, op: KsFileOp, now: u64) needs { AppServices, std.sys.Fs } {
+    let row = ks_ext_row(m, key) ?? return ()
+    if row.file is .None && !row.folder.is_empty() && op is .Show {
+        if !st.is_live() { app_set_toast(mut st, "Demo files are not on disk", now); return () }
+        if !file_show(st.platform, row.folder, false) { app_set_toast(mut st, "Folder unavailable. Reload Extensions.", now) }
+        return ()
+    }
+    let f = row.file ?? return ()
+    if !st.is_live() { app_set_toast(mut st, "Demo files are not on disk", now); return () }
+    if op is .Show | .OpenFolder {
+        let path = f.path.clone()
+        if op is .OpenFolder {
+            for _ in 0..2u64 {
+                if (try std.sys.Fs.lstat(path)).ok() is .Some(info) && info.kind is .Dir { break }
+                path = path_parent_dir(path)
+            }
+            if !((try std.sys.Fs.lstat(path)).ok() is .Some(info) && info.kind is .Dir) { app_set_toast(mut st, "Folder unavailable", now); return () }
+        }
+        if !file_show(st.platform, path, op is .Show) { app_set_toast(mut st, "File unavailable. Reload Extensions.", now) }
+        return ()
+    }
+    let text = match op {
+        .CopyPath => f.path.clone()
+        .CopyError => f.error.clone()
+        .CopyChmod => ks_chmod(f)
+        _ => ""
+    }
+    let ok = !text.is_empty() && host_write_clipboard_as(host, text, .Standard)
+    app_set_toast(mut st, if ok { "Copied" } else { "Could not copy" }, now)
+}
+
+/// Hit the same presented and scrolled rectangles as the primary controls.
+priv fn ks_ext_context(mut k: KsWindow, event: ui.HostEvent) -> bool {
+    if !ks_ext_list(k.app) || !(k.app.overlay is .None) { return false }
+    let (x, y) = ks_event_point(event)
+    let list = ks_page_id().child("split").child("tree").child("rows")
+    let viewport = k.win.slab.v.decl.find(list) ?? return false
+    if !k.win.slab.shown.presented[viewport.to_u64()].contains(x, y) { return false }
+    let indices = ks_ext_visible(k.app)
+    let window = ks_ext_window(k.app, indices)
+    for n: u64 in window.lo..window.hi {
+        let key = k.app.pages.settings.ext.all[indices[n]].key
+        let id = ks_ext_id(key)
+        let node = k.win.slab.v.decl.find(ks_ext_targets(key)) ?? continue
+        let box = k.win.slab.shown.presented[node.to_u64()]
+        if !box.contains(x, y) { continue }
+        let frame = k.win.slab.shown.presented[viewport.to_u64()]
+        if ks_ext_alpha(k.app.scroll, box.y - frame.y + k.app.scroll.y, box.h) <= 0.0 { continue }
+        k.app.focus_next = .Id { id }
+        k.send(.Run { cmd: .Actions })
+        return true
+    }
+    false
+}
+
+/// The engine only knows about controls in the mounted strip. Follow a
+/// pending key repeat rather than waiting for the next presented frame.
+priv fn ks_ext_nav(k: KsWindow, key: ui.slab.KeyIn) -> Option<ui.Id> {
+    if !(key is .Down | .Up | .Left | .Home | .End | .PageUp | .PageDown) { return .None }
+    let focus = if k.want.is_none() { k.app.focus } else { k.want }
+    let ids = ks_ext_visible(k.app)
+    let rows = k.app.pages.settings.ext.all
+    let step = std.num.max(1u64, (k.app.scroll.height / KS_ROW_H).to_u64())
+    for i: u64 in 0..ids.len() {
+        let row = rows[ids[i]]
+        if !ks_ext_owns(row.key, focus) { continue }
+        let next = match key {
+            .Down => std.num.min(i + 1, ids.len() - 1)
+            .Up => if i == 0 { 0 } else { i - 1 }
+            .Home => 0
+            .End => ids.len() - 1
+            .PageDown => std.num.min(i + step, ids.len() - 1)
+            .PageUp => if i > step { i - step } else { 0 }
+            .Left => {
+                if row.parent.is_empty() { return .None }
+                return .Some(ks_ext_id(row.parent))
+            }
+            _ => return .None
+        }
+        return .Some(ks_ext_id(rows[ids[next]].key))
+    }
+    .None
+}
+
+/// A distant target (End, returning from details, or a parent command)
+/// needs mounting before Slab can reveal its exact control rectangle.
+priv fn ks_ext_reveal(mut k: KsWindow) -> bool {
+    let list = ks_page_id().child("split").child("tree").child("rows")
+    let ids = ks_ext_visible(k.app)
+    let y: f32 = 0.0
+    for i: u64 in 0..ids.len() {
+        let row = k.app.pages.settings.ext.all[ids[i]]
+        if !ks_ext_owns(row.key, k.want) { y += ks_ext_pitch(k.app, ids, i); continue }
+        for sc in k.win.routing.displayed.scrolls {
+            if sc.key != list.bits { continue }
+            let current = k.win.eph.scroll_at(list, k.win.now_ns).x
+            let target = if y < current { y } else { y + ks_ext_pitch(k.app, ids, i) + 12.0 - sc.height }
+            let _ = k.win.eph.scroll_by(list, target - current, sc.most, k.win.now_ns)
+            k.app.scroll.y = k.win.eph.scroll_at(list, k.win.now_ns).x
+            k.win.invalidate()
+            return true
+        }
+    }
+    false
+}
+
+/// The page of one extension is mostly text: Page Up, Page Down, Home and End move it, whatever control has focus.
+priv fn ks_ext_page_scroll(mut k: KsWindow, key: ui.slab.KeyIn) -> bool {
+    if !ks_ext_inside(k.app) || k.app.editing || !(key is .PageUp | .PageDown | .Home | .End) { return false }
+    for sc in k.win.routing.displayed.scrolls {
+        if sc.key == ks_side_list().bits { continue }
+        let id = ui.Id { bits: sc.key }
+        // A page keeps one row in view from the page before.
+        let step = std.num.max(KS_ROW_H, sc.height - KS_ROW_H)
+        let dy = match key { .PageDown => step, .PageUp => -step, .Home => -sc.most, _ => sc.most }
+        if k.win.eph.scroll_by(id, dy, sc.most, k.win.now_ns) { k.win.invalidate() }
+        return true
+    }
+    false
+}

@@ -1,0 +1,57 @@
+/// The walk over all processes runs off the drawing thread: the process-list reader mailbox reads and parses the
+/// table while the loop keeps drawing the old rows. A stop still re-reads its one process
+/// on the spot (`proc_stop_effect`, `ReadAgain`); this answer only lists rows.
+namespace switchblade
+
+/// What a read was asked for. Its answer lands only while all of it still holds.
+@derive(Copy, Eq)
+priv struct ProcReadTicket {
+    pub asked_ns: u64
+    pub page: ProcPage
+    pub phase: StopPhase
+}
+
+priv fn proc_read_ticket(st: LauncherState) -> ProcReadTicket {
+    ProcReadTicket { asked_ns: st.live.inspector.asked_ns, page: st.live.inspector.page, phase: st.live.review.flow.phase }
+}
+
+/// Shows the answer, or drops it when the panel moved on while it was read:
+/// closed or reopened, another page, a newer ask, or a stop that went a step further.
+priv fn proc_read_land(mut st: LauncherState, host: HostHandle, ticket: ProcReadTicket, move reading: Option<ProcScan>, now: u64) -> bool needs { System, Store, std.sys.Clock } {
+    if st.should_quit || !proc_panel_active(st) || st.live.inspector.read != .Requested || proc_read_ticket(st) != ticket { return false }
+    proc_panel_take(mut st, host, now, reading)
+    true
+}
+
+priv fn proc_scan_worker() -> Option<ProcScan> needs { ProcFactsIo } {
+    proc_wire_parse(proc_facts_read() ?? return .None)
+}
+
+/// The process list through its reader mailbox, once per loop turn: lands the answer to the newest ask when its
+/// ticket still holds, and asks when the panel wants a reading it has not asked for. Never waits.
+priv fn proc_mail_frame(host: HostHandle, mut st: LauncherState, mut reads: ReadMailboxes, now: u64)
+    needs { ProcFactsIo, System, Store, std.sys.Threads, std.sys.Clock } {
+    let polled = read_mailbox_poll(mut reads.procs, now)
+    let asked = reads.procs_ticket
+    match move polled {
+        .Answer(.Procs(reading)) => {
+            reads.procs_ticket = .None
+            if asked is .Some(ticket) { let _ = proc_read_land(mut st, host, ticket, reading, now) }
+        }
+        .Lost => {
+            reads.procs_ticket = .None
+            if asked is .Some(ticket) { let _ = proc_read_land(mut st, host, ticket, .None, now) }
+        }
+        _ => ()
+    }
+    // Demo keeps a set Requested for its "Refreshing…" proof picture: it never reads live.
+    if st.live.inspector.read != .Requested || st.should_quit || !st.is_live() { return }
+    if host.raw == 0 || !proc_panel_active(st) {
+        st.live.inspector.read = .Idle
+        return
+    }
+    let ticket = proc_read_ticket(st)
+    if reads.procs_ticket == .Some(ticket) || !read_start_procs(mut reads.procs) { return }
+    reads.procs_ticket = .Some(ticket)
+    let _ = read_mailbox_ask(mut reads.procs, .Procs, now)
+}

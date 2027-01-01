@@ -1,0 +1,169 @@
+/// The form that asks for arguments and missing settings before a command runs.
+namespace switchblade
+
+priv struct PluginArgumentPrompt {
+    meta: PluginLaunchMeta
+    digest: str
+    /// Required settings asked before the first run; empty while asking for arguments.
+    settings: Vec<plugin.InputSpec> = []
+}
+
+/// The one sentence under a form that asks for settings before the first run.
+priv const PLUGIN_SETTINGS_NOTE: str = "Needed before the first run. Keystack keeps it for later runs."
+
+/// The help page of the setting in focus, else of the first asked setting that names one.
+priv fn plugin_prompt_help(ps: PluginState) -> str {
+    let prompt = ps.argument_prompt.clone() ?? return ""
+    if ps.form_focus < prompt.settings.len() && !prompt.settings[ps.form_focus].help_url.is_empty() {
+        return prompt.settings[ps.form_focus].help_url.clone()
+    }
+    for spec in prompt.settings {
+        if !spec.help_url.is_empty() { return spec.help_url.clone() }
+    }
+    ""
+}
+
+/// Open the help page on the person's own key; never by itself.
+priv fn plugin_open_prompt_help(mut st: LauncherState, now_ns: u64) needs { AppServices } {
+    let url = plugin_prompt_help(st.live.plugin)
+    if url.is_empty() || plugin_help_site(url).is_empty() { return () }
+    if !Extensions.open_url(url) { app_fail_toast(mut st, "Couldn't open link", now_ns) }
+}
+
+priv fn plugin_input_form(title: str, submit_label: str, specs: Vec<plugin.InputSpec>) -> Option<plugin.FormView> {
+    let form = plugin.FormView { title: title.clone(), submit_label: submit_label.clone() }
+    for spec in specs {
+        let id = spec.name.clone()
+        let named = if spec.title.is_empty() { id.clone() } else { spec.title.clone() }
+        let label = if spec.optional { "$named (optional)" } else { named }
+        // The label says what it is; a hint only where it adds something (plugin_kind_hint).
+        let placeholder = ""
+        match spec.kind {
+            .Password => form.fields.push(.Secret { id, label, placeholder, error: "", sites: spec.sites.clone() }),
+            .Dropdown => {
+                let options: Vec<plugin.ChoiceOption> = []
+                if spec.optional { options.push(plugin.ChoiceOption { value: "", label: "None" }) }
+                for item in spec.options { options.push(plugin.ChoiceOption { value: item.clone(), label: item.clone() }) }
+                if options.is_empty() { return .None }
+                let value = options[0].value.clone()
+                form.fields.push(.Dropdown { id, label, options: move options, value, error: "" })
+            },
+            .LongText => form.fields.push(.TextArea { id, label, placeholder, value: "", error: "" }),
+            _ if plugin.input_kind_chosen(spec.kind) => form.fields.push(.Choose { id, label, placeholder: plugin_kind_hint(spec.kind), value: "", error: "", kind: spec.kind }),
+            _ => form.fields.push(.Text { id, label, placeholder, value: "", error: "" }),
+        }
+    }
+    if form.fields.is_empty() { .None } else { .Some(move form) }
+}
+
+priv fn plugin_argument_form(meta: PluginLaunchMeta) -> Option<plugin.FormView> {
+    let specs: Vec<plugin.InputSpec> = []
+    for spec in meta.grants.arguments {
+        if spec.command == meta.command { specs.push(spec.clone()) }
+    }
+    plugin_input_form(meta.title, "Run", specs)
+}
+
+priv fn plugin_launch_or_prompt(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, meta: PluginLaunchMeta, bytes: [u8], now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if plugin_settings_unread(st, meta.slug, meta.grants) { return app_fail_toast(mut st, "${meta.title}: $SETTINGS_UNREAD", now_ns) }
+    // Required settings come first; their form saves and then goes on to the arguments.
+    let missing = plugin_missing_settings(st, meta.slug, meta.grants, meta.command)
+    if account_asked_first(mut st, mut vs, host, meta, missing, now_ns) { return () }
+    let asked = if missing.is_empty() { plugin_argument_form(meta) } else { plugin_input_form(meta.title, "Save and Run", missing) }
+    let .Some(form) = asked else {
+        app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes, now_ns)
+        return ()
+    }
+    app_plugin_close(mut st, host)
+    st.live.plugin = PluginState { slug: meta.slug.clone(), title: meta.title.clone(), command: meta.command.clone(),
+        symbol: meta.symbol.clone(), tint: meta.tint, grants: meta.grants.clone(), view: .Form(move form),
+        argument_prompt: .Some(PluginArgumentPrompt { meta: meta.clone(), digest: ext_digest(bytes), settings: move missing }) }
+    plugin_sync_form(mut st.live.plugin)
+    plugin_form_load_apps(mut st)
+    app_enter_mode(mut st, mut vs, host, .Plugin)
+}
+
+priv fn plugin_collect_inputs(ps: PluginState, specs: Vec<plugin.InputSpec>) -> Option<Vec<plugin.SettingEntry>> {
+    let entries: Vec<plugin.SettingEntry> = []
+    for spec in specs {
+        let value = if spec.kind is .Password { plugin_form_get_secret(ps, spec.name) } else {
+            match plugin_form_get_value(ps, spec.name) { .Some(.Text(s)) | .Some(.Choice(s)) => s, _ => "" }
+        }
+        if spec.optional && value.is_empty() { continue }
+        if value.is_empty() || !spec.accepts(value) { return .None }
+        entries.push(plugin.SettingEntry { id: spec.name.clone(), value })
+    }
+    .Some(move entries)
+}
+
+priv fn plugin_collect_arguments(ps: PluginState, meta: PluginLaunchMeta) -> Option<Vec<plugin.SettingEntry>> {
+    let specs: Vec<plugin.InputSpec> = []
+    for spec in meta.grants.arguments {
+        if spec.command == meta.command { specs.push(spec.clone()) }
+    }
+    plugin_collect_inputs(ps, specs)
+}
+
+/// Save the settings asked before the first run, then go on as if the command was opened again.
+priv fn plugin_submit_settings(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, prompt: PluginArgumentPrompt, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let .Some(entries) = plugin_collect_inputs(st.live.plugin, prompt.settings) else {
+        app_set_toast(mut st, "Fill in every field to run the command", now_ns)
+        return ()
+    }
+    // Every value is checked before the first is saved: a site saved alone ends what runs, this form too.
+    let grants = prompt.meta.grants.clone()
+    site_fill(mut grants, [(e.id.clone(), e.value.clone()) for e in entries])
+    let problems: Vec<(str, str)> = []
+    for i: u64 in 0..entries.len() {
+        if plugin_setting_ready(st, grants, prompt.settings[i].command, entries[i]) is .Err(why) { problems.push((entries[i].id.clone(), why)) }
+    }
+    if !plugin_form_passes(mut st, problems) { return () }
+    let secrets = st.live.plugin.form_secrets.clone()
+    for i: u64 in 0..entries.len() {
+        if app_extension_setting_edit(mut st, host, prompt.meta.slug, prompt.settings[i].command, entries[i]) is .Err(e) {
+            // The disk refused. What was typed stays, and the form can be sent again.
+            st.live.plugin.argument_prompt = .Some(prompt.clone())
+            st.live.plugin.form_secrets = move secrets
+            app_set_toast(mut st, e, now_ns)
+            return ()
+        }
+    }
+    st.live.plugin.form_secrets.clear()
+    let bytes = Extensions.read_wasm(prompt.meta.wasm_path)
+    if bytes.is_empty() || ext_digest(bytes.view_of()) != prompt.digest {
+        app_set_toast(mut st, "Extension changed or disabled. Open the command again.", now_ns)
+        return ()
+    }
+    // A site just entered is part of what the package may reach now.
+    let meta = prompt.meta.clone()
+    for pack in st.catalog.exts.packs { if pack.slug == meta.slug { meta.grants = pack.wasm_grants.clone() } }
+    if meta.no_view {
+        // The form goes first, or the command would run beside its own form. The search that found the command does
+        // not come back: with its row selected, a second Return would run it again.
+        app_clear_root_back(mut st)
+        app_back_to_root(mut st, mut vs, host)
+    }
+    plugin_launch_or_prompt(mut st, mut vs, host, meta, bytes.view_of(), now_ns)
+}
+
+priv fn plugin_submit_arguments(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let prompt = st.live.plugin.argument_prompt.clone() ?? return ()
+    if !plugin_form_check(mut st) { return () }
+    if !prompt.settings.is_empty() { return plugin_submit_settings(mut st, mut vs, host, prompt, now_ns) }
+    let meta = prompt.meta
+    let .Some(entries) = plugin_collect_arguments(st.live.plugin, meta) else {
+        app_set_toast(mut st, "Complete the required arguments", now_ns)
+        return ()
+    }
+    st.live.plugin.form_secrets.clear()
+    let bytes = Extensions.read_wasm(meta.wasm_path)
+    let key = "ext:${meta.slug}/${meta.command}"
+    if bytes.is_empty() || ext_digest(bytes.view_of()) != prompt.digest || !OverrideStore.ext_allows(st.overrides, key) {
+        app_set_toast(mut st, "Extension changed or disabled. Open the command again.", now_ns)
+        return ()
+    }
+    meta.arguments = move entries
+    meta.arg = ""
+    if meta.no_view { app_back_to_root(mut st, mut vs, host) }
+    app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), now_ns)
+}

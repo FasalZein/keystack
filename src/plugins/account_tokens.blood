@@ -1,0 +1,339 @@
+/// The token request and its saving for an account sign-in: the form sent to the tokens address through the host's web
+/// requests, the reply read into tokens, and the tokens kept in the Passwords
+/// kind (plugin-SLUG.secrets) like a sited password, so {secret:NAME} fills the
+/// access token. account_renew_done(ok) runs only after the save.
+namespace switchblade
+
+
+/// What a good reply gave. Held only between the reply and the save.
+priv struct AccountGot {
+    access: str
+    refresh: str
+    life_ms: u64
+}
+
+@derive(std.Json)
+priv struct AccountTokenReply {
+    access_token: str = ""
+    refresh_token: str = ""
+    expires_in: u64 = 0
+}
+
+/// One request ready for the host's web requests.
+priv struct AccountTokenCall {
+    http: HttpSpec
+    body: str
+}
+
+priv fn account_form_push(mut out: str, name: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    out.push(name)
+    out.push("=")
+    std.enc.push_percent(mut out, value, std.enc.PercentSet.Component)
+}
+
+priv fn account_token_call(spec: AccountSpec, form: str) -> AccountTokenCall {
+    let body = form.clone()
+    let headers: Vec<HttpHeader> = [HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }, HttpHeader { name: "Accept", value: "application/json" }]
+    if spec.basic {
+        let pair = ""
+        account_form_push(mut pair, "", spec.client)
+        let both = "${pair[1..pair.len()]}:"
+        std.enc.push_percent(mut both, spec.client_secret, std.enc.PercentSet.Component)
+        let b64 = ""
+        let raw = std.bytes.of_str(both)
+        std.enc.push_base64(mut b64, raw.view_of(), raw.len(), std.enc.Base64.Standard)
+        headers.push(HttpHeader { name: "Authorization", value: "Basic $b64" })
+    } else {
+        account_form_push(mut body, "client_id", spec.client)
+        if !spec.client_secret.is_empty() { account_form_push(mut body, "client_secret", spec.client_secret) }
+    }
+    AccountTokenCall {
+        http: HttpSpec { method: "POST", url: spec.tokens.clone(), headers, flags: plugin_http_flags(spec.tokens, spec.sites, false), timeout_ms: 30_000, max_bytes: 65_536 },
+        body,
+    }
+}
+
+/// The code from the browser for tokens (RFC 6749 4.1.3 with the PKCE verifier).
+priv fn account_code_call(spec: AccountSpec, code: str, back: str, verifier: str) -> AccountTokenCall {
+    let form = ""
+    account_form_push(mut form, "grant_type", "authorization_code")
+    account_form_push(mut form, "code", code)
+    account_form_push(mut form, "redirect_uri", back)
+    account_form_push(mut form, "code_verifier", verifier)
+    account_token_call(spec, form)
+}
+
+/// A renewal with the kept refresh token (RFC 6749 6).
+priv fn account_refresh_call(spec: AccountSpec, refresh: str) -> AccountTokenCall {
+    let form = ""
+    account_form_push(mut form, "grant_type", "refresh_token")
+    account_form_push(mut form, "refresh_token", refresh)
+    account_token_call(spec, form)
+}
+
+/// The reply in plain words. The reply text itself is never repeated: it may hold a token.
+priv fn account_token_reply(status: u16, body: str) -> Result<AccountGot, str> {
+    if status < 200 || status > 299 { return .Err("The service refused the sign-in. Try again, or ask the extension’s author.") }
+    let reply = (try std.json.decode<AccountTokenReply>(body)).ok() ?? return .Err("The service sent an answer Keystack can’t use. Ask the extension’s author.")
+    if reply.access_token.len() < plugin.host.MIN_SITED_PASSWORD { return .Err("The service sent an answer Keystack can’t use. Ask the extension’s author.") }
+    // No expires_in: the service named no end, so none is made up (life 0).
+    .Ok(AccountGot { access: reply.access_token.clone(), refresh: reply.refresh_token.clone(), life_ms: reply.expires_in * 1000 })
+}
+
+@derive(std.Json)
+priv struct AccountTokenError { error: str = "" }
+
+/// The service says the sign-in itself is over: 400 or 401 with invalid_grant (RFC 6749 5.2). Every other
+/// answer to a renewal, also none, leaves the tokens where they are.
+priv fn account_grant_over(status: u16, body: str) -> bool {
+    if status != 400 && status != 401 { return false }
+    let said = (try std.json.decode<AccountTokenError>(body)).ok() ?? return false
+    said.error == "invalid_grant"
+}
+
+/// A token as this run remembers it: its length and a sum over its bytes, 16 bytes in memory and never the
+/// token. "" gives the empty mark.
+@derive(Copy, Eq)
+priv struct AccountMark {
+    len: u64 = 0
+    sum: u64 = 0
+}
+
+/// The two tokens of one account as marks: what the file holds, or what this run uses.
+@derive(Copy, Eq)
+priv struct AccountUses {
+    access: AccountMark = AccountMark {}
+    refresh: AccountMark = AccountMark {}
+    /// When the person signed in (ms since 1970), 0 when the file does not say. A renewal keeps it, so equal times
+    /// are one sign-in.
+    since: u64 = 0
+}
+
+priv const ACCOUNT_MARK_BASE: u64 = 0x0000_0100_0000_01b3
+
+@overflow(wrap)
+priv fn account_mark(token: str) -> AccountMark {
+    let sum: u64 = 0
+    let d: [u8] = token
+    for i: u64 in 0..d.len() { sum = sum * ACCOUNT_MARK_BASE + d[i].to_u64() + 1 }
+    AccountMark { len: d.len(), sum }
+}
+
+/// The bytes of a name that can be drawn: 64 characters of at most 4 bytes.
+priv const ACCOUNT_DRAWN_MAX: u64 = 256
+
+/// Whether the drawn part of `text` holds the token behind `mark`: the sum moves over the text byte by byte.
+@overflow(wrap)
+priv fn account_marked(text: str, mark: AccountMark) -> bool {
+    let d: [u8] = text
+    if mark.len == 0 || mark.len > d.len() { return false }
+    let top: u64 = 1
+    let sum: u64 = 0
+    for i: u64 in 0..mark.len {
+        if i > 0 { top = top * ACCOUNT_MARK_BASE }
+        sum = sum * ACCOUNT_MARK_BASE + d[i].to_u64() + 1
+    }
+    let at: u64 = 0
+    while true {
+        if sum == mark.sum { return true }
+        if at >= ACCOUNT_DRAWN_MAX || at + mark.len >= d.len() { return false }
+        sum = (sum - (d[at].to_u64() + 1) * top) * ACCOUNT_MARK_BASE + d[at + mark.len].to_u64() + 1
+        at += 1
+    }
+    false
+}
+
+/// The account setting as the sited password {secret:NAME} reads.
+priv fn account_secret_spec(command: str, name: str, sites: Vec<str>) -> plugin.InputSpec {
+    plugin.InputSpec { name: name.clone(), command: command.clone(), kind: .Password, sites: sites.clone() }
+}
+
+priv fn account_refresh_key(command: str, name: str) -> str { "setting/$command/$name/refresh" }
+
+priv fn account_access_key(command: str, name: str) -> str { "setting/$command/$name" }
+
+/// The access token's end on the wall clock (ms since 1970), beside the tokens, so renewal works after a restart.
+priv fn account_ends_key(command: str, name: str) -> str { "setting/$command/$name/ends" }
+
+/// When the person signed in, with the mark of the access token it stands beside. A copy that does not know this key
+/// leaves it as it is when it writes other tokens: the mark fits no more, and the time counts as unknown.
+priv fn account_since_key(command: str, name: str) -> str { "setting/$command/$name/since" }
+
+priv fn account_since_text(since: u64, access: AccountMark) -> str { "$since ${access.len} ${access.sum}" }
+
+priv fn account_kept_since(secrets: plugin.host.PluginKv, command: str, name: str, access: AccountMark) -> u64 {
+    let raw = secrets.get(account_since_key(command, name)) ?? return 0
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let at = (try text.find(" ")).ok() ?? return 0
+    let since = std.num.parse_u64(text[0..at]) ?? return 0
+    if text == account_since_text(since, access) { since } else { 0 }
+}
+
+/// The saved end as a time of this run's clock: `now` and `wall` are the same moment; 0 when none was saved.
+priv fn account_kept_end(secrets: plugin.host.PluginKv, command: str, name: str, now: u64, wall: u64) -> u64 {
+    let raw = secrets.get(account_ends_key(command, name)) ?? return 0
+    let ends = std.num.parse_u64(std.text.from_utf8_lossy(raw.view_of())) ?? return 0
+    if ends > wall { now + (ends - wall) } else { now }
+}
+
+/// The refresh token kept for a renewal, "" when none.
+priv fn account_kept_refresh(secrets: plugin.host.PluginKv, command: str, name: str) -> str {
+    let raw = secrets.get(account_refresh_key(command, name)) ?? return ""
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Where one account's tokens live: the extension and its setting.
+priv struct AccountPlace {
+    home: str
+    slug: str
+    command: str
+    name: str
+    /// Its package (plugin_manifest): tokens of a removed extension are not written.
+    manifest: PluginPackage
+    /// The tokens this copy sent or showed. Only over these does a change go through: another running copy may
+    /// have renewed, signed out or signed in meanwhile. .None: whatever is there (a new sign-in, an update).
+    only: Option<AccountUses> = .None
+    /// For a new sign-in: when it was made, and whether it waited for the disk since. One that waited gives way to a
+    /// later one; `only` is then what the file held at that time, when it could be read.
+    since: u64 = 0
+    waited: bool = false
+}
+
+/// Whether the disk still holds a sign-in of this account. Asked before anything says "not signed in".
+priv fn account_is_kept(secrets: plugin.host.PluginKv, command: str, name: str) -> bool {
+    secrets.get(account_access_key(command, name)) is .Some || secrets.get(account_refresh_key(command, name)) is .Some
+}
+
+priv fn account_token_ops(command: str, name: str, sites: Vec<str>, got: AccountGot, wall: u64) -> Vec<plugin.StoreOp> {
+    let ops = plugin.host.sited_ops(account_secret_spec(command, name, sites), got.access)
+    if !got.refresh.is_empty() { ops.push(plugin.StoreOp { key: account_refresh_key(command, name), value: .Some(std.bytes.of_str(got.refresh)) }) }
+    ops.push(plugin.StoreOp { key: account_ends_key(command, name), value: if got.life_ms == 0 { .None } else { .Some(std.bytes.of_str("${wall + got.life_ms}")) } })
+    ops
+}
+
+/// The kept keys with new tokens that could not be saved yet, in memory only, for this session's requests. They keep
+/// the revision of the file: an extension that saves something of its own writes them only over what they were meant for.
+priv fn account_tokens_kv(at: AccountPlace, sites: Vec<str>, got: AccountGot, first: bool, wall: u64) -> plugin.host.PluginKv needs { Store } {
+    let kv = plugin_load_kv(plugin_secrets_path(at.home, at.slug))
+    let change = AccountWrite.Save { got: got.clone(), sites: sites.clone(), first, wall }
+    if account_change_fits(at, change, kv) { let _ = kv.overlay(account_write_ops(at, change)) }
+    kv
+}
+
+/// The marks of what the file holds of one account.
+priv fn account_uses(secrets: plugin.host.PluginKv, command: str, name: str) -> AccountUses {
+    let access = match secrets.get(account_access_key(command, name)) { .Some(raw) => std.text.from_utf8_lossy(raw.view_of()), .None => "" }
+    let mark = account_mark(access)
+    AccountUses { access: mark, refresh: account_mark(account_kept_refresh(secrets, command, name)), since: account_kept_since(secrets, command, name, mark) }
+}
+
+/// A change to the file of one account.
+priv enum AccountWrite {
+    Save { got: AccountGot, sites: Vec<str>, first: bool, wall: u64 }
+    Name { who: str }
+    Delete
+}
+
+/// What became of it. Only after Written has the file changed.
+@derive(Copy, Eq)
+priv enum AccountDone {
+    Written
+    /// The file holds other tokens than `only`.
+    Newer
+    /// The file holds no tokens of this account any more.
+    Gone
+    /// The file cannot be read: nothing is known, so nothing is over.
+    Unread
+    Refused
+}
+
+/// Whether the file still holds what `change` was meant for.
+priv fn account_change_fits(at: AccountPlace, change: AccountWrite, kv: plugin.host.PluginKv) -> bool {
+    let held = account_uses(kv, at.command, at.name)
+    if change is .Save { first, .. } && first {
+        if !at.waited || !account_is_kept(kv, at.command, at.name) { return true }
+        // Without a time only the tokens it was refused over are known to be older.
+        return if held.since > 0 { held.since < at.since } else { at.only is .Some(over) && held == over }
+    }
+    let mine = at.only ?? return true
+    match change {
+        // The same refresh token with a newer access token: the answer to it is newer still.
+        .Save { .. } => if mine.refresh.len > 0 { held.refresh == mine.refresh } else { held == mine }
+        .Name { .. } => held.access == mine.access
+        .Delete => held == mine
+    }
+}
+
+/// The time of the sign-in that a save writes: a new one has its own, a renewal keeps that of the tokens it renews.
+priv fn account_save_since(at: AccountPlace, first: bool, wall: u64) -> u64 {
+    if first { return if at.since > 0 { at.since } else { wall } }
+    if at.only is .Some(mine) { mine.since } else { 0 }
+}
+
+/// The one place that writes or deletes tokens and names. It reads the file, compares it with `only` and
+/// writes; the save takes the file's lock and refuses when a byte changed since that read. Then all of it
+/// is done again, so the comparison always holds for the file that is replaced.
+priv fn account_change(at: AccountPlace, change: AccountWrite) -> AccountDone needs { Store, Extensions } {
+    let path = plugin_secrets_path(at.home, at.slug)
+    if at.home.is_empty() || path.is_empty() { return .Refused }
+    for _ in 0..3 {
+        let kv = plugin_load_kv(path)
+        if kv.is_corrupt() { return .Unread }
+        if !account_change_fits(at, change, kv) { return if account_is_kept(kv, at.command, at.name) { .Newer } else { .Gone } }
+        let prev = kv.rev()
+        if !(kv.commit(account_write_ops(at, change), .None) is .Ok) { return .Refused }
+        if plugin_save_revision(at.home, at.manifest, plugin_kind_file(at.slug, .Passwords), prev, kv) is .Saved { return .Written }
+    }
+    .Refused
+}
+
+priv fn account_write_ops(at: AccountPlace, change: AccountWrite) -> Vec<plugin.StoreOp> {
+    match change {
+        .Save { got, sites, first, wall } => {
+            let ops = account_token_ops(at.command, at.name, sites, got, wall)
+            let since = account_save_since(at, first, wall)
+            ops.push(plugin.StoreOp { key: account_since_key(at.command, at.name), value: if since == 0 { .None } else { .Some(std.bytes.of_str(account_since_text(since, account_mark(got.access)))) } })
+            if first {
+                // A new sign-in may be another person: the last one's name and refresh token go.
+                ops.push(plugin.StoreOp { key: account_who_key(at.command, at.name), value: .None })
+                if got.refresh.is_empty() { ops.push(plugin.StoreOp { key: account_refresh_key(at.command, at.name), value: .None }) }
+            }
+            ops
+        }
+        .Name { who } => [plugin.StoreOp { key: account_who_key(at.command, at.name), value: .Some(std.bytes.of_str(who)) }]
+        .Delete => {
+            let ops: Vec<plugin.StoreOp> = []
+            for op in plugin.host.sited_ops(account_secret_spec(at.command, at.name, []), "") { ops.push(plugin.StoreOp { key: op.key.clone(), value: .None }) }
+            for key in [account_refresh_key(at.command, at.name), account_ends_key(at.command, at.name), account_who_key(at.command, at.name), account_since_key(at.command, at.name)] { ops.push(plugin.StoreOp { key: key.clone(), value: .None }) }
+            ops
+        }
+    }
+}
+
+/// Saves the tokens, then marks the sign-in or renewal done. A failed save
+/// changes nothing: the old tokens and their end stay.
+priv fn account_save_tokens(at: AccountPlace, sites: Vec<str>, got: AccountGot, first: bool, mut t: AccountTokens, now: u64, wall: u64) -> AccountDone needs { Store, Extensions } {
+    let done = account_change(at, .Save { got: got.clone(), sites: sites.clone(), first, wall })
+    if done != .Written {
+        t.renewing = false
+        return done
+    }
+    account_renew_done(mut t, true, if got.life_ms == 0 { 0 } else { now + got.life_ms })
+    t.fresh_at = wall
+    if first {
+        t.signed_in = true
+        t.fresh = false
+    }
+    done
+}
+
+/// Sign out: the tokens are deleted here. The note says the service may still list the app.
+priv fn account_sign_out(at: AccountPlace, mut t: AccountTokens) -> AccountDone needs { Store, Extensions } {
+    let done = account_change(at, .Delete)
+    if !(done is .Newer | .Unread) {
+        t.signed_in = false
+        t.renewing = false
+    }
+    done
+}

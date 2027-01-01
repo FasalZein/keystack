@@ -1,0 +1,184 @@
+namespace switchblade
+
+test "launcher settings persist independently, reject invalid choices and omit passwords from editor reads" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-settings")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let fields = "secrets=true\n[[settings]]\nname='sort'\ntype='dropdown'\noptions=['a','b']\n[[settings]]\nname='pass'\ntype='password'"
+            let pack = pt_approved_pack(tmp, fields)?
+            st.catalog.exts.packs = [pack.clone()]
+            let change = plugin.SettingEntry { id: "sort", value: "b" }
+            assert app_extension_setting_edit(mut st, host, "demo", "", change) == .Ok(1)
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "sort", value: "c" }) is .Err
+            let pass = plugin.SettingEntry { id: "pass", value: "demo-only" }
+            assert app_extension_setting_edit(mut st, host, "demo", "", pass) == .Ok(1)
+            let .Ok(rows) = app_extension_settings(st, "demo", "open") else { assert false; return }
+            assert rows[0] == change && rows[1].value.is_empty()
+            let prefs = plugin_load_kv(plugin_preferences_path(st.home, "demo"))
+            let secrets = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+            assert prefs.len() == 1 && secrets.len() == 1
+            let trigger = plugin.Trigger.Command { name: "open", arg: "" }
+            assert plugin.host.settings_for(pack.wasm_grants, trigger, prefs, secrets) == .Ok([change, pass])
+            // A password bound to sites reaches the extension only as "set".
+            let sited = pt_approved_pack(tmp, "secrets=true
+http=['api.example.org']
+[[settings]]
+name='pass'
+type='password'
+sites=['api.example.org']")?
+            st.catalog.exts.packs = [sited.clone()]
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "pass", value: "short" }) is .Err
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "pass", value: "demo-only-91" }) is .Ok(_)
+            let sited_secrets = plugin_load_kv(plugin_secrets_path(st.home, "demo"))
+            let .Ok(seen) = plugin.host.settings_for(sited.wasm_grants, trigger, prefs, sited_secrets) else { assert false; return }
+            assert seen == [plugin.SettingEntry { id: "pass", value: "set" }]
+            let .Ok(editor) = app_extension_settings(st, "demo", "open") else { assert false; return }
+            assert editor[0].value.is_empty()
+        }
+    }
+}
+
+test "typed plugin command collects ordered entries via keyboard and keeps the password out of the query" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Connect", grants: plugin.Grants {
+            features: 1, sensitive: true, arguments: [plugin.InputSpec { name: "account", command: "open" },
+            plugin.InputSpec { name: "password", command: "open", kind: .Password },
+            plugin.InputSpec { name: "region", command: "open", kind: .Dropdown, options: ["West", "East"] }] } }
+        plugin_launch_or_prompt(mut st, mut vs, host, meta, [0u8], 1_000_000)
+        assert st.mode is .Plugin && st.live.plugin.argument_prompt is .Some
+        assert plugin_collect_arguments(st.live.plugin, meta) is .None
+        app_plugin_form_insert(mut st, host, "Demo", 2_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 3_000_000)
+        app_plugin_form_insert(mut st, host, "demo-only", 4_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 5_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_RIGHT, 0, 6_000_000)
+        let .Some(entries) = plugin_collect_arguments(st.live.plugin, meta) else { assert false; return }
+        assert entries.len() == 3 && entries[0].value == "Demo" && entries[1].value == "demo-only" && entries[2].value == "East"
+        assert st.query.is_empty() && !pt_render_text(st).0.contains("demo-only")
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live } { plugin_demo_proof(st, "typed-arguments") }
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 7_000_000)
+        assert st.live.plugin.form_secrets.is_empty()
+    }
+}
+
+test "a site from a setting opens only that site, and another site asks for approval again" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-site")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            // The gate counts only in a live launcher; the home is this test's own folder.
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            std.sys.Fs.make_dir_all("$tmp/config")?
+            let pack = pt_approved_pack(tmp, "secrets=true\nhttp=['{server}']\n[[settings]]\nname='server'\ntype='site'\nrequired=true\n[[settings]]\nname='key'\ntype='password'\nsites=['{server}']")?
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.demo = false
+            st.headless = false
+            let bytes = pt_checked_call(.LogWrite { level: .Info, message: "x" }, .Ok)
+            std.sys.Fs.write(pack.wasm_path, bytes)?
+            let local = plugin_reload_candidate(st, pack)
+            assert local is .Ok(reg) && reg.packs[0].wasm_grants.http == ["{server}"]
+            st.catalog.exts.packs = [pack.clone()]
+            let host = HostHandle { raw: 0 }
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "server", value: "not a site" }) is .Err
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "server", value: "photos.example.org/albums" }) is .Ok(_)
+            let one = st.catalog.exts.packs[0].clone()
+            assert one.wasm_grants.http == ["photos.example.org"] && one.wasm_grants.settings[1].sites == ["photos.example.org"]
+            let .Some(shown) = ext_approval_review(st.home, one) else { assert false; return }
+            assert !shown.approved && shown.permissions.any(|l: str| -> bool { l.contains("photos.example.org") })
+            assert ext_approval_approve(st.home, one, shown)
+            assert plugin_start_allowed(st, "demo", bytes.view_of(), one.wasm_grants)
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "server", value: "https://other.example.org" }) is .Ok(_)
+            let two = st.catalog.exts.packs[0].clone()
+            assert two.wasm_grants.http == ["other.example.org"] && !plugin.url_host_allowed("https://photos.example.org/", two.wasm_grants.http)
+            assert ext_approval_review(st.home, two) is .Some(again) && !again.approved && !plugin_start_allowed(st, "demo", bytes.view_of(), two.wasm_grants)
+        }
+    }
+}
+
+test "an app, a browser, a site and long text are asked for in a form with a menu that takes typing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = true
+        st.catalog.cat = CatalogIndex { apps: [proj_test_app("Safari", "/Applications/Safari.app", "com.apple.Safari"), proj_test_app("Notes", "/Applications/Notes.app", "com.apple.Notes"),
+            proj_test_app("Firefox Developer Edition", "/Applications/Firefox Developer Edition.app", "org.mozilla.firefoxdeveloperedition")] }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "New Bookmark", grants: plugin.Grants { features: 1, arguments: [
+            plugin.InputSpec { name: "app", title: "Open with", command: "open", kind: .App }, plugin.InputSpec { name: "browser", title: "Browser", command: "open", kind: .Browser },
+            plugin.InputSpec { name: "server", title: "Server", command: "open", kind: .Site }, plugin.InputSpec { name: "note", title: "Note", command: "open", kind: .LongText }] } }
+        plugin_launch_or_prompt(mut st, mut vs, host, meta, [0u8], 1_000_000)
+        assert st.live.plugin.view is .Form(fv) && fv.fields.len() == 4
+        app_plugin_form_insert(mut st, host, "no", 2_000_000)
+        assert st.live.plugin.form_menu is .Some(menu) && menu.shown.len() == 1
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live } { plugin_demo_proof(st, "form-app-typed") }
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 3_000_000)
+        assert st.live.plugin.form_menu is .None && plugin_form_get_value(st.live.plugin, "app") == .Some(.Text("com.apple.Notes"))
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 4_000_000)
+        app_plugin_form_insert(mut st, host, " ", 5_000_000)
+        // Notes is no browser.
+        assert st.live.plugin.form_menu is .Some(both) && both.shown.len() == 2
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live } { plugin_demo_proof(st, "form-browser-menu") }
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 6_000_000)
+        assert st.mode is .Plugin && st.live.plugin.form_menu is .None
+        app_plugin_form_insert(mut st, host, "saf", 7_000_000)
+        let .Some((rect, _, _)) = plugin_menu_place(st.live.plugin) else { assert false; return }
+        let row = plugin_menu_row(rect, EMBER_MENU_ITEM_H, 0)
+        assert plugin_menu_press(mut st, host, row.x + 4.0, row.y + 4.0, 8_000_000)
+        assert plugin_form_get_value(st.live.plugin, "browser") == .Some(.Text("com.apple.Safari"))
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 9_000_000)
+        app_plugin_form_insert(mut st, host, "me@photos", 10_000_000)
+        app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 11_000_000)
+        app_plugin_form_insert(mut st, host, "First line of the note\nand a second, much longer one that has to go on over the end of its box to show how a long text wraps in the form", 12_000_000)
+        // A wrong address is named under its field, which gets the focus; nothing is sent.
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 13_000_000)
+        assert st.live.plugin.argument_prompt is .Some && st.live.plugin.form_focus == 2 && plugin_form_problem(st.live.plugin, "server").contains("photos.example.org")
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live } { plugin_demo_proof(st, "form-problem") }
+        app_plugin_form_backspace(mut st, host, KeyMods { cmd: true }, 14_000_000)
+        app_plugin_form_insert(mut st, host, "photos.example.org/albums", 15_000_000)
+        assert plugin_form_check(mut st)
+        let .Some(entries) = plugin_collect_arguments(st.live.plugin, meta) else { assert false; return }
+        assert entries.len() == 4 && entries[2].value == "https://photos.example.org" && entries[3].value.contains("\n")
+        assert plugin.valid_arguments(meta.grants, plugin.InitContext { plugin: plugin.Info { slug: "demo", version: "1" }, trigger: .Command { name: "open", arg: "" }, arguments: entries })
+    }
+}
+
+test "a command with unreadable settings does not start, says so once and leaves the file as it was" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-unread")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let pack = pt_approved_pack(tmp, "secrets=true\n[[settings]]\nname='folder'\ntype='text'\nrequired=true\n[[settings]]\nname='pass'\ntype='password'")?
+            st.catalog.exts.packs = [pack.clone()]
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Demo", grants: pack.wasm_grants.clone(), wasm_path: pack.wasm_path.clone() }
+            let folder = plugin.SettingEntry { id: "folder", value: "Notes" }
+            assert app_extension_setting_edit(mut st, host, "demo", "", folder) is .Ok(_)
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "pass", value: "demo-only-91" }) is .Ok(_)
+            assert !plugin_settings_unread(st, "demo", pack.wasm_grants)
+            for path in [plugin_preferences_path(st.home, "demo"), plugin_secrets_path(st.home, "demo")] {
+                let good = std.sys.Fs.read(path)?
+                std.sys.Fs.write(path, std.bytes.of_str("half a file"))?
+                st.overlay.toast = ""
+                plugin_launch_or_prompt(mut st, mut vs, host, meta, [0u8], 1_000_000)
+                assert st.mode is .Root && st.live.plugin.argument_prompt is .None && st.live.plugin.slug.is_empty()
+                assert st.overlay.toast == "Demo: $SETTINGS_UNREAD"
+                assert app_extension_setting_edit(mut st, host, "demo", "", folder) == .Err(SETTINGS_UNREAD)
+                assert host_try_utf8(std.sys.Fs.read(path)?.view_of()) == .Some("half a file")
+                std.sys.Fs.write(path, good)?
+            }
+            assert !plugin_settings_unread(st, "demo", pack.wasm_grants)
+        }
+    }
+}

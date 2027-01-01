@@ -1,0 +1,196 @@
+/// On-demand browser bookmark snapshots. Only well-known bookmark filenames are
+/// opened; no history, profile manifests, preference files or live databases.
+namespace switchblade
+
+@derive(Eq)
+priv struct BookmarkFile {
+    path: str
+    browser: str
+    size: u64 = 0
+    modified: i64 = 0
+    issue: str = ""
+}
+
+priv struct BookmarksState {
+    files: Vec<BookmarkFile> = []
+    rows: Vec<BookmarkRow> = []
+    filtered: Vec<u64> = []
+    skipped: str = ""
+}
+
+pub service BookmarkReader {
+    fn refresh(mut state: BookmarksState, home: str, platform: Platform)
+}
+
+pub layer BookmarkReader.Live: BookmarkReader needs { std.sys.Fs } {
+    fn refresh(mut state: BookmarksState, home: str, platform: Platform) {
+        bookmark_read_snapshot(mut state, home, platform)
+    }
+}
+
+pub layer BookmarkReader.Demo: BookmarkReader {
+    fn refresh(mut state: BookmarksState, home: str, platform: Platform) {
+        let _ = home
+        let _ = platform
+        state = bookmark_demo()
+    }
+}
+
+priv fn bookmark_roots(platform: Platform) -> Vec<(str, str)> {
+    match platform {
+        .MacOS => [
+            ("Chrome", "Library/Application Support/Google/Chrome"),
+            ("Helium", "Library/Application Support/net.imput.helium"),
+            ("Brave", "Library/Application Support/BraveSoftware/Brave-Browser"),
+            ("Edge", "Library/Application Support/Microsoft Edge"),
+            ("Arc", "Library/Application Support/Arc/User Data"),
+            ("Vivaldi", "Library/Application Support/Vivaldi"),
+            ("Opera", "Library/Application Support/com.operasoftware.Opera"),
+            ("Chromium", "Library/Application Support/Chromium"),
+            ("Firefox", "Library/Application Support/Firefox/Profiles"),
+            ("Zen", "Library/Application Support/zen/Profiles"),
+        ]
+        .Windows => [
+            ("Chrome", "AppData/Local/Google/Chrome/User Data"),
+            ("Helium", "AppData/Local/imput/Helium/User Data"),
+            ("Brave", "AppData/Local/BraveSoftware/Brave-Browser/User Data"),
+            ("Edge", "AppData/Local/Microsoft/Edge/User Data"),
+            ("Arc", "AppData/Local/Packages/TheBrowserCompany.Arc_ttt1ap7aakyb4/LocalCache/Local/Arc/User Data"),
+            ("Arc", "AppData/Local/Arc/User Data"),
+            ("Vivaldi", "AppData/Local/Vivaldi/User Data"),
+            ("Opera", "AppData/Roaming/Opera Software/Opera Stable"),
+            ("Chromium", "AppData/Local/Chromium/User Data"),
+            ("Firefox", "AppData/Roaming/Mozilla/Firefox/Profiles"),
+            ("Zen", "AppData/Roaming/zen/Profiles"),
+        ]
+        .Linux => [
+            ("Chrome", ".config/google-chrome"), ("Helium", ".config/net.imput.helium"), ("Brave", ".config/BraveSoftware/Brave-Browser"),
+            ("Edge", ".config/microsoft-edge"), ("Vivaldi", ".config/vivaldi"),
+            ("Opera", ".config/opera"), ("Chromium", ".config/chromium"),
+            ("Firefox", ".mozilla/firefox"), ("Firefox", "snap/firefox/common/.mozilla/firefox"),
+            ("Firefox", ".var/app/org.mozilla.firefox/.mozilla/firefox"),
+            ("Chrome", ".var/app/com.google.Chrome/config/google-chrome"),
+            ("Brave", ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+            ("Chromium", "snap/chromium/common/chromium"),
+            ("Zen", ".zen"), ("Zen", ".config/zen"), ("Zen", ".var/app/app.zen_browser.zen/.zen"),
+        ]
+    }
+}
+
+/// Firefox and its forks keep bookmarks in places.sqlite, which is never opened here:
+/// only the compressed JSON backups beside it are read.
+priv fn bookmark_mozilla(browser: str) -> bool { browser == "Firefox" || browser == "Zen" }
+
+// A profile can have many old backups. Bound work on damaged collections and
+// metadata kept between opens; normal Firefox rotation keeps only 15 per profile.
+priv const BOOKMARK_FILES: u64 = 1024
+
+priv fn bookmark_probe(mut files: Vec<BookmarkFile>, browser: str, path: str, required: bool) needs { std.sys.Fs } {
+    if files.len() >= BOOKMARK_FILES { return }
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let missing = kind is std.sys.IoKind.NotFound
+            if required || !missing {
+                files.push(BookmarkFile { path: path.clone(), browser: browser.clone(), issue: if missing { "missing" } else { "access denied" } })
+            }
+            return
+        }
+    }
+    let issue = if !(meta.kind is .File) { "not a regular file" } else if meta.len > BOOKMARK_BYTES { "file too large" } else { "" }
+    files.push(BookmarkFile { path: path.clone(), browser: browser.clone(), size: meta.len, modified: meta.modified.ns, issue })
+}
+
+priv fn bookmark_backups(mut files: Vec<BookmarkFile>, browser: str, dir: str) needs { std.sys.Fs } {
+    if files.len() >= BOOKMARK_FILES { return }
+    let meta = (try std.sys.Fs.lstat(dir)).ok() ?? return
+    if !(meta.kind is .Dir) { return }
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    let start = files.len()
+    for entry in entries {
+        if entry.name.starts_with("bookmarks-") && entry.name.ends_with(".jsonlz4") {
+            bookmark_probe(mut files, browser, "$dir/${entry.name}", true)
+        }
+    }
+    if files.len() == start { files.push(BookmarkFile { browser: browser.clone(), path: dir.clone(), issue: "no readable backup" }) }
+}
+
+priv fn bookmark_discover(home: str, platform: Platform) -> Vec<BookmarkFile> needs { std.sys.Fs } {
+    let files: Vec<BookmarkFile> = []
+    if home.len() == 0 { return files }
+    if platform is .MacOS { bookmark_probe(mut files, "Safari", "$home/Library/Safari/Bookmarks.plist", false) }
+    for (browser, rel) in bookmark_roots(platform) {
+        let root = "$home/$rel"
+        let meta = try { std.sys.Fs.lstat(root)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .NotFound) { files.push(BookmarkFile { browser: browser.clone(), path: root.clone(), issue: "access denied" }) }
+                continue
+            }
+        }
+        if !(meta.kind is .Dir) { continue }
+        let start = files.len()
+        let entries = (try std.sys.Fs.list(root)).ok() ?? []
+        for entry in entries {
+            if files.len() >= BOOKMARK_FILES { break () }
+            let path = "$root/${entry.name}"
+            if bookmark_mozilla(browser) {
+                if entry.kind is .Dir { bookmark_backups(mut files, browser, "$path/bookmarkbackups") }
+            } else if entry.name == "Bookmarks" {
+                bookmark_probe(mut files, browser, path, true)
+            } else if entry.kind is .Dir {
+                bookmark_probe(mut files, browser, "$path/Bookmarks", entry.name == "Default" || entry.name.starts_with("Profile "))
+            }
+        }
+        if files.len() == start { files.push(BookmarkFile { browser: browser.clone(), path: root.clone(), issue: "no readable file" }) }
+    }
+    // Firefox filenames contain an ISO date. Descending order puts the newest
+    // backup first and keeps backups from the same profile adjacent.
+    files.sort_by(|a: BookmarkFile, b: BookmarkFile| -> std.Ordering { b.path.cmp(a.path) })
+    files
+}
+
+priv fn bookmark_load(file: BookmarkFile, mut batch: BookmarkBatch) -> str needs { std.sys.Fs } {
+    if file.issue.len() > 0 { return file.issue.clone() }
+    let fd = (try std.sys.Fs.open(file.path, std.sys.OpenHow.ReadNonBlockNoFollow)).ok() ?? return "access denied or locked"
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = (try std.sys.Fs.stat_fd(fd)).ok() ?? return "cannot inspect file"
+    if !(meta.kind is .File) || meta.len != file.size || meta.modified.ns != file.modified { return "file changed" }
+    let raw = std.bytes.Bytes.with_capacity(meta.len + 1)
+    let n = (try std.sys.Fs.read_at(fd, 0, meta.len + 1, mut raw)).ok() ?? return "cannot read file"
+    if n != meta.len { return "file changed" }
+    let ok = if file.browser == "Safari" {
+        bookmark_safari(mut batch, raw.view_of())
+    } else if bookmark_mozilla(file.browser) {
+        let json = bookmark_firefox(raw.view_of()) ?? return "invalid or large backup"
+        bookmark_json(mut batch, json.view_of(), true) ?? false
+    } else { bookmark_json(mut batch, raw.view_of(), false) ?? false }
+    if ok { "" } else { "invalid or large tree" }
+}
+
+priv fn bookmark_read_snapshot(mut state: BookmarksState, home: str, platform: Platform) needs { std.sys.Fs } {
+    let files = bookmark_discover(home, platform)
+    if files == state.files && state.skipped.len() == 0 { return }
+    let idx = BookmarkIndex {}
+    let skipped = ""
+    let done = ""
+    let bytes: u64 = 0
+    for file in files {
+        let profile = path_parent_dir(file.path)
+        if bookmark_mozilla(file.browser) && profile == done { continue }
+        let batch = BookmarkBatch {}
+        let error = if bytes + file.size > 4 * BOOKMARK_BYTES && file.issue.len() == 0 {
+            "size limit"
+        } else {
+            if file.issue.len() == 0 { bytes += file.size }
+            bookmark_load(file, mut batch)
+        }
+        if error.len() == 0 && bookmark_merge(mut idx, batch, file.browser) {
+            if bookmark_mozilla(file.browser) { done = profile }
+        } else if !skipped.contains(file.browser) {
+            let reason = if error.len() == 0 { "index full" } else { error }
+            let issue = "${file.browser}: $reason"
+            skipped = if skipped.len() == 0 { issue } else { "$skipped · $issue" }
+        }
+    }
+    if files.len() >= BOOKMARK_FILES { skipped = if skipped.len() == 0 { "File limit reached" } else { "File limit reached · $skipped" } }
+    state = BookmarksState { files, rows: idx.items, skipped }
+}

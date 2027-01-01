@@ -1,0 +1,287 @@
+namespace switchblade
+
+test "Chat menu clicks answer only the exact request present on open" {
+    provide { std.sys.Host, AppTest } {
+        for i: u64 in 0..3 {
+            let st = oct_launcher()
+            st.mode = .Chat
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            ai_demo_seed(mut st, "ai-permission")
+            for replace in [true, false] {
+                // The menu answers only a question that was drawn before it opened.
+                let now = if replace { SNAP_T0_NS + 600_000_000 } else { SNAP_T0_NS + 1_600_000_000 }
+                render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, now - 600_000_000)
+                app_open_actions(mut st, host)
+                assert st.overlay.actions.filtered[0].kind is .OcDenyPermission
+                assert st.overlay.actions.filtered[1].kind is .OcApprovePermission
+                if replace { st.chat.question.command = "echo replacement" }
+                if i == 2 { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, now) }
+                else {
+                    let r = actions_row_rect(st.overlay.actions, i)
+                    app_handle_mouse_down(mut st, mut vs, host, r.x + 20.0, r.y + 10.0, 0, now)
+                }
+                if replace && i == 0 {
+                    provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "chat-replacement") }
+                }
+                assert !st.overlay.actions.open
+                assert st.chat.pending_perm_id == (if replace { "per_preview" } else { "" })
+            }
+        }
+    }
+}
+
+test "Ask AI cannot grant while the last consequence is outside the panel" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        LauncherViewState.settle_motion(mut vs)
+        st.mode = ViewMode.Chat
+        ai_demo_seed(mut st, "ai-worst")
+        assert st.chat.question.command.len() == 192 && ai_command_fits(st.chat)
+        render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS)
+        let snap = build_ui_snapshot(st, vs)
+        assert ui_warnings_json(snap_render(mut st, .Chat).audit_warnings) == "[]"
+        let text = bytes_into_str(vs.text)
+        assert !text.contains("lost.")
+        assert snap_find(snap, "ai:question") is .Some(q) && q.value.contains("Lines 1–4") && q.value.contains(AI_READ_MORE)
+        assert snap_find(snap, "ai:choice:1") is .Some(once) && once.disabled && once.value == AI_READ_MORE
+        assert snap_find(snap, "ai:choice:2") is .Some(always) && always.disabled && always.value == AI_READ_MORE
+        for mods in [MOD_CMD, MOD_CMD | MOD_SHIFT] {
+            ai_test_key(mut st, mut vs, KEY_RETURN, mods, SNAP_T0_NS + 1)
+            assert st.overlay.toast == AI_READ_MORE
+            assert st.chat.pending_perm_id == "per_preview"
+        }
+        ai_test_key(mut st, mut vs, KEY_RETURN, 0, SNAP_T0_NS + 2)
+        assert st.chat.pending_perm_id == ""
+    }
+}
+
+test "Ask AI scrolls by wheel and keyboard; only painted text counts and changing the impact relocks" {
+    provide { std.sys.Host, AppTest } {
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            let st = oct_launcher()
+            st.platform = platform
+            st.mode = ViewMode.Chat
+            st.overrides.ui_scale = "xlarge"
+            let vs = LauncherViewState.new()
+            vs.linux_keys = !platform.is_macos()
+            let now = SNAP_T0_NS
+            ai_demo_seed(mut st, "ai-worst")
+            let opts = FrameOptions { mode: .Chat, headless: true }
+            render_launcher(mut vs, st, opts, SNAP_NOW_S, now)
+            assert bytes_into_str(vs.text).contains(AI_READ_MORE) && !ai_review_ready(vs)
+            assert !build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind is .OcApprovePermission })
+            let host = HostHandle { raw: 1 }
+            actions_close_dispatch(mut st, mut vs, host, .OcApprovePermission, 0, now + 1)
+            let y = ai_row_rect(vs.ai_review, .Permission, 1).y + 20.0
+            assert ai_panel_click(mut st, mut vs, host, 108.0, y, now + 600_000_000)
+            assert st.chat.pending_perm_id == "per_preview"
+            app_handle_scroll(mut st, mut vs, -40.0, now + 700_000_000)
+            assert ai_review_first(vs.ai_review) == 1
+            ai_test_key(mut st, mut vs, KEY_UP, 0, now + 710_000_000)
+            assert ai_review_first(vs.ai_review) == 0
+            now += 800_000_000
+            for step in 0..10 {
+                if ai_review_ready(vs) { break () }
+                if platform.is_windows() { app_handle_scroll(mut st, mut vs, -500.0, now) }
+                else { ai_test_key(mut st, mut vs, KEY_PAGEDOWN, 0, now) }
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, now + 1)
+                assert st.chat.pending_perm_id == "per_preview"
+                now += 10
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now)
+            }
+            assert ai_review_ready(vs)
+            // A sentence can cross runs. Read the four visible rows, not the
+            // unwrapped source string or the accessibility label.
+            let painted = ""
+            let bytes = bytes_into_str(vs.text)
+            let block = ai_request_rect(vs.ai_review)
+            for run in vs.buffers.runs {
+                let r = vt_rect(run.rect)
+                if r.x != ROOT_TEXT_X || r.y < block.y + AI_LINE || r.bottom() > block.bottom() - AI_LINE { continue }
+                assert run.rgba[3] > 0 && r.right() <= block.right()
+                let at = run.byte_off.to_u64()
+                painted.push(bytes[at..(at + run.byte_len.to_u64())])
+                painted.push(" ")
+            }
+            assert painted.contains("Unsaved work in all three sessions will be lost.")
+            let snap = build_ui_snapshot(st, vs)
+            assert snap_find(snap, "ai:question") is .Some(q) && q.value == ai_review_counter(vs.ai_review)
+            assert snap_find(snap, "ai:choice:1") is .Some(once) && !once.disabled && once.value.is_empty()
+            assert snap_find(snap, "ai:choice:2") is .Some(always) && !always.disabled
+            if platform.is_linux() {
+                st.chat.question.impact.push(" This also removes the backup.")
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, now + 2)
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 3)
+                assert !ai_review_ready(vs) && ai_review_first(vs.ai_review) == 0
+                assert st.chat.pending_perm_id == "per_preview"
+            } else {
+                let mods = if platform.is_windows() { MOD_CMD | MOD_SHIFT } else { MOD_CMD }
+                ai_test_key(mut st, mut vs, KEY_RETURN, mods, now + 600_000_000)
+                assert st.chat.pending_perm_id == ""
+            }
+        }
+    }
+}
+
+test "Pi, Claude Code and Codex share review without inventing an always option" {
+    provide { std.sys.Host, AppTest } {
+        for backend in [AcpBackendId.Pi, AcpBackendId.ClaudeCode, AcpBackendId.Codex] {
+            let st = oct_launcher()
+            let vs = LauncherViewState.new()
+            st.mode = ViewMode.Chat
+            ai_demo_seed(mut st, "ai-agent-long")
+            st.chat.agent.backend = .Some(backend)
+            let opts = FrameOptions { mode: .Chat, headless: true }
+            render_launcher(mut vs, st, opts, SNAP_NOW_S, SNAP_T0_NS)
+            assert !ai_review_ready(vs) && bytes_into_str(vs.text).contains(AI_READ_MORE)
+            ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, SNAP_T0_NS + 1)
+            assert st.chat.agent.answer == ""
+            ai_test_key(mut st, mut vs, KEY_DOWN, 0, SNAP_T0_NS + 2)
+            render_launcher(mut vs, st, opts, SNAP_NOW_S, SNAP_T0_NS + 3)
+            assert ai_review_ready(vs)
+            ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_SHIFT, SNAP_T0_NS + 600_000_004)
+            assert st.chat.agent.answer == ""
+            ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, SNAP_T0_NS + 600_000_005)
+            assert st.chat.agent.answer == "once"
+        }
+    }
+}
+
+test "Read full answer preserves partial and complete review, rearming the click guard" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        ai_demo_seed(mut st, "ai-worst")
+        let opts = FrameOptions { mode: .Chat, headless: true }
+        let now = SNAP_T0_NS
+        render_launcher(mut vs, st, opts, SNAP_NOW_S, now)
+        for i in 0..12 {
+            ai_test_key(mut st, mut vs, KEY_DOWN, 0, now + 1)
+            render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 2)
+            let seen = vs.ai_review.seen
+            let first = ai_review_first(vs.ai_review)
+            let ready = ai_review_ready(vs)
+            if i == 1 || ready {
+                ai_test_key(mut st, mut vs, 'y', MOD_CMD, now + 3)
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 4)
+                assert st.chat.review_answer
+                ai_test_key(mut st, mut vs, if ready { 'y' } else { KEY_ESCAPE }, if ready { MOD_CMD } else { 0 }, now + 5)
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 6)
+                assert !st.chat.review_answer && vs.ai_sight.look == (if ready { AiLook.Whole { at: now + 6 } } else { AiLook.Part })
+                assert vs.ai_review.seen == seen && ai_review_first(vs.ai_review) == first
+                assert ready == ai_review_ready(vs)
+                if ready { break () }
+            }
+            now += 100
+        }
+        assert ai_review_ready(vs)
+    }
+}
+
+test "Return on the full answer of a waiting question answers nothing and goes back to the question" {
+    provide { std.sys.Host, AppTest } {
+        for words in ["", "and then"] {
+            for mods in [0u32, MOD_SHIFT, MOD_CMD] {
+                let st = oct_launcher()
+                let vs = LauncherViewState.new()
+                st.mode = ViewMode.Chat
+                ai_demo_seed(mut st, "ai-worst")
+                let opts = FrameOptions { mode: .Chat, headless: true }
+                let now = SNAP_T0_NS
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now)
+                let id = st.chat.pending_perm_id.clone()
+                ai_test_key(mut st, mut vs, 'y', MOD_CMD, now + 1)
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 2)
+                app_set_query_plain(mut st, words)
+                assert st.chat.review_answer
+                // A Return that was held down when the page opened does nothing either.
+                ai_test_key(mut st, mut vs, KEY_RETURN, mods | MOD_REPEAT, now + 3)
+                assert st.chat.review_answer && st.chat.pending_perm_id == id
+                ai_test_key(mut st, mut vs, KEY_RETURN, mods, now + 4)
+                assert st.chat.pending_perm_id == id && st.query == words && st.chat.review_answer == (mods == MOD_CMD)
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_REPEAT, now + 5)
+                assert st.chat.pending_perm_id == id
+                if mods == MOD_CMD || words.len() > 0 { continue }
+                // A second Return right after it denies nothing; later it does.
+                render_launcher(mut vs, st, opts, SNAP_NOW_S, now + 6)
+                ai_test_key(mut st, mut vs, KEY_RETURN, 0, now + 100_000_000)
+                assert st.chat.pending_perm_id == id
+                ai_test_key(mut st, mut vs, KEY_RETURN, 0, now + 600_000_000)
+                assert st.chat.pending_perm_id != id
+            }
+        }
+    }
+}
+
+test "on the full answer of a waiting question Return runs the chosen row of the menu, which answers nothing" {
+    provide { std.sys.Host, AppTest, ClipboardSimStore } {
+        provide { Clipboard.Sim } {
+            let st = oct_launcher()
+            st.visible = true
+            let vs = LauncherViewState.new()
+            st.mode = ViewMode.Chat
+            ai_demo_seed(mut st, "ai-worst")
+            let now = SNAP_T0_NS
+            render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, now)
+            let id = st.chat.pending_perm_id.clone()
+            ai_test_key(mut st, mut vs, 'y', MOD_CMD, now + 1)
+            app_open_actions(mut st, HostHandle { raw: 1 })
+            let at: Option<u64> = .None
+            for i: u64 in 0..st.overlay.actions.filtered.len() {
+                let kind = st.overlay.actions.filtered[i].kind
+                assert !(kind is .OcApprovePermission | .OcDenyPermission)
+                if kind is .ChatCopyAnswer { at = .Some(i) }
+            }
+            for _ in 0..(at ?? 0) { ai_test_key(mut st, mut vs, KEY_DOWN, 0, now + 2) }
+            ai_test_key(mut st, mut vs, KEY_RETURN, 0, now + 3)
+            assert at is .Some && ClipboardSimControl.read_text().len() > 0
+            assert !st.overlay.actions.open && st.chat.review_answer && st.chat.pending_perm_id == id
+        }
+    }
+}
+
+test "Ask AI keeps every command byte through the review limit and fails closed past it" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.mode = ViewMode.Chat
+        for mode in ["ai-worst", "ai-byte", "ai-max", "ai-over"] {
+            ai_demo_seed(mut st, mode)
+            let n = if mode == "ai-worst" { 192 } else if mode == "ai-byte" { 193 } else if mode == "ai-max" { AI_REVIEW_BYTES } else { AI_REVIEW_BYTES + 1 }
+            assert st.chat.question.command.len() == n
+            let layout = ai_question_layout(st.chat)
+            let joined = ""
+            for line in layout.command {
+                assert !line.ends_with("--")
+                joined.push(line)
+            }
+            if mode == "ai-over" {
+                assert joined.is_empty() && !ai_command_fits(st.chat) && layout.impact[0] == AI_DENY_ONLY
+            } else { assert joined == st.chat.question.command }
+        }
+    }
+}
+
+test "Ask AI names buried invisible characters without making the command grantable" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.mode = ViewMode.Chat
+        for mode in ["ai-worst", "ai-agent-long"] {
+            ai_demo_seed(mut st, mode)
+            st.chat.question.command.push(std.text.from_scalar(0x202e))
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS)
+            let text = bytes_into_str(vs.text)
+            assert text.contains("U+202E") && !text.contains(std.text.from_scalar(0x202e))
+            let snap = build_ui_snapshot(st, vs)
+            assert snap_find(snap, "ai:choice:1") is .Some(once) && once.disabled
+            ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, SNAP_T0_NS + 1)
+            assert st.chat.pending_perm_id.len() > 0 && st.chat.agent.answer.is_empty()
+            ai_test_key(mut st, mut vs, KEY_RETURN, 0, SNAP_T0_NS + 2)
+            assert st.chat.pending_perm_id.is_empty() || st.chat.agent.answer == "reject"
+        }
+    }
+}

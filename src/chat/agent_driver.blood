@@ -1,0 +1,172 @@
+/// Keep the process outside LauncherState. UI actions post a prompt/decision;
+/// the owner drains one nonblocking pipe read and updates the projection per frame.
+namespace switchblade
+
+priv fn agent_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !std.os.windows() { return oca_ensure_dir_0700(dir) }
+    // Existing directories are not trusted as Windows guard directories.
+    if !(try std.sys.Fs.make_dir_all(dir)).is_ok() { return false }
+    let meta = std.sys.Fs.lstat(dir) ?? return false
+    meta.kind is std.sys.FileKind.Dir
+}
+
+priv fn agent_launch(home: str, backend: AcpBackendId, resolved: AcpResolved) -> Result<AcpLaunch, str>
+    needs { Store, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    match resolved {
+        AcpResolved.Missing { message } => .Err(message.clone())
+        AcpResolved.Unavailable { message } => .Err(message.clone())
+        AcpResolved.Found { program, args, env_extra, via_cmd } => {
+            let data = host_data_dir(home)
+            let work = "$data/agent-work"
+            if home.len() == 0 || !agent_private_dir(data) || !agent_private_dir(work) {
+                return .Err("Could not prepare a private working folder for the assistant.")
+            }
+            if backend == AcpBackendId.Pi {
+                let config = host_config_dir(home)
+                let nonce = std.Uuid.v4() ?? return .Err("Could not initialize Pi’s approval guard.")
+                let guard = if std.os.windows() { "$config/pi-guard-${nonce.text()}" } else { "$config/pi-guard" }
+                if !agent_private_dir(config) { return .Err("Pi’s configuration folder is unavailable.") }
+                // On Windows let the private writer create a fresh directory with its owner-only DACL.
+                if std.os.windows() {
+                    if std.sys.Fs.exists(guard) ?? true { return .Err("Cannot safely create Pi’s approval folder.") }
+                } else if !agent_private_dir(guard) { return .Err("Pi’s approval folder is not private.") }
+                let launch = acp_pi_launch(program, via_cmd, "$guard/guard.ts", nonce.text(), work)
+                    ?? return .Err("Could not install Pi’s approval guard. No message sent.")
+                return .Ok(launch)
+            }
+            let launch = acp_launch_of(program, args, env_extra, work)
+            launch.via_cmd = via_cmd
+            .Ok(launch)
+        }
+    }
+}
+
+/// Configure the child before launch. A command stays tool-free through
+/// retries and Continue in Chat, even when the title or current default changes.
+priv fn agent_configure(chat: ChatState, move launch: Result<AcpLaunch, str>) -> Result<AcpLaunch, str> {
+    let spec = match launch {
+        .Ok(value) => value.clone()
+        .Err(msg) => return .Err(msg.clone())
+    }
+    if !(spec.proto is .PiRpc) {
+        if chat.run_sid.len() > 0 { return .Err("Select Pi or OpenCode to run a command without tools.") }
+        return .Ok(spec)
+    }
+    if chat.pi_no_tools || chat.run_sid.len() > 0 { spec.args.push("--no-tools") }
+    if chat.run_sid.len() > 0 { spec.args.push("--no-session") }
+    if chat.pi_thread is .Some(thread) {
+        if !pi_session_path(thread.path, thread.id) || chat.run_sid.len() > 0 { return .Err("Start a new Pi chat.") }
+        spec.args.push("--session")
+        spec.args.push(thread.path.clone())
+    }
+    let model = chat.model ?? ""
+    if model.len() > 0 {
+        if !pi_model_valid(model) { return .Err("Choose a Pi model as provider/model or provider/model#high.") }
+        let (base, effort) = oc_split_model_ref(model)
+        spec.args.push("--model")
+        spec.args.push(base)
+        if effort.len() > 0 { spec.args.push("--thinking"); spec.args.push(effort) }
+    }
+    .Ok(spec)
+}
+
+priv fn agent_start(mut st: LauncherState, mut slot: Vec<AcpSession>, launch: Result<AcpLaunch, str>)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+    let now = std.sys.Clock.now()
+    match launch {
+        .Err(msg) => agent_error(mut st, msg, now)
+        .Ok(spec) => {
+            let token = std.Uuid.v4() ?? return agent_error(mut st, "Cannot create an assistant session.", now)
+            let (s, events) = acp_session_start(spec, AcpOpen.New, "1")
+            s.ticket = token.text()
+            s.pump_wait_ns = 0
+            st.chat.agent.ticket = s.ticket.clone()
+            agent_events(mut st, events, now)
+            if st.chat.agent.ticket == "" { let _ = acp_session_close(move s) } else { slot.push_linear(move s) }
+        }
+    }
+}
+
+priv fn agent_cycle(mut st: LauncherState, mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
+    let incoming = acp_session_pump(mut s)
+    let now = std.sys.Clock.now()
+    agent_events(mut st, incoming, now)
+    if st.chat.agent.ticket != s.ticket { return () }
+    if s.conn.phase == AcpPhase.Ready && st.chat.agent.prompt.len() > 0 && agent_setup_cycle(mut st, mut s, now) {
+        let n = st.chat.turns.len()
+        let text = st.chat.agent.prompt.clone()
+        let input = if n > 0 && st.chat.turns[n - 1].png.len() > 0 {
+            AcpInput.PiImage { text, png: st.chat.turns[n - 1].png.clone() }
+        } else { AcpInput.Prompt { text } }
+        st.chat.agent.prompt = ""
+        st.chat.await_fresh_turn = false
+        agent_events(mut st, acp_session_input(mut s, input), now)
+    }
+    if st.visible && st.mode is ViewMode.Chat && agent_decision(st.chat, s.conn, now) is .Some(answer) {
+        agent_events(mut st, acp_session_input(mut s, answer), now)
+    }
+    st.chat.agent.answer = ""
+    if st.chat.agent.ticket == s.ticket { agent_show_request(mut st.chat, s.conn) }
+}
+
+priv fn agent_pump(mut st: LauncherState, mut slot: Vec<AcpSession>) needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let idle = !ChatState.is_live(st.chat) && st.chat.last_activity_ns > 0 && now >= st.chat.last_activity_ns
+        && now - st.chat.last_activity_ns >= CHAT_IDLE_RESET_NS
+    if st.chat.agent.backend is .Some && (st.should_quit || idle) { agent_detach(mut st.chat, now) }
+    let _ = try {
+        let s = slot.pop_linear()?
+        // The idle thread set aside by a command stays below its child in
+        // the linear slot. It receives neither prompts nor permission answers.
+        let parked = !st.should_quit && st.live.ai.stash is .Some(old) && old.agent.ticket == s.ticket
+        if s.ticket == st.chat.agent.ticket { agent_cycle(mut st, mut s) }
+        if parked || s.ticket == st.chat.agent.ticket {
+            if st.live.ai.stash is .None && !slot.is_empty_linear() {
+                // Continue in Chat discarded the parked projection.
+                let _ = try {
+                    let prior = slot.pop_linear()?
+                    let _ = acp_session_close(move prior)
+                    true
+                } catch { NotFound {} => false }
+            }
+            slot.push_linear(move s)
+        } else {
+            let _ = acp_session_input(mut s, AcpInput.Cancel)
+            let _ = acp_session_close(move s)
+        }
+        true
+    } catch { NotFound {} => false }
+}
+
+priv fn agent_frame(mut st: LauncherState, mut slot: Vec<AcpSession>, wait_ms: u64) -> u64
+    needs { Store, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Threads, std.tasks.Tasks } {
+    if slot.is_empty_linear() && st.chat.agent.prompt.len() == 0 { return wait_ms }
+    let front = st.visible && st.mode is ViewMode.Chat
+    let now = std.sys.Clock.now()
+    // Other modes may request animation frames. Don't read the pipe on every
+    // one of those frames. Never delay a disconnect or foreground key.
+    if !front && !st.should_quit && st.chat.agent.ticket.len() > 0 && !slot.is_empty_linear()
+        && now < st.chat.agent.next_poll_ns {
+        return std.num.min(wait_ms, (st.chat.agent.next_poll_ns - now + 999_999) / OC_NS_PER_MS)
+    }
+    agent_pump(mut st, mut slot)
+    if st.chat.agent.backend is .Some(id) && st.is_live() && st.chat.agent.ticket.len() == 0 && st.chat.agent.prompt.len() > 0 {
+        if st.chat.pi_thread is .Some(thread) && !pi_session_available(thread) {
+            agent_error(mut st, "That Pi chat is no longer available. Start a new thread.", std.sys.Clock.now())
+        } else if st.chat.assistant_choice.len() == 0 && agent_backend(st.overrides.ai_assistant) != st.chat.agent.backend {
+            agent_error(mut st, "Assistant changed. Start a new thread.", std.sys.Clock.now())
+        } else {
+            let launch = agent_launch(st.home, id, acp_resolve(id))
+            agent_start(mut st, mut slot, agent_configure(st.chat, launch))
+        }
+    }
+    if front && st.dirty { return 0 }
+    if slot.is_empty_linear() || (st.chat.agent.ticket.len() == 0 && app_ai_result_open(st)) { return wait_ms }
+    let delay = if !ChatState.is_live(st.chat) {
+        let end = st.chat.last_activity_ns + CHAT_IDLE_RESET_NS
+        let left = if end > now { (end - now + 999_999) / OC_NS_PER_MS } else { 1 }
+        std.num.min(left, CLIP_POLL_HIDDEN_MS)
+    } else if front { 16 } else if ChatState.needs_permission(st.chat) { 1000 } else { 250 }
+    st.chat.agent.next_poll_ns = now + delay * OC_NS_PER_MS
+    std.num.min(wait_ms, delay)
+}

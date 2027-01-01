@@ -1,0 +1,153 @@
+namespace switchblade
+
+test "host pointer kinds preserve old buttons and keep all modifiers orthogonal" {
+    for bits: u32 in 0..32 {
+        let ev = ui.HostEvent { mods: bits, ..host_event_zero() }
+        assert host_event_kind(ui.HostEvent { kind: 4, ..ev }) is HostEventKind.Down
+        assert host_event_kind(ui.HostEvent { kind: 5, ..ev }) is HostEventKind.Up
+        assert host_event_kind(ui.HostEvent { kind: 0x100, ..ev }) is HostEventKind.RightDown
+        assert host_event_kind(ui.HostEvent { kind: 0x101, ..ev }) is HostEventKind.RightUp
+        assert host_event_kind(ui.HostEvent { kind: 0x102, ..ev }) is HostEventKind.MiddleDown
+        assert host_event_kind(ui.HostEvent { kind: 0x103, ..ev }) is HostEventKind.MiddleUp
+        assert host_event_kind(ui.HostEvent { kind: 0x104, ..ev }) is HostEventKind.Contrast
+        assert host_event_kind(ui.HostEvent { kind: 0x105, ..ev }) is HostEventKind.Unknown
+    }
+}
+
+test "contrast overrides survive restart without rewriting legacy defaults" {
+    let old = OverrideStore.decode_tsv("AP\t1\n")
+    assert old.more_contrast == ContrastMode.System
+    assert !old.encode_tsv().contains("HC\t")
+    for choice in [ContrastMode.System, ContrastMode.On, ContrastMode.Off] {
+        old.more_contrast = choice
+        assert OverrideStore.decode_tsv(old.encode_tsv()).more_contrast == choice
+    }
+}
+
+test "settings.toml and the last system notice determine launcher contrast, even after reset" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        assert config_find_idx("more_contrast") is .Some
+        for choice in ["system", "off", "on", "system"] {
+            assert settings_file_apply(mut st, host, "more_contrast = '$choice'", 10) is .Ok
+            for high in [true, false, true] {
+                let event = ui.HostEvent { kind: 0x104, a: if high { 1 } else { 0 }, ..host_event_zero() }
+                let before = launcher_more_contrast(st)
+                st.dirty = false
+                app_dispatch_event(mut st, mut vs, host, event, 20)
+                assert st.dirty == (before != launcher_more_contrast(st))
+                app_encode_frame(mut st, mut vs, 30)
+                assert vs.more_contrast == (choice == "on" || (choice == "system" && high))
+            }
+        }
+        assert settings_file_apply(mut st, host, "more_contrast = 'bad'", 40) is .Err
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, cfg_test_set_req("more_contrast", jstr("off")), 50))
+        app_encode_frame(mut st, mut vs, 60)
+        assert !vs.more_contrast
+        let reset = ctl_req_json("config.reset", CtlConfigResetArgs { key: "more_contrast" })
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, reset, 70))
+        app_encode_frame(mut st, mut vs, 80)
+        assert vs.more_contrast
+    }
+}
+
+/// Optional offscreen proof on a machine with the renderer. Use actual panel
+/// event transport so the fixture also checks that extended kinds aren't truncated.
+priv fn host_events_proof(dir: str) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, ui.WindowHost, switchblade_host.DesktopHost } {
+    let st = pd_state(3)
+    assert st.demo && st.headless
+    let vs = LauncherViewState.new()
+    let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+    defer { host_close(panel) }
+    let y = root_viewport(st).row_y(0.0, 1) + 12.0
+    for name in ["root", "context", "contrast"] {
+        let ev = if name == "context" { pd_event(0x100, y) } else { ui.HostEvent { kind: 0x104, a: if name == "contrast" { 1 } else { 0 }, ..host_event_zero() } }
+        assert ui.WindowHost.post_event(panel.raw, ev.kind.to_u64(), 0, ev.a.to_i64(), ev.b.to_i64()) == 1
+        provide { Arena } {
+            let buf: [ui.HostEvent] = std.slice.new<ui.HostEvent>(32, host_event_zero())
+            let count = ui.WindowHost.poll(panel.raw, 0, mut buf)
+            let received = false
+            for i: u64 in 0..count {
+                if buf[i].kind != ev.kind { continue }
+                app_dispatch_event(mut st, mut vs, panel, buf[i], SNAP_T0_NS)
+                received = true
+            }
+            assert received
+        }
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        let snap = build_ui_snapshot(st, vs)
+        assert snap.audit_warnings.len() == 0 && snap.actions_open == (name != "root")
+        assert vs.more_contrast == (name == "contrast")
+        if snap.actions_open { assert snap.selected == 1 }
+        assert host_render_screenshot(panel, mut vs.buffers, mut vs.icons, mut vs.text, "$dir/$name.png")
+    }
+}
+
+test "secondary press targets the pointed Root row without activating it, like keyboard Actions" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let dir = std.os.env("KS_HOST_EVENTS_PROOF_DIR") ?? ""
+        if dir.len() > 0 {
+            provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { host_events_proof(dir) }
+        }
+        let st = pd_state(3)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        let y = root_viewport(st).row_y(0.0, 1) + 12.0
+        let down = pd_event(0x100, y)
+        for ignored in [pd_event(0x100, 8.0), ui.HostEvent { a: -16, ..down }, pd_event(0x102, y), pd_event(0x103, y)] {
+            app_dispatch_event(mut st, mut vs, host, ignored, 10)
+            assert !st.overlay.actions.open && st.selected == 0 && st.visible
+        }
+        st.overlay.card = .OpenWith { shown: 1 }
+        app_dispatch_event(mut st, mut vs, host, down, 11)
+        assert !st.overlay.actions.open && st.selected == 0
+        st.overlay.card = .None
+        st.live.strip_sel = .Some(0)
+        app_dispatch_event(mut st, mut vs, host, down, 20)
+        app_dispatch_event(mut st, mut vs, host, pd_event(0x101, y), 21)
+        assert st.selected == 1 && st.live.strip_sel is .None && st.overlay.actions.open && st.visible
+        assert vs.pin_drag.phase is PinDragPhase.Idle
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        let snap = build_ui_snapshot(st, vs)
+        assert snap.actions_open && snap.selected == 1 && snap.audit_warnings.len() == 0
+        let actions = st.overlay.actions.all_items.clone()
+        assert actions.len() > 0
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 30)
+        assert !st.overlay.actions.open
+        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 40)
+        assert st.overlay.actions.open && actions.len() == st.overlay.actions.all_items.len()
+        for i: u64 in 0..actions.len() { assert actions[i].title == st.overlay.actions.all_items[i].title }
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 50)
+        st.selected = 0
+        st.rows = [st.rows[0].clone()]
+        let lv = root_viewport(st)
+        app_dispatch_event(mut st, mut vs, host, pd_event(0x100, lv.top + lv.h - 2.0), 55)
+        assert !st.overlay.actions.open && st.selected == 0
+        st.rows = []
+        app_dispatch_event(mut st, mut vs, host, down, 60)
+        assert !st.overlay.actions.open && st.visible
+    }
+}
+
+test "scrolled context hits match row geometry on every platform" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+            let st = pd_state(3)
+            st.platform = platform
+            let vs = LauncherViewState.new()
+            let row = st.rows[1].clone()
+            for i: u64 in 0..24 { st.rows.push(row.clone()) }
+            let lv = root_viewport(st)
+            st.scroll_y = lv.max_scroll()
+            let idx = lv.count - 2
+            let y = lv.row_y(st.scroll_y, idx) + ROOT_ROW_H * 0.5
+            app_dispatch_event(mut st, mut vs, host, pd_event(0x100, y), 10)
+            assert st.overlay.actions.open && st.selected == idx
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 20)
+            assert !st.overlay.actions.open && st.selected == idx
+        }
+    }
+}

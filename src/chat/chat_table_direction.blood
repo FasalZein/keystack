@@ -1,0 +1,141 @@
+/// Right-to-left order inside a table cell. Lines outside tables use chat_direction.blood.
+namespace switchblade
+
+/// Strong bidi class for UAX #9 first-strong detection: 2 = RTL (R/AL), 1 = LTR (L), 0 = neutral/weak.
+@budget(max_heap_allocs: 0)
+priv fn chat_bidi_strong(cp: u32) -> u8 {
+    if cp == 0x200F || cp == 0x061C { return 2 }
+    if cp == 0x200E { return 1 }
+    if (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') { return 1 }
+    if (cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0xFB1D && cp <= 0xFB4F) { return 2 }
+    if cp >= 0x0600 && cp <= 0x08FF {
+        if cp <= 0x0605 || cp == 0x060C || cp == 0x061B || cp == 0x061F
+            || (cp >= 0x064B && cp <= 0x065F) || (cp >= 0x0660 && cp <= 0x066C)
+            || (cp >= 0x06F0 && cp <= 0x06F9)
+        {
+            return 0
+        }
+        return 2
+    }
+    if (cp >= 0xFB50 && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFC) { return 2 }
+    if (cp >= 0x00C0 && cp <= 0x02AF && cp != 0x00D7 && cp != 0x00F7)
+        || (cp >= 0x0370 && cp <= 0x058F)
+        || (cp >= 0x3040 && cp <= 0x9FFF)
+        || (cp >= 0xAC00 && cp <= 0xD7AF)
+    {
+        return 1
+    }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_spans_is_rtl(spans: Vec<ChatSpan>, start: u64) -> bool {
+    for si: u64 in start..spans.len() {
+        let s = spans[si].text
+        let n = s.len()
+        let i: u64 = 0
+        while i < n {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            let d = chat_bidi_strong(dec.c)
+            if d != 0 { return d == 2 }
+            i = chat_next_scalar(s, i)
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_span_is_pure_ltr(sp: ChatSpan) -> bool {
+    let s = sp.text
+    let n = s.len()
+    let i: u64 = 0
+    let saw_ltr = false
+    while i < n {
+        let dec = std.text.decode_char_bounded(s, i, n)
+        let d = chat_bidi_strong(dec.c)
+        if d == 2 { return false }
+        if d == 1 { saw_ltr = true }
+        i = chat_next_scalar(s, i)
+    }
+    saw_ltr
+}
+
+priv fn chat_reverse_spans(mut spans: Vec<ChatSpan>, lo: u64, hi: u64) {
+    if hi <= lo + 1 { return () }
+    let a = lo
+    let b = hi - 1
+    while a < b {
+        let tmp = spans[a].clone()
+        spans[a] = spans[b].clone()
+        spans[b] = tmp
+        a += 1
+        b -= 1
+    }
+}
+
+/// If the non-marker spans of a line start with a strong RTL character, reorder them into visual
+/// left-to-right order (preserving contiguous pure-LTR runs) and recompute `x_pt`. Each span stays
+/// `<= CHAT_MAX_SPAN_BYTES` and is shaped internally by the platform text renderer.
+priv fn chat_reorder_rtl_spans(mut spans: Vec<ChatSpan>, chip_pad: f32) -> bool {
+    let start: u64 = 0
+    while start < spans.len() && spans[start].is_marker { start += 1 }
+    if !chat_spans_is_rtl(spans, start) { return false }
+    if spans.len() <= start + 1 { return true }
+    let last = spans.len() - 1
+    if !spans[last].is_code_chip {
+        let trimmed = std.text.trim_end(spans[last].text).clone()
+        if trimmed.len() < spans[last].text.len() {
+            if trimmed.len() == 0 {
+                let _ = (try spans.pop()).ok()
+            } else {
+                let wt = spans[last].weight
+                spans[last].text = trimmed.clone()
+                spans[last].w_pt = chat_approx_width(trimmed, wt)
+            }
+        }
+    }
+    let ns = spans.len()
+    if ns <= start + 1 { return true }
+    let base_x = if spans[start].is_code_chip { std.num.max(spans[start].x_pt - chip_pad, 0.0) } else { spans[start].x_pt }
+    chat_reverse_spans(mut spans, start, ns)
+    let i = start
+    while i < ns {
+        if chat_span_is_pure_ltr(spans[i]) {
+            let j = i + 1
+            while j < ns && chat_span_is_pure_ltr(spans[j]) { j += 1 }
+            chat_reverse_spans(mut spans, i, j)
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let x = base_x
+    for si: u64 in start..ns {
+        if spans[si].is_code_chip { x += chip_pad }
+        spans[si].x_pt = x
+        x += spans[si].w_pt
+        if spans[si].is_code_chip { x += chip_pad }
+    }
+    true
+}
+
+/// Split ASCII edge spaces off a span on an RTL line into visual `(left_spaces, core, right_spaces)`
+/// so platform bidi shaping cannot flip a boundary space to the outer edge of an RTL piece.
+priv fn chat_rtl_edge_spaces(sp: ChatSpan) -> (u64, str, u64) {
+    let s = sp.text
+    let n = s.len()
+    let lo: u64 = 0
+    while lo < n && s.byte(lo) == ' ' { lo += 1 }
+    let hi = n
+    while hi > lo && s.byte(hi - 1) == ' ' { hi -= 1 }
+    let core = s[lo..hi].clone()
+    let trail = n - hi
+    if chat_span_is_pure_ltr(sp) { (lo, core, trail) } else { (trail, core, lo) }
+}
+
+/// Measured width of one ASCII space, immune to backends that drop trailing whitespace on `" "`.
+priv fn chat_space_w(fsz: f32, wt: u8) -> f32 needs { TextMeasure } {
+    let sz = (fsz * 16.0).to_u64()
+    let w = TextMeasure.width_pt("a a", sz, wt.to_u64()) - TextMeasure.width_pt("aa", sz, wt.to_u64())
+    if w > 0.5 { w } else { fsz * 0.27 }
+}

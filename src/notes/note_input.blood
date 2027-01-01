@@ -1,0 +1,165 @@
+namespace switchblade
+
+priv fn note_actions(st: LauncherState) -> Vec<RowAction> {
+    if st.catalog.notes.editor is .Some { return [] }
+    let actions: Vec<RowAction> = []
+    if note_selected(st) is .Some(i) {
+        let item = st.catalog.notes.book.items[i]
+        actions.push(act_make(.Open, if st.catalog.notes.page is .Choose { "Add Line Here" } else { "Open" }, "note.text", "↵"))
+        if own_allowed(st, .Notes) && st.catalog.notes.page is .List { actions.push(own_action()) }
+        actions.push(act_make(.CopyResult, "Copy Text", "doc.on.doc", "⌘C"))
+        if note_task(item.text, 0) is .Some(at) {
+            actions.push(act_make(.NoteTick, if item.text.byte(at) == ' ' { "Tick Item" } else { "Untick Item" }, "checkmark.circle", "⌘T"))
+        }
+        actions.push(act_make(.NotePin, if note_pinned(st.catalog.notes.book, item) { "Unpin Note" } else { "Pin Note" }, "pin", ""))
+        actions.push(act_make(.NoteExport, "Export Markdown Copy", "square.and.arrow.up", ""))
+        note_link_actions(mut actions, item.text)
+        actions.push(act_make(.NoteAdd, "Add Line", "plus", ""))
+        actions.push(act_make(.NoteRename, "Rename Title", "pencil", ""))
+        if !screen_off(st.overrides.parts, .Snippets) && item.text.len() <= CLIP_MAX_BYTES { actions.push(act_make(.CreateSnippet, "Save as Snippet", "text.quote", "")) }
+        actions.push(act_make(.RevealInFinder, if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }, "folder", ""))
+        actions.push(act_make(.DeleteNote, "Delete Note", "trash", ""))
+    }
+    actions.push(act_make(.DailyNote, "Daily Note", "calendar", ""))
+    actions.push(act_make(.NewNote, "New Note", "plus", "⌘N"))
+    if st.catalog.notes.removed is .Some { actions.push(act_make(.NoteRestore, "Undo Delete", "arrow.uturn.backward", "⌘Z")) }
+    actions.push(act_make(.NoteRefresh, "Reload Notes", "arrow.clockwise", "⌘R"))
+    actions
+}
+
+priv fn note_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.catalog.notes.editor is .Some { return () }
+    if action is .OwnWindow { return own_request(mut st, now_ns) }
+    if action is .DailyNote { return note_daily(mut st, host, now_ns) }
+    if action is .NewNote { return note_edit(mut st, quick_note("", ""), "", false) }
+    if action is .NoteRefresh {
+        if st.is_live() { own_reload(mut st.catalog.notes, load_notes(st.home)) }
+        return note_list(mut st, host, "")
+    }
+    if action is .NoteRestore {
+        let old = st.catalog.notes.removed.clone() ?? return ()
+        return note_publish(mut st, host, old, .Restore, now_ns)
+    }
+    let i = note_selected(st) ?? return ()
+    let file = st.catalog.notes.book.items[i].file.clone()
+    if !(action is .Open && st.catalog.notes.page is .List) && !own_note_flush(mut st, file) { return app_set_toast(mut st, "Save the note in its window first", now_ns) }
+    let item = st.catalog.notes.book.items[i].clone()
+    match action {
+        .Open => if st.catalog.notes.page is .Choose { line, .. } {
+            let body = note_append(item.text, line)
+            note_save(mut st, host, item, body, now_ns)
+        } else { note_edit(mut st, item, item.text, false) }
+        .CopyResult => app_copy_to_clipboard(mut st, host, item.text, "Copied note", now_ns)
+        .NoteTick => if note_task(item.text, 0) is .Some(at) { note_save(mut st, host, item, note_toggle(item.text, at), now_ns) }
+        .NoteAdd => note_edit(mut st, item, note_append(item.text, ""), false)
+        .NoteRename => note_edit(mut st, item, item.text, true)
+        .CreateSnippet => if !screen_off(st.overrides.parts, .Snippets) && item.text.len() <= CLIP_MAX_BYTES {
+            app_enter_mode(mut st, mut vs, host, .Snippets)
+            snip_editor_mode(mut st)
+            SnippetEditorState.open_from_text(mut st.overlay.snip_ed, st.catalog.snippets, item.text)
+        }
+        .RevealInFinder => {
+            let dir = host_data_path(st.home, "notes")
+            if !st.is_live() || !(note_read(dir, item.file) is .Text) || !open_path_ok("$dir/${item.file}", true) {
+                app_set_toast(mut st, "File not available", now_ns)
+            }
+        }
+        .NotePin => note_pin(mut st, host, item, now_ns)
+        .NoteExport => note_export(mut st, item, now_ns)
+        .NoteLink { at, key } => {
+            // The text may have been saved after the menu was built: open the link that was named, or none.
+            let url = note_link(item.text, at) ?? ""
+            if url.is_empty() || std.hash.fnv1a(url) != key { app_set_toast(mut st, "The note changed. Open its actions again.", now_ns) }
+            else if st.is_live() && !open_url_opened(url) { app_fail_toast(mut st, "Couldn’t open the link. Check that a default browser is set.", now_ns) }
+        }
+        .DeleteNote => note_publish(mut st, host, item, .Trash, now_ns)
+        _ => ()
+    }
+}
+
+priv fn note_text(mut st: LauncherState, ch: i32) -> bool {
+    if !(st.mode is .Notes) || st.overlay.actions.open { return false }
+    if st.catalog.notes.page is .ReloadReview | .QuitReview { return true }
+    let ed = std.mem.replace(mut st.catalog.notes.editor, .None) ?? return false
+    let _ = ed.commit(std.text.from_scalar(ch.to_u32()))
+    st.catalog.notes.editor = .Some(move ed)
+    st.dirty = true
+    true
+}
+
+priv fn note_editor_body(ed: ControlEditor) -> str {
+    let body = std.text.with_capacity(ed.doc.text().len())
+    body.push(ed.doc.text())
+    body
+}
+
+priv fn note_editor_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    st.dirty = true
+    if st.catalog.notes.page is .QuitReview(base) {
+        if key == KEY_RETURN && confirm_mods(st.platform, m) {
+            st.should_quit = note_leave(mut st, host, .DiscardAndQuit, now_ns)
+        } else if key == KEY_ESCAPE { st.catalog.notes.page = .Edit(base.clone()) }
+        return ()
+    }
+    if st.catalog.notes.page is .ReloadReview(base) {
+        if key == KEY_RETURN && confirm_mods(st.platform, m) {
+            let dir = host_data_path(st.home, "notes")
+            if st.is_live() && note_read(dir, base.file) is .Text { text } {
+                let current = quick_note(base.file, text)
+                own_reload(mut st.catalog.notes, load_notes(st.home))
+                note_filter(mut st.catalog.notes, st.query)
+                note_edit(mut st, current, text, false)
+                app_clear_toast(mut st)
+            } else { app_fail_toast(mut st, "Couldn’t reload. Draft kept.", now_ns) }
+        } else if key == KEY_ESCAPE { st.catalog.notes.page = .Conflict(base.clone()) }
+        return ()
+    }
+    if m.only_cmd() && key == 'r' && st.catalog.notes.page is .Conflict(base) {
+        st.catalog.notes.page = .ReloadReview(base.clone())
+        return ()
+    }
+    if key == KEY_ESCAPE && st.catalog.notes.page is .ClipDraft { return note_list(mut st, host, "") }
+    if key == KEY_ESCAPE || (m.only_cmd() && (key == KEY_RETURN || key == 's')) {
+        let copy = key == 's' && st.catalog.notes.page is .Conflict
+        if note_leave(mut st, host, if copy { .Copy } else { .Save }, now_ns) && copy && st.is_live() {
+            own_reload(mut st.catalog.notes, load_notes(st.home))
+            note_filter(mut st.catalog.notes, st.query)
+        }
+        return ()
+    }
+    let ed = std.mem.replace(mut st.catalog.notes.editor, .None) ?? return ()
+    if m.only_cmd() && key == 't' {
+        if note_task(ed.doc.text(), ed.selection.caret) is .Some(at) {
+            let mark = if ed.doc.text().byte(at) == ' ' { "x" } else { " " }
+            ed.select(at, at + 1)
+            let _ = ed.commit(mark)
+        }
+    } else if m.only_cmd() && (key == 'c' || key == 'x') {
+        let s = ed.selected()
+        if s.len() > 0 && host_write_clipboard_as(host, s, .Standard) && key == 'x' { let _ = ed.cut() }
+    } else if m.only_cmd() && key == 'v' {
+        let _ = ed.commit(app_read_clipboard_context(st, host))
+    } else { let _ = ed.key(snip_event(key, m), .Focus) }
+    st.catalog.notes.editor = .Some(move ed)
+}
+
+priv fn note_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.mode is .Notes) || st.overlay.actions.open { return false }
+    let m = KeyMods.from_bits(mods)
+    if (m.only_cmd() && key == 'q') || global_mode_chord(key, m, st.mode) is .Some { return false }
+    if st.catalog.notes.editor is .Some {
+        note_editor_key(mut st, host, key, m, now_ns)
+        return true
+    }
+    if key == KEY_ESCAPE && st.catalog.notes.page is .Choose { note_list(mut st, host, ""); return true }
+    if !m.only_cmd() { return false }
+    let action = match key {
+        'n' => RowActionKind.NewNote
+        't' => RowActionKind.NoteTick
+        'r' => RowActionKind.NoteRefresh
+        'z' => RowActionKind.NoteRestore
+        _ => return false
+    }
+    if (mods & MOD_REPEAT) == 0 { note_action(mut st, mut vs, host, action, now_ns) }
+    true
+}

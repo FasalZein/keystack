@@ -1,0 +1,265 @@
+/// End-to-end authoring with the launcher event dispatcher and actual temp files.
+/// No real panel, network, catalog, installed plugin or user settings.
+namespace switchblade
+
+priv fn dev_key(mut st: LauncherState, mut vs: LauncherViewState, key: u32, bits: u32)
+    needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, control_test_key(key, bits), 1)
+}
+
+priv fn dev_type(mut st: LauncherState, mut vs: LauncherViewState, text: str)
+    needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    for ch: u32 in text.chars() { app_dispatch_event(mut st, mut vs, HostHandle { raw: 0 }, control_test_type(ch.to_i32()), 1) }
+}
+
+test "Create Extension by keyboard never replaces a project; Cmd R reports the real failed and passing fixture" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-author-walk")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let st = test_launcher(.Root, false)
+        st.home = resolve_store_home("/Users/demo", tmp)
+        st.rt.synthetic_catalog = true
+        st.rt.user_home = tmp.clone()
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let folder = "$tmp/Project files"
+        let path = "$folder/switchblade.toml"
+        for attempt: u64 in 0..2 {
+            // Without a window of its own the launcher shows the form.
+            st.headless = true
+            app_run_system_action(mut st, mut vs, host, .CreateExtension, 1)
+            st.headless = false
+            for _i: u64 in 0..develop_kind_pos(3) { dev_key(mut st, mut vs, KEY_DOWN, 0) }
+            dev_key(mut st, mut vs, KEY_TAB, 0)
+            dev_type(mut st, mut vs, if attempt == 0 { "Local Docs" } else { "Replacement" })
+            dev_key(mut st, mut vs, 'o', MOD_CMD)
+            dev_type(mut st, mut vs, "~/Project files")
+            dev_key(mut st, mut vs, KEY_RETURN, 0)
+            dev_type(mut st, mut vs, "https://example.org/?q={arg}")
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Ready
+            if attempt == 0 { assert (try std.sys.Fs.stat(path)).ok() is .None }
+            dev_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Queued(_)
+            develop_pump(host, mut st, mut vs, mut events, mut clip)
+            let text = std.sys.Fs.read_text(path)?
+            assert text.contains("local-docs") && text.contains("Local Docs")
+            if attempt == 1 {
+                assert st.overlay.develop is .Some(b) && b.view_of()[0].notice.contains("already exists")
+                break
+            }
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].page == .Tests && b.view_of()[0].report.checks.len() == 2
+            let fixtures = "$folder/fixtures.json"
+            let valid = std.sys.Fs.read_text(fixtures)?
+            for pass in [false, true] {
+                std.sys.Fs.write(fixtures, std.bytes.of_str(if pass { valid } else { "{\"open\":{\"expect\":\"wrong target\"}}" }))?
+                dev_key(mut st, mut vs, 'r', MOD_CMD)
+                develop_pump(host, mut st, mut vs, mut events, mut clip)
+                let .Some(b) = st.overlay.develop else { assert false; return }
+                let row = b.view_of()[0].report.checks[0]
+                assert row.ok == pass
+                if !pass { assert row.expected == "wrong target" && row.got.starts_with("https://example.org/") }
+            }
+            dev_key(mut st, mut vs, 'r', MOD_CMD)
+            dev_key(mut st, mut vs, KEY_ESCAPE, 0)
+            assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Ready
+            dev_key(mut st, mut vs, KEY_ESCAPE, 0)
+            assert st.overlay.develop is .None
+        }
+    }
+}
+
+test "Logs: level menu, untrusted long entry, review before AI draft, safe Return, no submission" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        st.overlay.develop = develop_fixture("develop-logs-worst")
+        dev_key(mut st, mut vs, 'l', MOD_CMD)
+        dev_key(mut st, mut vs, KEY_DOWN, 0)
+        dev_key(mut st, mut vs, KEY_RETURN, 0)
+        assert st.overlay.develop is .Some(b) && b.view_of()[0].filtered.len() == 1 && b.view_of()[0].logs[4].message.len() > 10_000
+        dev_key(mut st, mut vs, KEY_TAB, 0)
+        assert st.overlay.develop is .Some(b) && b.view_of()[0].phase is .Review(s) && s.len() <= 120
+        dev_key(mut st, mut vs, KEY_RETURN, 0)
+        assert st.mode is .Root && st.chat.turns.is_empty()
+        dev_key(mut st, mut vs, KEY_TAB, 0)
+        dev_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+        assert st.mode is .Chat && st.chat.turns.is_empty() && st.query.contains("GET https://api.example.com/v2/ports") && st.query.len() < 200
+        let parsed = develop_logs("1000 [ERROR] first\n  at plugin.blood:2\n2000 [WARN] second\n")
+        assert parsed.len() == 2 && parsed[0].at == "00:00:01" && parsed[0].detail.contains("plugin.blood:2") && parsed[1].level == "warn"
+        assert develop_logs("").is_empty()
+    }
+}
+
+test "manifest proposals never approve a new script; ungated WASM HTTP stays inert" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-proposal")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let path = "$tmp/switchblade.toml"
+            let script = ext_script_manifest("demo")
+            std.sys.Fs.write(path, std.bytes.of_str(script))?
+            std.sys.Fs.write("$tmp/main.ts", std.bytes.of_str(ext_typescript_starter("demo")))?
+            let p = DevelopProject { slug: "demo", folder: tmp.clone(), source: true }
+            let reg = ExtRegistry {}
+            let seen: Map<str, bool> = Map.new()
+            assert reg.register_manifest(mut seen, parse_ext_manifest(script, true).manifest, .UserExt, path, "", "")
+            let pack = reg.packs[0].clone()
+            let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, review)
+            let warning = "Blocked GET api.example.org: not in allowed hosts"
+            assert develop_blocked("Blocked GET *: unexpected") is .None
+            assert develop_propose(p, warning).contains("approve")
+            let fresh = parse_ext_manifest(std.sys.Fs.read_text(path)?, true)
+            assert fresh.ok && fresh.manifest.wasm_grants.http == ["api.example.org"]
+            pack.wasm_grants = fresh.manifest.wasm_grants.clone()
+            assert ext_approval_review(home, pack) is .Some(next) && !next.approved
+            std.sys.Fs.write(path, std.bytes.of_str(ext_scaffold_manifest("demo")))?
+            assert develop_propose(p, warning).contains("comment")
+            assert parse_ext_manifest(std.sys.Fs.read_text(path)?, true).manifest.wasm_grants.http.is_empty()
+        }
+    }
+}
+
+test "a proposal edits manifest.toml when a folder has only that, and never starts a second manifest" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-legacy")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let own = "$tmp/switchblade.toml"
+            let legacy = "$tmp/manifest.toml"
+            let p = DevelopProject { slug: "demo", folder: tmp.clone(), source: true }
+            let warning = "Blocked GET api.example.org: not in allowed hosts"
+            assert develop_propose(p, warning) == "Check the source manifest before editing."
+            assert std.sys.Fs.list(tmp)?.is_empty()
+            std.sys.Fs.write(legacy, std.bytes.of_str(ext_script_manifest("demo")))?
+            assert develop_propose(p, warning) == "Manifest updated. Review and approve the new version."
+            assert parse_ext_manifest(std.sys.Fs.read_text(legacy)?, true).manifest.wasm_grants.http == ["api.example.org"]
+            assert (try std.sys.Fs.lstat(own)).ok() is .None
+        }
+    }
+}
+
+test "cancel while a real compiler subprocess is active reaps it and its process group" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-cancel")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let pidfile = "$tmp/ready"
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 30 & echo $$! > \"$$1\"; wait")
+        std.sys.arg(mut cmd, "sh")
+        std.sys.arg(mut cmd, pidfile)
+        let cancelled = std.sync.WaitFlag.new()
+        let pid = ""
+        let result = scope {
+            let task = fork { provide { std.sys.SystemProcess } { develop_compile(cmd, false, cancelled) } }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            while std.sys.Clock.now() < deadline {
+                pid = std.text.trim(std.sys.Fs.read_text(pidfile) ?? "")
+                if !pid.is_empty() { break }
+            }
+            cancelled.notify_all()
+            std.tasks.Task.join(move task)
+        }
+        std.sync.WaitFlag.close(move cancelled)
+        assert result is .Ok(.Err(why)) && why == "Cancelled"
+        assert !pid.is_empty() && tl_gone_within(pid, 2_000_000_000)
+    }
+}
+
+
+test "refresh preserves the line and screen position; detail and manifest scroll stop at their limits" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let d = Develop { page: .Logs }
+        let raw = std.bytes.Bytes.new()
+        for i: u64 in 0..25 { raw.push_str("${i * 1000} [INFO] process $i\n") }
+        let before = bytes_into_str(raw)
+        develop_replace_logs(mut d, before)
+        develop_select(mut d, 17)
+        let offset = d.selected - d.first
+        let first = std.text.find_sub_in(before, 0, before.len(), "1000 [") ?? { assert false; return }
+        let suffix = before[first..before.len()].clone()
+        develop_replace_logs(mut d, "${suffix}26000 [INFO] process 26\n")
+        assert d.logs[d.filtered[d.selected]].message == "process 17" && d.selected - d.first == offset
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        st.overlay.develop = develop_fixture("develop-logs")
+        let _ = monitor_snapshot(mut vs, st)
+        assert vt_find_run(vs, "Filter log lines") is .Some
+        dev_key(mut st, mut vs, '2', MOD_CMD)
+        dev_key(mut st, mut vs, 'y', MOD_CMD)
+        dev_key(mut st, mut vs, KEY_END, 0)
+        assert st.overlay.develop is .Some(b) && b.view_of()[0].preview > 50 && b.view_of()[0].phase is .Details
+        dev_key(mut st, mut vs, KEY_ESCAPE, 0)
+        dev_key(mut st, mut vs, '3', MOD_CMD)
+        assert st.overlay.develop is .Some(b) && b.view_of()[0].logs.is_empty()
+        // With the short name open the file has less room than lines, so it scrolls.
+        st.overlay.develop = develop_fixture("develop-create-worst")
+        dev_key(mut st, mut vs, 'i', MOD_CMD)
+        dev_key(mut st, mut vs, 'f', MOD_CMD)
+        for _i: u64 in 0..50 { dev_key(mut st, mut vs, KEY_DOWN, MOD_ALT) }
+        dev_key(mut st, mut vs, KEY_UP, MOD_ALT)
+        let .Some(b) = st.overlay.develop else { assert false; return }
+        let page = b.view_of()[0]
+        assert page.preview + develop_preview_room(develop_preview_top(page)) + 1 == develop_manifest_lines(page).len()
+    }
+}
+
+test "missing tool advice, generated templates and offline WASM limits are grounded in the engine" {
+    provide { std.sys.Host, std.os.Libc } {
+        let flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move flag)
+        let missing = std.sys.command("/nonexistent/keystack-missing-compiler")
+        assert develop_compile(missing, true, flag) is .Err(e) && e.contains("tsc")
+        assert develop_tool_error(false, "missing compiler").contains("bootstrap.sh")
+        assert develop_tool_error(false, "wasm-ld").contains("BLOOD_WASM_LD")
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-kinds")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let sdk = std.sys.Fs.resolve(".")?
+        for i: u64 in 0..DEV_KIND_COUNT {
+            let target = if i == 5 { "/usr/bin/true" } else if i == 6 { "Say \"hello\" in one line." } else { "https://example.org/?q={arg}" }
+            let req = DevelopRequest { folder: "$tmp/project-$i", create: true, kind: i, slug: "docs", title: "Docs \"Search\"", target, clipboard: true, notify: true, internet: true, store: true }
+            assert develop_create(req, sdk) is .Ok
+            let path = "${req.folder}/switchblade.toml"
+            let text = std.sys.Fs.read_text(path)?
+            assert text == develop_manifest(req) && parse_ext_manifest(text, true).ok
+            if i == 7 {
+                let recipe = std.sys.Fs.read_text("${req.folder}/recipe.txt")?
+                assert parse_ext_manifest(text, true).manifest.script == "recipe.txt" && recipe.contains("fetch https://example.org/")
+                assert recipe_check(recipe, std.sys.Fs.read_text("${req.folder}/fixtures.json")?) is .Ok(_)
+                let local = DevelopRequest { folder: "$tmp/project-local", create: true, kind: 7, slug: "docs", title: "Docs" }
+                assert develop_create(local, sdk) is .Ok
+                assert !std.sys.Fs.read_text("$tmp/project-local/recipe.txt")?.contains("fetch")
+                assert recipe_check(std.sys.Fs.read_text("$tmp/project-local/recipe.txt")?, std.sys.Fs.read_text("$tmp/project-local/fixtures.json")?) is .Ok(_)
+            }
+            if i == 4 {
+                let source = std.sys.Fs.read_text("${req.folder}/main.ts")?
+                assert source == ext_typescript_starter(req.slug)
+                assert std.sys.Fs.read_text("${req.folder}/keystack.d.ts")? == std.sys.Fs.read_text("$sdk/src/exthost/keystack.d.ts")?
+            }
+            // Opt in on SDK hosts with wasm-ld 22+ and tsc installed.
+            if (std.os.env("KEYSTACK_TEST_DEVELOP_SDK") ?? "") == "1" {
+                let stage = "$tmp/build-$i"
+                std.sys.Fs.make_dir_all(stage)?
+                let helper = if std.os.windows() { "worker-bin.exe" } else { "worker-bin" }
+                let request = DevelopRequest { folder: req.folder.clone(), tools: ext_author_tools(), worker: "$sdk/.build/exthost/$helper" }
+                let cmd = ext_author_build_cmd(request.folder, stage, sdk)
+                let report = develop_work(request, stage, sdk, cmd, flag)
+                if !report.error.is_empty() { let _ = std.os.eprint("kind $i: ${report.error}\n") ?? () }
+                assert report.error.is_empty() && !report.checks.is_empty()
+                for row in report.checks { assert row.ok }
+            }
+        }
+        let src = ext_scaffold_manifest("demo")
+        let p = ExtProject { folder: tmp.clone(), text: src.clone(), manifest: parse_ext_manifest(src, true).manifest, build: false }
+        let wasm = pt_reload_guest("Measured")
+        let root = json_parse("{}") ?? { assert false; return }
+        let check_row = develop_check(p, p.manifest.commands[0], wasm.view_of(), root)
+        assert check_row.ok && check_row.usage.bytes > 0 && check_row.usage.fuel > 0
+    }
+}

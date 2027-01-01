@@ -1,0 +1,270 @@
+namespace switchblade
+
+priv fn pg_fixture() -> Vec<ProcFacts> {
+    let me = pm_ok(1, 0, 0)
+    let out: Vec<ProcFacts> = []
+    let rows: Vec<(u32, str, str, u32, u64)> = [
+        (2212, "Code Helper (Renderer)", "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Renderer).app/Contents/MacOS/Code Helper (Renderer)", 40, 300),
+        (612, "Safari", "/Applications/Safari.app/Contents/MacOS/Safari", 41, 1000),
+        (2210, "Electron", "/Applications/Visual Studio Code.app/Contents/MacOS/Electron", 68, 700),
+        (4821, "node", "/opt/demo/bin/node", 23, 400),
+        (2211, "Code Helper", "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper", 2, 100),
+        (4822, "node", "/opt/demo/bin/node", 1, 50),
+    ]
+    for r in rows {
+        let (pid, name, exe, cpu, mb) = r
+        let f = me.clone()
+        f.pid = pid
+        f.name = name.clone()
+        f.exe = .Some(exe.clone())
+        f.cpu_x10 = .Some(cpu)
+        f.rss_bytes = .Some(mb * 1_000_000)
+        f.start_us = .Some(3_600_000_000)
+        out.push(f)
+    }
+    out
+}
+
+test "helpers roll into their app with summed CPU and memory, and plain processes stay alone" {
+    let procs = pg_fixture()
+    let groups = proc_app_groups(procs)
+    // Only bundles form groups; the two nodes stay alone.
+    assert groups.len() == 2
+    let code = groups[0]
+    assert proc_group_name(code, procs) == "Visual Studio Code" && proc_group_count(ProcPanel {}, code) == "3 processes"
+    assert procs[code.lead].pid == 2210 && code.cpu_x10 == 110 && code.rss_bytes == 1_100_000_000
+    assert code.members.len() == 3 && procs[code.members[0]].pid == 2210 && procs[code.members[1]].pid == 2211 && procs[code.members[2]].pid == 2212
+    assert proc_group_name(groups[1], procs) == "Safari" && proc_group_count(ProcPanel {}, groups[1]) == "1 process"
+}
+
+test "a refresh in another order keeps each group, its lead and its member order" {
+    let procs = pg_fixture()
+    let turned: Vec<ProcFacts> = []
+    let i = procs.len()
+    while i > 0 { i -= 1; turned.push(procs[i].clone()) }
+    let a = proc_app_groups(procs)
+    let b = proc_app_groups(turned)
+    assert a.len() > 1 && a.len() == b.len()
+    for g in a {
+        let h = for x in b { if x.bundle == g.bundle { break x } } else { assert false; return }
+        assert procs[g.lead].pid == turned[h.lead].pid && g.cpu_x10 == h.cpu_x10 && g.rss_bytes == h.rss_bytes
+        assert g.members.len() == h.members.len()
+        for k in 0..g.members.len() { assert procs[g.members[k]].pid == turned[h.members[k]].pid }
+    }
+}
+
+test "Activity rolls an app's helpers into one row and Return lists them" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let procs = pg_fixture()
+        st.live.inspector.page = .Activity
+        st.live.inspector.scan = ProcScan { me: PM_ME, procs }
+        proc_panel_rebuild(mut st)
+        assert st.live.inspector.targets.len() == 4
+        let row = for k in 0..st.live.inspector.targets.len() { if st.live.inspector.targets[k].group == 3 { break k } } else { assert false; return }
+        assert st.live.inspector.table.rows[row].cells[0].label == "Visual Studio Code · 3 processes"
+        assert st.live.inspector.table.rows[row].cells[1].number == 110 && st.live.inspector.table.rows[row].cells[2].number == 1_100_000_000
+        st.selected = for k in 0..st.live.inspector.table.order.len() { if st.live.inspector.table.order[k] == row { break k } } else { 0 }
+        assert proc_group_toggle(mut st)
+        assert st.live.inspector.targets.len() == 6 && st.live.inspector.targets.all(|t: ProcTarget| -> bool { t.group == 0 })
+        // The same process stays selected, and its own row closes the group again.
+        let sel = proc_target(st.live.inspector, st.selected) ?? ProcTarget { source: 0, port: 0 }
+        assert st.live.inspector.scan.procs[sel.source].pid == 2210
+        assert proc_group_toggle(mut st) && st.live.inspector.targets.len() == 4
+        // A refresh keeps the group closed and in place.
+        proc_panel_rebuild(mut st)
+        assert st.live.inspector.targets.len() == 4 && (proc_target(st.live.inspector, st.selected) ?? ProcTarget { source: 0, port: 0 }).group == 3
+    }
+}
+
+priv fn pg_vscode() -> Vec<ProcFacts> {
+    let procs = pg_fixture()
+    let out: Vec<ProcFacts> = []
+    for f in procs { if f.name != "node" { out.push(f.clone()) } }
+    out
+}
+
+priv fn pg_panel(mut st: LauncherState, move procs: Vec<ProcFacts>) {
+    st.live.inspector.page = .Activity
+    st.live.inspector.scan = ProcScan { me: PM_ME, procs }
+    proc_panel_rebuild(mut st)
+}
+
+priv fn pg_select(mut st: LauncherState, pid: u32) -> bool {
+    for k in 0..st.live.inspector.table.order.len() {
+        let t = st.live.inspector.targets[st.live.inspector.table.order[k]]
+        if st.live.inspector.scan.procs[t.source].pid == pid { st.selected = k; return true }
+    }
+    false
+}
+
+priv fn pg_selected_pid(st: LauncherState) -> u32 {
+    let t = proc_target(st.live.inspector, st.selected) ?? return 0
+    st.live.inspector.scan.procs[t.source].pid
+}
+
+priv fn pg_labels(p: ProcPanel) -> Vec<str> { [p.table.rows[i].cells[0].label.clone() for i in p.table.order] }
+
+test "only Return opens an app group; Cmd+I, Escape and Show in Ports keep their meaning" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Root, true)
+        st.mode = .Processes
+        let vs = LauncherViewState.new()
+        let procs = pg_vscode()
+        procs[3].listeners = .Some([ProcListener { proto: .Tcp4, addr: "127.0.0.1", port: 3000 }])
+        pg_panel(mut st, procs)
+        assert pg_select(mut st, 2210) && st.live.inspector.targets.len() == 2
+        // Cmd+I shows details of the app row and leaves the group closed.
+        assert proc_panel_key(mut st, mut vs, host, 'i', MOD_CMD, 1)
+        assert st.live.inspector.details && st.live.inspector.targets.len() == 2
+        // Escape closes the details, not the group.
+        assert proc_panel_key(mut st, mut vs, host, KEY_ESCAPE, 0, 2)
+        assert !st.live.inspector.details && st.live.inspector.targets.len() == 2
+        // Return opens the group even though the row has a port; then Escape closes it and the app row is selected.
+        assert proc_panel_key(mut st, mut vs, host, KEY_RETURN, 0, 3)
+        assert st.live.inspector.page == .Activity && st.live.inspector.targets.len() == 4
+        // The app's own row is the one Return closes again (its footer says "Hide processes").
+        assert pg_select(mut st, 2210) && (proc_target(st.live.inspector, st.selected) ?? ProcTarget { source: 0, port: 0 }).closes
+        assert pg_select(mut st, 2212) && !(proc_target(st.live.inspector, st.selected) ?? ProcTarget { source: 0, port: 0 }).closes
+        assert proc_panel_key(mut st, mut vs, host, KEY_ESCAPE, 0, 4)
+        assert st.live.inspector.targets.len() == 2 && pg_selected_pid(st) == 2210
+        // With nothing left to close, Escape goes to the view.
+        assert !proc_panel_key(mut st, mut vs, host, KEY_ESCAPE, 0, 5)
+        // Show in Ports from the menu goes to Ports, on the helper that listens.
+        proc_panel_action(mut st, mut vs, host, .ProcessShowPorts, 6)
+        assert st.live.inspector.page == .Ports && pg_selected_pid(st) == 2211
+    }
+}
+
+test "a filter or search looks at every member of a closed group" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let procs = pg_vscode()
+        procs[3].listeners = .Some([ProcListener { proto: .Tcp4, addr: "127.0.0.1", port: 3000 }])
+        pg_panel(mut st, procs)
+        assert pg_select(mut st, 2210)
+        let row = st.live.inspector.table.order[st.selected]
+        assert st.live.inspector.table.rows[row].cells[3].label == "3000"
+        st.live.inspector.choice.value = 2
+        proc_panel_rebuild(mut st)
+        assert st.live.inspector.table.order.len() == 1 && st.live.inspector.targets[st.live.inspector.table.order[0]].group == 3
+        st.live.inspector.choice.value = 0
+        proc_panel_rebuild(mut st)
+        // A helper's pid or name opens its group to show it; an empty query closes it again.
+        for q in ["2212", "renderer"] {
+            proc_panel_filter(mut st.live.inspector, q)
+            assert st.live.inspector.table.order.len() == 1
+            let t = st.live.inspector.targets[st.live.inspector.table.order[0]]
+            assert st.live.inspector.scan.procs[t.source].pid == 2212 && t.group == 0
+        }
+        proc_panel_filter(mut st.live.inspector, "")
+        assert st.live.inspector.targets.len() == 2 && st.live.inspector.table.order.len() == 2
+    }
+}
+
+test "a group holds one user's processes, and Mine keeps my app" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let procs = pg_vscode()
+        let other = procs[2].clone()
+        other.pid = 1500
+        other.uid = .Some(PM_ME.uid + 1)
+        other.rss_bytes = .Some(5_000_000_000)
+        procs.push(other)
+        assert proc_app_groups(procs).len() == 3
+        pg_panel(mut st, procs)
+        assert pg_select(mut st, 2210)
+        let row = st.live.inspector.table.order[st.selected]
+        assert st.live.inspector.targets[row].group == 3 && st.live.inspector.table.rows[row].cells[2].number == 1_100_000_000
+        st.live.inspector.choice.value = 1
+        proc_panel_rebuild(mut st)
+        assert st.live.inspector.targets.len() == 2 && pg_select(mut st, 2210) && pg_select(mut st, 612)
+    }
+}
+
+test "tools in the bundle of an app that is not running stand alone under their own name" {
+    provide { std.sys.Host, AppTest } {
+        let me = pm_ok(1, 0, 0)
+        let procs: Vec<ProcFacts> = []
+        let rows: Vec<(u32, str, str)> = [
+            (700, "Simulator", "/Applications/Xcode.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator"),
+            (701, "sourcekit-lsp", "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/sourcekit-lsp"),
+            (3001, "Code Helper", "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
+            (3002, "Code Helper", "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper"),
+        ]
+        for r in rows {
+            let (pid, name, exe) = r
+            let f = me.clone()
+            f.pid = pid
+            f.name = name.clone()
+            f.exe = .Some(exe.clone())
+            procs.push(f)
+        }
+        assert proc_app_groups(procs).len() == 0
+        let st = test_launcher(.Root, true)
+        pg_panel(mut st, procs)
+        assert st.live.inspector.targets.len() == 4 && st.live.inspector.targets.all(|t: ProcTarget| -> bool { t.group == 0 })
+        assert pg_select(mut st, 700) && st.live.inspector.table.rows[st.live.inspector.table.order[st.selected]].cells[0].label == "Simulator"
+        // No group, so Return has none to open.
+        assert pg_select(mut st, 3001) && !proc_group_toggle(mut st)
+    }
+}
+
+test "a group sum with no reading is Unknown, and with a missing member says at least" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let procs = pg_vscode()
+        for f in mut procs { if f.name != "Safari" { f.cpu_x10 = .None; f.rss_bytes = .None } }
+        pg_panel(mut st, procs.clone())
+        assert pg_select(mut st, 2210)
+        let row = st.live.inspector.table.rows[st.live.inspector.table.order[st.selected]]
+        assert row.cells[1].label == "Unknown" && row.cells[2].label == "Unknown" && row.cells[2].number == -1
+        procs[3].rss_bytes = .Some(100_000_000)
+        procs[3].cpu_x10 = .Some(20)
+        pg_panel(mut st, procs)
+        assert pg_select(mut st, 2210)
+        let part = st.live.inspector.table.rows[st.live.inspector.table.order[st.selected]]
+        assert part.cells[2].label == "≥ 95 MB" && part.cells[2].number == 100_000_000 && part.cells[1].label == "≥ 2.0%"
+    }
+}
+
+priv fn pg_many(n: u64, turn: bool) -> Vec<ProcFacts> {
+    let me = pm_ok(1, 0, 0)
+    let out: Vec<ProcFacts> = []
+    for k in 0..n {
+        let i = if turn { n - 1 - k } else { k }
+        let f = me.clone()
+        f.pid = (1000 + i).to_u32()
+        let app = i / 5
+        f.name = if i < n / 2 { if i % 5 == 0 { "App $app" } else { "Helper $i" } } else { "tool $i" }
+        f.exe = .Some(if i < n / 2 { if i % 5 == 0 { "/Applications/App $app.app/Contents/MacOS/App $app" } else { "/Applications/App $app.app/Contents/Frameworks/H.app/Contents/MacOS/Helper $i" } } else { "/usr/local/bin/tool$i" })
+        f.cpu_x10 = .Some((i % 97).to_u32())
+        f.rss_bytes = .Some(((i * 7919) % 1000 + 1) * 1_000_000)
+        f.start_us = .Some(1)
+        out.push(f)
+    }
+    out
+}
+
+test "one rebuild of about 1,000 processes, and a refresh in another order keeps every row in place" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.live.inspector.page = .Activity
+        st.live.inspector.scan = ProcScan { me: PM_ME, procs: pg_many(1000, false) }
+        let t0 = std.perf.now_ns()
+        proc_panel_rebuild(mut st)
+        let t1 = std.perf.now_ns()
+        std.sys.Stdio.eprintln("PROC_GROUP_REBUILD procs=1000 rows=${st.live.inspector.targets.len()} us=${(t1 - t0) / 1000}")
+        assert st.live.inspector.targets.len() == 600
+        assert pg_select(mut st, 1250)
+        let before = pg_labels(st.live.inspector)
+        // As a new reading does: the selected process is taken before the rows change.
+        let prior = proc_anchor(st)
+        st.live.inspector.scan = ProcScan { me: PM_ME, procs: pg_many(1000, true) }
+        proc_panel_rows(mut st.live.inspector)
+        proc_panel_filter(mut st.live.inspector, st.query)
+        proc_reselect(mut st, prior)
+        assert pg_labels(st.live.inspector) == before && pg_selected_pid(st) == 1250
+    }
+}

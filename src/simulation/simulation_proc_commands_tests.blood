@@ -1,0 +1,164 @@
+/// Exercise launcher dispatch, menu, input, review and effects with the same
+/// System.Sim scripted backend the stop driver uses.
+namespace switchblade
+
+priv fn proc_cmd_key(mut st: LauncherState, mut vs: LauncherViewState, key: u32, mods: u32) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    app_handle_key(mut st, mut vs, HostHandle { raw: 0 }, key, mods, 1000)
+}
+
+test "Ports and Activity are launcher commands on all three platforms" {
+    for platform in [Platform.Linux, Platform.Windows, Platform.MacOS] {
+        let cmds = builtin_commands_for(platform)
+        assert cmd_test_top_action(cmds, "ports") is .Some(SystemAction.OpenPortManager)
+        assert cmd_test_top_action(cmds, "activity") is .Some(SystemAction.OpenActivityInspector)
+    }
+}
+
+test "Activity to Ports to review: repeated Return, cancel and changed identity never send" {
+    provide { std.sys.Host, ProcTableStore, AppTest } { provide { System.Sim } {
+        for platform in [Platform.Linux, Platform.Windows, Platform.MacOS] {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            let vs = LauncherViewState.new()
+            ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$PT_NODE") })
+            app_run_system_action(mut st, mut vs, host, .OpenActivityInspector, 1)
+            assert st.live.inspector.page == .Activity && st.live.inspector.table.order.len() == 1
+            assert monitor_snapshot(mut vs, st).audit_warnings.len() == 0
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+            assert st.live.inspector.page == .Ports && !proc_review_open(st)
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            assert !proc_review_open(st) && ProcTable.inspect().attempts == 0
+            for cancel in [KEY_RETURN, KEY_ESCAPE] {
+                proc_cmd_key(mut st, mut vs, KEY_BACKSPACE, MOD_CMD)
+                assert proc_review_open(st)
+                assert monitor_snapshot(mut vs, st).audit_warnings.len() == 0
+                proc_cmd_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_REPEAT)
+                assert proc_review_open(st)
+                proc_cmd_key(mut st, mut vs, cancel, 0)
+                assert !proc_review_open(st) && ProcTable.inspect().attempts == 0
+            }
+            for row in ["", std.text.replace(PT_NODE, "200", "201"), std.text.replace(PT_NODE, "3000", "3001")] {
+                proc_cmd_key(mut st, mut vs, KEY_BACKSPACE, MOD_CMD)
+                assert proc_review_open(st)
+                ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$row") })
+                proc_cmd_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+                assert st.live.review.flow.phase == .Refused && ProcTable.inspect().attempts == 0
+            }
+            ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$PT_NODE") })
+            proc_cmd_key(mut st, mut vs, 'k', MOD_CMD)
+            assert st.overlay.actions.open
+            for ch: u32 in "stop".chars() { app_handle_text(mut st, mut vs, host, ch.to_i32(), 1000) }
+            assert st.overlay.actions.filtered.len() == 1 && st.overlay.actions.filtered[0].kind is .KillTerm
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+            assert proc_review_open(st) && ProcTable.inspect().attempts == 0
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            proc_cmd_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+            let log = ProcTable.inspect()
+            assert log.attempts == 1 && log.delivered == 1 && !log.forced
+        }
+    } }
+}
+
+test "Ports edits are keyed by number and a cancelled second edit leaves the first save intact" {
+    provide { std.sys.Host, ProcTableStore, AppTest } { provide { System.Sim } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        ProcTable.load(ProcScript { raw: .Some("$PT_HEADER$PT_NODE") })
+        proc_cmd_key(mut st, mut vs, 'p', MOD_CMD | MOD_SHIFT)
+        assert proc_panel_active(st) && st.live.inspector.page == .Ports
+        for key in [KEY_RETURN, KEY_ESCAPE] {
+            proc_cmd_key(mut st, mut vs, 'r', MOD_CMD)
+            assert st.live.inspector.editing == 3000
+            assert monitor_snapshot(mut vs, st).audit_warnings.len() == 0
+            let input = if key == KEY_RETURN { "API server" } else { "Other" }
+            for ch: u32 in input.chars() { app_handle_text(mut st, mut vs, host, ch.to_i32(), 300) }
+            proc_cmd_key(mut st, mut vs, key, 0)
+            assert st.live.inspector.editing == 0 && st.query.len() == 0
+            assert st.live.inspector.names.get_cloned(3000) == .Some("API server")
+        }
+        proc_cmd_key(mut st, mut vs, 'r', MOD_CMD | MOD_SHIFT)
+        assert st.live.inspector.table.rows[0].cells[1].label == "API server · node"
+        assert ProcTable.inspect().attempts == 0
+    } }
+}
+
+test "filter, reverse stable sort, expose hidden listeners and refresh only while the page is idle" {
+    provide { std.sys.Host, ProcTableStore, AppTest } { provide { System.Sim } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, false)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        ProcTable.load(ProcScript { raw: .Some(PROC_DEMO_FACTS) })
+        app_run_system_action(mut st, mut vs, host, .OpenActivityInspector, 10)
+        assert st.live.inspector.table.direction == .Descending
+        assert st.live.inspector.table.order.len() == 10
+        let first = proc_anchor(st) ?? ProcAnchor { pid: 0, start: .None, port: 0 }
+        proc_cmd_key(mut st, mut vs, '3', MOD_CMD | MOD_ALT)
+        assert st.live.inspector.table.direction == .Ascending
+        assert proc_anchor(st) is .Some(a) && a.pid == first.pid
+        proc_cmd_key(mut st, mut vs, KEY_TAB, MOD_SHIFT)
+        assert st.live.inspector.choice_focus && st.live.inspector.choice.preview is .None
+        proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+        proc_cmd_key(mut st, mut vs, KEY_END, 0)
+        proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+        assert st.live.inspector.choice.value == 2 && st.live.inspector.table.order.len() == 5
+        app_handle_text(mut st, mut vs, host, 'v', 11)
+        assert st.live.inspector.table.order.len() == 1
+        proc_cmd_key(mut st, mut vs, KEY_RETURN, 0)
+        assert st.live.inspector.page == .Ports && st.live.inspector.hidden == 3
+        assert proc_anchor(st) is .Some(b) && b.pid == 5104 && b.port == 5173
+        proc_cmd_key(mut st, mut vs, 'h', MOD_CMD | MOD_SHIFT)
+        assert st.live.inspector.table.order.len() == 8
+        proc_cmd_key(mut st, mut vs, 'r', MOD_CMD)
+        let due = st.live.inspector.due_ns
+        let reads = ProcTable.inspect().reads
+        proc_panel_tick(mut st, host, due)
+        assert ProcTable.inspect().reads == reads
+        proc_cmd_key(mut st, mut vs, KEY_ESCAPE, 0)
+        proc_panel_tick(mut st, host, due)
+        assert ProcTable.inspect().reads == reads + 1
+        assert proc_anchor(st) is .Some(c) && c.port == 5173
+        proc_cmd_key(mut st, mut vs, KEY_BACKSPACE, MOD_CMD)
+        assert proc_review_open(st) && !proc_panel_polling(st)
+        proc_cmd_key(mut st, mut vs, KEY_ESCAPE, 0)
+        ProcTable.load(ProcScript {})
+        proc_panel_tick(mut st, host, due + PROC_POLL_NS)
+        assert st.live.inspector.failed && st.live.inspector.table.order.len() == 0
+        assert monitor_snapshot(mut vs, st).audit_warnings.len() == 0
+    } }
+}
+
+test "demo inspector states keep their layout and field controls in the panel" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let issues = ""
+        for mode in ["ports", "ports-windows", "ports-naming", "ports-stop", "activity", "ports-empty", "ports-error", "ports-worst", "ports-huge", "ports-one", "activity-empty", "activity-error", "activity-worst", "activity-huge", "activity-one"] {
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            proc_panel_proof(mut st, mut vs, host, mode)
+            let snap = monitor_snapshot(mut vs, st)
+            if mode == "ports" {
+                assert snap_find(snap, "ports:fact:1") is .Some(UiElement { value: "5104", .. })
+                let menu = proc_menu(st.live.inspector, st.selected)
+                assert menu.len() == 7 && menu[6].kind is .KillForce && menu[6].title == "Force Quit…"
+                proc_panel_action(mut st, mut vs, host, .KillForce, 1)
+                assert proc_review_open(st) && st.live.review.flow.force
+                assert snap_find(monitor_snapshot(mut vs, st), "stop:confirm") is .Some(UiElement { label: "Force Quit, Cmd+Return", .. })
+                proc_review_cancel(mut st)
+            }
+            if mode == "ports-naming" { assert snap_find(snap, "ports:name") is .Some(UiElement { subtitle: "Kept by port number after restarts", .. }) }
+            if mode == "activity" { assert snap_find(snap, "activity:summary") is .Some }
+            if mode == "ports-stop" { assert snap_find(snap, "stop:confirm") is .Some(UiElement { role: .Button, .. }) }
+            if snap.audit_warnings.len() > 0 { issues.push("$mode ${ui_warnings_json(snap.audit_warnings)}") }
+            if mode.ends_with("-huge") {
+                proc_cmd_key(mut st, mut vs, KEY_END, 0)
+                assert st.live.inspector.table.order.len() == 1000 && st.selected == 999 && st.scroll_y > 0.0
+                let end = monitor_snapshot(mut vs, st)
+                if end.audit_warnings.len() > 0 { issues.push("$mode end ${ui_warnings_json(end.audit_warnings)}") }
+            }
+        }
+        assert issues == ""
+    }
+}

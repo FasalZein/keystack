@@ -1,0 +1,398 @@
+/// Recently Deleted: a full-panel page of Snippets for deleted snippets and quicklinks, newest first,
+/// with the text at the right on the person's own screen. Return brings a row back; deleting one for
+/// good (Cmd+Backspace) and emptying (Shift+Cmd+Backspace) ask first in the drawn question window,
+/// which takes Cmd+Return (Ctrl+Enter on Windows and Linux) and never plain Return.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum TrashAsk { Forget, Empty }
+
+pub struct TrashPage {
+    pub open: bool = false
+    pub items: Vec<TrashItem> = []
+    /// Per row, made once at load so a frame builds no text: the kind and day, and the days left.
+    pub subs: Vec<str> = []
+    pub lefts: Vec<str> = []
+    /// Per row, the name a person knows it by: the snippet name, or the quicklink title (its keyword
+    /// when it has none). Search looks at it and at the keyword.
+    pub titles: Vec<str> = []
+    /// Per row, the text as lines for the detail card.
+    pub lines: Vec<Vec<str>> = []
+    /// trash.tsv is there but this version cannot read it: nothing is offered that writes.
+    pub unreadable: bool = false
+    pub asking: Option<TrashAsk> = .None
+    pub parent_row: u64 = 0
+    /// Where the page was opened from; Esc goes back there.
+    pub parent_mode: ViewMode = ViewMode.Snippets
+}
+
+/// The most lines of text the detail card can hold.
+priv const TRASH_TEXT_LINES: u64 = 16
+
+priv const TRASH_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+priv fn trash_page_open(st: LauncherState) -> bool {
+    st.mode is ViewMode.Snippets && st.overlay.snip_panel.trash.open
+}
+
+/// "2026-12-20" as "Dec 20, 2026".
+priv fn trash_day_label(day: str) -> str {
+    if day.len() != 10 { return day.clone() }
+    let m = std.num.clamp(((day.byte(5) - '0').to_u64() * 10 + (day.byte(6) - '0').to_u64()), 1, 12)
+    let d = if day.byte(8) == '0' { day[9..10] } else { day[8..10] }
+    "${TRASH_MONTHS[m - 1]} $d, ${day[0..4]}"
+}
+
+priv fn trash_kind_word(kind: TrashKind) -> str {
+    match kind { TrashKind.Snippet => "Snippet", TrashKind.Quicklink => "Quicklink" }
+}
+
+priv fn trash_home_word(kind: TrashKind) -> str {
+    match kind { TrashKind.Snippet => "Snippets", TrashKind.Quicklink => "Quicklinks" }
+}
+
+/// Made-up rows for the demo app and its pictures.
+priv fn trash_demo_items(now_s: i64, worst: bool) -> Vec<TrashItem> {
+    let rows: Vec<(TrashKind, i64, str)> = if worst { trash_worst_rows() } else { [
+        (.Snippet, 2, ";sig\tEmail Signature\t\tBest regards,\\nAlex Demo\\nKeystack Labs"),
+        (.Quicklink, 6, "gh\tGitHub Search\thttps://github.com/search?q={query}\tglobe"),
+        (.Snippet, 13, ";addr\tOffice Address\t\t1 Demo Street\\nSpringfield 01234"),
+        (.Quicklink, 27, "wiki\tTeam Wiki\thttps://wiki.example.com/\tglobe"),
+    ] }
+    let out: Vec<TrashItem> = []
+    for r in rows {
+        let (kind, days, row) = r
+        let at_s = now_s - days * 86400 - 3600
+        let (name, text) = match kind {
+            TrashKind.Snippet => if snippet_parse_record(row, 0) is .Some(s) { (s.name.clone(), s.content.clone()) } else { continue },
+            TrashKind.Quicklink => if quicklink_parse_line(row) is .Some(q) { (q.keyword.clone(), q.url.clone()) } else { continue },
+        }
+        out.push(TrashItem { kind, name, day: trash_day_text(at_s, 0), days_left: trash_days_left(at_s, now_s), text, entry: TrashRow { kind, at_s, row: row.clone() } })
+    }
+    out
+}
+
+/// The worst case for the demo: long names, a long link, a long text, the last days, many rows.
+priv fn trash_worst_rows() -> Vec<(TrashKind, i64, str)> {
+    let out: Vec<(TrashKind, i64, str)> = [
+        (.Snippet, 30, ";bye\tQuarterly Customer Success Follow-up Email Template With Pricing Table\t\tHi {argument name=\"first\"},\\n\\nThanks for the call today. As promised, here is the summary of what we covered and the pricing we discussed for the next quarter.\\n\\n1. Seats: 40 → 65\\n2. Support: Priority\\n3. Renewal: 1 March\\n4. Training: two sessions\\n5. Billing: yearly\\n6. Contact: Demo Person\\n7. Notes: none\\n8. Next call: in two weeks\\n\\nBest,\\nAlex"),
+        (.Quicklink, 29, "jira\tJira Search Across Every Project Including Archived Boards\thttps://demo-company.atlassian.example.com/issues/?jql=text%20~%20%22{query}%22%20ORDER%20BY%20updated%20DESC\tglobe"),
+        (.Snippet, 0, ";x\tX\t\tx"),
+        (.Quicklink, 1, "日本\t日本語の検索\thttps://ja.example.com/search?q={query}\tglobe"),
+    ]
+    for n: i64 in 1..10 { out.push((.Snippet, n * 2, ";w$n\tFiller Snippet $n\t\tFiller text $n")) }
+    out
+}
+
+/// trash.tsv is there and cannot be read, or is of a newer version.
+priv fn trash_unreadable(home: str) -> bool needs { Store } {
+    if home.is_empty() { return false }
+    match Store.read_private_checked(host_data_path(home, TRASH_FILE)) {
+        ConfigRead.Text { text } => trash_decode(text) is .None
+        ConfigRead.Failed => true
+        _ => false
+    }
+}
+
+priv fn trash_page_set(mut p: TrashPage, move items: Vec<TrashItem>) {
+    p.subs = []
+    p.lefts = []
+    p.lines = []
+    p.titles = []
+    for it in items {
+        let title = match it.kind {
+            TrashKind.Quicklink => if quicklink_parse_line(it.entry.row) is .Some(q) && !q.name.is_empty() { q.name.clone() } else { it.name.clone() },
+            TrashKind.Snippet => it.name.clone(),
+        }
+        let kind = if it.kind == TrashKind.Quicklink && title != it.name { "Quicklink “${it.name}”" } else { trash_kind_word(it.kind) }
+        p.subs.push("$kind · deleted ${trash_day_label(it.day)}")
+        p.lefts.push(if it.days_left == 1 { "1 day left" } else if it.days_left == 0 { "Goes today" } else { "${it.days_left} days left" })
+        p.lines.push(clip_preview_lines(it.text, TRASH_TEXT_LINES, SNIP_PREVIEW_COLS))
+        p.titles.push(title)
+    }
+    p.items = items
+}
+
+/// Read the Trash again: from disk in a normal run, the made-up rows in the demo.
+priv fn trash_page_load(mut st: LauncherState) needs { Store, std.sys.Clock } {
+    let now = now_epoch_s()
+    if !st.is_live() {
+        if !st.overlay.snip_panel.trash.open { trash_page_set(mut st.overlay.snip_panel.trash, trash_demo_items(now, false)) }
+        return ()
+    }
+    st.overlay.snip_panel.trash.unreadable = trash_unreadable(st.home)
+    let items = if st.overlay.snip_panel.trash.unreadable { [] } else { trash_items(st.home, now, st.rt.tz_offset_s) }
+    // A record that is still in its list was not deleted (a crash or a refused write between the two files).
+    items.retain(|it: TrashItem| -> bool { !trash_still_listed(st, it.entry) })
+    trash_page_set(mut st.overlay.snip_panel.trash, items)
+}
+
+/// Open Recently Deleted: the command, or the Actions menu of Snippets and Quicklinks.
+priv fn trash_page_enter(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let from = st.mode
+    let row = st.selected
+    if !(st.mode is ViewMode.Snippets) { app_enter_mode(mut st, mut vs, host, .Snippets) }
+    st.overlay.snip_panel.trash = TrashPage {}
+    trash_page_load(mut st)
+    st.overlay.snip_panel.trash.open = true
+    st.overlay.snip_panel.trash.parent_row = row
+    st.overlay.snip_panel.trash.parent_mode = from
+    app_set_query_plain(mut st, "")
+    st.selected = 0
+    st.scroll_y = 0.0
+    LauncherViewState.snap_selection(mut vs)
+    st.dirty = true
+}
+
+priv fn trash_page_close(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let row = st.overlay.snip_panel.trash.parent_row
+    let back = st.overlay.snip_panel.trash.parent_mode
+    st.overlay.snip_panel.trash = TrashPage {}
+    app_set_query_plain(mut st, "")
+    if !(back is ViewMode.Snippets) {
+        app_enter_mode(mut st, mut vs, host, back)
+        st.selected = row
+        st.dirty = true
+        return ()
+    }
+    st.selected = row
+    app_refilter_snippets(mut st, .None)
+    LauncherViewState.snap_selection(mut vs)
+    st.dirty = true
+}
+
+/// ASCII letters compare without case; other bytes as they are.
+@budget(max_heap_allocs: 0)
+priv fn trash_fold(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// The name holds the query (no case for ASCII letters). Draws build no text.
+@budget(max_heap_allocs: 0)
+priv fn trash_name_matches(name: str, q: str) -> bool {
+    if q.is_empty() { return true }
+    if q.len() > name.len() { return false }
+    for i: u64 in 0..(name.len() - q.len() + 1) {
+        let hit = for j: u64 in 0..q.len() { if trash_fold(name.byte(i + j)) != trash_fold(q.byte(j)) { break false } } else { true }
+        if hit { return true }
+    }
+    false
+}
+
+/// Row `i` shows for the query: its name or its keyword holds it.
+@budget(max_heap_allocs: 0)
+priv fn trash_row_matches(p: TrashPage, i: u64, q: str) -> bool {
+    trash_name_matches(p.items[i].name, q) || (i < p.titles.len() && trash_name_matches(p.titles[i], q))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trash_visible_count(p: TrashPage, q: str) -> u64 {
+    let n: u64 = 0
+    for i: u64 in 0..p.items.len() { if trash_row_matches(p, i, q) { n += 1 } }
+    n
+}
+
+/// The rows the search shows, as indices into the items.
+priv fn trash_visible(p: TrashPage, q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i: u64 in 0..p.items.len() { if trash_row_matches(p, i, q) { out.push(i) } }
+    out
+}
+
+/// The item of the selected row.
+priv fn trash_selected(st: LauncherState) -> Option<u64> {
+    let shown = trash_visible(st.overlay.snip_panel.trash, st.query)
+    if st.selected < shown.len() { .Some(shown[st.selected]) } else { .None }
+}
+
+priv fn trash_after_change(mut st: LauncherState, mut vs: LauncherViewState, gone: u64) needs { Store, std.sys.Clock } {
+    if st.is_live() { trash_page_load(mut st) } else {
+        let items = st.overlay.snip_panel.trash.items.clone()
+        let _ = (try items.remove(gone)).ok()
+        trash_page_set(mut st.overlay.snip_panel.trash, items)
+    }
+    trash_page_fit(mut st, mut vs)
+}
+
+/// The rows changed: keep the selection on one that shows.
+priv fn trash_page_fit(mut st: LauncherState, mut vs: LauncherViewState) {
+    let n = trash_visible_count(st.overlay.snip_panel.trash, st.query)
+    if st.selected >= n { st.selected = if n == 0 { 0 } else { n - 1 } }
+    LauncherViewState.snap_selection(mut vs)
+    st.dirty = true
+}
+
+/// Return: the row goes back into its list; the toast says where.
+priv fn trash_page_bring_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.overlay.snip_panel.trash.unreadable { return () }
+    let i = trash_selected(st) ?? return ()
+    let item = st.overlay.snip_panel.trash.items[i].clone()
+    let row = st.selected
+    if !trash_bring_back(mut st, mut vs, host, item, now_ns) {
+        // The page may be older than the file: show what is there now.
+        if st.is_live() { trash_page_load(mut st); trash_page_fit(mut st, mut vs) }
+        return ()
+    }
+    let said = st.overlay.toast.clone()
+    let place = trash_home_word(item.kind)
+    let title = st.overlay.snip_panel.trash.titles[i].clone()
+    let msg = if said.contains("taken") || said.contains("another item") { "Back in $place. $said" } else { "“$title” is back in $place" }
+    st.selected = row
+    trash_after_change(mut st, mut vs, i)
+    app_set_toast(mut st, msg, now_ns)
+}
+
+/// Delete for good or Empty, after Cmd+Return in the question window.
+priv fn trash_page_confirmed(mut st: LauncherState, mut vs: LauncherViewState, ask: TrashAsk, row_item: u64, now_ns: u64) needs { Store, std.sys.Clock } {
+    let now = now_epoch_s()
+    match ask {
+        TrashAsk.Forget => {
+            if row_item >= st.overlay.snip_panel.trash.items.len() { return () }
+            let item = st.overlay.snip_panel.trash.items[row_item].clone()
+            let ok = !st.is_live() || trash_forget(st.home, item.entry, now)
+            if !ok { return app_fail_toast(mut st, "Couldn’t delete it for good. It is still here; try again.", now_ns) }
+            let title = st.overlay.snip_panel.trash.titles[row_item].clone()
+            trash_after_change(mut st, mut vs, row_item)
+            app_set_toast(mut st, "Deleted “$title” for good", now_ns)
+        }
+        TrashAsk.Empty => {
+            let ok = !st.is_live() || trash_empty(st.home, now)
+            if !ok { return app_fail_toast(mut st, "Couldn’t empty Recently Deleted. Everything is still here; try again.", now_ns) }
+            if st.is_live() { trash_page_load(mut st) } else { trash_page_set(mut st.overlay.snip_panel.trash, []) }
+            st.selected = 0
+            st.scroll_y = 0.0
+            app_set_toast(mut st, "Recently Deleted is empty", now_ns)
+        }
+    }
+    st.dirty = true
+}
+
+/// Ask before a delete for good or Empty; nothing to ask about, or an unreadable file, asks nothing.
+priv fn trash_page_ask(mut st: LauncherState, ask: TrashAsk) {
+    let p = st.overlay.snip_panel.trash
+    if p.unreadable || p.items.len() == 0 { return () }
+    if ask == TrashAsk.Forget && trash_selected(st) is .None { return () }
+    st.overlay.snip_panel.trash.asking = .Some(ask)
+    st.dirty = true
+}
+
+/// The question window's words; `item` is the selected row's item for Forget.
+priv fn trash_ask_content(p: TrashPage, item: u64) -> DialogContent {
+    match p.asking ?? TrashAsk.Empty {
+        TrashAsk.Forget => {
+            let name = if item < p.titles.len() { p.titles[item].clone() } else { "" }
+            DialogContent { title: "Delete “$name” for good?", summary: "It can’t be brought back after this.", action: "Delete for Good", danger: true, symbol: "trash" }
+        }
+        TrashAsk.Empty => DialogContent { title: "${trash_empty_question(p.items.len())}?", summary: "Every snippet and quicklink here goes for good.", action: "Empty for Good", danger: true, symbol: "trash" }
+    }
+}
+
+/// Keys while the page shows. Typing and Backspace go to the search as in every list.
+priv fn trash_page_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.overlay.snip_panel.trash.asking is .Some(ask) {
+        let d = ControlDialog.CancelFocused
+        let decision = d.key(key, mods)
+        if decision is .Pending { return true }
+        let item = trash_selected(st) ?? 0
+        st.overlay.snip_panel.trash.asking = .None
+        if decision is .Confirm { trash_page_confirmed(mut st, mut vs, ask, item, now_ns) }
+        st.dirty = true
+        return true
+    }
+    let m = KeyMods.from_bits(mods)
+    if key == KEY_ESCAPE && st.query.len() == 0 {
+        trash_page_close(mut st, mut vs, host)
+        return true
+    }
+    if key == KEY_RETURN && mods == 0 {
+        trash_page_bring_back(mut st, mut vs, host, now_ns)
+        return true
+    }
+    if key == KEY_BACKSPACE && (mods & MOD_REPEAT) == 0 && m.cmd && !m.alt && !m.ctrl {
+        trash_page_ask(mut st, if m.shift { TrashAsk.Empty } else { TrashAsk.Forget })
+        return true
+    }
+    if key == KEY_RETURN && m.cmd && m.shift && !m.alt && !m.ctrl {
+        trash_page_reveal(mut st, now_ns)
+        return true
+    }
+    if key == KEY_RETURN { return true }
+    if NavStep.for_key(key, m) is .Some {
+        app_step_list(mut st, mut vs, snip_list_viewport(trash_visible_count(st.overlay.snip_panel.trash, st.query)), key, m, now_ns)
+        return true
+    }
+    false
+}
+
+/// Clicks: the question window's buttons, a row (a second click brings it back), the footer.
+priv fn trash_page_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let p = st.overlay.snip_panel.trash
+    if p.asking is .Some {
+        let layout = control_dialog_layout(trash_ask_content(p, trash_selected(st) ?? 0), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), vs.linux_keys)
+        if hit_test_rect(layout.action, 0.0, px, py) { return trash_page_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, now_ns) }
+        if hit_test_rect(layout.cancel, 0.0, px, py) { return trash_page_key(mut st, mut vs, host, KEY_ESCAPE, 0, now_ns) }
+        return true
+    }
+    if hit_test_footer_hint(vs, px, py) is .Some(label) && label == trash_reveal_word(st) {
+        trash_page_reveal(mut st, now_ns)
+        return true
+    }
+    if hit_test_footer_hint(vs, px, py) is .Some("Bring Back") {
+        trash_page_bring_back(mut st, mut vs, host, now_ns)
+        return true
+    }
+    if hit_test_snip_row(px, py, st.scroll_y, trash_visible_count(p, st.query)) is .Some(i) {
+        if i == st.selected { trash_page_bring_back(mut st, mut vs, host, now_ns) } else { st.selected = i }
+        st.dirty = true
+        return true
+    }
+    false
+}
+
+/// The Actions menu (Cmd+K) of the page.
+priv fn trash_page_actions(st: LauncherState) -> Vec<RowAction> {
+    let p = st.overlay.snip_panel.trash
+    let out: Vec<RowAction> = []
+    if p.unreadable {
+        out.push(act_make(.RevealInFinder, trash_reveal_word(st), "folder", "⌘⇧↵"))
+        return out
+    }
+    if p.items.len() == 0 { return out }
+    if trash_selected(st) is .Some {
+        out.push(act_make(.TrashBringBack, "Bring Back", "arrow.uturn.backward", "↵"))
+        out.push(act_with_divider(act_make(.TrashForget, "Delete for Good…", "trash", "⌘⌫")))
+    }
+    out.push(act_make(.TrashEmpty, "Empty Recently Deleted…", "trash", "⌘⇧⌫"))
+    out
+}
+
+priv fn trash_page_exec(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, act: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match act {
+        .TrashBringBack => trash_page_bring_back(mut st, mut vs, host, now_ns)
+        .TrashForget => trash_page_ask(mut st, .Forget)
+        .TrashEmpty => trash_page_ask(mut st, .Empty)
+        .RevealInFinder => trash_page_reveal(mut st, now_ns)
+        _ => ()
+    }
+}
+
+/// "Show in Finder" on macOS, "Show in Folder" elsewhere.
+priv fn trash_reveal_word(st: LauncherState) -> str {
+    if st.platform.is_macos() { "Show in Finder" } else { "Show in Folder" }
+}
+
+/// An unreadable trash.tsv: show the file where it lies, so the person can look at it or move it.
+priv fn trash_page_reveal(mut st: LauncherState, now_ns: u64) needs { AppServices } {
+    if !st.overlay.snip_panel.trash.unreadable || !st.is_live() { return () }
+    if !open_path_ok(host_data_path(st.home, TRASH_FILE), true) { app_fail_toast(mut st, "Couldn’t open the folder", now_ns) }
+}
+
+priv fn trash_empty_state(p: TrashPage, q: str) -> EmptyState {
+    if p.unreadable {
+        return EmptyState { warning: true, symbol: "exclamationmark.triangle", headline: "Couldn’t read Recently Deleted", message: "Its file, trash.tsv in the Keystack data folder, may be from a newer version. Keystack leaves it as it is." }
+    }
+    if p.items.len() > 0 && q.len() > 0 {
+        return EmptyState { symbol: "magnifyingglass", headline: "Nothing deleted matches “$q”", message: "" }
+    }
+    EmptyState { symbol: "trash", headline: "Nothing deleted in the last 30 days", message: "Deleted snippets and quicklinks stay here for 30 days." }
+}

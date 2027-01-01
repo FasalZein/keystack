@@ -1,0 +1,701 @@
+/// Root row action execution extracted from app_actions.blood.
+namespace switchblade
+
+/// Whether copying a root row's result should dismiss the panel afterward.
+/// Calculator answers copy and dismiss immediately so math flows straight back to the caller.
+priv fn root_copy_result_dismisses(kind: DisplayRowKind) -> bool {
+    kind is DisplayRowKind.Calc
+}
+
+priv fn root_copy_haptic(mut st: LauncherState, host: HostHandle, text: str, msg: str, now_ns: u64) needs { AppServices } {
+    app_copy_to_clipboard(mut st, host, text, msg, now_ns)
+    host_haptic(host, HapticKind.Alignment)
+}
+
+priv fn app_secret_copy_failed_toast(mut st: LauncherState, now_ns: u64) {
+    if std.os.linux() {
+        app_fail_toast(mut st, "Couldn't copy password safely (needs wl-clipboard 2.3+ on Wayland)", now_ns)
+    } else {
+        app_fail_toast(mut st, "Couldn't copy password safely", now_ns)
+    }
+}
+
+priv fn root_copy_secret_haptic(mut st: LauncherState, host: HostHandle, text: str, msg: str, now_ns: u64) needs { AppServices } {
+    if host_clipboard_set_secret(host, text) {
+        host_haptic(host, HapticKind.Alignment)
+        app_set_toast(mut st, msg, now_ns)
+    } else {
+        app_secret_copy_failed_toast(mut st, now_ns)
+    }
+}
+
+/// Resolve the text copied by `Copy Name`: the path basename (treating `\` as a separator only on
+/// Windows) for file, folder, and direct-path rows, and the row's display title for everything else.
+priv fn root_copy_name_value(st: LauncherState, row_idx: u64) -> str {
+    let row = st.rows[row_idx]
+    let is_direct_path = (row.kind is DisplayRowKind.Command) && row.uri_key == DIRECT_PATH_URI_KEY
+    let is_fs_entry = if row.kind is DisplayRowKind.Entry {
+        let ei = row.entry_id.raw.to_u64()
+        ei >= st.idx.entries.len() || !(st.idx.entries[ei].kind is EntryKind.App)
+    } else {
+        false
+    }
+    if is_fs_entry || is_direct_path {
+        let raw_path = if is_fs_entry { root_entry_path(st.idx, row) } else { row.copy_text.clone() }
+        let base = path_basename(raw_path, st.platform)
+        if base.len() > 0 { return base }
+    }
+    row.title.clone()
+}
+
+priv fn app_record_and_hide(mut st: LauncherState, host: HostHandle, uri: str, reset_root: bool) needs { AppServices, std.sys.Clock } {
+    record_root_pick(mut st, uri, now_epoch_s())
+    if reset_root { st.panel.reset_to_root_on_show = true }
+    app_hide(mut st, host)
+    save_usage_store(st.home, st.catalog.usage)
+}
+
+/// Only the target-checked confirmation chord can supply confirmed=true.
+priv fn app_root_lifecycle(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, confirmed: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if part_off(st.overrides.parts, PART_APP_ACTIONS) { return }
+    let verb = app_action_to_lifecycle_verb(action) ?? return ()
+    if !st.visible || root_selected_uri(st).len() == 0 { return () }
+    let row = st.rows[st.selected].clone()
+    let i = row.app_idx.to_u64()
+    if !(row.kind is .App) || i >= st.catalog.cat.apps.len() || row.copy_text.len() == 0 || row.copy_text != st.catalog.cat.apps[i].path { return () }
+    if confirmed {
+        app_exec_app_lifecycle_row(mut st, mut vs, host, row, verb, now_ns)
+    } else {
+        let title = "${app_lifecycle_label(verb)} ${st.catalog.cat.apps[i].title}"
+        let _ = app_clear_system_confirm(mut st)
+        vs.confirm_exposure = .Unseen { local: vs.launcher_key }
+        app_ask_dangerous_action(mut st, action, title, 0)
+    }
+}
+
+/// Rows with an answer of their own (examples, notes, calendar, facts), and rows whose part is off:
+/// true when nothing is left to do for the action.
+priv fn app_root_row_answers(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row_idx: u64, action: RowActionKind, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if part_off(st.overrides.parts, root_actions_slot(st.rows[row_idx])) && !root_action_kept(st.rows[row_idx], action, st.overrides.clip_enter_action) { return true }
+    if place_group_row(st.rows[row_idx]) {
+        if action is .RunExtension { place_group_choose(mut st, row_idx) }
+        return true
+    }
+    if st.rows[row_idx].find is .Example {
+        if action is .RunCommand { example_try(mut st, mut vs, host, row_idx) }
+        return true
+    }
+    if st.rows[row_idx].find is .Loading | .Status || random_status(st.rows[row_idx]) { return true }
+    if st.rows[row_idx].uri_key == NOTE_URI {
+        if action is .RunCommand { note_from_root(mut st, mut vs, host, now_ns) }
+        return true
+    }
+    if is_calendar_answer(st.rows[row_idx]) {
+        app_calendar_answer_action(mut st, mut vs, host, row_idx, action, now_ns)
+        return true
+    }
+    let rkind = st.rows[row_idx].kind
+    if rkind is .Bookmark && !firefox_root_enabled(st) { return true }
+    if rkind is .PluginInline {
+        if part_off(st.overrides.parts, PART_INLINE) { return true }
+    } else if part_result_off(st.overrides.parts, st.rows[row_idx].uri_key) || part_result_off(st.overrides.parts, st.rows[row_idx].quicklink_key) { return true }
+    if rkind is .OpenCodeSession && (part_off(st.overrides.parts, PART_SESSIONS) || screen_off(st.overrides.parts, .Chat)) { return true }
+    if !root_files_on(st.overrides.parts) && !screenshots_is_active(st) && (rkind is .Entry || st.rows[row_idx].uri_key == DIRECT_PATH_URI_KEY) { return true }
+    if !(st.rows[row_idx].command_words is .Fact) { return false }
+    if action is .Open { app_enter_mode(mut st, mut vs, host, .SystemMonitor) }
+    else if action is .CopyResult {
+        let value = st.rows[row_idx].copy_text.clone()
+        app_copy_to_clipboard(mut st, host, value, "Copied value", now_ns)
+    }
+    true
+}
+
+priv fn app_exec_root_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row_idx: u64, action: RowActionKind, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if row_idx >= st.rows.len() { return () }
+    if app_root_row_answers(mut st, mut vs, host, row_idx, action, now_ns) { return () }
+    let rkind = st.rows[row_idx].kind
+    if rkind is DisplayRowKind.Quicklink {
+        let row = st.rows[row_idx]
+        let i = row.quicklink_id.raw.to_u64()
+        let key = if row.quicklink_key.len() > 0 { row.quicklink_key.clone() } else { row.uri_key.clone() }
+        if i >= st.catalog.quicklinks.len() || (key.len() > 0 && key != quicklink_key(st.catalog.quicklinks[i])) {
+            app_refresh_results(mut st, mut vs, host)
+            return app_fail_toast(mut st, "Quicklinks changed. Choose a link again.", now_ns)
+        }
+    }
+    if rkind is DisplayRowKind.Contact && !contact_row_matches(st.rows[row_idx], st.live.contacts) { return () }
+    if rkind is DisplayRowKind.Command && app_apple_shortcut_row_action(mut st, host, row_idx, action, now_ns) { return () }
+    let live_io = st.is_live()
+    match action {
+        RowActionKind.Open => match rkind {
+            DisplayRowKind.App => {
+                let ruri = st.rows[row_idx].uri_key.clone()
+                let rcopy = st.rows[row_idx].copy_text.clone()
+                let rtitle = st.rows[row_idx].title.clone()
+                if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open $rtitle", now_ns) }
+                if live_io && !host_open_app_url_ok(rcopy) {
+                    host_log(mut st.logs, "$LOG_NAME: failed to launch an app")
+                    app_fail_toast(mut st, "Couldn't launch $rtitle", now_ns)
+                } else {
+                    app_record_and_hide(mut st, host, ruri, true)
+                }
+            }
+            DisplayRowKind.Timer => if !screen_refused(mut st, .Timers) && app_start_root_timer(mut st, host, row_idx, now_ns) {
+                host_haptic(host, HapticKind.Alignment)
+                if st.rows[row_idx].answer_from == "Stopwatch" {
+                    app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
+                } else {
+                    app_set_query_plain(mut st, "")
+                    app_sync_query_metrics(mut st, host)
+                    app_refresh_results(mut st, mut vs, host)
+                }
+            }
+            DisplayRowKind.BrowserTab => {
+                if screen_refused(mut st, .Tabs) { return }
+                let tq = tabs_parse_root_trigger(st.query) ?? ""
+                app_enter_mode(mut st, mut vs, host, ViewMode.Tabs)
+                if tq.len() > 0 {
+                    app_set_query_plain(mut st, tq)
+                    app_sync_query_metrics(mut st, host)
+                    st.live.tabs.filtered = tabs_filter(st.live.tabs.items, st.query)
+                }
+            }
+            DisplayRowKind.Dictionary => if dict_parse_root_trigger(st.query) is .Some(trig) {
+                app_open_dict_trigger(mut st, mut vs, host, trig, now_ns)
+            } else {
+                let word = st.rows[row_idx].copy_text.clone()
+                app_enter_dictionary(mut st, mut vs, host, word, DictTab.Definitions)
+            }
+            DisplayRowKind.Entry => {
+                let ruri = st.rows[row_idx].uri_key.clone()
+                let rtitle = st.rows[row_idx].title.clone()
+                if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open $rtitle", now_ns) }
+                let path = root_entry_path(st.idx, st.rows[row_idx])
+                if !open_path_ok(path, false) {
+                    host_log(mut st.logs, "$LOG_NAME: failed to open a file")
+                    app_fail_toast(mut st, "Couldn't open $rtitle", now_ns)
+                } else if ruri.len() > 0 {
+                    app_record_and_hide(mut st, host, ruri, true)
+                } else {
+                    st.panel.reset_to_root_on_show = true; app_hide(mut st, host)
+                }
+            }
+            DisplayRowKind.CalendarCreate => if root_has_staged_create_event(st) {
+                app_submit_create_event(mut st, mut vs, host, now_ns)
+            } else {
+                app_stage_create_event(mut st, mut vs, host, now_ns)
+            }
+            DisplayRowKind.SshHost => app_open_ssh_host(mut st, host, row_idx, now_ns)
+            DisplayRowKind.RecentProject => app_open_recent_project(mut st, host, row_idx, now_ns)
+            DisplayRowKind.Contact => app_enter_contact_from_root(mut st, mut vs, host, st.rows[row_idx].contact_idx.to_u64())
+            DisplayRowKind.PluginInline => {
+                let uri = st.rows[row_idx].plugin_uri.clone()
+                let item_id = st.rows[row_idx].plugin_item_id.clone()
+                app_plugin_inline_activate(mut st, host, uri, item_id, now_ns)
+            }
+            _ => ()
+        }
+        RowActionKind.PluginAction { index } => if rkind is DisplayRowKind.PluginInline {
+            app_plugin_inline_action(mut st, host, index, now_ns)
+        }
+        RowActionKind.ContactCopyEmail | RowActionKind.ContactCopyPhone | RowActionKind.ContactComposeEmail | RowActionKind.ContactFaceTimeAudio | RowActionKind.ContactFaceTimeVideo | RowActionKind.ContactMessages | RowActionKind.ContactOpenInContacts => if rkind is DisplayRowKind.Contact {
+            let cidx = st.rows[row_idx].contact_idx.to_u64()
+            if cidx < st.live.contacts.items.len() {
+                let c = st.live.contacts.items[cidx]
+                app_exec_contact_item_action(mut st, host, c, action, now_ns)
+            }
+        }
+        RowActionKind.UseInOpenDialog | RowActionKind.CopyForOpenDialog => app_exec_open_dialog_action(mut st, host, row_idx, action, now_ns)
+        RowActionKind.RunAsAdmin => if row_can_run_as_admin(st.rows[row_idx], st.platform) {
+            let ruri = st.rows[row_idx].uri_key.clone()
+            let rcopy = st.rows[row_idx].copy_text.clone()
+            let rtitle = st.rows[row_idx].title.clone()
+            if !live_io {
+                app_set_toast(mut st, "Run as Administrator (demo)", now_ns)
+            } else if !host_open_app_runas_ok(rcopy) {
+                host_log(mut st.logs, "$LOG_NAME: failed to run an app as administrator")
+                app_fail_toast(mut st, "Couldn't run $rtitle as administrator", now_ns)
+            } else {
+                app_record_and_hide(mut st, host, ruri, true)
+            }
+        }
+        .FileRename | .FileMove | .FileCopyTo | .FileMark | .FileTrash => if rkind is .Entry && !(screenshots_is_active(st) && action is .FileMark | .FileTrash) {
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            if path == st.rows[row_idx].copy_text { file_change_begin(mut st, path, action, now_ns) }
+        }
+        RowActionKind.OpenWith => if rkind is DisplayRowKind.Entry {
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            let rtitle = st.rows[row_idx].title.clone()
+            app_open_with_path(mut st, path, rtitle, now_ns)
+        }
+        RowActionKind.UninstallApp => if rkind is DisplayRowKind.App {
+            let ai = st.rows[row_idx].app_idx.to_u64()
+            let app_path = if st.rows[row_idx].copy_text.len() > 0 { st.rows[row_idx].copy_text.clone() } else if ai < st.catalog.cat.apps.len() { st.catalog.cat.apps[ai].path.clone() } else { "" }
+            let app_title = if ai < st.catalog.cat.apps.len() { st.catalog.cat.apps[ai].title.clone() } else { st.rows[row_idx].title.clone() }
+            app_open_uninstall(mut st, mut vs, host, app_path, app_title, now_ns)
+        }
+        RowActionKind.QuitApp | RowActionKind.RestartApp | RowActionKind.ForceQuitApp => {
+            if rkind is .App && row_idx == st.selected { app_root_lifecycle(mut st, mut vs, host, action, false, now_ns) }
+        }
+        RowActionKind.ToggleAppHotkeyHide => if rkind is .App { app_toggle_hotkey_hide(mut st, now_ns) }
+        RowActionKind.HideApp => if rkind is .App {
+            let row = st.rows[row_idx].clone()
+            app_exec_app_lifecycle_row(mut st, mut vs, host, row, .Hide, now_ns)
+        }
+        RowActionKind.QuickLook => if rkind is DisplayRowKind.App || rkind is DisplayRowKind.Entry {
+            let path = st.rows[row_idx].copy_text.clone()
+            if st.platform.is_linux() && rkind is DisplayRowKind.Entry { peek_open(mut st, path) }
+            else if !live_io {
+                app_set_toast(mut st, "Quick Look disabled in demo", now_ns)
+            } else if !app_quicklook_toggle(mut st, host, path) {
+                if st.platform.is_windows() {
+                    app_fail_toast(mut st, "Can't preview this ${file_preview_noun(path)}", now_ns)
+                } else {
+                    app_fail_toast(mut st, if st.platform.is_linux() { "Preview needs GNOME Sushi" } else { "Quick Look unavailable" }, now_ns)
+                }
+            }
+        }
+        RowActionKind.AnalyzeStorage => if rkind is DisplayRowKind.Entry {
+            if screen_refused(mut st, .Storage) { return }
+            let path = st.rows[row_idx].copy_text.clone(); let title = st.rows[row_idx].title.clone()
+            app_storage_stage_target(mut st, host, path, title)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Storage)
+        }
+        RowActionKind.RevealInFinder => if rkind is DisplayRowKind.App || rkind is DisplayRowKind.Entry || rkind is DisplayRowKind.RecentProject || rkind is DisplayRowKind.Script || (rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == DIRECT_PATH_URI_KEY) {
+            let path = st.rows[row_idx].copy_text.clone()
+            let rtitle = st.rows[row_idx].title.clone()
+            if interactive_demo(st) { return app_set_toast(mut st, "Demo: would reveal this item", now_ns) }
+            if st.platform.is_windows() && is_win_apps_folder_path(path) {
+                app_fail_toast(mut st, "Packaged apps can't be shown in File Explorer", now_ns)
+            } else if !open_path_ok(path, true) {
+                host_log(mut st.logs, "$LOG_NAME: failed to reveal a file")
+                app_fail_toast(mut st, "Couldn't open $rtitle", now_ns)
+            } else {
+                app_hide(mut st, host)
+            }
+        }
+        .CopyImageText => if rkind is .Entry { file_ocr_begin(mut st, host, root_entry_path(st.idx, st.rows[row_idx]), now_ns) }
+        .LookInside => if rkind is .Entry { st.selected = row_idx; if !look_inside_tab(mut st, mut vs, host, false) { let _ = folder_tab(mut st, mut vs, host, false) } }
+        RowActionKind.OpenInTerminal => if rkind is DisplayRowKind.RecentProject {
+            app_open_project_in_terminal(mut st, host, row_idx, now_ns)
+        } else if rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == SHELL_URI_KEY {
+            let c = st.rows[row_idx].copy_text.clone()
+            app_shell_terminal(mut st, shell_menu_person(vs), host, c, now_ns)
+        } else if rkind is DisplayRowKind.Entry && st.rows[row_idx].entry_id.raw.to_u64() < st.idx.entries.len() {
+            let path = idx_path(st.idx, st.rows[row_idx].entry_id.raw.to_u64())
+            if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open Terminal", now_ns) }
+            if open_in_terminal(path) {
+                app_hide(mut st, host)
+            } else {
+                host_log(mut st.logs, "$LOG_NAME: failed to open a terminal")
+                app_fail_toast(mut st, "Couldn't open terminal", now_ns)
+            }
+        }
+        RowActionKind.OpenUrl => {
+            let qid = st.rows[row_idx].quicklink_id
+            let qtakes = st.rows[row_idx].quicklink_takes_arg
+            let rurl = st.rows[row_idx].url.clone()
+            if rkind is DisplayRowKind.Stock && rurl.len() > 0 {
+                if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this link", now_ns) }
+                open_url(rurl)
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            } else if rkind is DisplayRowKind.Bookmark {
+                if rurl.len() > 0 && bookmark_url_allowed(rurl) {
+                    // Browser URLs do not belong in the persistent pick history.
+                    if live_io && !open_url_opened(rurl) {
+                        host_log(mut st.logs, "keystack: failed to open bookmark URL")
+                        app_fail_toast(mut st, "Couldn't open URL", now_ns)
+                    } else {
+                        app_hide(mut st, host)
+                    }
+                }
+            } else if rkind is DisplayRowKind.Pane {
+                let ruri = st.rows[row_idx].uri_key.clone()
+                if st.rows[row_idx].setting_row is .Some(srow) {
+                    app_open_setting_from_root(mut st, mut vs, host, srow, ruri)
+                } else if rurl.len() > 0 {
+                    if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open system settings", now_ns) }
+                    let _ = open_settings_pane(st.catalog.panes, rurl)
+                    app_record_and_hide(mut st, host, ruri, false)
+                }
+            } else if qtakes && !root_has_staged_ql(st) {
+                let ql = quicklink_at(st.catalog.quicklinks, qid)
+                app_stage_root_arg(mut st, mut vs, host, StagedRootArg.Quicklink { ql })
+            } else if root_has_staged_ql(st) && std.text.trim(st.query).len() == 0 {
+                app_say(mut st, "Type a search query first", now_ns)
+            } else if rkind is DisplayRowKind.Quicklink && app_try_open_root_quicklink_template(mut st, mut vs, host, row_idx, false, now_ns) {
+                ()
+            } else if rurl.len() > 0 {
+                let ql = quicklink_at(st.catalog.quicklinks, qid)
+                if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this quicklink", now_ns) }
+                app_record_and_hide(mut st, host, quicklink_key(ql), false)
+                if live_io { app_open_quicklink_url(mut st, mut vs, host, rurl, ql, now_ns) }
+            }
+        }
+        RowActionKind.CopyUrl => if rkind is DisplayRowKind.Quicklink && app_try_open_root_quicklink_template(mut st, mut vs, host, row_idx, true, now_ns) {
+            ()
+        } else if st.rows[row_idx].url.len() > 0 {
+            let rurl = st.rows[row_idx].url.clone()
+            root_copy_haptic(mut st, host, rurl, "Copied URL", now_ns)
+        }
+        RowActionKind.EditQuicklink => if rkind is DisplayRowKind.Quicklink {
+            let qid = st.rows[row_idx].quicklink_id
+            app_edit_quicklink_from_root(mut st, mut vs, host, qid, now_ns)
+        }
+        RowActionKind.DeleteQuicklink => if rkind is DisplayRowKind.Quicklink {
+            let qid = st.rows[row_idx].quicklink_id
+            app_delete_quicklink_from_root(mut st, mut vs, host, qid, now_ns)
+        }
+        RowActionKind.CopyFile => if rkind is DisplayRowKind.Entry {
+            let rtitle = st.rows[row_idx].title.clone()
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            if !host_write_clipboard_file(host, path) {
+                host_log(mut st.logs, "$LOG_NAME: failed to copy a file")
+                app_fail_toast(mut st, "Couldn't copy $rtitle", now_ns)
+            } else {
+                host_haptic(host, HapticKind.Alignment)
+                app_say_name(mut st, "Copied $$name", rtitle, now_ns)
+            }
+        }
+        RowActionKind.PasteFile => if rkind is DisplayRowKind.Entry {
+            let rtitle = st.rows[row_idx].title.clone()
+            let path = root_entry_path(st.idx, st.rows[row_idx])
+            if !app_paste_back_file(mut st, host, path, rtitle, true, now_ns) {
+                host_log(mut st.logs, "$LOG_NAME: failed to paste a file")
+                app_fail_toast(mut st, "Couldn't paste $rtitle", now_ns)
+            }
+        }
+        RowActionKind.CopyPath => {
+            let raw = st.rows[row_idx].copy_text.clone()
+            let v = if st.platform.is_windows() { win_normalize_copy_path(raw) } else { raw }
+            root_copy_haptic(mut st, host, v, "Copied path", now_ns)
+        }
+        RowActionKind.CopyName => {
+            let row = st.rows[row_idx]
+            let v = if row.sensitive && random_can_repeat(row) { row.copy_text.clone() } else if rkind is DisplayRowKind.Color { color_hex_text(row.color_r, row.color_g, row.color_b, row.color_a) } else { root_copy_name_value(st, row_idx) }
+            if st.rows[row_idx].sensitive {
+                root_copy_secret_haptic(mut st, host, v, "Copied password", now_ns)
+            } else {
+                root_copy_haptic(mut st, host, v, "Copied $v", now_ns)
+            }
+        }
+        RowActionKind.MoveToTrash => if rkind is DisplayRowKind.Entry {
+            app_trash_screenshot(mut st, host, row_idx, now_ns)
+        }
+        RowActionKind.CopyRgb => { let v = st.rows[row_idx].color_rgb.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
+        RowActionKind.CopyHsl => { let v = st.rows[row_idx].color_hsl.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
+        RowActionKind.CopyOklch => { let v = st.rows[row_idx].color_oklch.clone(); root_copy_haptic(mut st, host, v, "Copied $v", now_ns) }
+        RowActionKind.RefreshQuote => if rkind is DisplayRowKind.Stock {
+            if st.live.stocks.quote.status is StockStatus.Error {
+                st.live.stocks.quote.status = StockStatus.Idle
+            }
+            app_rebuild_rows(mut st, host)
+        } else if part_rates_on(st.overrides.parts) && st.rows[row_idx].is_crypto_quote() {
+            if !live_io {
+                app_set_toast(mut st, "Demo prices are fixed", now_ns)
+            } else if !st.live.rates.crypto_in_flight {
+                if app_rates_request_crypto(mut st.live.http, mut st.live.rates, host, now_epoch_s()) {
+                    app_rebuild_rows(mut st, host)
+                } else {
+                    app_fail_toast(mut st, "Price refresh unavailable", now_ns)
+                }
+            }
+        }
+        RowActionKind.CalcContinue => app_calc_continue(mut st, mut vs, host, row_idx)
+        RowActionKind.CopyResult => if !st.rows[row_idx].is_quote_status() && !((rkind is DisplayRowKind.Stock | DisplayRowKind.Dictionary) && st.rows[row_idx].copy_text.len() == 0) {
+            let history_row = st.rows[row_idx].clone()
+            let rcopy = st.rows[row_idx].copy_text.clone()
+            if rkind is DisplayRowKind.Emoji {
+                let ukey = if st.rows[row_idx].uri_key.len() > 0 { st.rows[row_idx].uri_key.clone() } else { emoji_usage_key(st.rows[row_idx].emoji_glyph) }
+                record_root_pick(mut st, ukey, now_epoch_s())
+                save_usage_store(st.home, st.catalog.usage)
+                host_haptic(host, HapticKind.Alignment)
+                app_paste_back_text(mut st, host, rcopy, rcopy, true, now_ns)
+            } else if root_copy_result_dismisses(rkind) {
+                if interactive_demo(st) { return app_set_toast(mut st, "Demo: would copy the answer", now_ns) }
+                if host_write_clipboard(host, rcopy) {
+                    host_haptic(host, HapticKind.Alignment)
+                    st.panel.reset_to_root_on_show = true
+                    app_hide(mut st, host)
+                } else {
+                    app_fail_toast(mut st, "Couldn’t copy to clipboard", now_ns)
+                }
+            } else if rkind is DisplayRowKind.Transform {
+                root_copy_haptic(mut st, host, rcopy, "Copied ${sel_preview_single_line(rcopy, 36)}", now_ns)
+            } else if rkind is .Clipboard {
+                root_copy_haptic(mut st, host, rcopy, "Copied clip", now_ns)
+            } else if st.rows[row_idx].sensitive {
+                let msg = if st.rows[row_idx].kind_label == "PIN" { "Copied PIN" } else { "Copied password" }
+                root_copy_secret_haptic(mut st, host, rcopy, msg, now_ns)
+            } else {
+                root_copy_haptic(mut st, host, rcopy, "Copied $rcopy", now_ns)
+            }
+            app_record_calc_history_row(mut st, history_row, now_epoch_s(), now_ns)
+        }
+        RowActionKind.KillTerm | RowActionKind.ProcessShowActivity | RowActionKind.CopyPid | RowActionKind.OpenPortUrl | RowActionKind.CopyCurl => {
+            let ppid = st.rows[row_idx].proc_pid
+            let pport = st.rows[row_idx].proc_port
+            let listed = st.rows[row_idx].proc_listing
+            app_exec_pid_port_action(mut st, mut vs, host, ppid, pport, action, now_ns, listed)
+        }
+        RowActionKind.PasteClip => if st.rows[row_idx].copy_text.len() > 0 {
+            let history_row = st.rows[row_idx].clone()
+            let rcopy = st.rows[row_idx].copy_text.clone()
+            if st.rows[row_idx].sensitive && !(rkind is .Clipboard) {
+                let label = if st.rows[row_idx].kind_label == "PIN" { "PIN" } else { "password" }
+                app_paste_back_secret(mut st, host, rcopy, label, now_ns)
+            } else {
+                let lbl = if rkind is DisplayRowKind.Transform { st.rows[row_idx].title.clone() } else if rkind is DisplayRowKind.Calc || rkind is DisplayRowKind.Convert { "answer" } else { "clip" }
+                host_haptic(host, HapticKind.Alignment)
+                app_paste_back_text(mut st, host, rcopy, lbl, false, now_ns)
+            }
+            app_record_calc_history_row(mut st, history_row, now_epoch_s(), now_ns)
+        }
+        RowActionKind.RunCommand => if rkind is DisplayRowKind.Command && st.rows[row_idx].ask_prompt.len() > 0 {
+            if chat_refused(mut st) { return () }
+            let prompt = st.rows[row_idx].ask_prompt.clone()
+            app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+            app_chat_submit(mut st, host, prompt, now_ns)
+        } else if rkind is .Command && st.rows[row_idx].url.len() > 0 {
+            let url = st.rows[row_idx].url.clone()
+            let allowed = quicklink_url_allowed(url) || (url.starts_with("mailto:") && destination_mail(url["mailto:".len()..url.len()]))
+            if allowed && interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this address", now_ns) }
+            if allowed && (!live_io || open_url_opened(url)) {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            } else { app_fail_toast(mut st, "Couldn't open address", now_ns) }
+        } else if rkind is DisplayRowKind.Command && st.rows[row_idx].files_query.len() > 0 {
+            let fq = st.rows[row_idx].files_query.clone()
+            app_enter_search_files(mut st, mut vs, host, fq)
+        } else if rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == WHATS_NEW_NOTICE_URI_KEY {
+            app_whats_new_open(mut st, host)
+        } else if rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == SHELL_URI_KEY {
+            app_shell_return(mut st, mut vs, host, row_idx, now_ns)
+        } else if rkind is DisplayRowKind.Command && st.rows[row_idx].uri_key == DIRECT_PATH_URI_KEY {
+            let path = st.rows[row_idx].copy_text.clone()
+            if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this path", now_ns) }
+            if !open_path_ok(path, false) {
+                host_log(mut st.logs, "$LOG_NAME: failed to open a path")
+                app_fail_toast(mut st, "Couldn't open $path", now_ns)
+            } else {
+                st.panel.reset_to_root_on_show = true
+                app_hide(mut st, host)
+            }
+        } else if rkind is DisplayRowKind.Command {
+            let cmd = cmd_at(st.catalog.cmds, st.rows[row_idx].cmd_id)
+            if command_refused(mut st, cmd.slug, now_ns) { return }
+            if !(st.rows[row_idx].command_words is .Standard) && cmd.slug != st.rows[row_idx].uri_key {
+                return app_refresh_results(mut st, mut vs, host)
+            }
+            if time_power_run(mut st, mut vs, host, row_idx, now_ns) { return () }
+            if st.rows[row_idx].command_words is .Volume(pct) { return app_audio_exact_volume(mut st, host, pct, now_ns) }
+            if st.rows[row_idx].command_words is .BadVolume { return app_fail_toast(mut st, VOLUME_RANGE_MESSAGE, now_ns) }
+            if st.rows[row_idx].command_words is .Scope(term) {
+                let filter = term.clone()
+                if cmd.action is .OpenTranslator {
+                    let target = zh_translation_target(st.query)
+                    app_enter_mode(mut st, mut vs, host, .Translate)
+                    if target is .Some(lang) { st.live.translator.src_lang = TR_LANG_DETECT; st.live.translator.dst_lang = lang }
+                    st.live.translator.awaiting_context = false
+                    return app_tr_stage_source(mut st, host, filter, now_ns)
+                }
+                return enter_phrase_scope(mut st, mut vs, host, cmd.action, filter, now_ns)
+            }
+            if st.rows[row_idx].command_words is .ReviewClear && cmd.action is .OpenClipboard {
+                app_arm_system_confirm(mut st, mut vs, cmd.slug, "${clip_clear_question(st.clipboard)} ${confirm_shortcut(st.platform)}", now_ns)
+                return ()
+            }
+            let new_link = st.rows[row_idx].command_words is .NewLink
+            // Only the fresh confirmation chord records a destructive launch.
+            if !cmd.confirm {
+                record_root_pick(mut st, cmd.slug, now_epoch_s())
+                save_usage_store(st.home, st.catalog.usage)
+            }
+            if cmd.quit_scope is .Some {
+                app_ask_quit_all(mut st, mut vs, cmd, now_ns)
+            } else if cmd.bt_target is .Some(bt) {
+                app_run_bluetooth_cmd_target(mut st, host, bt, now_ns)
+            } else if audio_parse_cmd_slug(cmd.slug) is .Some(target) {
+                app_run_audio_device_cmd(mut st, host, target, now_ns)
+            } else {
+                app_run_system_action(mut st, mut vs, host, cmd.action, now_ns)
+                if new_link && st.mode is .Quicklinks { app_quicklinks_start_new(mut st) }
+            }
+        }
+        RowActionKind.MoveFavoriteUp | RowActionKind.MoveFavoriteDown => app_step_pin(mut st, mut vs, host, row_idx, action is RowActionKind.MoveFavoriteUp, now_ns)
+        RowActionKind.ResetItemRanking | RowActionKind.ResetQueryRanking | RowActionKind.ToggleFavorite | RowActionKind.HideItem => {
+            let ruri = st.rows[row_idx].uri_key.clone()
+            let rtitle = st.rows[row_idx].title.clone()
+            match action {
+                RowActionKind.ResetItemRanking => if ruri.len() > 0 && UsageStore.reset_item(mut st.catalog.usage, ruri) {
+                    save_usage_store(st.home, st.catalog.usage)
+                    app_refresh_results(mut st, mut vs, host)
+                    app_say_name(mut st, "Reset ranking for $$name", rtitle, now_ns)
+                } else {
+                    app_say_name(mut st, "No learned ranking for $$name", rtitle, now_ns)
+                }
+                RowActionKind.ResetQueryRanking => {
+                    let q_low = std.text.lower(std.text.trim(st.query))
+                    if ruri.len() > 0 && UsageStore.reset_query(mut st.catalog.usage, ruri, q_low) {
+                        save_usage_store(st.home, st.catalog.usage)
+                        app_refresh_results(mut st, mut vs, host)
+                        app_say_name(mut st, "Forgot the search preference for $$name", rtitle, now_ns)
+                    } else {
+                        app_set_toast(mut st, "No preference for this word", now_ns)
+                    }
+                }
+                RowActionKind.ToggleFavorite => if row_can_pin(st.rows[row_idx]) || (ruri.len() > 0 && OverrideStore.is_pinned(st.overrides, ruri)) {
+                    let snap = capture_root_flip(root_viewport(st), st.rows, st.scroll_y, vs.row_flip, now_ns)
+                    let now_pin = OverrideStore.toggle_pin(mut st.overrides, ruri)
+                    host_haptic(host, HapticKind.Alignment)
+                    app_rebuild_rows(mut st, host)
+                    root_pin_reflow(mut st, mut vs, ruri, snap, now_ns)
+                    app_save_overrides_toast(mut st, if now_pin { "Pinned $rtitle" } else { "Unpinned $rtitle" }, now_ns)
+                }
+                RowActionKind.HideItem => if ruri == WHATS_NEW_NOTICE_URI_KEY {
+                    app_whats_new_dismiss(mut st, host)
+                } else if row_can_hide(st.rows[row_idx]) && OverrideStore.hide(mut st.overrides, ruri) {
+                    app_refresh_results(mut st, mut vs, host)
+                    app_save_overrides_toast(mut st, "Hidden $rtitle", now_ns)
+                }
+                _ => ()
+            }
+        }
+        RowActionKind.DismissWhatsNew => app_whats_new_dismiss(mut st, host)
+        RowActionKind.AudioSetBoth => if rkind is DisplayRowKind.Command {
+            if audio_parse_cmd_slug(st.rows[row_idx].uri_key) is .Some(target) {
+                app_audio_switch_both_target(mut st, host, target, now_ns)
+            }
+        }
+        RowActionKind.CopyEmoji | RowActionKind.CopyEmojiCode => if rkind is DisplayRowKind.Emoji {
+            let remoji = st.rows[row_idx].emoji_glyph.clone()
+            if action is .CopyEmojiCode { let code = emoji_code_points(remoji); return root_copy_haptic(mut st, host, code, "Copied $code", now_ns) }
+            root_copy_haptic(mut st, host, remoji, "Copied $remoji", now_ns)
+        }
+        RowActionKind.ConfigureHotkey | RowActionKind.ClearHotkey | RowActionKind.ClearAlias => {
+            let row = st.rows[row_idx]
+            let ruri = root_binding_key(row)
+            if ruri.len() == 0 { return () }
+            let rtitle = if row.uri_key.len() == 0 { let (title, _, _) = alias_item_label(st, ruri); title } else { row.title.clone() }
+            if action is RowActionKind.ClearAlias {
+                app_clear_alias(mut st, mut vs, host, ruri, rtitle, now_ns)
+                return ()
+            }
+            if !row_takes_hotkey(row) && !(row_shares_owner_hotkey(row) && OverrideStore.get_hotkey(st.overrides, ruri) is Option.Some) { return () }
+            if action is RowActionKind.ConfigureHotkey {
+                app_open_hotkey_recorder(mut st, host, ruri, rtitle)
+            } else {
+                app_clear_hotkey(mut st, mut vs, host, ruri, rtitle, now_ns)
+            }
+        }
+        RowActionKind.SetAlias => app_open_alias_editor_for_row(mut st, row_idx)
+        RowActionKind.OpenWidgets => app_enter_mode(mut st, mut vs, host, ViewMode.Widgets)
+        RowActionKind.OcQuickSteer | RowActionKind.OcOpenInOpenCode | RowActionKind.OcApprovePermission | RowActionKind.OcDenyPermission | RowActionKind.OcInterruptSession | RowActionKind.OcCopySessionId => {
+            if !st.overrides.opencode_enabled {
+                app_set_toast(mut st, OC_DISABLED_TOAST, now_ns)
+            } else if rkind is DisplayRowKind.OpenCodeSession {
+                let sid = st.rows[row_idx].copy_text.clone()
+                if action is RowActionKind.OcQuickSteer {
+                    let rtitle = st.rows[row_idx].title.clone()
+                    let roc_dir = st.rows[row_idx].oc_dir.clone()
+                    let roc_status = st.rows[row_idx].oc_status
+                    app_adopt_oc_session(mut st, mut vs, host, sid, rtitle, roc_dir, roc_status, now_ns)
+                } else if sid.len() > 0 {
+                    if action is RowActionKind.OcCopySessionId {
+                        root_copy_haptic(mut st, host, sid, "Copied $sid", now_ns)
+                    } else {
+                        let rtitle = st.rows[row_idx].title.clone()
+                        if action is RowActionKind.OcOpenInOpenCode {
+                            let ruri = st.rows[row_idx].uri_key.clone()
+                            if live_io {
+                                let _ = app_oc_graduate(mut st, host, sid, rtitle, "")
+                                if !app_oc_flush_launches(mut st, host, now_ns) { return () }
+                            }
+                            if interactive_demo(st) { return app_set_toast(mut st, "Demo: would open this session", now_ns) }
+                            app_record_and_hide(mut st, host, ruri, true)
+                        } else if action is RowActionKind.OcInterruptSession {
+                            app_interrupt_oc_session(mut st, host, sid, rtitle, now_ns)
+                            if !live_io { app_rebuild_rows(mut st, host) }
+                        } else {
+                            app_reply_oc_permission(mut st, vs, host, sid, rtitle, action is RowActionKind.OcApprovePermission, now_ns)
+                            app_rebuild_rows(mut st, host)
+                        }
+                    }
+                }
+            }
+        }
+        RowActionKind.ShellSaveCommand => if st.rows[row_idx].uri_key == SHELL_URI_KEY {
+            let c = st.rows[row_idx].copy_text.clone()
+            app_shell_save_start(mut st, shell_menu_person(vs), c, now_ns)
+        }
+        _ => app_exec_root_item_action(mut st, mut vs, host, row_idx, action, now_ns)
+    }
+}
+
+/// Gracefully quit all running non-protected apps (or all except the previously frontmost app).
+priv fn app_run_quit_all_apps(
+    mut st: LauncherState,
+    host: HostHandle,
+    scope: QuitAppsScope,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_linux() {
+        app_fail_toast(mut st, "Quitting apps is unavailable on Linux", now_ns)
+        return ()
+    }
+    let live_io = st.is_live()
+    if interactive_demo(st) { return app_set_toast(mut st, "Demo: would quit the selected apps", now_ns) }
+    if live_io && !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
+    let (front_bid, front_name) = app_resolve_frontmost_app(st, host)
+    let plan = plan_quit_all_apps(st.catalog.cat.apps, scope, front_bid, front_name)
+    if plan.missing_frontmost || plan.indices.len() == 0 {
+        app_set_toast(mut st, quit_all_toast(scope, 0, plan.missing_frontmost), now_ns)
+        return ()
+    }
+    let acted: u64 = 0
+    for idx in plan.indices {
+        if live_io {
+            let ok = if st.catalog.cat.apps[idx].path.len() > 0 {
+                host_app_lifecycle(st.catalog.cat.apps[idx].path, AppLifecycleVerb.Quit)
+            } else {
+                host_app_lifecycle(st.catalog.cat.apps[idx].bundle_id, AppLifecycleVerb.Quit)
+            }
+            if ok { acted = acted + 1 }
+        } else {
+            st.catalog.cat.apps[idx].is_running = false
+            acted = acted + 1
+        }
+    }
+    if live_io {
+        host_haptic(host, HapticKind.Alignment)
+        if !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
+    }
+    app_set_toast(mut st, quit_all_toast(scope, acted, false), now_ns)
+    app_rebuild_rows(mut st, host)
+}
+
+priv fn app_ask_quit_all(mut st: LauncherState, mut vs: LauncherViewState, cmd: SystemCmd, now_ns: u64) {
+    app_arm_system_confirm(mut st, mut vs, cmd.slug, "${cmd.title}? ${confirm_shortcut(st.platform)}", now_ns)
+}
+
+/// Run a custom user hotkey bound to `cmd:quit-all-apps` or `cmd:quit-all-other-apps`; false otherwise.
+priv fn app_try_run_quit_all_hotkey(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    slot: u64,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
+    if slot >= st.overrides.hotkeys.len() { return false }
+    let key = st.overrides.hotkeys[slot].key.clone()
+    for c in st.catalog.cmds {
+        if c.slug == key && c.quit_scope is .Some {
+            let cmd = c.clone()
+            app_show_confirm_command(mut st, mut vs, host, cmd.action, key, cmd.title, now_ns)
+            app_ask_quit_all(mut st, mut vs, cmd, now_ns)
+            return true
+        }
+    }
+    false
+}

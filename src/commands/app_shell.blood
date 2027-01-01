@@ -1,0 +1,299 @@
+/// Start a `> command` through the script runner of src/extensions (bounded output, no input, the script
+/// environment, the home folder), behind its own part switch and an opt-in that starts off.
+namespace switchblade
+
+/// The part switch of `> command` (catalog id "root.shell").
+priv const PART_SHELL: u64 = 118
+
+/// `> command` runs programs, so it needs the person's opt-in as well as its part being on.
+priv fn shell_allowed(parts: PartStates, opted_in: bool) -> bool { opted_in && !part_off(parts, PART_SHELL) }
+
+
+/// The row key of the `> command` row in Root.
+priv const SHELL_URI_KEY: str = "shell:run"
+
+/// The Root rows for `> command`: the command as typed, then earlier commands that hold it (Return on
+/// one of those puts it in the field; a second Return runs it).
+priv fn shell_root_rows(query: str, platform: Platform, env_shell: str, allowed: bool, history: ShellHistory, saving: str) -> Vec<DisplayRow> {
+    let out: Vec<DisplayRow> = []
+    if !allowed { return out }
+    let cmd = shell_typed(query) ?? return shell_save_rows(query, saving)
+    if shell_root_row(query, platform, env_shell, allowed) is .Some(row) { out.push(move row) }
+    let low = std.text.lower(cmd)
+    for old in history.items {
+        if old == cmd || (low.len() > 0 && !std.text.contains(std.text.lower(old), low)) { continue }
+        let row = shell_make_row(old, "Earlier command · Return puts it in the field", "Use")
+        out.push(move row)
+    }
+    out
+}
+
+/// The Root row for `> command`: the command as typed, and what Return does or why it will not.
+priv fn shell_root_row(query: str, platform: Platform, env_shell: str, allowed: bool) -> Option<DisplayRow> {
+    if !allowed { return .None }
+    let cmd = shell_typed(query) ?? return .None
+    if cmd.len() == 0 { return .None }
+    let label = shell_row_label(shell_launch(platform, env_shell, "", cmd))
+    let subtitle = shell_refusal(cmd) ?? label.clone()
+    .Some(shell_make_row(cmd, subtitle, label))
+}
+
+priv fn shell_make_row(cmd: str, subtitle: str, label: str) -> DisplayRow {
+    let rk = pack_rank_key(7, 49000, 4900, 0, 9900)
+    DisplayRow {
+        kind: DisplayRowKind.Command,
+        title: cmd.clone(),
+        subtitle: subtitle.clone(),
+        kind_label: "Command",
+        copy_text: cmd.clone(),
+        uri_key: SHELL_URI_KEY,
+        rank_key: rk,
+        receipt: RankReceipt { rank_key: rk, stratum: 7, prior_cb: 4900, lexical_cb: 4900 },
+        run_label: label.clone(),
+        sf_symbol: "terminal",
+        // The person's own commands: hidden from ctl, MCP, inspect and pictures like other private rows.
+        sensitive: true,
+    }
+}
+
+/// Said when anything but the person's own key in the open window reaches the `> command` row:
+/// ctl, MCP, links, hotkeys, "use in", extensions and clicks.
+priv const SHELL_KEY_ONLY: str = "Shell commands run only when you press Return in the Keystack window"
+
+/// Return on the `> command` row. Runs only when the field still shows the row's command.
+priv fn app_shell_return(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, row_idx: u64, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // The one gate: only a key of the person in the launcher window (app_handle_key sets
+    // launcher_key around it, as for the confirm window) may start a command. This is the only
+    // place that sets st.shell.ask.
+    if !vs.launcher_key { return app_set_toast(mut st, SHELL_KEY_ONLY, now_ns) }
+    if st.rows[row_idx].run_label == SHELL_SAVE_LABEL {
+        let name = st.rows[row_idx].title.clone()
+        return app_shell_save(mut st, vs.launcher_key, name, now_ns)
+    }
+    let cmd = st.rows[row_idx].copy_text.clone()
+    if !shell_allowed(st.overrides.parts, st.overrides.shell_on) { return app_set_toast(mut st, "Shell commands are turned off", now_ns) }
+    if shell_refusal(cmd) is .Some(msg) { return app_set_toast(mut st, msg, now_ns) }
+    if !shell_return_runs(st.query, cmd) {
+        app_set_query_plain(mut st, "> ${cmd}")
+        return app_refresh_results(mut st, mut vs, host)
+    }
+    if !st.is_live() {
+        shell_remember(mut st.shell.history, cmd)
+        return app_set_toast(mut st, "Demo: would run this command", now_ns)
+    }
+    shell_remember(mut st.shell.history, cmd)
+    st.shell.saving = ""
+    st.shell.ask = cmd.clone()
+}
+
+/// `> command` state in LauncherState: history (memory only), a start the next frame performs,
+/// and a pending Cmd+. press. The child itself lives in the main loop's slot (see shell_frame).
+priv struct ShellState {
+    history: ShellHistory = ShellHistory {}
+    ask: str = ""
+    stop_asked: bool = false
+    running: str = ""
+    /// What the output view shows of the last command: its lines, the typed filter, and the title it got.
+    lines: Vec<str> = []
+    cmd: str = ""
+    filter: str = ""
+    title: str = ""
+    exit_code: u32 = 0
+    cut: bool = false
+    refresh: bool = false
+    /// The shell that runs (Linux: $SHELL when usable, else /bin/sh), so the row names it.
+    env_shell: str = ""
+    /// How many of `lines` the view already holds, and under which filter.
+    shown: u64 = 0
+    shown_filter: str = ""
+    /// A command waiting for its name after "Save as Command" (the field takes the name), and the
+    /// name and command of a password-looking save that waits for its second Return, until when.
+    saving: str = ""
+    save_confirm: str = ""
+    save_confirm_until: u64 = 0
+    /// Leftover Run in Terminal files were swept once at start.
+    swept: bool = false
+    /// Run in Terminal files waiting for their terminal, and when the frames look at them next.
+    term_waits: Vec<ShellTermWait> = []
+    term_check_ns: u64 = 0
+}
+
+/// The output view shows the last `> command`.
+priv fn shell_view_open(st: LauncherState) -> bool {
+    script_output_open(st) && st.shell.title.len() > 0 && st.overlay.script_out.title == st.shell.title
+}
+
+/// Typing while the view shows a command filters its lines.
+priv fn app_shell_text(mut st: LauncherState, ch: u32) -> bool {
+    if !shell_view_open(st) || ch < ' ' || ch == 127 { return false }
+    st.shell.filter = "${st.shell.filter}${std.text.from_scalar(ch)}"
+    st.shell.refresh = true
+    true
+}
+
+priv const SHELL_OUTPUT_SYMBOL: str = "terminal"
+
+/// While the output view shows a `> command`: Cmd+. ends its process group, Backspace edits the
+/// filter, Return copies the first shown line, Cmd Return every shown line, Cmd T runs the command
+/// in the terminal, Cmd S saves it as a command. Esc only closes the view; the command goes on.
+/// Only host key events reach this (app_handle_key), so these are the person's own keys.
+priv fn app_shell_key(mut st: LauncherState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !shell_view_open(st) { return false }
+    if m.only_cmd() && key == 't' {
+        let cmd = st.shell.cmd.clone()
+        app_shell_terminal(mut st, true, host, cmd, now_ns)
+        return true
+    }
+    if m.only_cmd() && key == 's' {
+        let cmd = st.shell.cmd.clone()
+        app_shell_save_start(mut st, true, cmd, now_ns)
+        return true
+    }
+    if m.only_cmd() && key == '.' {
+        if st.shell.running.len() > 0 { st.shell.stop_asked = true }
+        return true
+    }
+    if key == KEY_BACKSPACE && st.shell.filter.len() > 0 {
+        let f = st.shell.filter.clone()
+        st.shell.filter = f[0..utf8_floor(f, f.len() - 1)].clone()
+        st.shell.refresh = true
+        return true
+    }
+    if m.only_cmd() && key == 'c' {
+        app_copy_to_clipboard(mut st, host, shell_filtered_text(st.shell.lines, st.shell.filter), "Copied output", now_ns)
+        return true
+    }
+    if key != KEY_RETURN { return false }
+    let shown = shell_filter_lines(st.shell.lines, st.shell.filter)
+    if shown.len() == 0 { return true }
+    if m.only_cmd() {
+        app_copy_to_clipboard(mut st, host, shell_filtered_text(st.shell.lines, st.shell.filter), "Copied ${shown.len()} lines", now_ns)
+    } else {
+        app_copy_to_clipboard(mut st, host, st.shell.lines[shown[0]].clone(), "Copied line", now_ns)
+    }
+    true
+}
+
+/// The view title: the command, and the filter while one is typed.
+priv fn shell_view_title(cmd: str, filter: str) -> str { if filter.len() == 0 { cmd.clone() } else { "${cmd} · ${filter}" } }
+
+/// Each frame: start an asked command (ending any earlier one), read what it printed, stop it on
+/// request, and show its new lines in the output view while that view shows this command.
+priv fn shell_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut slot: Vec<ShellSession>, now_ns: u64) needs { AppServices, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if !st.visible && st.shell.saving.len() > 0 { st.shell.saving = "" }
+    if !st.shell.swept {
+        st.shell.swept = true
+        if st.is_live() { shell_terminal_sweep(st.platform, st.home) }
+    }
+    if st.shell.term_waits.len() > 0 { shell_term_frame(host, mut st, now_ns) }
+    if st.platform.is_linux() && st.shell.env_shell.len() == 0 { st.shell.env_shell = shell_linux_program(std.sys.Env.var("SHELL") ?? "") }
+    if st.shell.ask.len() > 0 {
+        let cmd = std.mem.replace(mut st.shell.ask, "")
+        for old in move std.mem.replace(mut slot, Vec.new_linear<ShellSession>()) { shell_session_close(move old) }
+        let launch = shell_launch(st.platform, st.shell.env_shell, st_user_home(st), cmd)
+        let s = shell_session_start(cmd, launch, acp_clean_env(std.sys.Env.vars(), []))
+        st.shell.lines = s.run.lines.clone()
+        st.shell.filter = ""
+        st.shell.title = cmd.clone()
+        st.shell.cmd = cmd.clone()
+        st.shell.exit_code = 0
+        st.shell.cut = false
+        app_script_output_open(mut st, mut vs, host, cmd, SHELL_OUTPUT_SYMBOL, cmd, 0, false, now_ns)
+        st.overlay.script_out.lines = []
+        st.shell.shown = 0
+        st.shell.shown_filter = ""
+        st.shell.refresh = true
+        st.shell.running = cmd.clone()
+        slot.push_linear(move s)
+    }
+    let _ = try {
+        let s = slot.pop_linear()?
+        if std.mem.replace(mut st.shell.stop_asked, false) { shell_session_stop(mut s, now_ns) }
+        shell_session_tick(mut s, now_ns)
+        if shell_session_pump(mut s, 0) || s.run.phase is .Exited {
+            // Only the new lines are copied; earlier ones never change.
+            for i in st.shell.lines.len()..s.run.lines.len() { st.shell.lines.push(s.run.lines[i].clone()) }
+            st.shell.exit_code = s.run.exit_code
+            st.shell.cut = s.run.cut
+            st.shell.refresh = true
+        }
+        if s.run.phase is .Exited {
+            st.shell.running = ""
+            shell_session_close(move s)
+        } else { slot.push_linear(move s) }
+        true
+    } catch {
+        NotFound {} => false
+    }
+    if std.mem.replace(mut st.shell.refresh, false) && shell_view_open(st) { shell_view_update(mut st) }
+}
+
+/// Bring the output view up to date: wrap only lines it does not hold yet (all shown lines again
+/// only when the filter changed). At the end it follows new lines; scrolled up it stays.
+priv fn shell_view_update(mut st: LauncherState) needs { TextMeasure } {
+    let at_end = st.overlay.script_out.scroll_y >= script_output_max_scroll(st.overlay.script_out) - 1.0
+    if st.shell.filter != st.shell.shown_filter || st.shell.shown > st.shell.lines.len() {
+        st.overlay.script_out.lines = []
+        st.overlay.script_out.lines_truncated = false
+        st.overlay.script_out.scroll_y = 0.0
+        st.shell.shown = 0
+        st.shell.shown_filter = st.shell.filter.clone()
+    }
+    let f = std.text.lower(std.text.trim(st.shell.filter))
+    let cols = shell_ascii_cols()
+    for i in st.shell.shown..st.shell.lines.len() {
+        if st.overlay.script_out.lines_truncated { break }
+        let line = st.shell.lines[i]
+        if !shell_line_shown(line, f) { continue }
+        if shell_wrap_line(mut st.overlay.script_out.lines, line, cols) { st.overlay.script_out.lines_truncated = true }
+    }
+    st.shell.shown = st.shell.lines.len()
+    let title = shell_view_title(st.shell.cmd, st.shell.filter)
+    st.shell.title = title.clone()
+    st.overlay.script_out.title = title
+    st.overlay.script_out.exit_code = st.shell.exit_code
+    st.overlay.script_out.truncated = st.shell.cut
+    let max_s = script_output_max_scroll(st.overlay.script_out)
+    st.overlay.script_out.scroll_y = if at_end { max_s } else { std.num.clamp(st.overlay.script_out.scroll_y, 0.0, max_s) }
+    st.dirty = true
+}
+
+/// How many ASCII columns of the monospaced output face fit the view (one measure per refresh).
+priv fn shell_ascii_cols() -> u64 needs { TextMeasure } {
+    let ten = view_text_w("0000000000", SCRIPT_OUT_FONT_SIZE, SCRIPT_OUT_WEIGHT_MONO.to_u64())
+    if ten <= 0.0 { return SCRIPT_OUT_FAST_FIT_BYTES }
+    std.num.clamp((script_output_inner_w() * 10.0 / ten).to_u64(), 1, SCRIPT_OUT_MAX_COLS)
+}
+
+/// Wrap one output line into `out`: printable ASCII is cut every `cols` bytes with no measuring
+/// (one width per column in a monospaced face); other text goes through the view's measured wrap.
+priv fn shell_wrap_line(mut out: Vec<str>, line: str, cols: u64) -> bool needs { TextMeasure } {
+    let plain = for i in 0..line.len() { let b = line.byte(i); if b < ' ' || b > '~' { break false } } else { true }
+    if !plain { return script_output_wrap_into(mut out, clip_normalize_line(line), SCRIPT_OUT_MAX_LINES, SCRIPT_OUT_MAX_COLS, script_output_inner_w()) }
+    if out.len() >= SCRIPT_OUT_MAX_LINES { return true }
+    if line.len() == 0 { out.push(""); return false }
+    let start: u64 = 0
+    while start < line.len() {
+        if out.len() >= SCRIPT_OUT_MAX_LINES { return true }
+        let end = std.num.min(start + cols, line.len())
+        out.push(line[start..end].clone())
+        start = end
+    }
+    false
+}
+
+/// The Settings row "Run shell commands from search with >": the one place that turns it on
+/// (ctl, MCP and imports may only turn it off). Turning it on also turns its part on.
+priv fn app_toggle_shell_commands(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let prev = st.overrides.shell_on
+    let prev_parts = st.overrides.parts
+    st.overrides.shell_on = !prev
+    if !prev { part_set(mut st.overrides.parts, PART_SHELL, false) }
+    if st.is_live() && !try_save_override_store(st.home, mut st.overrides) {
+        st.overrides.shell_on = prev
+        st.overrides.parts = prev_parts
+        return app_set_toast(mut st, "Couldn't save settings", now_ns)
+    }
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, if prev { "Shell commands turned off" } else { "Type > and a command in the search to run it" }, now_ns)
+}

@@ -1,0 +1,227 @@
+namespace switchblade
+
+test "Only a fresh local decision on a fully drawn Trash question releases its original IDs" {
+    provide { std.sys.Host, AppTest } {
+        for i: u64 in 1..32 {
+            let proof = "package\t3\t$i\t501\t33188\t102\t8\t101\t9\t4096\tDownloads/App $i.pkg"
+            let ask = CleanAsk { client: "demo", ids: [base64_encode_str(proof)] }
+            let rows = clean_rows("/Demo", proof, [], "scan")
+            let .Some(review) = clean_selected(rows, ask.ids, .Trash) else { assert false; return }
+            let .Some(question) = clean_question(ask, review) else { assert false; return }
+            assert question.content.consequences[0].contains("App $i.pkg")
+            assert question.content.summary.contains("not verified")
+            let panel = CleanPanel.Question(question)
+            clean_decide(mut panel, .Confirm, 1_000_000_000)
+            assert panel is .Question(_)
+            clean_drawn(mut panel, 1_000_000_000)
+            clean_decide(mut panel, .Confirm, 1_499_999_999)
+            assert panel is .Drawn { .. }
+            clean_decide(mut panel, if i % 2 == 0 { .Confirm } else { .Cancel }, 1_500_000_000)
+            if i % 2 == 0 {
+                assert panel is .Approved(a) && a.ids[0] == base64_encode_str(proof)
+            } else { assert panel is .Declined }
+        }
+    }
+}
+
+test "An open Storage review is not replaceable, remote-confirmable or reachable by unprivileged agents" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let tmp = std.os.temp_dir("/tmp", "sb_clean_review")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        st.home = resolve_store_home("/Users/demo", tmp)
+        st.platform = .MacOS
+        st.visible = true
+        st.clean_panel = .Idle
+        let proof = "package\t3\t22\t501\t33188\t102\t8\t101\t9\t4096\tDownloads/Demo Installer.pkg"
+        let ask = CleanAsk { client: "demo", ids: [base64_encode_str(proof)] }
+        let msg = std.json.encode<CleanAsk>(ask)
+        st.demo = true
+        assert clean_stage(mut st, msg).contains("listOnly") && st.clean_panel is .Idle
+        st.demo = false
+        st.headless = false
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for level in ["Read", "Act", "Organize", "Manage"] {
+                assert agent_admin(st.home, ["agents", "allow", "demo", level.clone()]) is .Ok
+                assert ctl_response_is_ok(clean_stage(mut st, msg)) == (level == "Manage")
+            }
+        }
+        assert st.clean_panel is .Checking(_)
+        assert !ctl_response_is_ok(clean_stage(mut st, msg))
+        let .Some(review) = clean_selected(clean_rows("/Demo", proof, [], "scan"), ask.ids, .Trash) else { assert false; return }
+        let .Some(q) = clean_question(ask, review) else { assert false; return }
+        st.clean_panel = .Question(q)
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        assert st.clean_panel is .Question(_)
+        if std.sys.Env.var("KS_CLEAN_SHOT") is .Some(path) {
+            provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } {
+                let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+                defer host_close(panel)
+                let shot = LauncherViewState.new()
+                shot.ember_ready = ember_install(panel.raw, PANEL_W)
+                st.demo = true
+                st.headless = true
+                app_encode_frame(mut st, mut shot, SNAP_T0_NS)
+                assert host_render_screenshot(panel, mut shot.buffers, mut shot.icons, mut shot.text, path)
+                st.demo = false
+                st.headless = false
+            }
+        }
+        clean_drawn(mut st.clean_panel, 1)
+        for raw in [msg.clone(), "{\"op\":\"run\",\"query\":\"Trash\"}", "{\"op\":\"storage.confirm\"}"] {
+            assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, raw, 1_000_000_000))
+            assert st.clean_panel is .Drawn { .. }
+        }
+        let key = ui.HostEvent { kind: ui.EV_KEY, a: KEY_RETURN.to_i32(), mods: MOD_CMD | MOD_REPEAT, ..host_event_zero() }
+        app_dispatch_event(mut st, mut vs, host, key, 1_000_000_000)
+        assert st.clean_panel is .Drawn { .. }
+        key.mods = 0
+        app_dispatch_event(mut st, mut vs, host, key, 1_000_000_000)
+        assert st.clean_panel is .Declined && !ctl_response_is_ok(clean_stage(mut st, msg))
+        app_begin_event_batch(mut st)
+        app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind: ui.EV_TEXT, b: 'a', ..host_event_zero() }, 1_000_000_001)
+        assert st.clean_panel is .Idle
+        let .Some(next) = clean_question(ask, review) else { assert false; return }
+        st.clean_panel = .Question(next)
+        clean_drawn(mut st.clean_panel, 1_000_000_002)
+        key.mods = MOD_CMD
+        key.t_ns = 1
+        app_dispatch_event(mut st, mut vs, host, key, 2_000_000_000)
+        assert st.clean_panel is .Drawn { .. }
+        // The stale press also restarted the wait.
+        key.t_ns = 2_000_000_001
+        app_dispatch_event(mut st, mut vs, host, key, 2_000_000_002)
+        assert st.clean_panel is .Drawn { .. }
+        key.t_ns = 2_600_000_000
+        app_dispatch_event(mut st, mut vs, host, key, 2_600_000_000)
+        assert st.clean_panel is .Approved(selected) && selected.ids == ask.ids
+    }
+}
+
+test "Temporary homes group only receipt-backed orphan caches and exact installed bundle matches" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, CleanDiskLive } {
+        for i: u64 in 1..9 {
+            let home = std.os.temp_dir("/private/tmp", "sb_clean_groups")?
+            defer { let _ = try std.sys.Fs.remove_tree(home) }
+            let id = "org.example.ksfixture$i"
+            let cache = "$home/Library/Caches/$id"
+            let receipt = "$home/Library/Containers/00000000-0000-4000-8000-00000000000$i"
+            std.sys.Fs.make_dir_all(cache)?
+            std.sys.Fs.make_dir_all("$cache-helper")?
+            std.sys.Fs.make_dir_all(receipt)?
+            let .Some(empty) = CleanDisk.run(home, "apps") else { assert false; return }
+            assert clean_rows(home, empty, [], "apps").is_empty()
+            let metadata = "<plist version=\"1.0\"><dict><key>MCMMetadataIdentifier</key><string>$id</string></dict></plist>"
+            std.sys.Fs.write("$receipt/.com.apple.containermanagerd.metadata.plist", std.bytes.of_str(metadata))?
+            let .Some(gone) = CleanDisk.run(home, "apps") else { assert false; return }
+            let orphan = clean_rows(home, gone, [], "apps")
+            assert orphan.len() == 1 && orphan[0].mark.path == cache && clean_review(orphan, .Trash) is .None
+            let app = "$home/Applications/Demo.app/Contents"
+            std.sys.Fs.make_dir_all(app)?
+            let info = std.text.replace(metadata, "MCMMetadataIdentifier", "CFBundleIdentifier")
+            std.sys.Fs.write("$app/Info.plist", std.bytes.of_str(info))?
+            let .Some(installed) = CleanDisk.run(home, "apps") else { assert false; return }
+            let group = clean_rows(home, installed, [], "apps")
+            assert group.len() == 1 && group[0].bundle_id == id
+            assert group[0].related.len() == 1 && group[0].related[0] == cache
+        }
+    }
+}
+
+test "The live review worker rechecks keep, identity and Trash against a temporary home" {
+    if !std.os.macos() { return }
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, CleanIo, CleanDiskWorker } {
+        let home = std.os.temp_dir("/private/tmp", "sb_clean_worker")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let store = resolve_store_home(home, "$home/profile")
+        std.sys.Fs.make_dir_all(host_config_dir(store))?
+        std.sys.Fs.make_dir_all("$home/Downloads")?
+        std.sys.Fs.make_dir_all("$home/.Trash")?
+        let file = "$home/Downloads/Demo.pkg"
+        std.sys.Fs.write(file, std.bytes.of_str("xar!initial"))?
+        let .Some(raw) = CleanDisk.run(home, "review") else { assert false; return }
+        let rows = clean_rows(home, raw, [], "scan")
+        assert rows.len() == 1
+        let ask = CleanAsk { client: "", ids: [base64_encode_str(rows[0].proof)] }
+        provide { ControlSocket.None, CleanDiskLive } {
+            let args: Vec<str> = ["storage", "installers", "--json", "--review-trash", ask.ids[0].clone()]
+            assert clean_request(args, store, home) is .Ok(listing) && listing == clean_list(rows)
+            assert CleanDisk.run(home, "panel:trash\n$raw") is .None
+        }
+        assert clean_check(ask, false, store, home) is .Ready(_)
+        std.sys.Fs.write(settings_file_path(store), std.bytes.of_str("[storage]\nkeep = [\"~/Downloads\"]\n"))?
+        assert clean_check(ask, true, store, home) is .Message(_)
+        assert CleanDisk.run(home, "history") == .Some("[]")
+        std.sys.Fs.write(settings_file_path(store), std.bytes.of_str(""))?
+        std.sys.Fs.write(file, std.bytes.of_str("xar!replacement"))?
+        assert clean_check(ask, true, store, home) is .Message(_)
+        assert CleanDisk.run(home, "history") == .Some("[]")
+        let .Some(next) = CleanDisk.run(home, "review") else { assert false; return }
+        let fresh = clean_rows(home, next, [], "scan")
+        let latest = CleanAsk { client: "", ids: [base64_encode_str(fresh[0].proof)] }
+        assert clean_check(latest, true, store, home) is .Message(msg) && msg.starts_with("Moved")
+        assert CleanDisk.run(home, "history") is .Some(history) && history.contains("trashed")
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "a caller without a name is an unnamed program, not a terminal" {
+    provide { std.sys.Host, AppTest } {
+        let proof = "package\t3\t22\t501\t33188\t102\t8\t101\t9\t4096\tDownloads/Demo Installer.pkg"
+        let ask = CleanAsk { client: "", ids: [base64_encode_str(proof)] }
+        let .Some(review) = clean_selected(clean_rows("/Demo", proof, [], "scan"), ask.ids, .Trash) else { assert false; return }
+        let .Some(q) = clean_question(ask, review) else { assert false; return }
+        assert q.content.summary == "Asked by an unnamed program (not verified)"
+    }
+}
+
+test "links wait in order, a hidden question waits, typing restarts the wait" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let tmp = std.os.temp_dir("/tmp", "sb_clean_wait")?
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        st.home = resolve_store_home("/Users/demo", tmp)
+        st.platform = .MacOS
+        st.demo = false
+        st.headless = false
+        let proof = "package\t3\t22\t501\t33188\t102\t8\t101\t9\t4096\tDownloads/Demo Installer.pkg"
+        let ask = CleanAsk { client: "demo", ids: [base64_encode_str(proof)] }
+        let .Some(review) = clean_selected(clean_rows("/Demo", proof, [], "scan"), ask.ids, .Trash) else { assert false; return }
+        let .Some(q) = clean_question(ask, review) else { assert false; return }
+        st.visible = false
+        st.clean_panel = .Question(q.clone())
+        assert !clean_busy(st)
+        for kind in [ui.EV_TEXT, ui.EV_KEY, ui.EV_HOTKEY, ui.EV_BLUR] {
+            st.visible = false
+            app_dispatch_event(mut st, mut vs, host, ui.HostEvent { kind, a: if kind == ui.EV_HOTKEY { 0 } else { KEY_RETURN.to_i32() }, b: 'a', mods: MOD_CMD, t_ns: 5, ..host_event_zero() }, 5)
+            assert st.clean_panel is .Question(_)
+        }
+        let busy = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"no-such-op\"}", 6)
+        assert !busy.contains("Finish the current Storage question")
+        assert !ctl_response_is_ok(clean_stage(mut st, std.json.encode<CleanAsk>(ask)))
+        st.visible = true
+        clean_drawn(mut st.clean_panel, 1_000_000_000)
+        assert clean_busy(st)
+        clean_keep_link(mut st, "keystack://one")
+        clean_keep_link(mut st, "keystack://two")
+        assert clean_take_links(mut st).is_empty()
+        let key = ui.HostEvent { kind: ui.EV_KEY, a: KEY_RETURN.to_i32(), mods: MOD_CMD, ..host_event_zero() }
+        let typed = ui.HostEvent { kind: ui.EV_TEXT, b: 'a', t_ns: 1_400_000_000, ..host_event_zero() }
+        app_dispatch_event(mut st, mut vs, host, typed, 1_400_000_000)
+        key.t_ns = 1_600_000_000
+        app_dispatch_event(mut st, mut vs, host, key, 1_600_000_000)
+        assert st.clean_panel is .Drawn { .. }
+        key.t_ns = 2_100_000_000
+        app_dispatch_event(mut st, mut vs, host, key, 2_100_000_000)
+        assert st.clean_panel is .Approved(_) && clean_busy(st)
+        assert clean_take_links(mut st).is_empty()
+        st.clean_panel = .Idle
+        assert clean_take_links(mut st) == ["keystack://one", "keystack://two"]
+        assert clean_take_links(mut st).is_empty()
+    }
+}

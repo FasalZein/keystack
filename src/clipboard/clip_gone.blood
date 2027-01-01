@@ -1,0 +1,229 @@
+/// What a file beside an unreadable clipboard.tsv says beyond its clips, and the join of both (clip_beside.blood).
+/// These rows stand only in a file beside; clipboard.tsv never gets one, and one found there is dropped:
+/// - `#gone\t<copy second>\tall\t<hash>`: the person deleted or edited this clip. The same words or picture copied
+///   at or before that second go from the unread history too, pinned or not.
+/// - `#gone\t<copy second>\tloose\t<hash>`: a yes deleted it as past the limits. The same, but a pinned one stays.
+/// - `#gone\t<second>\tclear\t`: Clear. Every unpinned clip copied at or before that second goes.
+/// - `#known\t<hash>`: this clip, as it is here, came from clipboard.tsv. Another copy beside the file, or this one after
+///   a restart, then knows that it is not new. It is no proof of a delete: clipboard.tsv may have been replaced by hand.
+/// The hash is there because the same words in the unread history have another copy time. The file is 0600 and goes
+/// at the join.
+namespace switchblade
+
+priv const CLIP_GONE_TAG: str = "#gone\t"
+priv const CLIP_KNOWN_TAG: str = "#known\t"
+
+priv fn clip_gone_hash(e: ClipEntry) -> str {
+    let bytes = std.bytes.of_str(clip_same_key(e))
+    let digest = std.crypto.sha256(bytes.view_of())
+    std.enc.hex_str(digest[0..16])
+}
+
+priv fn clip_known_hash(e: ClipEntry) -> str {
+    "${std.hash.fnv1a("${clip_join_key(e)}\t${e.pinned}")}"
+}
+
+/// Notes that `e` was deleted here. Kept in memory until clipboard.tsv is saved without it.
+priv fn clip_gone_note(mut h: ClipboardHistory, e: ClipEntry, pinned_too: bool) {
+    // A clip of this session never stood in a file.
+    if e.temporary { return () }
+    let reach = if pinned_too { "all" } else { "loose" }
+    h.gone.push("$CLIP_GONE_TAG${e.copied_at_s}\t$reach\t${clip_gone_hash(e)}")
+}
+
+/// Notes a Clear at wall second `now_s`.
+priv fn clip_gone_clear(mut h: ClipboardHistory, now_s: i64) {
+    h.gone.push("$CLIP_GONE_TAG$now_s\tclear\t")
+}
+
+/// Whether Undo of a step with these marks must also reach the unread history.
+priv fn clip_gone_spans(spans: Vec<str>) -> bool {
+    spans.any(|row: str| -> bool { row.starts_with(CLIP_GONE_TAG) || row.starts_with(CLIP_CLEARED_TAG) })
+}
+
+priv fn clip_rows_set(rows: Vec<str>) -> Map<str, bool> {
+    let m: Map<str, bool> = Map.with_capacity(rows.len() * 2)
+    for row in rows { m.insert(row.clone(), true) }
+    m
+}
+
+/// The text a save writes: clipboard.tsv as ever, or the file beside with its marks.
+priv fn clip_file_tsv(h: ClipboardHistory, keep: ClipKeep) -> str {
+    let raw = clip_keep_tsv(h, keep)
+    if h.beside.is_empty() || h.gone.is_empty() && h.known.is_empty() { return raw }
+    let known = clip_rows_set(h.known)
+    if !known.is_empty() {
+        for e in h.items {
+            if e.temporary { continue }
+            let k = clip_known_hash(e)
+            if known.contains_str(k) { raw.push("$CLIP_KNOWN_TAG$k\n") }
+        }
+    }
+    // Also a mark whose words stand in the list again: a clip of this list is never taken by its own marks.
+    for row in h.gone { raw.push("$row\n") }
+    raw
+}
+
+/// Reads the text of the file a history is saved in: `beside` is "" for clipboard.tsv.
+priv fn clip_file_decode(beside: str, text: str) -> ClipboardHistory {
+    let h = ClipboardHistory.decode_tsv(text)
+    if beside.is_empty() { return h }
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let row: str = text[start..end]
+        if row.starts_with(CLIP_GONE_TAG) { h.gone.push(clip_copy(row)) }
+        else if row.starts_with(CLIP_KNOWN_TAG) { h.known.push(clip_copy(row[CLIP_KNOWN_TAG.len()..row.len()])) }
+    }
+    h
+}
+
+/// The copy second of an unpinned row this version keeps but cannot show.
+priv fn clip_kept_row_at(row: str) -> Option<i64> {
+    if row.starts_with("1\t") { return .None }
+    let f: Vec<str> = std.text.split(row, "\t")
+    if f.len() < 2 || !clip_is_i64_field(f[1]) { return .None }
+    (try std.num.parse_i64(f[1])).ok()
+}
+
+/// Deletes from `h` what the marks `gone` and the `#cleared` rows `cleared` name. A clip that `theirs`, the list they
+/// stand with, still holds stays: it was brought back or copied again there.
+priv fn clip_gone_apply(mut h: ClipboardHistory, gone: Vec<str>, cleared: Vec<str>, theirs: Vec<ClipEntry>) {
+    let spans: Vec<(i64, i64)> = []
+    for row in cleared { if clip_cleared_span(row) is .Some(span) { spans.push(span) } }
+    let marks: Map<str, i64> = Map.with_capacity(gone.len() * 2)
+    for row in gone {
+        let f: Vec<str> = std.text.split(row, "\t")
+        if f.len() != 4 || !clip_is_i64_field(f[1]) { continue }
+        let at = std.num.parse_i64(f[1]) ?? continue
+        if f[2] == "clear" { spans.push((-999_999_999_999, at)); continue }
+        let k = "${f[2]}${f[3]}"
+        if (try marks.get(k.clone())).ok() is .Some(older) && older >= at { continue }
+        marks.insert(k, at)
+    }
+    if spans.is_empty() && marks.is_empty() { return () }
+    let own = clip_join_index(theirs)
+    let keep: Vec<ClipEntry> = []
+    let pins: Vec<i64> = []
+    for e in h.items {
+        let hit = false
+        if clip_join_at(own, clip_join_key(e)) is .None {
+            hit = clip_cleared_hits(spans, e)
+            if !hit && !marks.is_empty() {
+                let k = clip_gone_hash(e)
+                hit = (try marks.get("all$k")).ok() is .Some(at) && e.copied_at_s <= at
+                    || !e.pinned && (try marks.get("loose$k")).ok() is .Some(until) && e.copied_at_s <= until
+            }
+        }
+        if !hit { keep.push(e.clone()); continue }
+        clip_queue_entry_files(mut h.evicted_image_paths, e)
+        if e.pinned { pins.push(e.copied_at_s) }
+    }
+    if keep.len() != h.items.len() {
+        h.items = keep
+        clip_reconcile_paste_stack(mut h)
+    }
+    // Under Pinned Copies another running copy learns of a deleted pinned clip only from its mark.
+    for at in pins { clip_deleted_note(mut h, at, at) }
+    if spans.is_empty() || h.kept_rows.is_empty() { return () }
+    let rows: Vec<str> = []
+    for row in h.kept_rows {
+        if clip_kept_row_at(row) is .Some(at) && spans.any(|s: (i64, i64)| -> bool { at >= s.0 && at <= s.1 }) { continue }
+        rows.push(row.clone())
+    }
+    h.skipped_rows = rows.len()
+    h.kept_rows = rows
+}
+
+/// Takes the marks of `theirs`, a file beside that another running copy saved since `base`.
+priv fn clip_gone_join(mut h: ClipboardHistory, base: ClipboardHistory, theirs: ClipboardHistory) {
+    let was = clip_rows_set(base.gone)
+    let now = clip_rows_set(theirs.gone)
+    let mine = clip_rows_set(h.gone)
+    let fresh: Vec<str> = []
+    for row in theirs.gone { if !was.contains_str(row) && !mine.contains_str(row) { fresh.push(row.clone()) } }
+    // One it no longer carries was taken back there.
+    h.gone.retain(|row: str| -> bool { now.contains_str(row) || !was.contains_str(row) })
+    clip_gone_apply(mut h, fresh, [], theirs.items)
+    for row in fresh { h.gone.push(row.clone()) }
+    for k in theirs.known { h.known.push(k.clone()) }
+}
+
+/// The newer copy `row` of the same words keeps its formatting and source, and gets what it lacks from `from`.
+priv fn clip_beside_fill(mut row: ClipEntry, from: ClipEntry) {
+    let _ = clip_give_form(mut row, from)
+    if row.ocr_done || !from.ocr_done { return () }
+    row.ocr_done = true
+    row.ocr_text = from.ocr_text.clone()
+    row.lower = from.lower.clone()
+}
+
+/// The same words or picture twice become one clip: the newer one, with the pin and the name of either.
+priv fn clip_beside_same(mut h: ClipboardHistory) {
+    let at: Map<str, u64> = Map.with_capacity(h.items.len() * 2)
+    let keep: Vec<ClipEntry> = Vec.with_capacity(h.items.len())
+    for e in h.items {
+        let k = clip_same_key(e)
+        if clip_join_at(at, k) is .Some(j) {
+            let first = keep[j].copied_at_s >= e.copied_at_s
+            let row = if first { keep[j].clone() } else { e.clone() }
+            let old = if first { e.clone() } else { keep[j].clone() }
+            clip_beside_fill(mut row, old)
+            row.pinned = row.pinned || old.pinned
+            if row.name.is_empty() { row.name = old.name.clone() }
+            // On disk in one of the files: it is no clip of this session or hour any more.
+            row.temporary = row.temporary && old.temporary
+            if !row.temporary { row.expires_s = 0 }
+            keep[j] = row
+            continue
+        }
+        at.insert(k, keep.len())
+        keep.push(e.clone())
+    }
+    if keep.len() == h.items.len() { return () }
+    h.items = keep
+    clip_reconcile_paste_stack(mut h)
+}
+
+/// Joins the files beside `held`, oldest save first, into `h`, which holds clipboard.tsv or nothing. Every save of
+/// clipboard.tsv takes the files beside it first, so while one is there nobody saved since it was written: a clip
+/// missing in clipboard.tsv is missing because the file was replaced by hand, or was deleted just before it broke. All
+/// clips come in, but for the deletes that either side noted, and a name or a pin given beside it counts.
+priv fn clip_beside_union(mut h: ClipboardHistory, held: Vec<ClipboardHistory>) {
+    let met = clip_rows_set(h.cleared)
+    let main_spans = h.cleared.clone()
+    let at = clip_join_index(h.items)
+    for p in held {
+        // A Delete since that clipboard.tsv holds and this file had not met.
+        let spans: Vec<(i64, i64)> = []
+        for row in main_spans { if !p.cleared.contains(row) && clip_cleared_span(row) is .Some(span) { spans.push(span) } }
+        for e in p.items {
+            let k = clip_join_key(e)
+            if clip_join_at(at, k) is .Some(i) {
+                h.items[i].pinned = h.items[i].pinned || e.pinned
+                if !e.name.is_empty() { h.items[i].name = e.name.clone() }
+                clip_beside_fill(mut h.items[i], e)
+                continue
+            }
+            if clip_cleared_hits(spans, e) { clip_queue_entry_files(mut h.evicted_image_paths, e); continue }
+            let row = e.clone()
+            row.id = clip_next_id(mut h)
+            at.insert(k, h.items.len())
+            h.items.push(row)
+        }
+        for line in p.kept_rows { if !h.kept_rows.contains(line) { h.kept_rows.push(line.clone()); h.skipped_rows += 1 } }
+        for row in p.cleared { clip_mark_seen(mut h, row); if !h.cleared.contains(row) { h.cleared.push(row.clone()) } }
+        clip_deleted_take(mut h, p)
+        h.pinned_view = h.pinned_view || p.pinned_view
+        for row in p.gone { h.gone.push(row.clone()) }
+    }
+    if h.cleared.len() > CLIP_CLEARED_MAX { h.cleared = h.cleared[h.cleared.len() - CLIP_CLEARED_MAX..h.cleared.len()].to_vec() }
+    for p in held {
+        let spans: Vec<str> = []
+        for row in p.cleared { if !met.contains_str(row) { spans.push(row.clone()) } }
+        clip_gone_apply(mut h, p.gone, spans, p.items)
+    }
+    clip_beside_same(mut h)
+    rc_sort_clips_newest_first(mut h.items)
+}

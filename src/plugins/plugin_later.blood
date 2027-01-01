@@ -1,0 +1,390 @@
+/// Requests of extensions that a slow disk (folders) or another app (apps) could hold, off the drawing thread for WebAssembly and scripts.
+///
+/// The one place that moves a request (`plugin_later_send`, `app_plugin_later_tick`), one lane of its own per kind:
+/// - Waiting: allowed and counted in its turn, not begun. It can still be dropped, and then nothing was done.
+/// - Out: one request a lane is with the worker. The worker holds the request and the folder names, nothing of the
+///   launcher.
+/// - Answered: the answer goes to the copy that asked, found by the number in HttpRouter. A copy that closed is not there.
+/// The approval is asked again before a request goes out and before its answer is handed over. A request that is not
+/// answered in time fails for the extension; the one that is out keeps its lane until the disk lets it go.
+///
+/// The person left (`later_away`; for a row of the main list also by going to another screen): the copy asks for nothing new, and an answer waits in `later_held` until the
+/// person is back or the copy closes. So no chain of answers and questions goes on unseen. What was asked of a folder
+/// before is still done. A script for an app is ended and one that waits is dropped (`plugin_later_leave`, `later_rows_leave`).
+///
+/// The bytes of a turn are counted in one place for reads and writes (`later_charge`): a write when it is asked, a
+/// read when its answer is there. Past LATER_TURN_BYTES nothing more of that turn is begun.
+namespace switchblade
+
+/// Per lane: how long an extension waits. The runner of an app ends by itself before (APP_LIMIT_MS).
+priv const LATER_LIMIT_NS: [u64; 2] = [15_000_000_000, 35_000_000_000]
+priv const LATER_SLOW_NS: u64 = 1_000_000_000
+priv const LATER_LANES: u64 = 2
+priv const LATER_APPS: u64 = 1
+priv const LATER_TURN_BYTES: u64 = 16_777_216
+/// How long Quit gives a file that is being written and a script that is being ended. A disk that hangs gets no more.
+priv const LATER_QUIT_WAIT_NS: u64 = 1_000_000_000
+/// A command without a screen has nobody who leaves: so many requests in one run, then no more.
+priv const LATER_UNSEEN_ASKS: u64 = 256
+
+@derive(Copy, Eq)
+priv enum LaterKind { Read, Write, App }
+
+/// `turn`: the number of the first request of its turn; a run of a script is one turn.
+priv struct LaterAsk { router_id: u64, request: plugin.Request, asked_ns: u64, turn: u64 }
+
+/// `told`: the extension was given up on; only the lane still waits.
+@derive(Copy)
+priv struct LaterOut { router_id: u64, since_ns: u64, asked_ns: u64, kind: LaterKind, turn: u64, told: bool = false }
+
+/// An answer for a copy nobody looks at. `ran`: the request was carried out, so the approval is asked before it is told.
+priv struct LaterHeld { router_id: u64, kind: LaterKind, reply: plugin.HostReply, ran: bool }
+
+priv struct LaterLane { waiting: Vec<LaterAsk> = [], out: Option<LaterOut> = .None }
+
+priv struct LaterJob { router_id: u64, place: FolderPlace, request: plugin.Request, app: Option<AppJob> = .None }
+priv struct LaterDone { router_id: u64, reply: plugin.HostReply }
+
+/// The workers as the drawing thread sees them. Only the app's own loop has them (`app_run`); everywhere else
+/// `give` hands the job back and it runs on the calling thread.
+priv service PluginLater {
+    fn give(lane: u64, move job: LaterJob) -> Option<LaterJob>
+    fn take(lane: u64) -> Option<LaterDone>
+    /// True when the worker ended without an answer.
+    fn lost(lane: u64) -> bool
+    /// Ends the script of this request, if one runs.
+    fn stop(router_id: u64)
+}
+
+priv layer PluginLaterOff: PluginLater {
+    fn give(_lane: u64, move job: LaterJob) -> Option<LaterJob> { .Some(move job) }
+    fn take(_lane: u64) -> Option<LaterDone> { .None }
+    fn lost(_lane: u64) -> bool { false }
+    fn stop(_router_id: u64) {}
+}
+
+priv struct LaterWork { asks: std.sync.Channel<LaterJob>, answers: std.sync.Sink<LaterDone>, wake: u64 }
+priv struct LaterThread { thread: std.sys.Thread<()>, asks: std.sync.Sink<LaterJob>, answers: std.sync.Channel<LaterDone> }
+priv struct LaterDesk { lanes: Vec<LaterThread> }
+
+priv layer PluginLaterOn(desk: LaterDesk): PluginLater needs { ScriptImage } {
+    fn stop(router_id: u64) { ScriptImage.app_stop(router_id) }
+    fn give(lane: u64, move job: LaterJob) -> Option<LaterJob> {
+        let lanes = desk.lanes.view_linear()
+        if lane >= lanes.len || std.sys.Thread.is_finished(lanes[lane].thread) { return .Some(move job) }
+        match lanes[lane].asks.try_send(move job) {
+            .Ok(_) => .None
+            .Err(.Full { item }) => .Some(move item)
+            .Err(.Closed { item }) => .Some(move item)
+        }
+    }
+    fn take(lane: u64) -> Option<LaterDone> {
+        let lanes = desk.lanes.view_linear()
+        if lane >= lanes.len { return .None }
+        lanes[lane].answers.try_recv().ok()
+    }
+    fn lost(lane: u64) -> bool {
+        let lanes = desk.lanes.view_linear()
+        lane >= lanes.len || std.sys.Thread.is_finished(lanes[lane].thread)
+    }
+}
+
+priv fn plugin_later_work(move work: LaterWork) needs { ScriptImage, LoopWake } {
+    let LaterWork { asks, answers, wake } = move work
+    loop {
+        let job = asks.recv() ?? break ()
+        let reply = match job.app { .Some(app) => plugin_app_call(job.router_id, app), .None => plugin_folder_call(job.place, job.request) }
+        // The loop is gone: nobody wants this answer.
+        if answers.try_send(LaterDone { router_id: job.router_id, reply }) is .Err { break () }
+        if wake != 0 { let _ = LoopWake.post(wake, 0, 0, 0, 0) }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+/// The desk of a live loop; without threads (a demo, or none could start) requests run on the calling thread.
+priv fn plugin_later_desk(live: bool, wake: u64) -> LaterDesk needs { std.sys.Threads, ScriptImage, LoopWake } {
+    let lanes = Vec.new_linear<LaterThread>()
+    ScriptImage.app_stop(0)
+    for _ in 0..(if live { LATER_LANES } else { 0 }) {
+        let asks = std.sync.Channel.new<LaterJob>(1)
+        let answers = std.sync.Channel.new<LaterDone>(1)
+        let sender = asks.sink()
+        let back = answers.sink()
+        match std.sys.Thread.spawn(LaterWork { asks: move asks, answers: move back, wake }, plugin_later_work) {
+            .Ok(thread) => lanes.push_linear(LaterThread { thread: move thread, asks: move sender, answers: move answers })
+            .Err(e) => {
+                let LaterWork { asks: a, answers: s, .. } = move e.arg
+                std.sync.Channel.release(move a)
+                std.sync.Sink.release(move s)
+                std.sync.Sink.release(move sender)
+                std.sync.Channel.release(move answers)
+                break
+            }
+        }
+    }
+    LaterDesk { lanes: move lanes }
+}
+
+/// Quit ends a script for an app and never waits long for a disk: a lane still out after LATER_QUIT_WAIT_NS goes to
+/// `left`, which the end of the process takes. That leaves no script behind (`app_stop` also holds for one not begun)
+/// and no half file: a write fills a file of its own name first (folder_native_put).
+priv fn plugin_later_desk_close(move desk: LaterDesk, st: LauncherState, mut left: Vec<std.sys.Thread<()>>) needs { ScriptImage, std.sys.Clock } {
+    ScriptImage.app_stop(std.u64.MAX)
+    let until = std.sys.Clock.now() + LATER_QUIT_WAIT_NS
+    let i: u64 = 0
+    for lane in move desk.lanes {
+        let LaterThread { thread, asks, answers } = move lane
+        std.sync.Sink.release(move asks)
+        std.sync.Channel.release(move answers)
+        let out = st.live.plugin_root.later[i].out
+        // A read changes nothing, and who was told already had his 15 seconds.
+        let waits = out is .Some(o) && !o.told && !(o.kind is .Read)
+        while waits && !std.sys.Thread.is_finished(thread) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+        if out is .None || std.sys.Thread.is_finished(thread) { std.sys.Thread.join(move thread) } else { left.push_linear(move thread) }
+        i += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn later_lane(request: plugin.Request) -> u64 { if request is .AppScript { .. } { LATER_APPS } else { 0 } }
+
+priv fn later_kind(request: plugin.Request) -> LaterKind {
+    if request is .AppScript { .. } { .App } else if plugin.host.writes_file(request) { .Write } else { .Read }
+}
+priv fn later_right(kind: LaterKind) -> plugin.Right { if kind is .App { .Apps } else { .Folders } }
+priv fn later_what(kind: LaterKind) -> str { match kind { .Read => "read folders", .Write => "change folders", .App => "apps" } }
+priv fn later_late(kind: LaterKind) -> str {
+    match kind {
+        .Read => "the disk did not answer in time"
+        .Write => "the disk did not answer in time: the file may still be written"
+        .App => "the app did not answer in time: what was asked may still happen"
+    }
+}
+
+/// Nobody looks at this copy. A background run and a command without a screen have no person to wait for.
+@budget(max_heap_allocs: 0)
+priv fn later_away(st: LauncherState, copy: PluginCopy) -> bool {
+    match copy {
+        .Active => st.live.plugin.suspended && !st.live.plugin.no_view
+        // Rows of the main list: on every other screen nobody sees them.
+        .Inline(_) | .Widget(_) => !st.visible || !(st.mode is .Root)
+        .Hook(_) | .Background(_) | .Run(_) => false
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn later_refuses(st: LauncherState, copy: PluginCopy) -> bool {
+    later_away(st, copy) || (copy is .Active && st.live.plugin.no_view && st.live.plugin.later_asked >= LATER_UNSEEN_ASKS)
+        || (copy is .Run(i) && st.live.plugin_root.bg_plugins[i].later_asked >= LATER_UNSEEN_ASKS)
+}
+
+/// The copy that waits for this request, if it is still there.
+@budget(max_heap_allocs: 0)
+priv fn later_copy(st: LauncherState, router_id: u64) -> Option<PluginCopy> {
+    let .Some(.Plugin { instance_id, .. }) = HttpRouter.find(st.live.http, router_id) else { return .None }
+    plugin_copy_find(st, instance_id)
+}
+
+priv fn later_moved(pr: PluginRootState, turn: u64) -> u64 {
+    for (t, bytes) in pr.later_bytes { if t == turn { return bytes } }
+    0
+}
+
+/// The one counter of the bytes a turn moved.
+priv fn later_charge(mut pr: PluginRootState, turn: u64, bytes: u64) {
+    for i in 0..pr.later_bytes.len() { if pr.later_bytes[i].0 == turn { pr.later_bytes[i].1 += bytes; return () } }
+    pr.later_bytes.push((turn, bytes))
+}
+
+/// Carries out the effect `Later`: the request waits for its lane; closing the copy forgets it, as an HTTP request.
+/// `turn` is 0 for the first request of a turn and holds the turn's number afterwards.
+priv fn plugin_later_send(mut http: HttpRouter, mut pr: PluginRootState, instance_id: u64, mut map: Vec<(u64, u64)>, ask: plugin.host.OutboundLater, mut turn: u64, now_ns: u64) {
+    let router_id = HttpRouter.alloc_id(mut http)
+    HttpRouter.register(mut http, router_id, HttpOwner.Plugin { instance_id, plugin_req_id: ask.req_id.raw })
+    map.push((router_id, ask.req_id.raw))
+    if turn == 0 { turn = router_id }
+    if ask.request is .FolderSave { data, .. } | .FolderChange { data, .. } {
+        if later_moved(pr, turn) >= LATER_TURN_BYTES {
+            pr.later_held.push(LaterHeld { router_id, kind: .Write, reply: shared_error(.RateLimited, FOLDER_TOO_MUCH), ran: false })
+            return ()
+        }
+        later_charge(mut pr, turn, data.len())
+    }
+    pr.later[later_lane(ask.request)].waiting.push(LaterAsk { router_id, request: ask.request.clone(), asked_ns: now_ns, turn })
+}
+
+/// The person leaves this copy: its script for an app ends, and those that wait are dropped and never start.
+priv fn plugin_later_leave(mut st: LauncherState, instance_id: u64) needs { PluginLater } {
+    if instance_id == 0 { return () }
+    if st.live.plugin_root.later[LATER_APPS].out is .Some(out) && later_owner(st, out.router_id) == instance_id { PluginLater.stop(out.router_id) }
+    let asks = std.mem.replace(mut st.live.plugin_root.later[LATER_APPS].waiting, [])
+    for ask in asks {
+        if later_owner(st, ask.router_id) != instance_id { st.live.plugin_root.later[LATER_APPS].waiting.push(ask.clone()); continue }
+        st.live.plugin_root.later_held.push(LaterHeld { router_id: ask.router_id, kind: .App, reply: shared_error(.Io, "the person left: nothing was done"), ran: false })
+    }
+}
+
+/// A row has no moment of leaving of its own, so it is asked here: its scripts end once the main list is not on screen.
+priv fn later_rows_leave(mut st: LauncherState) needs { PluginLater } {
+    let gone: Vec<u64> = []
+    let lane = st.live.plugin_root.later[LATER_APPS]
+    if lane.out is .Some(out) && later_copy(st, out.router_id) is .Some(copy) && !(copy is .Active) && later_away(st, copy) { gone.push(later_owner(st, out.router_id)) }
+    for ask in lane.waiting { if later_copy(st, ask.router_id) is .Some(copy) && !(copy is .Active) && later_away(st, copy) { gone.push(later_owner(st, ask.router_id)) } }
+    for id in gone { plugin_later_leave(mut st, id) }
+}
+
+priv fn later_owner(st: LauncherState, router_id: u64) -> u64 {
+    if HttpRouter.find(st.live.http, router_id) is .Some(.Plugin { instance_id, .. }) { instance_id } else { 0 }
+}
+
+/// Its copy when it is still there and still approved. `Err` when the approval is gone.
+priv fn later_authority(st: LauncherState, router_id: u64, right: plugin.Right) -> Option<Result<PluginAuthority, str>> needs { Extensions } {
+    let .Some(.Plugin { instance_id, .. }) = HttpRouter.find(st.live.http, router_id) else { return .None }
+    let auth = plugin_current_authority(st, instance_id) ?? return .Some(.Err(""))
+    let slug = auth.pack.slug
+    if !OverrideStore.ext_allows(st.overrides, "ext:$slug/${auth.command}") || !plugin_authorized(st.home, auth, right) { return .Some(.Err(slug.clone())) }
+    .Some(.Ok(auth))
+}
+
+/// Keeps the answer when nobody looks at its copy. False: tell it now.
+priv fn later_hold(mut st: LauncherState, router_id: u64, kind: LaterKind, reply: plugin.HostReply, ran: bool) -> bool {
+    let copy = later_copy(st, router_id) ?? return false
+    if !later_away(st, copy) { return false }
+    st.live.plugin_root.later_held.push(LaterHeld { router_id, kind, reply: reply.clone(), ran })
+    true
+}
+
+/// Answers whose person is back are told; those of a closed copy are gone.
+priv fn later_release(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.later_held.is_empty() { return () }
+    let held = std.mem.replace(mut st.live.plugin_root.later_held, [])
+    for h in held {
+        // Still away: both put it back.
+        if h.ran { later_land(mut st, host, h.router_id, h.kind, h.reply, now_ns) } else { later_answer(mut st, host, h.router_id, h.reply, now_ns) }
+    }
+}
+
+/// Hands an answer to the copy that asked.
+priv fn later_answer(mut st: LauncherState, host: HostHandle, router_id: u64, reply: plugin.HostReply, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if later_hold(mut st, router_id, .Read, reply, false) { return () }
+    let .Some(.Plugin { instance_id, plugin_req_id }) = HttpRouter.take(mut st.live.http, router_id) else { return () }
+    app_plugin_on_http(mut st, host, instance_id, plugin_req_id, HttpEvent { kind: .Response, answer: .Some(reply.clone()) }, now_ns)
+}
+
+/// The answer of a request that ran: nothing of it is told when the approval went meanwhile.
+priv fn later_land(mut st: LauncherState, host: HostHandle, router_id: u64, kind: LaterKind, reply: plugin.HostReply, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if later_hold(mut st, router_id, kind, reply, true) { return () }
+    let what = later_what(kind)
+    match later_authority(st, router_id, later_right(kind)) {
+        .None => ()
+        .Some(.Err(slug)) => {
+            if !slug.is_empty() { plugin_used_refused(mut st, slug, what) }
+            later_answer(mut st, host, router_id, plugin_refusal(.Denied), now_ns)
+        }
+        .Some(.Ok(auth)) => {
+            if reply is .Err(e) && e.kind is .Denied { plugin_used_refused(mut st, auth.pack.slug, what) }
+            later_answer(mut st, host, router_id, reply, now_ns)
+        }
+    }
+}
+
+/// Once per tick, also in a pumped frame: answers that came, requests whose time is over, then the next one goes out.
+priv fn app_plugin_later_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    later_rows_leave(mut st)
+    later_release(mut st, host, now_ns)
+    for lane in 0..LATER_LANES {
+        if st.live.plugin_root.later[lane].out is .None && st.live.plugin_root.later[lane].waiting.is_empty() { continue }
+        later_lane_tick(mut st, host, lane, now_ns)
+    }
+    if !st.live.plugin_root.later_bytes.is_empty() { later_forget_turns(mut st.live.plugin_root, st.live.plugin.later_turn) }
+}
+
+/// A turn is over when none of its requests is left. `script`: the run of the open script, which may ask again.
+priv fn later_forget_turns(mut pr: PluginRootState, script: u64) {
+    let alive: Vec<u64> = [script]
+    for lane in pr.later {
+        if lane.out is .Some(out) { alive.push(out.turn) }
+        for ask in lane.waiting { alive.push(ask.turn) }
+    }
+    pr.later_bytes.retain(|t: (u64, u64)| -> bool { alive.contains(t.0) })
+}
+
+priv fn later_lane_tick(mut st: LauncherState, host: HostHandle, lane: u64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.later[lane].out is .Some(out) {
+        if PluginLater.take(lane) is .Some(done) {
+            st.live.plugin_root.later[lane].out = .None
+            if done.reply is .Bytes(data) { later_charge(mut st.live.plugin_root, out.turn, data.len()) }
+            later_land(mut st, host, done.router_id, out.kind, done.reply, now_ns)
+        } else if PluginLater.lost(lane) {
+            st.live.plugin_root.later[lane].out = .None
+            later_answer(mut st, host, out.router_id, shared_error(.Io, later_late(out.kind)), now_ns)
+        } else if lane == LATER_APPS && HttpRouter.find(st.live.http, out.router_id) is .None {
+            PluginLater.stop(out.router_id)
+        } else if !out.told && now_ns >= out.asked_ns + LATER_LIMIT_NS[lane] {
+            st.live.plugin_root.later[lane].out = .Some(LaterOut { router_id: out.router_id, since_ns: out.since_ns, asked_ns: out.asked_ns, kind: out.kind, turn: out.turn, told: true })
+            later_answer(mut st, host, out.router_id, shared_error(.Timeout, later_late(out.kind)), now_ns)
+        }
+    }
+    // Behind a disk that hangs nothing is begun: these were not carried out.
+    let late: Vec<u64> = []
+    for ask in st.live.plugin_root.later[lane].waiting { if now_ns >= ask.asked_ns + LATER_LIMIT_NS[lane] { late.push(ask.router_id) } }
+    if !late.is_empty() {
+        st.live.plugin_root.later[lane].waiting.retain(|a: LaterAsk| -> bool { !late.contains(a.router_id) })
+        for id in late { later_answer(mut st, host, id, shared_error(.Timeout, "another request took too long: nothing was done"), now_ns) }
+    }
+    while st.live.plugin_root.later[lane].out is .None && !st.live.plugin_root.later[lane].waiting.is_empty() {
+        // The oldest has the smallest number.
+        let first: u64 = 0
+        for i in 0..st.live.plugin_root.later[lane].waiting.len() {
+            if st.live.plugin_root.later[lane].waiting[i].router_id < st.live.plugin_root.later[lane].waiting[first].router_id { first = i }
+        }
+        let ask = st.live.plugin_root.later[lane].waiting.swap_remove(first) ?? break
+        let kind = later_kind(ask.request)
+        if kind is .Read && later_moved(st.live.plugin_root, ask.turn) >= LATER_TURN_BYTES {
+            later_answer(mut st, host, ask.router_id, shared_error(.RateLimited, FOLDER_TOO_MUCH), now_ns)
+            continue
+        }
+        let auth = match later_authority(st, ask.router_id, ask.request.right()) {
+            .None => continue
+            .Some(.Err(slug)) => {
+                if !slug.is_empty() { plugin_used_refused(mut st, slug, later_what(kind)) }
+                later_answer(mut st, host, ask.router_id, plugin_refusal(.Denied), now_ns)
+                continue
+            }
+            .Some(.Ok(a)) => a
+        }
+        let app: Option<AppJob> = .None
+        if ask.request is .AppScript { app: name, script } {
+            app = plugin_app_job(auth.review, auth.pack.wasm_grants, name, script)
+            if app is .None { later_answer(mut st, host, ask.router_id, plugin_refusal(.NotFound), now_ns); continue }
+        }
+        let place = plugin_folder_place(st.home, auth, ask.request)
+        match PluginLater.give(lane, LaterJob { router_id: ask.router_id, place, request: ask.request.clone(), app: move app }) {
+            .None => st.live.plugin_root.later[lane].out = .Some(LaterOut { router_id: ask.router_id, since_ns: now_ns, asked_ns: ask.asked_ns, kind, turn: ask.turn })
+            .Some(job) => {
+                // Without the workers no app is told anything: a script could hold the keys.
+                let reply = if kind is .App { shared_error(.Io, "apps can be told something only by the running Keystack") } else { Extensions.folder(job.place, job.request) }
+                if reply is .Bytes(data) { later_charge(mut st.live.plugin_root, ask.turn, data.len()) }
+                later_land(mut st, host, job.router_id, kind, reply, now_ns)
+            }
+        }
+    }
+}
+
+/// Soon while an answer is due, seldom while a disk hangs, never without a request.
+@budget(max_heap_allocs: 0)
+priv fn plugin_later_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    let pr = st.live.plugin_root
+    let wait: Option<u64> = .None
+    // An answer nobody can hear yet wakes nothing.
+    for h in pr.later_held { if !(later_copy(st, h.router_id) is .Some(c) && later_away(st, c)) { wait = .Some(0) } }
+    for i in 0..pr.later.len() {
+        let next: Option<u64> = match pr.later[i].out {
+            .Some(out) => .Some(if now_ns >= out.since_ns + LATER_SLOW_NS { 250 } else { PLUGIN_TURN_POLL_MS })
+            .None => if pr.later[i].waiting.is_empty() { .None } else { .Some(0) }
+        }
+        wait = plugin_min_wait_ms(wait, next)
+    }
+    wait
+}

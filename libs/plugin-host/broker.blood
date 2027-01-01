@@ -1,0 +1,102 @@
+/// What a guest may ask the launcher to answer from its own state, and the rows it hands back.
+namespace plugin.host
+
+/// Implement with trusted launcher state, never data selected by the guest.
+pub service Broker {
+    fn call(request: plugin.Request) -> plugin.HostReply
+}
+
+pub layer Broker.Offline: Broker {
+    fn call(_request: plugin.Request) -> plugin.HostReply { err_reply(.Denied, "launcher service unavailable") }
+}
+
+priv layer DriverBroker: Broker {
+    fn call(request: plugin.Request) -> plugin.HostReply {
+        match request {
+            .Run { .. } => .Ok,
+            .Notification { .. } => .Ok,
+            .AskAi { .. } => .Ok,
+            .StartCommand { .. } => .Ok,
+            .Ranked { .. } => .Ok,
+            .Fallback { .. } => .Ok,
+            .Pick { .. } => .Ok,
+            .ReadChoice { .. } => .Bytes([1u8]),
+            .SnippetRead { .. } => .OptText(.Some("demo snippet")),
+            .SnippetAdd { .. } => .Ok,
+            .FolderList { .. } | .FolderRead { .. } | .FolderSave { .. } | .FolderChange { .. } | .AppScript { .. } => later_reply(),
+        }
+    }
+}
+
+priv fn broker_call(inst: ScriptHost, request: plugin.Request, gesture: bool, turn: TurnInput = TurnInput { now_ms: 0, mono_ms: 0 }) -> plugin.HostReply needs { Broker } {
+    if !inst.grants.allows(request.right()) { return err_reply(.Denied, "extension capability not granted") }
+    match request {
+        .Run { program, args } => {
+            if !gesture || !(plugin.program_valid(program) || plugin.tool_name_valid(program)) { return err_reply(.Denied, "program requires an approved path and gesture") }
+            if !inst.grants.runs(program) { return err_reply(.Denied, "program is not listed") }
+            for arg in args {
+                for i in 0..arg.len() { if arg.byte(i) == 0 { return err_reply(.InvalidInput, "invalid argument") } }
+            }
+        },
+        .Notification { message } => {
+            let clean = plugin.sanitize_text(message, false)
+            if clean.is_empty() { return err_reply(.InvalidInput, "empty notification") }
+            return Broker.call(.Notification { message: move clean })
+        },
+        .AskAi { question } => {
+            if !gesture { return err_reply(.Denied, "AI requires a user gesture") }
+            if std.text.trim(question).is_empty() { return err_reply(.InvalidInput, "empty question") }
+        },
+        .StartCommand { name } => {
+            if !gesture { return err_reply(.Denied, "starting a command requires a user gesture") }
+            if name.is_empty() || plugin.sanitize_text(name, false) != name { return err_reply(.InvalidInput, "invalid command name") }
+        },
+        .Ranked { items } => return publish_results(items, false),
+        .Fallback { items } => return publish_results(items, true),
+        .Pick { setting } => {
+            if !gesture { return err_reply(.Denied, "picker requires a user gesture") }
+            let declared = for spec in inst.grants.settings {
+                if spec.name == setting && (spec.kind is .File | .Folder) && (spec.command.is_empty() || spec.command == turn.command_scope) { break true }
+            } else { false }
+            if !declared { return err_reply(.Denied, "expected a declared file or folder setting") }
+        },
+        .ReadChoice { handle } => {
+            let allowed = for approved in turn.approved_choices { if approved == handle { break true } } else { false }
+            if !allowed || handle == 0 { return err_reply(.Denied, "file or folder choice is not active") }
+            let result = Broker.call(request)
+            if plugin.encode_host_reply(result).len() > plugin.MAX_PAYLOAD_BYTES { return err_reply(.Quota, "choice exceeds payload limit") }
+            return result
+        },
+        .SnippetRead { keyword } => {
+            if keyword.is_empty() { return err_reply(.InvalidInput, "missing snippet keyword") }
+        },
+        .FolderList { .. } | .FolderRead { .. } | .FolderSave { .. } | .FolderChange { .. } => {
+            if !gesture && (request is .FolderSave { .. } | .FolderChange { .. }) { return err_reply(.Denied, "writing a file requires a user gesture") }
+            if plugin.folder_refusal(inst.grants, request) is .Some(err) { return .Err(err.clone()) }
+        },
+        .AppScript { app, script } => {
+            if !gesture { return err_reply(.Denied, "telling an app something requires a user gesture") }
+            if plugin.app_refusal(inst.grants, app, script) is .Some(err) { return .Err(err.clone()) }
+        },
+        .SnippetAdd { name, content, .. } => {
+            if !gesture { return err_reply(.Denied, "adding snippets requires a user gesture") }
+            if name.is_empty() || content.is_empty() { return err_reply(.InvalidInput, "missing snippet name or content") }
+        },
+    }
+    Broker.call(request)
+}
+
+/// Mirrors PLUGIN_INLINE_MAX_PER_PROVIDER; launcher enforces the aggregate limit.
+priv const RESULTS_PER_PROVIDER: u64 = 5
+
+priv fn publish_results(items: Vec<plugin.ListItem>, fallback: bool) -> plugin.HostReply needs { Broker } {
+    if items.len() > RESULTS_PER_PROVIDER { return err_reply(.Quota, "too many search results") }
+    let clean = plugin.sanitize_view(.Inline(plugin.InlineView { items: items.clone() }))
+    let .Inline(view) = clean else { return err_reply(.InvalidInput, "expected inline results") }
+    let keys: Map<str, bool> = Map.new()
+    for item in view.items {
+        if item.id.is_empty() || item.title.is_empty() || keys.contains(item.id) { return err_reply(.InvalidInput, "invalid search result") }
+        keys.insert(item.id.clone(), true)
+    }
+    if fallback { Broker.call(.Fallback { items: view.items }) } else { Broker.call(.Ranked { items: view.items }) }
+}

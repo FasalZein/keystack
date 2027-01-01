@@ -1,0 +1,115 @@
+/// Lengths of time: sums of them, the time between two clocks in two zones, and ages.
+namespace switchblade
+
+priv fn dt_duration_scale(name: str) -> Option<(f64, str)> {
+    match name {
+        "s" | "sec" | "secs" | "second" | "seconds" => .Some((1.0, "s")),
+        "m" | "min" | "mins" | "minute" | "minutes" => .Some((60.0, "min")),
+        "h" | "hr" | "hrs" | "hour" | "hours" => .Some((3600.0, "hr")),
+        "d" | "day" | "days" => .Some((86400.0, "d")),
+        _ => .None,
+    }
+}
+
+/// Require a time context before interpreting m as minutes instead of metres.
+priv fn dt_eval_duration(q: str) -> Option<DateTimeAnswer> {
+    let at: u64 = 0
+    let count: u64 = 0
+    let seconds: f64 = 0.0
+    let subtract = false
+    let playback = false
+    let time_context = false
+    while at < q.len() {
+        let n = conv_parse_number(q, at) ?? return .None
+        if n.value < 0.0 || n.value > 1000000000.0 { return .None }
+        let unit = skip_spaces(q, n.end)
+        let end = unit
+        while end < q.len() && std.text.is_ascii_alpha(q.byte(end)) { end = end + 1 }
+        let name = q[unit..end]
+        let (scale, _) = dt_duration_scale(name) ?? return .None
+        if name != "m" { time_context = true }
+        let value = n.value * scale
+        seconds = if subtract { seconds - value } else { seconds + value }
+        count = count + 1
+        if end == q.len() { break () }
+        let video = dt_starts_ci(q, end, " video at ")
+        if dt_starts_ci(q, end, " at ") || video {
+            let speed = conv_parse_number(q, if video { end + 10 } else { end + 4 }) ?? return .None
+            let suffix = q[speed.end..q.len()]
+            if (suffix != "x" && suffix != "x speed") || speed.value <= 0.0 { return .None }
+            seconds = seconds / speed.value
+            playback = true
+            break ()
+        }
+        if dt_starts_ci(q, end, " in ") || dt_starts_ci(q, end, " to ") {
+            if count < 2 || !time_context || seconds < 0.0 { return .None }
+            let (factor, label) = dt_duration_scale(q[end + 4..q.len()]) ?? return .None
+            let copy_text = conv_format(seconds / factor)
+            return .Some(DateTimeAnswer { title: "$copy_text $label", subtitle: q.clone(), copy_text, category: "Duration" })
+        }
+        at = skip_spaces(q, end)
+        if dt_starts_ci(q, at, "and ") { at = at + 4 }
+        else if at < q.len() && (q.byte(at) == '+' || q.byte(at) == '-') {
+            subtract = q.byte(at) == '-'
+            at = skip_spaces(q, at + 1)
+        }
+        if at >= q.len() || !dt_digit(q.byte(at)) { return .None }
+    }
+    if !time_context || (!playback && count < 2) || !is_finite_f64(seconds) || seconds < 0.0 || seconds > 100000000000000.0 { return .None }
+    let whole = trunc_f64(seconds).to_i64()
+    let remainder = seconds - (whole / 60 * 60).to_f64()
+    let hm = dt_duration_hm(whole)
+    let title = if remainder == 0.0 { hm.clone() } else if whole < 60 { "${conv_format(remainder)}s" } else { "$hm ${conv_format(remainder)}s" }
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: q.clone(), copy_text: title, category: "Duration" })
+}
+
+/// A source wall time in a DST gap or repeated hour has no unique answer.
+/// Test both candidate offsets using the same transition rules as the clock.
+priv fn dt_unique_instant(zone: DtZone, day: i64, minutes: i64) -> Option<i64> {
+    let wall = day * DT_DAY_S + minutes * 60
+    let std_at = wall - zone.std_offset_s
+    let first = dt_offset_at(zone, std_at) == zone.std_offset_s
+    let second = dt_offset_at(zone, std_at - 3600) == zone.std_offset_s + 3600
+    if first == second { return .None }
+    .Some(if first { std_at } else { std_at - 3600 })
+}
+
+priv fn dt_range_clock(zone: DtZonePair, day: i64, minutes: i64, fmt: LocaleFormat) -> Option<str> {
+    let at = dt_unique_instant(zone.from, day, minutes) ?? return .None
+    let target = at + dt_offset_at(zone.to, at)
+    let delta = dt_floor_div(target, DT_DAY_S) - day
+    let suffix = if delta > 0 { " +${delta}d" } else if delta < 0 { " ${delta}d" } else { "" }
+    .Some("${dt_clock_in(dt_floor_mod(target, DT_DAY_S) / 60, fmt)}$suffix")
+}
+
+/// From today's source clock to the next occurrence of the destination
+/// clock, which may be tomorrow there. Resolve both offsets at their instants.
+priv fn dt_zoned_duration(q: str, start: DtClock, now_s: i64) -> Option<DateTimeAnswer> {
+    let sep = std.text.find_sub_in(q, start.end, q.len(), " to ") ?? std.text.find_sub_in(q, start.end, q.len(), " and ") ?? return .None
+    let from = dt_zone(std.text.trim(q[start.end..sep])) ?? return .None
+    let skip: u64 = if dt_starts_ci(q, sep, " to ") { 4 } else { 5 }
+    let tail = q[sep + skip..q.len()]
+    let end = dt_parse_clock(tail) ?? return .None
+    let to = dt_zone(std.text.trim(tail[end.end..tail.len()])) ?? return .None
+    let day = dt_floor_div(now_s + dt_offset_at(from, now_s), DT_DAY_S)
+    let a = dt_unique_instant(from, day, start.minutes) ?? return .None
+    let there = dt_floor_div(a + dt_offset_at(to, a), DT_DAY_S)
+    let b = dt_unique_instant(to, there, end.minutes) ?? return .None
+    if b < a { b = dt_unique_instant(to, there + 1, end.minutes) ?? return .None }
+    let title = dt_duration_hm(b - a)
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: q.clone(), copy_text: title, category: "Duration" })
+}
+
+priv fn dt_age(q: str, today: i64) -> Option<DateTimeAnswer> {
+    let birth = dt_suffix(q, "age of ") ?? dt_suffix(q, "age ") ?? dt_suffix(q, "how old am i if i was born on ") ?? dt_suffix(q, "how old if born ") ?? return .None
+    // Never guess the year or day of birth from a partial date.
+    if dt_parse_iso_date(birth) is .None {
+        let words = dt_split_words(birth)
+        if words.len() < 3 || dt_parse_year4(words[words.len() - 1]) is .None { return .None }
+    }
+    let (day, _) = dt_parse_date_expr(birth, today, DtYearBias.Current) ?? return .None
+    if day > today { return .None }
+    let (years, _, _) = dt_calendar_parts(day, today)
+    let title = dt_plural(years, "year", "years")
+    .Some(DateTimeAnswer { title: title.clone(), subtitle: dt_calendar_span_text(day, today), copy_text: title, category: "Age" })
+}

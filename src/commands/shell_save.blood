@@ -1,0 +1,341 @@
+/// `> command` beyond the run in the window: "Run in Terminal" hands exactly the shown text to the
+/// person's terminal app, and "Save as Command" keeps it as one of the person's script commands.
+/// Both pass the same gate as the run: only the person's own key in the Keystack window.
+namespace switchblade
+
+/// Said for a command that holds a line break: the field shows one line, so only one line goes on.
+priv const SHELL_ONE_LINE: str = "Only one-line commands can go to a terminal or be saved"
+
+/// The Root row that takes the name of a command being saved (Return on it saves).
+priv const SHELL_SAVE_LABEL: str = "Save Command"
+
+/// The Cmd K items "Run in Terminal" and "Save as Command" start from the person's own key or a
+/// host mouse press in the window (app_dispatch_event marks it); the `>` row itself keeps Return only.
+priv fn shell_menu_person(vs: LauncherViewState) -> bool { vs.launcher_key || vs.launcher_press }
+
+/// How long a password-looking command waits for its second Return before asking again.
+priv const SHELL_SAVE_CONFIRM_NS: u64 = 30_000_000_000
+
+/// True when `text` holds a byte that would end a line or a header (line breaks, NUL and other
+/// control bytes except tab).
+priv fn shell_has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < ' ' && b != '\t') || b == 127 { return true }
+    }
+    false
+}
+
+/// `text` in single quotes for sh.
+priv fn shell_sh_quote(text: str) -> str { "'${std.text.replace(text, "'", "'\\''")}'" }
+
+/// sh text that holds `cmd` as data and runs it the way the `>` row does (`<program> -l -c <line>`):
+/// the line sits in a quoted here-document behind one `>` (so it never equals the end mark, never
+/// reads as a script header and is never parsed as script text), and `>` is cut off again.
+/// `then_shell`: the terminal stays with a login shell afterwards; otherwise the script ends with it.
+priv fn shell_sh_line(program: str, cmd: str, then_shell: bool) -> str {
+    let d = "$"
+    let prog = shell_sh_quote(program)
+    let line = "\"${d}{ks_line#?}\""
+    let run = if then_shell { "${prog} -l -c ${line}\nexec ${prog} -l\n" } else { "exec ${prog} -l -c ${line}\n" }
+    "IFS= read -r ks_line <<'KS_LINE_END'\n>${cmd}\nKS_LINE_END\n${run}"
+}
+
+/// PowerShell text that holds `cmd` as data (base64 of its UTF-8) and runs it the way the `>` row
+/// does, in its own `powershell.exe -NoProfile` (-EncodedCommand, so no quoting can change it).
+priv fn shell_ps_line(cmd: str) -> str {
+    let d = "$"
+    let b64 = ""
+    std.enc.push_base64(mut b64, cmd, cmd.len(), std.enc.Base64.Standard)
+    "${d}ksLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'))\r\npowershell.exe -NoProfile -EncodedCommand ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(${d}ksLine)))\r\n"
+}
+
+/// The script that a terminal runs for `cmd`: macOS and Linux an sh script that first removes
+/// itself, goes home, runs the line as the `>` row does and then stays in a login shell; Windows a
+/// PowerShell file that removes itself, goes home and runs the line (the window stays with -NoExit).
+priv fn shell_terminal_script(platform: Platform, program: str, cmd: str) -> Option<str> {
+    if shell_has_control(cmd) || std.text.trim(cmd).len() == 0 { return .None }
+    let d = "$"
+    if platform.is_windows() {
+        return .Some("Remove-Item -LiteralPath ${d}PSCommandPath -ErrorAction SilentlyContinue\r\nSet-Location -LiteralPath ${d}HOME\r\n${shell_ps_line(cmd)}")
+    }
+    .Some("#!/bin/sh\nrm -f -- \"${d}0\"\ncd -- \"${d}HOME\" 2>/dev/null\n${shell_sh_line(program, cmd, true)}")
+}
+
+/// How long a terminal has to start its script (the script removes itself first), and how often
+/// the frames look whether it did.
+priv const SHELL_TERM_START_NS: u64 = 5_000_000_000
+priv const SHELL_TERM_POLL_NS: u64 = 100_000_000
+
+/// A Run in Terminal file waiting for its terminal: gone by `until_ns` means started.
+priv struct ShellTermWait {
+    path: str
+    until_ns: u64
+}
+
+/// What one look at the waiting terminal files found.
+@derive(Copy)
+priv struct ShellTermLook {
+    started: u64 = 0
+    failed: u64 = 0
+}
+
+/// At most every SHELL_TERM_POLL_NS: a waiting file that is gone was started; one still there at its
+/// deadline is removed (its terminal never ran it). Plain file checks, no process; nothing to do
+/// when nothing waits.
+priv fn shell_term_look(mut st: LauncherState, now_ns: u64) -> ShellTermLook needs { AppServices, std.sys.Fs } {
+    let look = ShellTermLook {}
+    if st.shell.term_waits.len() == 0 || now_ns < st.shell.term_check_ns { return look }
+    st.shell.term_check_ns = now_ns + SHELL_TERM_POLL_NS
+    let keep: Vec<ShellTermWait> = []
+    for w in move std.mem.replace(mut st.shell.term_waits, []) {
+        if !(std.sys.Fs.exists(w.path) ?? false) {
+            look.started = look.started + 1
+        } else if now_ns >= w.until_ns {
+            Store.unlink(w.path)
+            look.failed = look.failed + 1
+        } else {
+            keep.push(move w)
+        }
+    }
+    st.shell.term_waits = keep
+    look
+}
+
+/// The frame part of Run in Terminal: success hides the panel (the terminal is in front), a
+/// terminal that never started the script is said in plain words.
+priv fn shell_term_frame(host: HostHandle, mut st: LauncherState, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let look = shell_term_look(mut st, now_ns)
+    if look.failed > 0 { return app_fail_toast(mut st, "The terminal didn't start the command", now_ns) }
+    if look.started > 0 {
+        app_say(mut st, "Opened in the terminal", now_ns)
+        if st.visible {
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+        }
+    }
+}
+
+/// The loop wakes for the next look while a terminal file waits, also with the panel hidden.
+priv fn shell_term_wait_ms(st: LauncherState, base: u64, now_ns: u64) -> u64 {
+    if st.shell.term_waits.len() == 0 { return base }
+    let d = if now_ns >= st.shell.term_check_ns { 1 } else { (st.shell.term_check_ns - now_ns + 999_999) / 1_000_000 }
+    std.num.min(base, d)
+}
+
+/// Removes `run-*` files older than ten minutes from the terminal folder `dir`.
+priv fn shell_terminal_sweep_launch(platform: Platform, dir: str) -> ShellLaunch {
+    let d = "$"
+    if platform.is_windows() {
+        let p = std.text.replace(dir, "'", "''")
+        return ShellLaunch { program: "powershell.exe", argv: ["-NoProfile", "-Command", "Get-ChildItem -LiteralPath '${p}' -Filter 'run-*' -File | Where-Object { ${d}_.LastWriteTime -lt (Get-Date).AddMinutes(-10) } | Remove-Item -Force"], cwd: "" }
+    }
+    ShellLaunch { program: "/usr/bin/find", argv: [dir.clone(), "-maxdepth", "1", "-type", "f", "-name", "run-*", "-mmin", "+10", "-exec", "/bin/rm", "-f", "--", "{}", "+"], cwd: "" }
+}
+
+/// Run in Terminal and app start: terminal files that no terminal started (older than ten minutes)
+/// are removed. Nothing is started when the folder is empty or missing.
+priv fn shell_terminal_sweep(platform: Platform, home: str) needs { Shell, std.sys.Fs } {
+    if home.len() == 0 { return () }
+    let dir = host_data_path(home, "shell-terminal")
+    let names = std.sys.Fs.list(dir) ?? return ()
+    if names.len() == 0 { return () }
+    let l = shell_terminal_sweep_launch(platform, dir)
+    let _ = Shell.run_process(l.program, l.argv)
+}
+
+/// The file name of a terminal script: macOS `.command` (opened by the person's terminal app),
+/// Linux `.sh`, Windows `.ps1`.
+priv fn shell_terminal_file(platform: Platform, stamp: u64) -> str {
+    let ext = match platform { .MacOS => "command", .Linux => "sh", .Windows => "ps1" }
+    "run-${stamp}.${ext}"
+}
+
+/// `sh` body that opens `$1` (an executable script) in the person's terminal: $TERMINAL first,
+/// then the same terminals Open in Terminal tries.
+priv fn shell_linux_term_script() -> str {
+    let d = "$"
+    let skip_wl = linux_skip_wayland_only_term(d)
+    "unset ARGV0 APPIMAGE APPDIR OWD; f=\"${d}1\"; [ -f \"${d}f\" ] && [ -x \"${d}f\" ] || exit 1; first=1; for t in \"${d}{TERMINAL:-}\" $LINUX_FALLBACK_TERMS; do if [ \"${d}first\" = 1 ]; then first=0; else $skip_wl; fi; [ -n \"${d}t\" ] && command -v \"${d}t\" >/dev/null 2>&1 || continue; case \"${d}{t##*/}\" in xdg-terminal-exec|foot) nohup \"${d}t\" \"${d}f\" </dev/null >/dev/null 2>&1 & ;; wezterm) nohup \"${d}t\" start -- \"${d}f\" </dev/null >/dev/null 2>&1 & ;; gnome-terminal|ptyxis) nohup \"${d}t\" -- \"${d}f\" </dev/null >/dev/null 2>&1 & ;; xfce4-terminal|mate-terminal|terminator) nohup \"${d}t\" -x \"${d}f\" </dev/null >/dev/null 2>&1 & ;; *) nohup \"${d}t\" -e \"${d}f\" </dev/null >/dev/null 2>&1 & ;; esac; exit 0; done; exit 1"
+}
+
+/// The programs that open the script at `path`, in the order to try: macOS the app the person set
+/// for `.command` files, then Terminal; Linux $TERMINAL and known terminals; Windows Terminal,
+/// then a console window.
+priv fn shell_terminal_launches(platform: Platform, path: str) -> Vec<ShellLaunch> {
+    match platform {
+        .MacOS => [
+            ShellLaunch { program: "/usr/bin/open", argv: [path.clone()], cwd: "" },
+            ShellLaunch { program: "/usr/bin/open", argv: ["-a", "Terminal", path.clone()], cwd: "" },
+        ]
+        .Linux => [ShellLaunch { program: "/bin/sh", argv: ["-c", shell_linux_term_script(), "_", path.clone()], cwd: "" }]
+        .Windows => [
+            ShellLaunch { program: "wt.exe", argv: ["new-tab", "--", "powershell.exe", "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.clone()], cwd: "" },
+            ShellLaunch { program: "cmd.exe", argv: ["/c", "start", "", "powershell.exe", "-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path.clone()], cwd: "" },
+        ]
+    }
+}
+
+/// The program the person's shell runs as (the same one the `>` row names).
+priv fn shell_program(st: LauncherState) -> str { shell_launch(st.platform, st.shell.env_shell, "", "").program }
+
+/// A private folder (0700) for files of this part, or "" when it cannot be made.
+priv fn shell_private_dir(dir: str, windows: bool) -> str needs { Shell, std.sys.Fs } {
+    if dir.len() == 0 { return "" }
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    if !(std.sys.Fs.exists(dir) ?? false) { return "" }
+    if !windows && !Shell.run_process("/bin/chmod", ["700", dir.clone()]) { return "" }
+    dir.clone()
+}
+
+/// "Run in Terminal" for `cmd` (the `>` row or the open output). Only the person's own key in the
+/// window; the shown text goes to the terminal exactly, as one line.
+priv fn app_shell_terminal(mut st: LauncherState, launcher_key: bool, host: HostHandle, cmd: str, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if !launcher_key { return app_set_toast(mut st, SHELL_KEY_ONLY, now_ns) }
+    if !shell_allowed(st.overrides.parts, st.overrides.shell_on) { return app_set_toast(mut st, "Shell commands are turned off", now_ns) }
+    let script = shell_terminal_script(st.platform, shell_program(st), cmd) ?? return app_set_toast(mut st, SHELL_ONE_LINE, now_ns)
+    let key = "\r\n${cmd}"
+    if clip_contains_secret(cmd) && (st.shell.save_confirm != key || now_ns >= st.shell.save_confirm_until) {
+        st.shell.save_confirm = key
+        st.shell.save_confirm_until = now_ns + SHELL_SAVE_CONFIRM_NS
+        return app_ask(mut st, "Looks like a password or token. Run in Terminal again to use a file that removes itself.", now_ns)
+    }
+    st.shell.save_confirm = ""
+    if !st.is_live() { return app_set_toast(mut st, "Demo: would open this command in a terminal", now_ns) }
+    let windows = st.platform.is_windows()
+    shell_terminal_sweep(st.platform, st.home)
+    let dir = shell_private_dir(host_data_path(st.home, "shell-terminal"), windows)
+    if dir.len() == 0 { return app_fail_toast(mut st, "Couldn't open a terminal", now_ns) }
+    let path = "${dir}/${shell_terminal_file(st.platform, now_ns)}"
+    if !Store.create_private(path, script) { return app_fail_toast(mut st, "Couldn't open a terminal", now_ns) }
+    if !windows && !Shell.run_process("/bin/chmod", ["700", path.clone()]) {
+        Store.unlink(path)
+        return app_fail_toast(mut st, "Couldn't open a terminal", now_ns)
+    }
+    let opened = for l in shell_terminal_launches(st.platform, path) { if Shell.run_process(l.program, l.argv) { break true } } else { false }
+    if !opened {
+        Store.unlink(path)
+        return app_fail_toast(mut st, "Couldn't open a terminal", now_ns)
+    }
+    if st.shell.term_waits.len() == 0 { st.shell.term_check_ns = now_ns + SHELL_TERM_POLL_NS }
+    st.shell.term_waits.push(ShellTermWait { path: path.clone(), until_ns: now_ns + SHELL_TERM_START_NS })
+    shell_remember(mut st.shell.history, cmd)
+    app_say(mut st, "Opening in the terminal…", now_ns)
+}
+
+/// The file name a saved command gets from its name: lower-case letters and digits, other runs
+/// of characters as one "-", at most 60 bytes. None when nothing is left.
+priv fn shell_save_file_name(name: str, windows: bool) -> Option<str> {
+    let out = ""
+    let dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            if out.len() >= 60 { break }
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out = "${out}${std.text.from_scalar(low.to_u32())}"
+            dash = false
+        } else if out.len() > 0 && !dash && out.len() < 60 {
+            out = "${out}-"
+            dash = true
+        }
+    }
+    while out.len() > 0 && out.byte(out.len() - 1) == '-' { out = out[0..out.len() - 1].clone() }
+    if out.len() == 0 { return .None }
+    .Some(if windows { "${out}.ps1" } else { "${out}.sh" })
+}
+
+/// The script command file: the headers the Scripts part reads (title, full output), then the
+/// command as data, run from home the way the `>` row runs it (it can never read as a header).
+priv fn shell_save_text(windows: bool, program: str, name: str, cmd: str) -> str {
+    let d = "$"
+    let head = "# @raycast.schemaVersion 1\n# @raycast.title ${name}\n# @raycast.mode fullOutput\n"
+    if windows { return "${head}\nSet-Location -LiteralPath ${d}HOME\n${shell_ps_line(cmd)}" }
+    "#!/bin/sh\n\n${head}\ncd -- \"${d}HOME\" || exit 1\n${shell_sh_line(program, cmd, false)}"
+}
+
+/// What Save does with a name: refuse in plain words, ask once more (a command that looks like it
+/// holds a password or token, by the Clipboard rule), or write this text to this path.
+priv enum ShellSaveStep {
+    Refuse { msg: str },
+    AskAgain,
+    Write { path: str, text: str },
+}
+
+priv fn shell_save_plan(dir: str, windows: bool, program: str, name: str, cmd: str, confirmed: bool) -> ShellSaveStep {
+    let title = std.text.trim(name)
+    if shell_has_control(cmd) || shell_has_control(title) { return .Refuse { msg: SHELL_ONE_LINE } }
+    if std.text.trim(cmd).len() == 0 { return .Refuse { msg: "Type a command after >" } }
+    let file = shell_save_file_name(title, windows) ?? return .Refuse { msg: "Type a name with letters or digits" }
+    let secret = clip_contains_secret(cmd) || clip_contains_secret(title) || clip_contains_secret("${title} ${cmd}")
+    if secret && !confirmed { return .AskAgain }
+    .Write { path: "${dir}/${file}", text: shell_save_text(windows, program, title, cmd) }
+}
+
+/// The Root row that names the command being saved, while a save waits for its name.
+priv fn shell_save_rows(query: str, saving: str) -> Vec<DisplayRow> {
+    let out: Vec<DisplayRow> = []
+    if saving.len() == 0 { return out }
+    let name = std.text.trim(query)
+    if name.len() == 0 || name.byte(0) == '>' { return out }
+    let row = shell_make_row(saving, "Save as a command named “${name}” · nothing runs", SHELL_SAVE_LABEL)
+    row.title = name.clone()
+    out.push(move row)
+    out
+}
+
+/// "Save as Command" on the `>` row or the open output: the field then takes the name.
+priv fn app_shell_save_start(mut st: LauncherState, launcher_key: bool, cmd: str, now_ns: u64) {
+    if !launcher_key { return app_set_toast(mut st, SHELL_KEY_ONLY, now_ns) }
+    if !shell_allowed(st.overrides.parts, st.overrides.shell_on) { return app_set_toast(mut st, "Shell commands are turned off", now_ns) }
+    if shell_has_control(cmd) || std.text.trim(cmd).len() == 0 { return app_set_toast(mut st, SHELL_ONE_LINE, now_ns) }
+    st.shell.saving = cmd.clone()
+    st.shell.save_confirm = ""
+    if script_output_open(st) { app_script_output_close(mut st) }
+    app_set_query_plain(mut st, "")
+    app_set_toast(mut st, "Type a name for the command, then press Return", now_ns)
+}
+
+/// Return on the save row: write the script command (never over a file that exists), 0700 in the
+/// private scripts folder, and list it at once. Nothing runs.
+priv fn app_shell_save(mut st: LauncherState, launcher_key: bool, name: str, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    if !launcher_key { return app_set_toast(mut st, SHELL_KEY_ONLY, now_ns) }
+    if !shell_allowed(st.overrides.parts, st.overrides.shell_on) { return app_set_toast(mut st, "Shell commands are turned off", now_ns) }
+    if part_off(st.overrides.parts, PART_SCRIPTS) { return app_set_toast(mut st, "Scripts are off in Settings", now_ns) }
+    let cmd = st.shell.saving.clone()
+    let windows = st.platform.is_windows()
+    let key = "${name}\n${cmd}"
+    let confirmed = st.shell.save_confirm == key && now_ns < st.shell.save_confirm_until
+    match shell_save_plan(host_scripts_dir(st.home), windows, shell_program(st), name, cmd, confirmed) {
+        ShellSaveStep.Refuse { msg } => app_set_toast(mut st, msg, now_ns)
+        ShellSaveStep.AskAgain => {
+            st.shell.save_confirm = key
+            st.shell.save_confirm_until = now_ns + SHELL_SAVE_CONFIRM_NS
+            app_ask(mut st, "This command looks like it holds a password or token. Press Return again to save it to disk.", now_ns)
+        }
+        ShellSaveStep.Write { path, text } => {
+            if !st.is_live() { return app_set_toast(mut st, "Demo: would save this command", now_ns) }
+            if shell_private_dir(host_scripts_dir(st.home), windows).len() == 0 { return app_fail_toast(mut st, "Couldn't make the scripts folder", now_ns) }
+            if !Store.create_private(path, text) { return app_fail_toast(mut st, "A command with this name exists, or it couldn't be saved", now_ns) }
+            if !windows && !Shell.run_process("/bin/chmod", ["700", path.clone()]) {
+                Store.unlink(path)
+                return app_fail_toast(mut st, "Couldn't save the command", now_ns)
+            }
+            st.shell.saving = ""
+            st.shell.save_confirm = ""
+            app_rescan_scripts(mut st)
+            app_set_query_plain(mut st, std.text.trim(name).clone())
+            app_say(mut st, "Saved as a command", now_ns)
+        }
+    }
+}
+
+/// The `>` row's own actions (Cmd K): run, run in the terminal (Cmd T), save as a command.
+priv fn shell_row_actions(run_label: str) -> Vec<RowAction> {
+    if run_label == SHELL_SAVE_LABEL { return [act_make_kw(RowActionKind.RunCommand, ActionSpec { title: SHELL_SAVE_LABEL, symbol: "square.and.arrow.down", shortcut: "↵", keywords: "save command script" })] }
+    [
+        act_make_kw(RowActionKind.RunCommand, ActionSpec { title: run_label.clone(), symbol: "play.fill", shortcut: "↵", keywords: "run command shell" }),
+        act_make_kw(RowActionKind.OpenInTerminal, ActionSpec { title: "Run in Terminal", symbol: "terminal", shortcut: "⌘T", keywords: "terminal shell console sudo" }),
+        act_make_kw(RowActionKind.ShellSaveCommand, ActionSpec { title: "Save as Command", symbol: "square.and.arrow.down", shortcut: "", keywords: "save script command keep" }),
+    ]
+}

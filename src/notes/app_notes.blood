@@ -1,0 +1,194 @@
+/// Open, edit and commit use the same path for Root, Clipboard and the list.
+namespace switchblade
+
+pub enum NotePage { List, ClipDraft, Choose { target: str, line: str }, Edit(QuickNote), Conflict(QuickNote), ReloadReview(QuickNote), QuitReview(QuickNote) }
+
+pub struct NotePanel {
+    own: OwnRequests = OwnRequests {}
+    pub book: NoteBook = NoteBook {}
+    pub hits: Vec<u64> = []
+    pub page: NotePage = .List
+    pub editor: Option<ControlEditor> = .None
+    pub removed: Option<QuickNote> = .None
+}
+
+priv fn note_filter(mut panel: NotePanel, query: str) {
+    let words = std.text.split_whitespace(idx_lower(query))
+    panel.hits.clear()
+    // Append target: only the best kind of title match counts (exact, then starts-with, then all words).
+    let best: u64 = 3
+    if panel.page is .Choose { target, .. } {
+        for item in panel.book.items { best = std.num.min(best, note_target_rank(std.text.lower(item.title), target)) }
+        if best == 3 { return }
+    }
+    for pinned in [true, false] {
+        for i: u64 in 0..panel.book.items.len() {
+            let item = panel.book.items[i]
+            if note_pinned(panel.book, item) != pinned { continue }
+            if panel.page is .Choose { target, .. } && note_target_rank(std.text.lower(item.title), target) != best { continue }
+            if words.all(|term: str| -> bool { item.lower.contains(term) }) { panel.hits.push(i) }
+        }
+    }
+}
+
+priv fn note_selected(st: LauncherState) -> Option<u64> {
+    let panel = st.catalog.notes
+    if st.selected >= panel.hits.len() { return .None }
+    .Some(panel.hits[st.selected])
+}
+
+priv fn note_list(mut st: LauncherState, host: HostHandle, focus: str) needs { AppServices, std.sys.Clock } {
+    st.catalog.notes.page = .List
+    st.catalog.notes.editor = .None
+    app_set_query_plain(mut st, "")
+    app_rebuild_rows(mut st, host)
+    st.selected = 0
+    for i: u64 in 0..st.catalog.notes.hits.len() {
+        if st.catalog.notes.book.items[st.catalog.notes.hits[i]].file == focus { st.selected = i; break () }
+    }
+    st.scroll_y = snip_list_viewport(st.catalog.notes.hits.len()).reveal(0.0, st.selected)
+    st.dirty = true
+}
+
+priv fn note_edit(mut st: LauncherState, base: QuickNote, text: str, rename: bool) {
+    if !base.file.is_empty() && text == base.text && !rename && own_note_open(mut st.catalog.notes, base.file) { st.dirty = true; return }
+    if !base.file.is_empty() { own_forget(mut st.catalog.notes, base.file) }
+    let ed = ControlEditor.new(text.clone())
+    if rename {
+        let end = std.text.find_sub_in(text, 0, text.len(), "\n") ?? text.len()
+        ed.select(0, if end > 0 && text.byte(end - 1) == '\r' { end - 1 } else { end })
+    }
+    st.catalog.notes.page = .Edit(base.clone())
+    st.catalog.notes.editor = .Some(move ed)
+    st.dirty = true
+}
+
+priv fn note_demo_commit(book: NoteBook, base: QuickNote, change: NoteChange) -> NoteResult {
+    if change is .Save(text) && base.file.len() == 0 {
+        for n: u64 in 0..NOTE_NAME_TRIES {
+            let name = note_filename(text, n)
+            if !book.items.any(|item: QuickNote| -> bool { item.file == name }) { return .Saved(name) }
+        }
+        return .Failed
+    }
+    if change is .Restore && book.items.any(|item: QuickNote| -> bool { item.file == base.file }) { return .Failed }
+    .Saved(base.file.clone())
+}
+
+priv fn note_finish(mut st: LauncherState, host: HostHandle, base: QuickNote, change: NoteChange, outcome: NoteResult, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match outcome {
+        .Failed => app_set_toast(mut st, "Not saved. Check permissions or try again.", now_ns)
+        .Changed => {
+            if st.catalog.notes.editor is .Some { st.catalog.notes.page = .Conflict(base.clone()) }
+            app_set_toast(mut st, "File changed. Your draft is here.", now_ns)
+        }
+        .Saved(file) => {
+            let items = std.mem.replace(mut st.catalog.notes.book.items, [])
+            items.retain(|item: QuickNote| -> bool { item.file != file })
+            let message = match change {
+                .Save(body) => {
+                    items.push(quick_note(file, body))
+                    st.catalog.notes.book.dates.insert(file.clone(), "Today")
+                    "Saved note"
+                }
+                .Trash => { own_forget(mut st.catalog.notes, file); st.catalog.notes.removed = .Some(base.clone()); "Moved to Trash · ⌘Z to undo" }
+                .Restore => { items.push(base.clone()); st.catalog.notes.removed = .None; "Restored note" }
+            }
+            st.catalog.notes.book.items = move items
+            st.catalog.notes.page = .List
+            st.catalog.notes.editor = .None
+            if st.mode is .Notes {
+                note_list(mut st, host, file)
+                app_set_toast(mut st, message, now_ns)
+            }
+        }
+    }
+}
+
+priv fn note_publish(mut st: LauncherState, host: HostHandle, base: QuickNote, change: NoteChange, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let outcome = if st.is_live() { commit_note(st.home, base, change) } else { note_demo_commit(st.catalog.notes.book, base, change) }
+    note_finish(mut st, host, base, change, outcome, now_ns)
+}
+
+priv fn note_save(mut st: LauncherState, host: HostHandle, base: QuickNote, body: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    note_edit(mut st, base, body, false)
+    let _ = note_leave(mut st, host, .Save, now_ns)
+}
+
+priv fn note_capture(mut st: LauncherState, host: HostHandle, base: QuickNote, body: str, quick: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    note_edit(mut st, base, body, false)
+    if !note_leave(mut st, host, .Save, now_ns) || !quick { return () }
+    if interactive_demo(st) { return app_set_toast(mut st, "Demo: this note stays in this session", now_ns) }
+    let message = if base.file.len() > 0 { "Added to ${base.title}" } else { "Saved note" }
+    st.panel.reset_to_root_on_show = true
+    app_hide(mut st, host)
+    app_notify_hud(mut st, host, message, AUDIO_TOAST_TTL_MS, now_ns)
+}
+
+priv fn note_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, req: NoteRequest, quick: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if screen_refused(mut st, .Notes) { return }
+    app_enter_mode(mut st, mut vs, host, .Notes)
+    if st.catalog.notes.editor is .Some {
+        app_set_toast(mut st, "Finish your unsaved draft first", now_ns)
+        return ()
+    }
+    if st.is_live() { own_reload(mut st.catalog.notes, load_notes(st.home)) }
+    st.catalog.notes.page = .List
+    app_refresh_results(mut st, mut vs, host)
+    match req {
+        .Browse => ()
+        .Daily => note_daily(mut st, host, now_ns)
+        .New => note_edit(mut st, quick_note("", ""), "", false)
+        .Save(body) => note_capture(mut st, host, quick_note("", ""), body, quick, now_ns)
+        .Find(term) => { app_set_query_plain(mut st, term); app_refresh_results(mut st, mut vs, host) }
+        .Append { line, target } => {
+            st.catalog.notes.page = .Choose { target: std.text.lower(target), line: line.clone() }
+            app_refresh_results(mut st, mut vs, host)
+            let count = st.catalog.notes.hits.len()
+            // An unreadable file may be the note that was meant. Keep the line and let the person decide.
+            let unsure = st.catalog.notes.book.failed
+            if count == 0 {
+                note_edit(mut st, quick_note("", ""), note_append(target, line), false)
+                if unsure { app_fail_toast(mut st, "Couldn’t read all notes. Your line is a new draft.", now_ns) }
+            } else if unsure {
+                app_fail_toast(mut st, "Couldn’t read all notes. Choose one for your line.", now_ns)
+            } else if count == 1 {
+                let i = st.catalog.notes.hits[0]
+                let file = st.catalog.notes.book.items[i].file.clone()
+                if !own_note_flush(mut st, file) { return app_set_toast(mut st, "Save the note in its window first", now_ns) }
+                let item = st.catalog.notes.book.items[i].clone()
+                note_capture(mut st, host, item, note_append(item.text, line), quick, now_ns)
+            }
+        }
+    }
+}
+
+priv fn note_from_root(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let q = std.text.trim(st.query)
+    let req = parse_note(q, std.text.lower(q)) ?? return ()
+    if req is .Save | .Append && st.catalog.notes.editor is .Some {
+        return app_set_toast(mut st, "Open Quick Notes to finish your previous draft first", now_ns)
+    }
+    note_open(mut st, mut vs, host, req, true, now_ns)
+}
+
+priv fn note_clip_allowed(entry: ClipEntry) -> bool {
+    !(entry.kind is .Image) && entry.text.len() > 0 && !clip_contains_secret(entry.text)
+}
+
+priv fn note_from_clip(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let i = clip_selected_item_idx(st) ?? return ()
+    let entry = st.clipboard.items[i]
+    if !note_clip_allowed(entry) || clip_should_skip_source(st.overrides, entry.src_bundle, entry.src_name) || clip_should_skip_text(st.overrides, entry.text) { return () }
+    let body = entry.text.clone()
+    note_draft_from(mut st, mut vs, host, body, now_ns)
+}
+
+/// A new note draft holding `body`, for Save as Note from a clip or from Use In.
+priv fn note_draft_from(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, body: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.catalog.notes.editor is .Some { return app_set_toast(mut st, "Finish your unsaved draft first", now_ns) }
+    note_open(mut st, mut vs, host, .Browse, false, now_ns)
+    if !(st.mode is .Notes) || st.catalog.notes.editor is .Some { return }
+    note_edit(mut st, quick_note("", ""), body, false)
+    st.catalog.notes.page = .ClipDraft
+}

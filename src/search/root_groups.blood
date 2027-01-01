@@ -1,0 +1,161 @@
+/// Search keeps its winner (or inline answer block). All other ranked rows are
+/// stably partitioned only after clipboard, contact and extension providers merge.
+namespace switchblade
+
+priv fn root_prepare_launcher(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if root_processes_on(st.overrides.parts) && root_kill_by_name(st.query) { app_ensure_processes(mut st, host, now_ns, .Cached) }
+    if oc_parse_root_trigger(st.query) is .Some { app_oc_refresh_sessions(mut st, host, now_ns) }
+    app_places_poll(mut st)
+}
+
+priv fn root_ranked_rows(st: LauncherState, ctx: RootQueryContext) -> Vec<DisplayRow> {
+    build_root_rows_borrowed(st.catalog.cat, st.idx, st.catalog.cmds, st.catalog.emojis, st.catalog.quicklinks, st.catalog.snippets.items, st.catalog.scripts.items, st.live.procs, st.catalog.panes, st.live.oc_sessions, st.catalog.exts.items, st.catalog.exts.units, st.live.rates.table, st.catalog.usage, st.overrides, st.query, st.scope, ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_material(row: DisplayRow) -> bool {
+    row.kind is .Snippet | .Entry
+}
+
+@budget(max_heap_allocs: 0)
+priv fn root_answer_count(rows: Vec<DisplayRow>) -> u64 {
+    for i in 0..rows.len() { if !row_is_answer(rows[i]) { break i } } else { rows.len() }
+}
+
+/// The answers, then the search winner. An answer never pushes the winner into a group.
+@budget(max_heap_allocs: 0)
+priv fn root_leading_count(rows: Vec<DisplayRow>) -> u64 {
+    if rows.len() > 1 && rows[1].command_words is .Fact { return 2 }
+    let n = root_answer_count(rows)
+    if n < rows.len() { n + 1 } else { n }
+}
+
+priv fn root_group_rows(mut st: LauncherState) {
+    if part_off(st.overrides.parts, PART_GROUPS) { return }
+    if st.query.len() == 0 { return place_groups(mut st) }
+    let lead = root_leading_count(st.rows)
+    let all = std.mem.replace(mut st.rows, [])
+    let rest: Vec<DisplayRow> = []
+    let materials: Vec<DisplayRow> = []
+    let guesses: Vec<DisplayRow> = []
+    let fallbacks: Vec<DisplayRow> = []
+    for row in move all {
+        if root_is_guess(row) { guesses.push(move row) }
+        else if root_is_fallback(row) { fallbacks.push(move row) }
+        else if st.rows.len() < lead { st.rows.push(move row) }
+        else if root_material(row) { materials.push(move row) }
+        else { rest.push(move row) }
+    }
+    let order = st.overrides.values.groups
+    for i: u64 in 0..4 {
+        st.rows.append_move(match order[i] {
+            0 => std.mem.replace(mut materials, [])
+            1 => std.mem.replace(mut rest, [])
+            2 => std.mem.replace(mut guesses, [])
+            _ => std.mem.replace(mut fallbacks, [])
+        })
+    }
+}
+
+/// The group a row belongs to, by its place in the usual order ([[OWN_GROUPS]]).
+@budget(max_heap_allocs: 0)
+priv fn root_group_of(row: DisplayRow) -> u64 {
+    if root_is_guess(row) { 2 } else if root_is_fallback(row) { 3 } else if root_material(row) { 0 } else { 1 }
+}
+
+/// Whether the groups under the best match stand in an order of the person's own. Rows that are not
+/// gathered in groups at all (the part is off) are no order.
+@budget(max_heap_allocs: 0)
+priv fn root_groups_moved(rows: Vec<DisplayRow>) -> bool {
+    let lead = root_lead_of_groups(rows)
+    let seen: u64 = 0
+    let moved = false
+    for i in lead..rows.len() {
+        let bit: u64 = 1 << root_group_of(rows[i])
+        if i > lead && bit == 1 << root_group_of(rows[i - 1]) { continue }
+        if (seen & bit) != 0 { return false }
+        if seen > bit { moved = true }
+        seen = seen | bit
+    }
+    moved
+}
+
+/// The answers and the winner; a guess or an offer is never the winner.
+@budget(max_heap_allocs: 0)
+priv fn root_lead_of_groups(rows: Vec<DisplayRow>) -> u64 {
+    let n = std.num.min(root_leading_count(rows), rows.len())
+    for i in 0..n { if root_group_of(rows[i]) >= 2 { return i } }
+    n
+}
+
+/// A heading wherever the group changes.
+priv fn root_moved_sections(rows: Vec<DisplayRow>, mut sections: Vec<ListSection>) {
+    let lead = root_lead_of_groups(rows)
+    if lead > 0 { root_match_sections(rows, lead, mut sections) }
+    let i = lead
+    while i < rows.len() {
+        let group = root_group_of(rows[i])
+        let start = i
+        let commands = true
+        while i < rows.len() && root_group_of(rows[i]) == group {
+            if !(rows[i].kind is .Command) { commands = false }
+            i += 1
+        }
+        let title = match group { 0 => "Snippets and files", 2 => "Did you mean", 3 => "Use it with", _ => if commands { "Commands" } else { "More matches" } }
+        sections.push(ListSection { start_row: start, title })
+    }
+}
+
+/// Ask AI, web, dictionary and file offers for the typed text: after the guesses, so with no real
+/// match the correction stands first ("calender" + Return opens Calendar).
+@budget(max_heap_allocs: 0)
+priv fn root_is_fallback(row: DisplayRow) -> bool {
+    plugin_row_is_fallback(row) || root_file_recovery(row)
+}
+
+/// A one-letter typo guess: listed last, under "Did you mean".
+@budget(max_heap_allocs: 0)
+priv fn root_is_guess(row: DisplayRow) -> bool {
+    row.receipt.class is .TypoOsa1 && row.receipt.stratum == 2
+}
+
+/// Where the typo guesses start and end, before any fallback rows; (`rows.len()`, `rows.len()`) when there are none.
+@budget(max_heap_allocs: 0)
+priv fn root_guess_span(rows: Vec<DisplayRow>) -> (u64, u64) {
+    let g = for i in 0..rows.len() { if root_is_guess(rows[i]) { break i } } else { return (rows.len(), rows.len()) }
+    let e = g
+    while e < rows.len() && root_is_guess(rows[e]) { e += 1 }
+    (g, e)
+}
+
+priv fn root_search_sections(rows: Vec<DisplayRow>, mut sections: Vec<ListSection>) {
+    if release_section(rows, mut sections) { return }
+    if rows.len() > 0 && rows[0].find is .Example { return example_sections(rows, mut sections) }
+    if root_groups_moved(rows) { return root_moved_sections(rows, mut sections) }
+    let (g, e) = root_guess_span(rows)
+    if g > 0 { root_match_sections(rows, g, mut sections) }
+    if g < e { sections.push(ListSection { start_row: g, title: "Did you mean" }) }
+    if g < e && e < rows.len() { sections.push(ListSection { start_row: e, title: "Use it with" }) }
+}
+
+/// Sections of the first `n` rows, the ones that matched without a typo guess.
+priv fn root_match_sections(rows: Vec<DisplayRow>, n: u64, mut sections: Vec<ListSection>) {
+    if !(rows[0].kind is .Convert) && rows[0].find is .File | .Folder | .Status | .Loading {
+        sections.push(ListSection { start_row: 0, title: "Files and folders" })
+        return
+    }
+    let lead = std.num.min(root_leading_count(rows), n)
+    if lead == 0 { return }
+    let answers = std.num.min(root_answer_count(rows), n)
+    if answers > 0 { sections.push(ListSection { start_row: 0, title: if answers > 1 { "Answers" } else { "Answer" } }) }
+    if lead > answers { sections.push(ListSection { start_row: answers, title: "Best match" }) }
+    let i = lead
+    if i < n && root_material(rows[i]) {
+        sections.push(ListSection { start_row: i, title: "Snippets and files" })
+        while i < n && root_material(rows[i]) { i += 1 }
+    }
+    if i < n {
+        let commands = for k in i..n { if !(rows[k].kind is .Command) { break false } } else { true }
+        sections.push(ListSection { start_row: i, title: if commands { "Commands" } else { "More matches" } })
+    }
+}

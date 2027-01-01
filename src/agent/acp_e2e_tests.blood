@@ -1,0 +1,260 @@
+/// End-to-end: drive tools/acp_fake_agent.blood as a real child over pipes through AcpSession.
+/// The fake agent runs with "blood run", the pinned compiler from scripts/toolchain.sh.
+namespace switchblade
+
+priv fn acpe_blood(root: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("SWITCHBLADE_BLOOD") {
+        .Some(p) => return p.clone()
+        .None => ()
+    }
+    let sh = (try std.sys.Fs.read_text("$root/scripts/toolchain.sh")).ok() ?? ""
+    for line in std.text.split(sh, "\n") {
+        if std.text.starts_with(line, "BLOOD_TAG=\"") {
+            let tag = line[11..line.len() - 1]
+            let exe = if std.os.target() is .Windows { "bin/blood.exe" } else { "blood" }
+            return "$root/.toolchain/$tag/$exe"
+        }
+    }
+    "blood"
+}
+
+priv fn acpe_start(scenario: str) -> (AcpSession, Vec<AcpOutput>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks } {
+    // test.sh runs from the repository root.
+    let root = std.sys.Env.var("PWD") ?? "."
+    let launch = acp_launch_of(acpe_blood(root), ["run", "tools/acp_fake_agent.blood", "--", scenario.clone()], [], root)
+    acp_session_start(launch, AcpOpen.New, "test")
+}
+
+priv fn acpe_tag(o: AcpOutput) -> str {
+    match o {
+        AcpOutput.Ready { .. } => "ready"
+        AcpOutput.PermissionAsked { .. } => "ask"
+        AcpOutput.TurnEnded { .. } => "turn"
+        AcpOutput.Failed { .. } => "failed"
+        AcpOutput.Ended => "ended"
+        _ => ""
+    }
+}
+
+/// Pumps until an output tagged want (or failed) arrives, at most 120 s (the first run compiles).
+priv fn acpe_until(mut s: AcpSession, mut log: Vec<AcpOutput>, want: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 120 * 1_000_000_000
+    while std.sys.Clock.now() < deadline {
+        for o in acp_session_pump(mut s) {
+            let t = acpe_tag(o)
+            log.push(o.clone())
+            if t == want { return true }
+            if t == "failed" { return false }
+        }
+    }
+    false
+}
+
+priv fn acpe_text(log: Vec<AcpOutput>) -> str {
+    let out = ""
+    for o in log {
+        if o is AcpOutput.Text { kind, text } && kind == "agent" { out.push(text) }
+    }
+    out
+}
+
+priv fn acpe_stop(log: Vec<AcpOutput>) -> str {
+    for o in log {
+        if o is AcpOutput.TurnEnded { stop_reason } { return stop_reason.clone() }
+    }
+    ""
+}
+
+priv fn acpe_count_protocol_errors(log: Vec<AcpOutput>) -> u64 {
+    let n: u64 = 0
+    for o in log {
+        if o is AcpOutput.ProtocolError { n += 1 }
+    }
+    n
+}
+
+test "acp e2e: stream a turn with unknown fields and update kinds" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("stream")
+        assert acpe_until(mut s, mut log, "ready")
+        assert s.conn.session_id == "fake-session-1" && s.conn.can_resume && !s.conn.can_load
+        for o in acp_session_input(mut s, AcpInput.Prompt { text: "hi" }) { log.push(o.clone()) }
+        assert acpe_until(mut s, mut log, "turn")
+        assert acpe_text(log) == "Hello world"
+        assert acpe_stop(log) == "end_turn"
+        let saw_future = false
+        for o in log {
+            if o is AcpOutput.Update { kind, .. } && kind == "future_kind" { saw_future = true }
+        }
+        assert saw_future && s.conn.phase == AcpPhase.Ready
+        let fin = acp_session_close(move s)
+        assert fin.len() == 1 && fin[0] is AcpOutput.Ended
+    }
+}
+
+test "acp e2e: permission granted runs the tool, rejected skips it" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        for answer in ["yes", "no"] {
+            let (s, log) = acpe_start("permit")
+            assert acpe_until(mut s, mut log, "ready")
+            let _ = acp_session_input(mut s, AcpInput.Prompt { text: "write" })
+            assert acpe_until(mut s, mut log, "ask")
+            assert s.conn.phase == AcpPhase.AwaitingPermission && s.conn.asks.len() == 1
+            assert s.conn.asks[0].title == "Write notes.txt" && s.conn.asks[0].tool_kind == "edit"
+            let ans = acp_session_input(mut s, AcpInput.Answer { ask_id: "900", option_id: answer.clone() })
+            assert ans.len() == 1 && ans[0] is AcpOutput.PermissionAnswered { allowed, by_user: true, .. } && allowed == (answer == "yes")
+            assert acpe_until(mut s, mut log, "turn")
+            let want = if answer == "yes" { "ran" } else { "skipped:no" }
+            assert acpe_text(log) == want
+            let _ = acp_session_close(move s)
+        }
+    }
+}
+
+test "acp e2e: cancel answers the open question cancelled and ends the turn cancelled" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("cancel")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert acpe_until(mut s, mut log, "ask")
+        let c = acp_session_input(mut s, AcpInput.Cancel)
+        assert s.conn.phase == AcpPhase.Cancelling
+        assert c.len() == 1 && c[0] is AcpOutput.PermissionAnswered { allowed: false, by_user: false, .. }
+        assert acpe_until(mut s, mut log, "turn")
+        assert acpe_stop(log) == "cancelled"
+        assert acpe_text(log) == "workinganswer:cancelled"
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "acp e2e: a crash in the middle of a turn fails the session after its last message" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("crash")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert !acpe_until(mut s, mut log, "turn")
+        assert s.conn.phase == AcpPhase.Failed
+        assert acpe_text(log) == "partial"
+        assert acp_session_input(mut s, AcpInput.Prompt { text: "again" }).len() == 1
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "acp e2e: garbage on stdout and unsupported agent requests leave the session working" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("garbage")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert acpe_until(mut s, mut log, "turn")
+        assert acpe_count_protocol_errors(log) >= 3
+        assert acpe_text(log) == "fs-answer:-32601"
+        assert s.conn.phase == AcpPhase.Ready
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "acp e2e: closing with an open question rejects it and ends the child" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("permit")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "write" })
+        assert acpe_until(mut s, mut log, "ask")
+        let fin = acp_session_close(move s)
+        assert fin.len() == 2
+        assert fin[0] is AcpOutput.PermissionAnswered { option_id, allowed: false, by_user: false, .. } && option_id == "no"
+        assert fin[1] is AcpOutput.Ended
+    }
+}
+
+test "acp e2e: a missing program fails with a plain message" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let launch = AcpLaunch { program: "/nonexistent/keystack-no-such-agent", args: [], env: [], cwd: "" }
+        let (s, ui) = acp_session_start(launch, AcpOpen.New, "test")
+        assert s.conn.phase == AcpPhase.Failed
+        assert ui.len() == 1 && ui[0] is AcpOutput.Failed { .. }
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "acp e2e: an agent that stops reading cannot block pump, prompt or close" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acpe_start("deaf")
+        assert acpe_until(mut s, mut log, "ready")
+        // 8 MiB: far more than any pipe buffer holds.
+        let big = std.bytes.Bytes.new()
+        big.resize(8 * 1024 * 1024, 'x')
+        let text = big.to_str() ?? ""
+        let t0 = std.sys.Clock.now()
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text })
+        for _ in 0..20 { let _ = acp_session_pump(mut s) }
+        assert s.conn.phase == AcpPhase.Running
+        let fin = acp_session_close(move s)
+        assert fin.len() == 1 && fin[0] is AcpOutput.Ended
+        assert std.sys.Clock.now() - t0 < 5 * 1_000_000_000
+    }
+}
+
+/// App shutdown also sends Cancel before closing. Neither message can wait on
+/// the earlier write, even if the other end of the pipe stays open forever.
+test "acp e2e: quit or cancel while a prompt is stuck in the worker" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, AppTest } {
+        for quit in [true, false] {
+            let (s, log) = acpe_start("deaf")
+            assert acpe_until(mut s, mut log, "ready")
+            let big = std.bytes.Bytes.new()
+            big.resize(2 * 1024 * 1024, 'x')
+            let _ = acp_session_input(mut s, AcpInput.Prompt { text: big.to_str() ?? "" })
+            let _ = acp_session_pump(mut s)
+            assert s.exchange is .Sent { bytes, .. } && bytes > big.len()
+            let t0 = std.sys.Clock.now()
+            if quit {
+                let st = oct_launcher()
+                let slot = Vec.new_linear<AcpSession>()
+                st.chat.agent.backend = .Some(AcpBackendId.Codex)
+                st.chat.agent.ticket = "demo"
+                st.should_quit = true
+                s.ticket = "demo"
+                slot.push_linear(move s)
+                agent_pump(mut st, mut slot)
+                assert slot.is_empty_linear() && st.chat.agent.ticket == ""
+                for rest in move slot { let _ = acp_session_close(move rest) }
+            } else {
+                let _ = acp_session_input(mut s, AcpInput.Cancel)
+                assert s.outq.len() > 0
+                // Advance only the outstanding write's deadline, not the session clock.
+                assert acp_worker_poll(mut s, t0 + 6_000_000_000) is .Some(reply) && reply.lost
+                let _ = acp_session_close(move s)
+            }
+            assert std.sys.Clock.now() - t0 < 5_000_000_000
+        }
+    }
+}
+
+test "acp e2e: one hundred fast starts and closes reap their children" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, System.Live } {
+        let program = if std.os.windows() { acp_win_cmd_exe() } else { "/bin/cat" }
+        let args: Vec<str> = if std.os.windows() { ["/d", "/q"] } else { [] }
+        let launch = acp_launch_of(program, args, [], "")
+        let children: Vec<(u32, Option<i64>)> = []
+        for _ in 0..100 {
+            let (s, _) = acp_session_start(launch, AcpOpen.New, "test")
+            assert s.conn.phase == AcpPhase.Starting
+            let pid = s.worker.view_linear()[0].pid
+            assert pid != 0
+            children.push((pid, System.proc_start_us(pid)))
+            let seen = children.len() != 1 || (proc_scan() is .Some(live) && proc_scan_find(live, pid) is .Some)
+            let _ = acp_session_close(move s)
+            assert seen
+        }
+        // GetProcessTimes can still read an exited Windows process while any
+        // handle exists. Check the live process snapshot for all 100 instead.
+        let .Some(scan) = proc_scan() else { assert false; return }
+        assert scan.procs.len() > 0
+        for child in children {
+            if proc_scan_find(scan, child.0) is .Some(p) {
+                // PID reuse is allowed, but not the same process or unknown identity.
+                assert child.1 is .Some && p.start_us is .Some && child.1 != p.start_us
+            }
+        }
+    }
+}

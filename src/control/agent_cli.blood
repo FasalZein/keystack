@@ -1,0 +1,96 @@
+/// Person-operated grant administration. These verbs are never control ops or tools.
+namespace switchblade
+
+priv const AGENT_USAGE: str = "usage: keystack agents list | allow ID Read|Organize|Act|Manage | stop ID | forget ID"
+priv const TOOL_USAGE: str = "usage: keystack tool [--client ID] NAME [JSON|-] (default: Read)"
+
+priv fn agent_grants_json(grants: Vec<AgentGrant>) -> str {
+    let pairs: Vec<str> = []
+    for grant in grants { pairs.push("${jstr(grant.id)}:${jstr(grant.level)}") }
+    "{${std.text.join(pairs, ",")}}"
+}
+
+priv fn agent_admin(home: str, args: Vec<str>) -> Result<str, str> needs { Store, std.sys.Fs } {
+    let invalid = "Cannot read private agents.json (requires a valid owner-only 0600 file)"
+    if args.len() == 2 && args[1] == "list" {
+        let grants = agent_grants(home) ?? return .Err(invalid)
+        return .Ok(agent_grants_json(grants))
+    }
+    if args.len() < 3 || !agent_valid_id(args[2]) { return .Err(AGENT_USAGE) }
+    let id = args[2]
+    let level = if args[1] == "allow" && args.len() == 4 {
+        match std.text.lower(args[3]) {
+            "read" => "Read"
+            "organize" => "Organize"
+            "act" => "Act"
+            "manage" => "Manage"
+            _ => return .Err(AGENT_USAGE)
+        }
+    } else if args[1] == "stop" && args.len() == 3 {
+        "Stopped"
+    } else if args[1] == "forget" && args.len() == 3 {
+        ""
+    } else { return .Err(AGENT_USAGE) }
+    if home.len() == 0 { return .Err(invalid) }
+    let lock = host_try_commit_lock(home, "agents.json") ?? return .Err("Cannot lock agents.json")
+    defer std.sys.Fs.close_quiet(move lock)
+    let grants = agent_grants(home) ?? return .Err(invalid)
+    let next: Vec<AgentGrant> = []
+    let found = false
+    for grant in grants {
+        if grant.id == id { found = true; continue }
+        next.push(AgentGrant { id: grant.id.clone(), level: grant.level.clone() })
+    }
+    if !found && args[1] != "allow" { return .Err("Unknown client: $id") }
+    if level.len() > 0 { next.push(AgentGrant { id: id.clone(), level }) }
+    let raw = agent_grants_json(next)
+    if raw.len() > AGENT_FILE_LIMIT { return .Err("agents.json exceeds 64 KiB") }
+    let dir = host_data_dir(home)
+    if !(try std.sys.Fs.make_dir_all(dir)).is_ok() || !Store.write_private("$dir/agents.json", raw) {
+        return .Err("Cannot save agents.json")
+    }
+    .Ok(raw)
+}
+
+/// A single JSON object, not a stream of messages. Read through EOF so pretty
+/// printed JSON works and trailing non-whitespace cannot become a second call.
+priv fn agent_stdin() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() <= MCP_MAX_LINE_BYTES {
+        let n = (try std.sys.Stdio.read_in(mut buf)).ok() ?? return .None
+        if n == 0 { return (try std.text.from_utf8_slice(buf.view_of())).ok() }
+    }
+    .None
+}
+
+priv fn agent_cli_tool(home: str, sock: str, args: Vec<str>) -> Result<str, str> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let i: u64 = 1
+    let level = McpAccess.Read
+    if args.len() > 1 && args[1] == "--client" {
+        if args.len() < 4 || !agent_valid_id(args[2]) { return .Err(TOOL_USAGE) }
+        level = agent_access(home, args[2])
+        i = 3
+    }
+    if args.len() <= i || args.len() > i + 2 { return .Err(TOOL_USAGE) }
+    let raw = if args.len() == i + 1 { "{}" } else if args[i + 1] == "-" {
+        agent_stdin() ?? return .Err("Cannot read tool arguments (16 MiB UTF-8 maximum)")
+    } else { args[i + 1].clone() }
+    let obj = json_parse(raw) ?? return .Err("Invalid JSON")
+    if !(obj is std.json.Value.Object) || !mcp_unique_keys(obj) { return .Err("Expected an object with unique keys") }
+    mcp_call(home, sock, level, args[i], obj)
+}
+
+priv fn agent_cli(home: str, sock: str, args: Vec<str>) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let admin = args[0] == "agents"
+    let result = if admin { agent_admin(home, args) } else { agent_cli_tool(home, sock, args) }
+    match result {
+        .Ok(raw) => {
+            let _ = std.os.print("$raw\n") ?? ()
+            if admin || ctl_response_is_ok(raw) { 0 } else { 1 }
+        }
+        .Err(err) => {
+            let _ = std.os.eprint("${ctl_err_json(err)}\n") ?? ()
+            2
+        }
+    }
+}

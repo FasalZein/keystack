@@ -1,0 +1,663 @@
+/// The full window as a value the event loop drives: the engine's window, the model, and the rules
+/// that move focus. Focus order is the order of the drawn controls, so a page never states its own:
+///
+///   Tab, ⇧Tab     every control, wrapping, inside the open overlay when there is one
+///   ↑ ↓           the control above or below, within the sidebar or the page
+///   Home End      the first or last control of that part
+///   ← →           between the page and the sidebar, unless the focused control uses them
+///
+/// A control outside the visible part of its list is scrolled into view before it takes focus.
+namespace switchblade
+
+pub struct KsWindow {
+    pub win: ui.slab.Window<KsMsg>
+    pub app: KsModel
+    /// The control that takes focus once it can be seen, and how many frames it has waited.
+    pub want: ui.Id = ui.NO_KEY
+    pub tries: u64 = 0
+    /// The route and search the page's lists were last scrolled for.
+    pub scrolled_for: str = ""
+    pub menu_selection: Option<u64> = .None
+    pub menu_filter: str = ""
+    /// The last thing the person used: focus the window moves by itself shows only after a key.
+    by_pointer: bool = false
+    pointer: KsPointer = KsPointer {}
+    /// The row of the Extensions list that had focus last: Tab comes back to it.
+    listed: ui.Id = ui.NO_KEY
+    pressed: KsPress = KsPress {}
+}
+
+/// The last press: when, where, and over which question (0 over none).
+@derive(Copy)
+priv struct KsPress { at_ns: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, over: u64 = 0 }
+
+/// How far apart the two presses of a double click may be.
+priv const KS_SAME_PLACE: f32 = 6.0
+
+/// Where a pointer event stands in the window: the host sends sixteenths of a point.
+@budget(max_heap_allocs: 0)
+priv fn ks_event_point(e: ui.HostEvent) -> (f32, f32) { (e.a.to_f32() / 16.0, e.b.to_f32() / 16.0) }
+
+/// How often the focus looks again for a control that is not drawn yet.
+priv const KS_WANT_TRIES: u64 = 4
+
+/// True for the second half of a double click whose first half opened or answered a question: it
+/// neither gives the answer that came under the pointer nor presses the row that did.
+priv fn ks_second_half(mut k: KsWindow, e: ui.HostEvent) -> bool {
+    let p = k.pressed
+    let (x, y) = ks_event_point(e)
+    let over = if k.app.overlay is .Ask { ask } { std.hash.fnv1a(ask.title) } else { 0 }
+    if p.at_ns > 0 && p.over != over && !delivery_settled(p.at_ns, e.t_ns) && (x - p.x).abs() < KS_SAME_PLACE && (y - p.y).abs() < KS_SAME_PLACE { return true }
+    k.pressed = KsPress { at_ns: e.t_ns, x, y, over }
+    false
+}
+
+pub fn KsWindow.new(move app: KsModel) -> KsWindow {
+    // Up to 64 saved bindings with four key caps per row, plus the picker.
+    let win = ui.slab.Window.open_in<KsMsg>(2, 3072, app.vw, app.vh)
+    KsWindow { win: move win, app: move app }
+}
+
+/// A control in the last drawn frame.
+@derive(Copy)
+priv struct KsStop { id: ui.Id, node: u64, zone: KsZone, at: ui.Rect }
+
+priv fn ks_zone_of(k: KsWindow, node: u64) -> KsZone {
+    let d = k.win.slab.v.decl
+    loop (i: u64 = node) {
+        if d.id[i] == ks_overlay_id() { break .Overlay }
+        if d.id[i] == ks_find_id() { break .Page }
+        if d.id[i] == ks_body_id().child("head").child("hero") { break .Page }
+        if d.id[i] == ks_side_id() { break .Sidebar }
+        if d.id[i] == ks_page_id() { break .Page }
+        let p = d.parent[i]
+        // The header's and footer's buttons: Tab reaches them, the arrows leave them for the page.
+        if p == ui.NO_NODE { break .Frame } else { continue(p.to_u64()) }
+    }
+}
+
+/// Every control that can take focus now, in drawn order. With an overlay open, only its controls.
+priv fn ks_stops(k: KsWindow) -> Vec<KsStop> {
+    let d = k.win.slab.v.decl
+    let backdrop = ks_overlay_id().child("backdrop")
+    let over = !(k.app.overlay is .None)
+    let out: Vec<KsStop> = []
+    // The side list is drawn before the field that stands over it, and is reached after it.
+    let rows: Vec<KsStop> = []
+    let list = ks_side_list()
+    let side_end: u64 = if d.find(ks_side_id()) is .Some(n) { d.end[n.to_u64()].to_u64() } else { 0 }
+    for i: u64 in 0..d.len() {
+        if i >= side_end && !rows.is_empty() { out.append_move(move rows); rows = [] }
+        if !(d.kind[i] is ui.slab.Kind.Button) || d.id[i] == backdrop || i >= k.win.slab.shown.presented.len() { continue }
+        let zone = ks_zone_of(k, i)
+        if over != (zone is .Overlay) || ks_segment_side_stop(k, i) || ks_open_as_side(d.id[i]) { continue }
+        let stop = KsStop { id: d.id[i], node: i, zone, at: k.win.slab.shown.presented[i] }
+        if i < side_end && zone is .Sidebar && ks_under(d, i, list) { rows.push(stop) } else { out.push(stop) }
+    }
+    out.append_move(move rows)
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ks_under(d: ui.slab.Decl, node: u64, id: ui.Id) -> bool {
+    loop (i: u64 = node) {
+        if d.id[i] == id { break true }
+        let p = d.parent[i]
+        if p == ui.NO_NODE { break false } else { continue(p.to_u64()) }
+    }
+}
+
+/// Above and beside the field a row is only a dim picture: a press there reaches nothing behind it.
+priv fn ks_behind_field(k: KsWindow, x: f32, y: f32) -> bool {
+    if !(k.app.overlay is .None) || x >= ks_side_w(k.app) || y >= ks_side_head(k.app) - KS_SIDE_TOP { return false }
+    for id in [ks_find_id(), ks_filter_id()] {
+        if k.win.slab.v.decl.find(id) is .Some(n) && k.win.slab.shown.presented[n.to_u64()].contains(x, y) { return false }
+    }
+    true
+}
+
+priv fn ks_behind_input(mut k: KsWindow, ev: ui.slab.Input) -> bool {
+    match ev {
+        .Down { x, y } => ks_behind_field(k, x, y)
+        .Move { x, y } => {
+            if !ks_behind_field(k, x, y) { return false }
+            k.win.input(mut k.app, .Move { x: -1.0, y: -1.0 })
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn ks_current(k: KsWindow, stops: Vec<KsStop>) -> Option<u64> {
+    let id = if k.want.is_none() { k.win.eph.focus } else { k.want }
+    for i: u64 in 0..stops.len() { if stops[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn KsWindow.want_focus(mut k: KsWindow, id: ui.Id) {
+    k.want = id
+    k.tries = 0
+    k.win.eph.pointer_focus = k.by_pointer
+    k.win.pending = k.win.pending.join(.Paint)
+}
+
+/// The control nearest below (or above) `stops[at]` in the same part of the window. Controls that
+/// share the row, such as its reset button, are passed over.
+priv fn ks_beside(stops: Vec<KsStop>, at: u64, down: bool) -> Option<u64> {
+    let cur = stops[at]
+    let best: Option<u64> = .None
+    let best_y: f32 = 0.0
+    for i: u64 in 0..stops.len() {
+        let s = stops[i]
+        if s.zone != cur.zone { continue }
+        let mid = s.at.y + s.at.h * 0.5
+        if down && mid <= cur.at.y + cur.at.h || !down && mid >= cur.at.y { continue }
+        let nearer = if best is .None { true } else if down { mid < best_y - 1.0 } else { mid > best_y + 1.0 }
+        let same_row = (mid - best_y).abs() <= 1.0
+        let wider = if best is .Some(b) { same_row && s.at.w > stops[b].at.w } else { false }
+        if nearer || wider { best = .Some(i); best_y = mid }
+    }
+    best
+}
+
+@derive(Eq, Copy)
+priv enum KsMove { Next, Prev, Down, Up, First, Last }
+
+/// Move focus. False when there is nowhere to go, so the key keeps its other meaning.
+priv fn KsWindow.rove(mut k: KsWindow, by: KsMove) -> bool {
+    let stops = ks_stops(k)
+    let from = if k.want.is_none() { k.win.eph.focus } else { k.want }
+    for s in stops { if s.id == from && ks_ext_row_stop(k, s) { k.listed = from } }
+    if by is .Next | .Prev { stops = k.tab_stops(stops) }
+    let n = stops.len()
+    if n == 0 { return false }
+    let at = ks_current(k, stops)
+    let to: Option<u64> = match by {
+        .Next => if at is .Some(i) { .Some((i + 1) % n) } else { .Some(0) }
+        .Prev => if at is .Some(i) { .Some((i + n - 1) % n) } else { .Some(n - 1) }
+        .Down | .Up => if at is .Some(i) && !(stops[i].zone is .Frame) { ks_beside(stops, i, by is .Down) } else {
+            k.app.focus_next = .First { zone: .Page }
+            k.win.pending = k.win.pending.join(.Paint)
+            return true
+        }
+        .First | .Last => if at is .Some(i) {
+            let zone = stops[i].zone
+            let hit: Option<u64> = .None
+            for j: u64 in 0..n { if stops[j].zone == zone && (hit is .None || by is .Last) { hit = .Some(j) } }
+            hit
+        } else { .None }
+    }
+    let i = to ?? return false
+    k.want_focus(stops[i].id)
+    true
+}
+
+/// Whether `s` is the name of a row in the Extensions list.
+priv fn ks_ext_row_stop(k: KsWindow, s: KsStop) -> bool {
+    if !(s.zone is .Page) || !ks_ext_list(k.app) { return false }
+    let d = k.win.slab.v.decl
+    let up = d.parent[s.node]
+    if up == ui.NO_NODE || s.id != d.id[up.to_u64()].child("hit") { return false }
+    let row = d.parent[up.to_u64()]
+    row != ui.NO_NODE && d.id[up.to_u64()] == d.id[row.to_u64()].child("targets")
+}
+
+/// The sidebar's list is one Tab stop, on the current section, and the Extensions list one, on the
+/// row last used or else the first; the arrows move inside them.
+priv fn KsWindow.tab_stops(k: KsWindow, stops: Vec<KsStop>) -> Vec<KsStop> {
+    let field = ks_filter_id()
+    let here = ks_side_current(k.app)
+    let listed = stops.any(|s: KsStop| -> bool { s.id == here })
+    let out: Vec<KsStop> = []
+    let took = false
+    let rows = ks_page_id().child("split").child("tree").child("rows")
+    let inside = ks_ext_list(k.app) && stops.any(|s: KsStop| -> bool { s.id == k.win.eph.focus && ks_under(k.win.slab.v.decl, s.node, rows) })
+    let back = stops.any(|s: KsStop| -> bool { s.id == k.listed && ks_ext_row_stop(k, s) })
+    let row_took = inside
+    for s in stops {
+        if ks_ext_side_stop(k, s.node, s.id) { continue }
+        if ks_ext_row_stop(k, s) && s.id != k.win.eph.focus {
+            if row_took || back && s.id != k.listed { continue }
+            row_took = true
+        }
+        if s.zone is .Sidebar && s.id != field && s.id != k.win.eph.focus {
+            if listed && s.id != here || took { continue }
+            took = true
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Shared by the panel (a text input) and the full window. Never repeat a command,
+/// but leave motion, text, deletion and tab traversal to the focused control.
+priv fn key_acts_once(key: ui.slab.KeyIn, mods: ui.slab.Mods, editing: bool) -> bool {
+    match key {
+        .Enter | .Escape | .Hotkey { .. } => true
+        .Char { ch } => mods.cmd || mods.opt || (mods.ctrl && ch != 'j' && ch != 'k')
+        .Space => !editing || mods.cmd || mods.ctrl || mods.opt
+        .Backspace => !editing && mods.cmd
+        _ => false
+    }
+}
+
+/// True when the window used or dropped the key.
+pub fn KsWindow.host_key(mut k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods, repeat: bool) -> bool {
+    if repeat && key_acts_once(key, mods, k.app.editing) { return true }
+    k.nav_key(key, mods)
+}
+
+/// A key or text event from the host, before the engine sees it; true when the window used or
+/// dropped it. Every host marks a held key's repeats with `MOD_REPEAT`. macOS and Linux send a bare
+/// Space as text, so a repeated text space is the held Space key.
+pub fn KsWindow.host_event(mut k: KsWindow, e: ui.HostEvent) -> bool {
+    if e.kind == ui.EV_DOWN { k.by_pointer = true } else if e.kind == ui.EV_KEY { k.by_pointer = false }
+    if e.kind == ui.EV_DOWN && ks_second_half(mut k, e) { return true }
+    if ks_capture_event(mut k, e) { return true }
+    if (e.kind == ui.EV_DOWN || e.kind == ui.EV_MOVE) && e.input(0.0, 0.0) is .Some(ev) && ks_behind_input(mut k, ev) { return true }
+    if k.app.pages.settings.keys.undo is .Some && host_event_kind(e) is .Text | .RightDown | .Scroll | .Blur {
+        k.app.pages.settings.keys.undo = .None
+        k.win.invalidate()
+    }
+    if ks_glass_event(mut k, e) { return true }
+    if host_event_kind(e) is .RightDown { return ks_ext_context(mut k, e) }
+    if e.kind == ui.EV_FOCUS && ks_ext_list(k.app) { k.app.pages.settings.ext.inventory = .Pending }
+    if ks_secret_active(k.app) && e.kind == ui.EV_PREEDIT { return true }
+    if e.kind == ui.EV_TEXT && e.b > 0 && k.app.overlay is .Actions { .. } && !ks_query_visible(k.app) && ks_jump(mut k, std.text.from_scalar(e.b.to_u32())) { return true }
+    let repeat = (e.mods & MOD_REPEAT) != 0
+    if e.kind == ui.EV_KEY { return k.host_key(ui.mac_key(e.a), ui.mac_mods(e.mods), repeat) }
+    let space: i32 = ' '
+    e.kind == ui.EV_TEXT && e.b == space && (repeat || ks_quiet(k.app) || ks_ext_work_writes(k.app, k.win.eph.focus)) && k.host_key(.Space, ui.mac_mods(e.mods), repeat)
+}
+
+/// Whether the drawn frame binds this chord, so the frame's own arrow keys must leave it alone.
+priv fn ks_bound(k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods) -> bool {
+    for b in k.win.slab.v.decl.keys {
+        if b.key == key && b.mods == mods { return true }
+    }
+    false
+}
+
+/// Take the keys that move focus; false hands the key to the engine.
+pub fn KsWindow.nav_key(mut k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods) -> bool {
+    if ks_capture_key(mut k, key, mods) { return true }
+    if k.app.pages.settings.keys.undo is .Some {
+        if key is .Char { ch } && ch == 'z' && ui.mac_mod_bits(mods) == MOD_CMD { k.send(ks_set_msg(.UndoRecording)); return true }
+        k.app.pages.settings.keys.undo = .None
+        k.win.invalidate()
+    }
+    if ks_undo_key(mut k, key, mods) { return true }
+    if k.app.overlay is .None && !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift && ks_ext_page_scroll(mut k, key) { return true }
+    if k.app.overlay is .None && !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift && ks_side_key(mut k, key) { return true }
+    // Never dispatch an unseen row's key. This runs before command bindings,
+    // table navigation and Tab traversal, but not in a field or an overlay.
+    if k.win.eph.pointer_focus && ks_quiet(k.app) && !mods.cmd && !mods.ctrl && !mods.opt && (!mods.shift || key is .Tab)
+        && key is .Down | .Up | .Left | .Right | .Tab | .Enter | .Space {
+        let node = k.win.slab.v.decl.find(k.win.eph.focus)
+        if node is .Some(i) && ks_zone_of(k, i.to_u64()) == .Page {
+            k.win.eph.pointer_focus = false
+            k.win.invalidate()
+            return true
+        }
+    }
+    if k.app.overlay is .Alias { .. } | .Edit { .. } && (key is .Enter || key is .Space && !k.app.editing) {
+        if key is .Enter && (mods.cmd || k.app.editing && ks_return_saves(k.app)) && !mods.ctrl && !mods.opt && !mods.shift { k.send(ks_set_msg(.SaveAlias)) }
+        else if !k.app.editing {
+            let buttons = ks_overlay_id().child("place").child("line").child("panel").child("buttons")
+            if k.win.eph.focus == buttons.child("cancel").child("hit") { k.send(.Escape) }
+            else if k.win.eph.focus == buttons.child("save").child("hit") && (key is .Space || ks_return_saves(k.app)) { k.send(ks_set_msg(.SaveAlias)) }
+        }
+        return true
+    }
+    if k.app.overlay is .Ask { ask } && (key is .Enter | .Space) {
+        let yes = ks_overlay_id().child("place").child("line").child("panel").child("answers").child("yes").child("hit")
+        if k.win.eph.focus == yes && ask.permission {
+            if key is .Space { k.send(.Agree); return true }
+            if !mods.cmd { return true }
+        }
+        let dialog = ControlDialog.CancelFocused
+        let answer = if key is .Space { DialogDecision.Cancel } else { dialog.key(KEY_RETURN, ui.mac_mod_bits(mods)) }
+        if answer is .Confirm && ask.yes.len() > 0 { k.send(.Agree) }
+        else if answer is .Cancel || key is .Space { k.send(.Escape) }
+        return true
+    }
+    // The button that writes is pressed, or answers Command Return: Return and Space on it do nothing.
+    if k.app.overlay is .None && (key is .Enter | .Space) && !mods.cmd && ks_ext_work_writes(k.app, k.win.eph.focus) { return true }
+    if key is .Tab && ks_dropdown(k.app.picker) { k.send(.Escape); return true }
+    if key is .Tab && !mods.cmd && !mods.ctrl && !mods.opt { return k.rove(if mods.shift { .Prev } else { .Next }) }
+    if mods.cmd || mods.shift || mods.opt || mods.ctrl || ks_bound(k, key, mods) { return false }
+    if k.app.overlay is .None && ks_ext_list(k.app) && !k.app.editing && ks_ext_nav(k, key) is .Some(id) { k.want_focus(id); return true }
+    if k.app.overlay is .None && ks_apps_active(k.app) && ks_apps_nav(mut k, key) { return true }
+    match key {
+        // From the search field into the list, never to the pop-up over it.
+        .Down => if ks_ext_tabbed(k.app) && k.app.overlay is .None && k.win.eph.focus == ks_find_id() { k.want_focus(ks_first_in(k, .Page)); true } else { let _ = k.rove(.Down); true }
+        .Up => { let _ = k.rove(.Up); true }
+        .Home => !k.app.editing && k.rove(.First)
+        .End => !k.app.editing && k.rove(.Last)
+        .Left | .Right => {
+            if k.app.editing || !(k.app.overlay is .None) { return false }
+            // At the last value of a choice the arrow stops; it does not leave the row.
+            if ks_step_end(k.app, key is .Right) { return true }
+            let node = k.win.slab.v.decl.find(k.win.eph.focus) ?? return false
+            let zone = ks_zone_of(k, node.to_u64())
+            if key is .Left && zone is .Page { k.app.focus_next = .Id { id: ks_side_current(k.app) } }
+            else if key is .Right && zone is .Sidebar { k.app.focus_next = .First { zone: .Page } }
+            else { return false }
+            k.win.pending = k.win.pending.join(.Paint)
+            true
+        }
+        _ => false
+    }
+}
+
+/// One input. Keys that move focus stay here; the engine gets the rest.
+pub fn KsWindow.input(mut k: KsWindow, ev: ui.slab.Input) {
+    if ev is .Down { .. } { k.by_pointer = true } else if ev is .Key { .. } { k.by_pointer = false }
+    if ks_glass_input(mut k, ev) { return () }
+    match ev {
+        .Key { key, mods } => if k.nav_key(key, mods) { return () }
+        .Commit { text } => if ks_jump(mut k, text) { return () }
+        .Resize { width, height } => k.resize(width, height)
+        _ => ()
+    }
+    if ks_behind_input(mut k, ev) { return () }
+    k.win.input(mut k.app, ev)
+}
+
+pub fn KsWindow.resize(mut k: KsWindow, w: f32, h: f32) {
+    if w == k.app.vw && h == k.app.vh { return () }
+    k.app.vw = w
+    k.app.vh = h
+    k.win.invalidate()
+}
+
+/// The first control of `zone` that a user starts from. In the page that is its first row, not the
+/// search field or the header, so the arrow keys work at once.
+priv fn ks_first_in(k: KsWindow, zone: KsZone) -> ui.Id {
+    if zone is .Page && ks_ext_list(k.app) && k.app.overlay is .None {
+        let ids = ks_ext_visible(k.app)
+        let window = ks_ext_window(k.app, ids)
+        if window.lo < window.hi { return ks_ext_id(k.app.pages.settings.ext.all[ids[window.lo]].key) }
+    }
+    let first = ui.NO_KEY
+    let d = k.win.slab.v.decl
+    for s in ks_stops(k) {
+        if s.zone != zone { continue }
+        if zone is .Overlay {
+            // A menu starts in its search field; a dialog on the answer that changes nothing.
+            if s.id == ks_overlay_id().child("place").child("line").child("panel").child("query") { return s.id }
+            if first.is_none() { first = s.id }
+            continue
+        }
+        let in_page = loop (i: u64 = s.node) {
+            if d.id[i] == ks_page_id() { break true }
+            let p = d.parent[i]
+            if p == ui.NO_NODE { break false } else { continue(p.to_u64()) }
+        }
+        if zone is .Page && (!in_page || s.id == ks_ext_show_id()) { continue }
+        if first.is_none() { first = s.id }
+    }
+    if first.is_none() && zone is .Page { ks_find_id() } else { first }
+}
+
+/// Scroll `node`'s list so it shows whole, with room for the heading above it. True when it moved.
+priv fn KsWindow.reveal(mut k: KsWindow, node: u64) -> bool {
+    let d = k.win.slab.v.decl
+    let list: Option<u64> = loop (p: u32 = d.parent[node]) {
+        if p == ui.NO_NODE { break .None }
+        if d.kind[p.to_u64()] is ui.slab.Kind.Scroll { break .Some(p.to_u64()) }
+        continue(d.parent[p.to_u64()])
+    }
+    let s = list ?? return false
+    let r = k.win.slab.shown.presented[node]
+    let v = k.win.slab.shown.presented[s]
+    let above: f32 = if d.id[s] == ks_side_list() { ks_side_head(k.app) + KS_REVEAL_PAD } else { 40.0 }
+    let below: f32 = if ks_zone_of(k, s) is .Overlay { 12.0 } else { KS_REVEAL_PAD }
+    r = ks_moving_reveal(k, d.id[node], r, v.h - above - below)
+    r = ks_credits_reveal(k, d.id[node], r, v.h - above - below)
+    let dy = if r.y - above < v.y { r.y - above - v.y } else if r.y + r.h + below > v.y + v.h { r.y + r.h + below - v.y - v.h } else { 0.0 }
+    if dy == 0.0 { return false }
+    let id = d.id[s]
+    let most: f32 = for sc in k.win.routing.displayed.scrolls { if sc.key == id.bits { break sc.most } } else { 0.0 }
+    let moved = k.win.eph.scroll_by(id, dy, most, k.win.now_ns)
+    if moved { k.win.pending = k.win.pending.join(.Paint) }
+    moved
+}
+
+/// Run after each frame: settle focus and copy the engine's focus and hover into the model. True when
+/// another frame is needed before the window is up to date.
+pub fn KsWindow.after_step(mut k: KsWindow) -> bool {
+    let again = false
+    // New content starts at its top: another section, or another set of results.
+    let shows = "${k.app.route.key()} ${k.app.pages.settings.ext.tab.slug()} ${ks_apps_active(k.app)} ${k.app.find.value}"
+    if shows != k.scrolled_for {
+        k.scrolled_for = shows
+        for i: u64 in 0..k.win.routing.displayed.scrolls.len() {
+            let sc = k.win.routing.displayed.scrolls[i]
+            let node = k.win.slab.v.decl.find(ui.Id { bits: sc.key }) ?? continue
+            if !(ks_zone_of(k, node.to_u64()) is .Page) { continue }
+            if k.win.eph.scroll_by(ui.Id { bits: sc.key }, -sc.most, sc.most, k.win.now_ns) {
+                k.win.pending = k.win.pending.join(.Paint)
+                again = true
+            }
+        }
+        if again { return true }
+    }
+    // A larger pane or fewer rows can put the old resting offset past the end.
+    // Correct the actual projection before presenting, without stopping a pan
+    // whose spring is already returning to a valid target.
+    for sc in k.win.routing.displayed.scrolls {
+        let id = ui.Id { bits: sc.key }
+        if k.win.eph.scroll_of(id) > sc.most && k.win.eph.scroll_by(id, 0.0, sc.most, k.win.now_ns) {
+            k.win.invalidate()
+            again = true
+        }
+    }
+    if again { return true }
+    // Back from an extension's page: the list stands where it was left.
+    if k.app.pages.settings.ext.restore is .Some(y) && ks_ext_tabbed(k.app) {
+        let id = ks_page_id().child("split").child("tree").child("rows")
+        for sc in k.win.routing.displayed.scrolls {
+            if sc.key != id.bits { continue }
+            k.app.pages.settings.ext.restore = .None
+            if k.win.eph.scroll_by(id, y - k.win.eph.scroll_at(id, k.win.now_ns).x, sc.most, k.win.now_ns) {
+                k.app.scroll.y = k.win.eph.scroll_at(id, k.win.now_ns).x
+                k.win.invalidate()
+                return true
+            }
+        }
+    }
+    if k.app.sidebar.filter != k.app.filter.value || k.app.sidebar.query != ks_side_query(k.app) {
+        if k.app.sidebar.filter != k.app.filter.value { ks_sidebar_index(mut k.app) } else { ks_sidebar_filter(mut k.app) }
+        let scroll = k.app.sidebar.scroll
+        let _ = k.win.eph.scroll_by(ks_side_list(), -scroll.y, scroll.most, k.win.now_ns)
+        k.app.sidebar.scroll.y = 0.0
+        k.app.sidebar.selected = ui.NO_KEY
+        k.win.invalidate()
+        return true
+    }
+    ks_focus_asked(mut k)
+    if ks_side_scroll(mut k) { return true }
+    if !k.want.is_none() {
+        if ks_ext_list(k.app) && k.win.slab.v.decl.find(k.want) is .None && k.tries < KS_WANT_TRIES && ks_ext_reveal(mut k) {
+            k.tries += 1
+            return true
+        }
+        if ks_apps_active(k.app) && k.win.slab.v.decl.find(k.want) is .None && k.tries < KS_WANT_TRIES && ks_apps_reveal(mut k) {
+            k.tries += 1
+            k.app.scroll.y = k.win.eph.scroll_at(ks_page_id().child("table").child("apps"), k.win.now_ns).x
+            k.win.invalidate()
+            return true
+        }
+        if k.win.slab.v.decl.find(k.want) is .Some(node) && k.tries < KS_WANT_TRIES {
+            k.tries += 1
+            if k.reveal(node.to_u64()) { return true }
+            if k.win.control(k.want) is .Some(_) {
+                let id = k.want
+                k.want = ui.NO_KEY
+                let quiet = k.win.eph.pointer_focus
+                k.win.input(mut k.app, .Focus { id })
+                k.win.eph.pointer_focus = quiet
+            }
+            again = true
+        } else {
+            // What should get focus is gone: start again at the page's first control.
+            let first = ks_first_in(k, .Page)
+            k.want = if k.want == first || k.tries >= KS_WANT_TRIES { ui.NO_KEY } else { first }
+            again = !k.want.is_none()
+        }
+    }
+    let editing = k.win.slab.v.fields.any(|f: ui.slab.FieldBinding| -> bool { f.id == k.win.eph.focus })
+    let ring = !k.win.eph.pointer_focus
+    let scroll = KsScroll {}
+    for sc in k.win.routing.displayed.scrolls {
+        let node = k.win.slab.v.decl.find(ui.Id { bits: sc.key }) ?? continue
+        if ks_zone_of(k, node.to_u64()) is .Page {
+            let pose = k.win.eph.scroll_at(ui.Id { bits: sc.key }, k.win.now_ns)
+            scroll = KsScroll { moving: pose.v.abs() > 0.0, y: pose.x, most: sc.most, height: sc.height }
+        }
+    }
+    if k.app.ring != ring || k.app.scroll != scroll {
+        k.app.ring = ring
+        k.app.scroll = scroll
+        k.win.invalidate()
+        again = true
+    }
+    if ks_shortcut_track(mut k) { again = true }
+    let lit = ks_lit(mut k)
+    if ks_moving_step(mut k) { again = true }
+    if k.app.focus != k.win.eph.focus || k.app.hover != lit || k.app.press != k.win.eph.press || k.app.editing != editing {
+        k.app.focus = k.win.eph.focus
+        k.app.hover = lit
+        k.app.press = k.win.eph.press
+        k.app.editing = editing
+        k.win.invalidate()
+        again = true
+    }
+    if ks_menu_follow(mut k) { again = true }
+    again
+}
+
+/// Give focus to what the last message asked for.
+priv fn ks_focus_asked(mut k: KsWindow) {
+    match k.app.focus_next {
+        .Stay => ()
+        .Id { id } => {
+            if k.app.point_out { k.by_pointer = false; k.app.point_out = false }
+            k.want_focus(id)
+        }
+        .Arrive => {
+            let id = ks_first_in(k, .Page)
+            if ks_ext_inside(k.app) && !k.app.sidebar.origin.is_none() {
+                let key = if k.app.pages.settings.ext.page is .Package { page } { page.row.key.clone() } else { "tool:snippets" }
+                let toggle = ks_body_id().child("head").child("hero").child("toggle $key").child("hit")
+                if k.win.slab.v.decl.find(toggle) is .Some { id = toggle }
+            }
+            if ks_ext_inside(k.app) && k.win.slab.v.decl.find(ks_ext_approve_id(k.app)) is .Some { id = ks_ext_approve_id(k.app) }
+            k.want_focus(id)
+            // Slab already tracks whether focus is visible separately from the focused ID.
+            // Opened with a key, the page's main button shows its ring and answers Return at once.
+            k.win.eph.pointer_focus = k.by_pointer || id != ks_find_id() && !(id == ks_ext_approve_id(k.app) && k.app.ring)
+        }
+        .First { zone } => { let id = ks_first_in(k, zone); k.want_focus(id) }
+    }
+    k.app.focus_next = .Stay
+}
+
+/// Keep the chosen entry of the open menu in view and its menu at its button. True when something moved.
+priv fn ks_menu_follow(mut k: KsWindow) -> bool {
+    let again = false
+    // Scroll only when keys or filtering move the selection. A mouse wheel
+    // can inspect every row without the highlighted one pulling it back.
+    if k.app.overlay is .Actions { sel } {
+        if ks_dropdown(k.app.picker) && k.win.slab.v.decl.find(k.app.focus_back) is .Some(node) {
+            let rect = k.win.slab.shown.presented[node.to_u64()]
+            if k.app.anchor != rect { k.app.anchor = rect; k.win.invalidate(); again = true }
+        }
+        let id = ks_overlay_id().child("place").child("line").child("panel").child("list")
+        for sc in k.win.routing.displayed.scrolls {
+            if sc.key != id.bits { continue }
+            if k.menu_selection != .Some(sel) || k.menu_filter != k.app.menu.value {
+                let y = k.win.eph.scroll_at(id, k.win.now_ns).x
+                let pitch = ks_menu_pitch(k.app)
+                let top = sel.to_f32() * pitch
+                let bottom = top + pitch + KS_MENU_EDGE * 2.0
+                let dy = if top < y { top - y } else if bottom > y + sc.height { bottom - sc.height - y } else { 0.0 }
+                if k.win.eph.scroll_by(id, dy, sc.most, k.win.now_ns) { k.win.invalidate(); again = true }
+            }
+            let y = k.win.eph.scroll_at(id, k.win.now_ns).x
+            if k.app.menu_scroll != y { k.app.menu_scroll = y; k.win.invalidate(); again = true }
+        }
+        if !ks_query_visible(k.app) && k.menu_selection != .Some(sel) {
+            let option = id.child("$sel").child("hit")
+            if k.win.slab.v.decl.find(option) is .Some { k.want_focus(option); again = true }
+        }
+        k.menu_selection = .Some(sel)
+        k.menu_filter = k.app.menu.value.clone()
+    } else { k.menu_selection = .None }
+    again
+}
+
+/// Navigation works on logical entries, not the current slice of Slab nodes.
+priv fn ks_side_key(mut k: KsWindow, key: ui.slab.KeyIn) -> bool {
+    if !(key is .Up | .Down | .Home | .End) { return false }
+    let id = if k.want.is_none() { k.win.eph.focus } else { k.want }
+    let side = k.app.sidebar
+    let n = side.visible.len()
+    if n == 0 { return false }
+    if id == ks_filter_id() || id == ks_find_id() {
+        if !(key is .Down) || id == ks_find_id() && side.query.is_empty() { return false }
+        k.want_focus(side.items[side.visible[0].item].hit)
+        return true
+    }
+    let pos = ks_side_position(side, id) ?? return false
+    let next = match key {
+        .Home => 0u64
+        .End => n - 1
+        .Down => std.num.min(pos + 1, n - 1)
+        _ => if pos == 0 { 0u64 } else { pos - 1 }
+    }
+    k.want_focus(side.items[side.visible[next].item].hit)
+    true
+}
+
+priv fn ks_side_position(side: KsSidebar, id: ui.Id) -> Option<u64> {
+    for i: u64 in 0..side.visible.len() {
+        if side.items[side.visible[i].item].hit == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Bring a keyboard target into the slice before Slab looks for its control.
+/// Wheel scrolling alone must never be pulled back to the current route.
+priv fn ks_side_scroll(mut k: KsWindow) -> bool {
+    let id = ks_side_list()
+    for sc in k.win.routing.displayed.scrolls {
+        if sc.key != id.bits { continue }
+        let y = k.win.eph.scroll_at(id, k.win.now_ns).x
+        let selected = ks_side_current(k.app)
+        let changed = k.app.sidebar.selected != selected || k.app.sidebar.scroll.height != sc.height
+        k.app.sidebar.selected = selected
+        let target: Option<u64> = if !k.want.is_none() { ks_side_position(k.app.sidebar, k.want) } else { .None }
+        if target is .None && changed { target = ks_side_position(k.app.sidebar, selected) }
+        if target is .Some(i) {
+            let slot = k.app.sidebar.visible[i]
+            let top = slot.top - (if slot.heading { KS_SIDE_STEP } else { KS_REVEAL_PAD })
+            let bottom = slot.top + ks_side_head(k.app) + KS_NAV_ROW_H + KS_REVEAL_PAD
+            let to = if y > top { std.num.max(0.0, top) } else if y + sc.height < bottom { bottom - sc.height } else { y }
+            if to != y && k.win.eph.scroll_by(id, to - y, sc.most, k.win.now_ns) { y = k.win.eph.scroll_at(id, k.win.now_ns).x }
+        }
+        let scroll = KsScroll { y, height: sc.height, most: sc.most }
+        if k.app.sidebar.scroll == scroll { return false }
+        k.app.sidebar.scroll = scroll
+        k.win.invalidate()
+        return true
+    }
+    false
+}
+
+/// Send `msg` as if a control had, for callers outside the window.
+pub fn KsWindow.send(mut k: KsWindow, msg: KsMsg) {
+    ks_on(mut k.app, msg)
+    k.win.invalidate()
+}

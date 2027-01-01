@@ -1,0 +1,99 @@
+/// Reader and writer for `<config>/studio/port-names.json`, the file the macOS inspector already
+/// keeps (`libs/switchblade_host/mac/studio_inspector_model.m`): `{"version":1,"names":{"3000":"Web app"}}`.
+/// A missing file is an empty map; an unreadable or malformed one is a failure and is never
+/// overwritten. Each write reads the file again first and puts a new 0600 file in its place,
+/// so a crash leaves either the old or the new names.
+namespace switchblade
+
+/// Longest kept name, as the macOS inspector's `kSBNameMax`.
+priv const PORT_NAME_MAX: u64 = 64
+
+@derive(std.Json)
+priv struct PortNamesDoc {
+    version: u64,
+    names: Map<str, str>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum PortNamesSave { Saved, Unreadable, BadPort, WriteFailed }
+
+priv fn port_names_path(config_dir: str) -> str { "$config_dir/studio/port-names.json" }
+
+/// A name trimmed of surrounding blanks, with control characters dropped, at most 64 characters.
+priv fn port_name_clean(name: str) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let src: str = std.text.trim(name)
+    let b: [u8] = src
+    let i: u64 = 0
+    // Walk UTF-8 sequences: a lead byte starts a character, control bytes are dropped.
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c < 0x20 || c == 0x7f { i += 1; continue }
+        if count == PORT_NAME_MAX { break }
+        let end: u64 = std.num.min(i + utf8_lead_len(c), b.len())
+        out.push(std.text.from_utf8_lossy(b[i..end]))
+        count += 1
+        i = end
+    }
+    std.text.trim(out)
+}
+
+/// The port of a key in `1..=65535` written as plain digits, else `.None`.
+priv fn port_key(k: str) -> Option<u16> {
+    if k.len() == 0 || k.len() > 5 { return .None }
+    let kb: [u8] = k
+    for b in kb { if b < '0' || b > '9' { return .None } }
+    let n: u64 = parse_u64(k) ?? return .None
+    if n == 0 || n > 65535 { return .None }
+    .Some(n.to_u16())
+}
+
+/// The names in `text` by port, or `.None` when it is not a version 1 port-names document.
+/// Entries with a bad port or an empty name are dropped, as the macOS reader drops them.
+priv fn port_names_parse(text: str) -> Option<Map<u16, str>> {
+    let doc: PortNamesDoc = (try std.json.decode<PortNamesDoc>(text)).ok() ?? return .None
+    if doc.version != 1 { return .None }
+    let out: Map<u16, str> = Map.new()
+    doc.names.for_each(|k: str, v: str| {
+        match port_key(k) {
+            .Some(p) => {
+                let clean: str = port_name_clean(v)
+                if clean.len() > 0 { out.insert(p, clean) }
+            },
+            .None => {},
+        }
+    })
+    .Some(out)
+}
+
+/// The document for `names`, keys in ascending port order.
+priv fn port_names_encode(names: Map<u16, str>) -> str {
+    let ports: Vec<u16> = []
+    names.for_each(|p: u16, _v: str| { ports.push(p) })
+    ports.sort_by(|a: u16, b: u16| -> std.Ordering { std.Ord.cmp(a, b) })
+    let m: Map<str, str> = Map.new()
+    for p in ports { m.insert("$p", names.get_cloned(p) ?? "") }
+    std.json.encode<PortNamesDoc>(PortNamesDoc { version: 1, names: m })
+}
+
+/// The names on disk: empty when the file does not exist, `.None` when it cannot be read or parsed.
+priv fn port_names_load(path: str) -> Option<Map<u16, str>> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return .Some(Map.new()) }
+            return .None
+        },
+        std.Malformed { .. } => return .None,
+    }
+    port_names_parse(text)
+}
+
+/// Sets (or, with an empty name, removes) the name of `port`, starting from the file as it is now.
+priv fn port_names_set(path: str, port: u16, name: str) -> PortNamesSave needs { Store, std.sys.Fs } {
+    if port == 0 { return .BadPort }
+    let names: Map<u16, str> = port_names_load(path) ?? return .Unreadable
+    let clean: str = port_name_clean(name)
+    if clean.len() > 0 { names.insert(port, clean) } else { let _ = names.remove(port) }
+    if Store.write_private(path, port_names_encode(names)) { .Saved } else { .WriteFailed }
+}

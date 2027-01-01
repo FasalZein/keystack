@@ -1,0 +1,350 @@
+/// Apple Shortcuts in the search (macOS only, a part that can be switched off). /usr/bin/shortcuts
+/// lists them off the loop, at most every five minutes on a summon; Return runs one with words, no
+/// shell; what it gives back is kept up to a cap for Cmd+K. Every change of the lifecycle goes through
+/// apple_shortcuts_step; ShortcutsRunner only carries its effects out over a pipe read without waiting.
+namespace switchblade
+
+priv const PART_APPLE_SHORTCUTS: u64 = 89
+
+pub const APPLE_SHORTCUTS_TOOL: str = "/usr/bin/shortcuts"
+pub const APPLE_SHORTCUT_KEY: str = "apple-shortcut:"
+/// A summon asks for the list again after five minutes.
+pub const APPLE_SHORTCUTS_REFRESH_NS: u64 = 300_000_000_000
+/// A list that takes longer is given up; the old one stays. A run has no such limit.
+pub const APPLE_SHORTCUTS_LIST_LIMIT_NS: u64 = 30_000_000_000
+/// The list is read whole up to 16 MiB (about 280,000 shortcuts); a longer one is no list.
+pub const APPLE_SHORTCUTS_LIST_CAP: u64 = 16_777_216
+/// What a run gives back is kept up to 64 KiB; then the child is stopped.
+pub const APPLE_SHORTCUT_OUTPUT_CAP: u64 = 65_536
+/// At most this many rows in the main search.
+priv const APPLE_SHORTCUT_ROWS: u64 = 8
+/// "(" and the 36 letters of an identifier and ")".
+priv const APPLE_SHORTCUT_ID_TAIL: u64 = 38
+
+@derive(Eq)
+pub struct AppleShortcut {
+    pub name: str = ""
+    /// Empty when the tool printed no identifier: the name then calls it.
+    pub id: str = ""
+}
+
+/// Where the list or a run is. Done and Failed rest like Idle and say how the last one ended.
+@derive(Copy, Eq)
+pub enum ShortcutsJob { Idle, Going, Stopping, Done, Failed }
+
+/// The two children: the list and a run each have their own, so a run never waits for the list.
+@derive(Copy, Eq)
+pub enum ShortcutsChild { List, Run }
+
+pub struct AppleShortcuts {
+    pub list: Vec<AppleShortcut> = []
+    /// When the last whole list came in; 0 before the first.
+    pub listed_ns: u64 = 0
+    pub listing: ShortcutsJob = .Idle
+    pub run: ShortcutsJob = .Idle
+    /// The one that runs or ran last; Copy and Stop compare its key, never its name.
+    pub ran: AppleShortcut = AppleShortcut {}
+    /// What the last run gave back, for Cmd+K.
+    pub output: str = ""
+    pub output_cut: bool = false
+    /// Plain words when the last list went wrong; the old list stays.
+    pub list_failed: str = ""
+    /// Plain words when the last run went wrong or was stopped.
+    pub failed: str = ""
+    /// Effects the loop still has to carry out (a row action cannot reach the children).
+    pub pending: Vec<ShortcutsEffect> = []
+}
+
+pub enum ShortcutsInput {
+    Summon { now_ns: u64 },
+    Run { pick: AppleShortcut },
+    /// Stop Shortcut on the row of the one that runs.
+    Stop,
+    /// The part was switched off: end the list and the run.
+    Off,
+    Finished { child: ShortcutsChild, code: i64, text: str, cut: bool, now_ns: u64 },
+}
+
+pub enum ShortcutsEffect {
+    Start { child: ShortcutsChild, args: Vec<str> },
+    Kill { child: ShortcutsChild },
+}
+
+pub fn shortcuts_job_busy(j: ShortcutsJob) -> bool { j is .Going | .Stopping }
+
+/// Nothing goes and nothing waits to start: the loop need not wake for it.
+pub fn apple_shortcuts_at_rest(s: AppleShortcuts) -> bool {
+    !shortcuts_job_busy(s.listing) && !shortcuts_job_busy(s.run) && s.pending.len() == 0
+}
+
+priv fn apple_is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// Whether `text` looks like 1B4E28BA-2FA1-11D2-883F-0016D3CCA427.
+priv fn apple_is_identifier(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..36 {
+        let b = text.byte(i)
+        let ok = if i == 8 || i == 13 || i == 18 || i == 23 { b == '-' } else { apple_is_hex(b) }
+        if !ok { return false }
+    }
+    true
+}
+
+/// One line of `shortcuts list --show-identifiers`: the name, a space, the identifier in parentheses.
+/// A name may end with parentheses of its own; a line without an identifier is called by its name.
+priv fn apple_shortcut_of_line(line: str) -> AppleShortcut {
+    let n = line.len()
+    if n >= APPLE_SHORTCUT_ID_TAIL && std.text.ends_with(line, ")") && line.byte(n - APPLE_SHORTCUT_ID_TAIL) == '(' {
+        let from = n - APPLE_SHORTCUT_ID_TAIL
+        let id = line[from + 1..n - 1].clone()
+        if apple_is_identifier(id) && (from == 0 || line.byte(from - 1) == ' ') {
+            return AppleShortcut { name: std.text.trim(line[0..from]).clone(), id }
+        }
+    }
+    AppleShortcut { name: line.clone(), id: "" }
+}
+
+/// What the tool printed, as a list without doubles. A name alone that starts with "-" could pass
+/// for an option of the tool, so it is not offered.
+pub fn apple_shortcuts_parse(text: str) -> Vec<AppleShortcut> {
+    let out: Vec<AppleShortcut> = []
+    for row in std.text.split(text, "\n") {
+        let line = std.text.trim(row)
+        if line.len() == 0 { continue }
+        let one = apple_shortcut_of_line(line)
+        if one.name.len() == 0 { continue }
+        if one.id.len() == 0 && std.text.starts_with(one.name, "-") { continue }
+        let key = apple_shortcut_key(one)
+        if out.any(|o| apple_shortcut_key(o) == key) { continue }
+        out.push(one)
+    }
+    out
+}
+
+pub fn apple_shortcuts_list_args() -> Vec<str> { ["list", "--show-identifiers"] }
+
+/// The words of a run: the identifier when there is one. No shell sees them.
+pub fn apple_shortcut_run_args(pick: AppleShortcut) -> Vec<str> {
+    ["run", if pick.id.len() > 0 { pick.id.clone() } else { pick.name.clone() }]
+}
+
+pub fn apple_shortcut_key(a: AppleShortcut) -> str {
+    let which = if a.id.len() > 0 { a.id } else { a.name }
+    "${APPLE_SHORTCUT_KEY}${which}"
+}
+
+pub fn apple_shortcut_of_key(s: AppleShortcuts, key: str) -> Option<AppleShortcut> {
+    if !std.text.starts_with(key, APPLE_SHORTCUT_KEY) { return .None }
+    for a in s.list {
+        if apple_shortcut_key(a) == key { return .Some(a.clone()) }
+    }
+    .None
+}
+
+/// Only macOS has the Shortcuts app; elsewhere there is no row and no list.
+pub fn apple_shortcuts_offered(platform: Platform, parts: PartStates) -> bool {
+    platform is Platform.MacOS && !part_off(parts, PART_APPLE_SHORTCUTS)
+}
+
+/// Rows for the main search: names that hold what was typed. Return runs one by its uri_key.
+pub fn apple_shortcuts_rows(s: AppleShortcuts, query: str, platform: Platform, parts: PartStates) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    let q = std.text.lower(std.text.trim(query))
+    if q.len() == 0 || s.list.len() == 0 || !apple_shortcuts_offered(platform, parts) { return rows }
+    for a in s.list {
+        if !std.text.contains(std.text.lower(a.name), q) { continue }
+        rows.push(row_inline(DisplayRowKind.Command, a.name.clone(), "Shortcut", a.name.clone(), subtitle: "Shortcuts app", uri_key: apple_shortcut_key(a), sf_symbol: "square.2.layers.3d"))
+        if rows.len() >= APPLE_SHORTCUT_ROWS { break }
+    }
+    rows
+}
+
+/// The one place that changes AppleShortcuts. The list and a run each have one child; a summon
+/// while the list goes, or a run while another runs, is dropped. No run has a time limit: some
+/// shortcuts rightly take long, and Stop ends one.
+pub fn apple_shortcuts_step(mut s: AppleShortcuts, input: ShortcutsInput) -> Vec<ShortcutsEffect> {
+    let fx: Vec<ShortcutsEffect> = []
+    match input {
+        ShortcutsInput.Summon { now_ns } => {
+            if !shortcuts_job_busy(s.listing) && (s.listed_ns == 0 || now_ns >= s.listed_ns + APPLE_SHORTCUTS_REFRESH_NS) {
+                s.listing = .Going
+                fx.push(ShortcutsEffect.Start { child: .List, args: apple_shortcuts_list_args() })
+            }
+        }
+        ShortcutsInput.Run { pick } => {
+            if !shortcuts_job_busy(s.run) {
+                s.run = .Going
+                s.ran = pick.clone()
+                s.output = ""
+                s.output_cut = false
+                s.failed = ""
+                fx.push(ShortcutsEffect.Start { child: .Run, args: apple_shortcut_run_args(pick) })
+            }
+        }
+        ShortcutsInput.Stop => {
+            if s.run == ShortcutsJob.Going {
+                s.run = .Stopping
+                fx.push(ShortcutsEffect.Kill { child: .Run })
+            }
+        }
+        ShortcutsInput.Off => {
+            if s.listing == ShortcutsJob.Going {
+                s.listing = .Stopping
+                fx.push(ShortcutsEffect.Kill { child: .List })
+            }
+            if s.run == ShortcutsJob.Going {
+                s.run = .Stopping
+                fx.push(ShortcutsEffect.Kill { child: .Run })
+            }
+        }
+        ShortcutsInput.Finished { child, code, text, cut, now_ns } => {
+            if child == ShortcutsChild.List && shortcuts_job_busy(s.listing) {
+                let stopped = s.listing == ShortcutsJob.Stopping
+                if code == 0 && !cut && !stopped {
+                    s.list = apple_shortcuts_parse(text)
+                    s.listed_ns = std.num.max(now_ns, 1)
+                    s.list_failed = ""
+                    s.listing = .Done
+                } else {
+                    // A failed list is not asked again before the next five minutes either.
+                    if !stopped { s.listed_ns = std.num.max(now_ns, 1) }
+                    s.list_failed = if stopped { "" } else if cut { "The list of shortcuts was too long to read whole; the old list stays." } else { "The Shortcuts app did not give its whole list; the old list stays." }
+                    s.listing = .Failed
+                }
+            } else if child == ShortcutsChild.Run && shortcuts_job_busy(s.run) {
+                let stopped = s.run == ShortcutsJob.Stopping
+                s.output = text.clone()
+                s.output_cut = cut
+                s.failed = if stopped { "Stopped ${s.ran.name}." } else if code == 0 { "" } else { "${s.ran.name} stopped with an error." }
+                s.run = if s.failed.len() == 0 { .Done } else { .Failed }
+            }
+        }
+    }
+    fx
+}
+
+/// What came out of the child, at most APPLE_SHORTCUT_OUTPUT_CAP bytes.
+pub struct ShortcutsOutput {
+    pub bytes: Vec<u8> = []
+    pub cut: bool = false
+}
+
+pub fn shortcuts_output_take(mut out: ShortcutsOutput, chunk: [u8], cap: u64) {
+    for i in 0..chunk.len() {
+        if out.bytes.len() >= cap {
+            out.cut = true
+            return ()
+        }
+        out.bytes.push(chunk[i])
+    }
+}
+
+/// The text, without a character the cap cut in half.
+pub fn shortcuts_output_text(out: ShortcutsOutput) -> str {
+    let n = out.bytes.len()
+    let start = n
+    // Back over the bytes that continue a character (0b10......) to the one that starts it.
+    while start > 0 && n - start < 4 && (out.bytes[start - 1] & 0xc0) == 0x80 { start -= 1 }
+    let end = if start > 0 && n - (start - 1) < utf8_lead_len(out.bytes[start - 1]) { start - 1 } else { n }
+    std.text.from_utf8_lossy(out.bytes[0..end])
+}
+
+/// One child over a pipe, read without waiting on each tick.
+pub struct ShortcutsPipe {
+    priv child: ChildPipe,
+    priv out: ShortcutsOutput,
+    priv live: bool,
+    priv started_ns: u64,
+}
+
+priv fn ShortcutsPipe.new() -> ShortcutsPipe {
+    ShortcutsPipe { child: ChildPipe.new(), out: ShortcutsOutput {}, live: false, started_ns: 0 }
+}
+
+/// Carries out the effects: the list and a run, each over its own pipe.
+pub struct ShortcutsRunner {
+    priv program: str,
+    priv list: ShortcutsPipe,
+    priv run: ShortcutsPipe,
+}
+
+pub fn ShortcutsRunner.new(program: str) -> ShortcutsRunner {
+    ShortcutsRunner { program: program.clone(), list: ShortcutsPipe.new(), run: ShortcutsPipe.new() }
+}
+
+pub fn shortcuts_runner_apply(mut s: AppleShortcuts, mut r: ShortcutsRunner, fx: Vec<ShortcutsEffect>, now_ns: u64) needs { std.sys.Process } {
+    for e in fx {
+        match e {
+            ShortcutsEffect.Start { child, args } => shortcuts_runner_start(mut s, mut r, child, args, now_ns)
+            ShortcutsEffect.Kill { child } => shortcuts_runner_kill(mut s, mut r, child, now_ns)
+        }
+    }
+}
+
+priv fn shortcuts_pipe_start(mut p: ShortcutsPipe, program: str, args: Vec<str>, now_ns: u64) -> bool needs { std.sys.Process } {
+    child_pipe_kill(mut p.child)
+    p.child.exit = .None
+    p.out = ShortcutsOutput {}
+    p.started_ns = now_ns
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: true }
+    p.live = child_pipe_spawn(mut p.child, cmd, opts) is .Some(_)
+    p.live
+}
+
+/// Starts the child with these words. A failed start finishes the step at once.
+pub fn shortcuts_runner_start(mut s: AppleShortcuts, mut r: ShortcutsRunner, child: ShortcutsChild, args: Vec<str>, now_ns: u64) needs { std.sys.Process } {
+    let ok = if child == ShortcutsChild.List { shortcuts_pipe_start(mut r.list, r.program, args, now_ns) } else { shortcuts_pipe_start(mut r.run, r.program, args, now_ns) }
+    if !ok { let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child, code: -1, text: "", cut: false, now_ns }) }
+}
+
+/// Takes what is in the pipe now, then ends the child and its group. Returns what it gave.
+priv fn shortcuts_pipe_end(mut p: ShortcutsPipe, cap: u64) -> str needs { std.sys.Process } {
+    if p.live {
+        let out_buf = std.bytes.Bytes.new()
+        let err_buf = std.bytes.Bytes.new()
+        let _ = child_pipe_read(mut p.child, 0, mut out_buf, mut err_buf)
+        if out_buf.len() > 0 { shortcuts_output_take(mut p.out, out_buf.view_of(), cap) }
+    }
+    child_pipe_kill(mut p.child)
+    p.live = false
+    shortcuts_output_text(p.out)
+}
+
+/// Ends a child at once (Stop, or the part switched off) and finishes its step as stopped.
+pub fn shortcuts_runner_kill(mut s: AppleShortcuts, mut r: ShortcutsRunner, child: ShortcutsChild, now_ns: u64) needs { std.sys.Process } {
+    let text = if child == ShortcutsChild.List { shortcuts_pipe_end(mut r.list, APPLE_SHORTCUTS_LIST_CAP) } else { shortcuts_pipe_end(mut r.run, APPLE_SHORTCUT_OUTPUT_CAP) }
+    let cut = if child == ShortcutsChild.List { r.list.out.cut } else { r.run.out.cut }
+    let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child, code: -1, text, cut, now_ns })
+}
+
+/// One pipe, one tick: reads what is there and never waits. True when its step changed.
+priv fn shortcuts_pipe_pump(mut s: AppleShortcuts, mut p: ShortcutsPipe, child: ShortcutsChild, now_ns: u64) -> bool needs { std.sys.Process } {
+    if !p.live { return false }
+    let is_list = child == ShortcutsChild.List
+    let cap = if is_list { APPLE_SHORTCUTS_LIST_CAP } else { APPLE_SHORTCUT_OUTPUT_CAP }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let (exit, _) = child_pipe_read(mut p.child, 0, mut out_buf, mut err_buf)
+    if out_buf.len() > 0 { shortcuts_output_take(mut p.out, out_buf.view_of(), cap) }
+    let late = is_list && now_ns >= p.started_ns + APPLE_SHORTCUTS_LIST_LIMIT_NS
+    // A run cut at its cap ends well with what it gave; a cut list is no list.
+    let code: i64 = if p.out.cut { if is_list { -1 } else { 0 } } else if late { -1 } else { exit ?? return false }
+    child_pipe_kill(mut p.child)
+    p.live = false
+    let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child, code, text: shortcuts_output_text(p.out), cut: p.out.cut, now_ns })
+    true
+}
+
+/// One tick of both children. True when a step changed.
+pub fn shortcuts_runner_pump(mut s: AppleShortcuts, mut r: ShortcutsRunner, now_ns: u64) -> bool needs { std.sys.Process } {
+    let a = shortcuts_pipe_pump(mut s, mut r.list, .List, now_ns)
+    let b = shortcuts_pipe_pump(mut s, mut r.run, .Run, now_ns)
+    a || b
+}
+
+pub fn shortcuts_runner_close(move r: ShortcutsRunner) needs { std.sys.Process } {
+    child_pipe_close(move r.list.child)
+    child_pipe_close(move r.run.child)
+}

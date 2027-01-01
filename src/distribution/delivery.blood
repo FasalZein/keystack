@@ -1,0 +1,236 @@
+/// A review owns the exact proposed bytes, not just a path to read again
+/// after consent. Recheck the installed generation under the CLI writer lock.
+namespace switchblade
+
+priv enum DeliveryChange {
+    Publish { source: str, text: str, module: Vec<u8> }
+    Restore { text: str, digest: str }
+    Remove { purge: bool }
+}
+
+priv struct DeliveryReview {
+    slug: str
+    current: str
+    summary: str
+    change: DeliveryChange
+    /// What the person is shown and allows with the same answer: every right, and the programs as they are now.
+    rights: Vec<ExtRight> = []
+    pins: Vec<str> = []
+    /// What the person already allowed: the rights of the installed version, .None when nobody allowed that version.
+    before: Option<Vec<ExtRight>> = .None
+}
+
+/// The legacy filename remains live until the first successful publication.
+/// Never fall through a malformed file or a symlink to a second identity.
+priv fn delivery_snapshot(dest: str) -> ConfigRead needs { Store, std.sys.Fs } {
+    let path = ext_manifest_path_in(dest)
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(meta) && (!(meta.kind is .File) || meta.len > 262_144) { return .Failed }
+    Store.read_private_checked(path)
+}
+
+priv fn delivery_current(home: str, slug: str) -> Result<str, str> needs { std.sys.Fs, Store } {
+    if home.is_empty() || !ext_slug_valid(slug) || ext_claims_native_pack(slug) { return .Err("Invalid extension identity") }
+    let root = host_extensions_dir(home)
+    let dest = "$root/$slug"
+    for path in [root.clone(), dest.clone()] {
+        if (try std.sys.Fs.lstat(path)).ok() is .Some(meta) && !(meta.kind is .Dir) { return .Err("Unsafe extension folder") }
+    }
+    match delivery_snapshot(dest) {
+        .Missing => .Ok("")
+        .Failed => .Err("Cannot read installed extension")
+        .Text { text } => {
+            let parsed = parse_ext_manifest(text, true)
+            if !parsed.ok || parsed.manifest.slug != slug { return .Err("Installed identity mismatch") }
+            .Ok(text.clone())
+        }
+    }
+}
+
+/// Installed and proposed rights compared: new first, then gone, then same. More rights always ask;
+/// fewer or the same are still named, and only this exact version is approved.
+priv fn delivery_rights(current: str, next: ExtManifest) -> str {
+    if current.is_empty() { return "Not installed\n${ext_format_permissions(next)}" }
+    let old = ext_rights(parse_ext_manifest(current, true).manifest)
+    "${ext_format_head(next)}${ext_rights_summary(ext_rights_compare(old, ext_rights(next)))}"
+}
+
+priv fn delivery_validate(m: ExtManifest, bytes: [u8]) -> Result<(), str> {
+    if !m.script.is_empty() && ext_script_source(bytes) is .None { return .Err("Expected a nonempty UTF-8 script up to 64 KiB") }
+    if ext_raycast(m.script) && ext_raycast_commit(bytes) is .None { return .Err("Expected a pinned public extension bundle") }
+    if ext_recipe(m.script) {
+        let refused = recipe_refusals(ext_script_source(bytes) ?? "")
+        if refused.len() > 0 { return .Err(refused[0].clone()) }
+    }
+    if !m.wasm.is_empty() {
+        if bytes.len() == 0 || bytes.len() > EXT_MAX_WASM_BYTES { return .Err("Invalid module size") }
+        if plugin.host.validate_wasm(bytes, m.wasm_grants.memory_mb) is .Err(why) { return .Err(why.clone()) }
+    } else if m.script.is_empty() && bytes.len() != 0 { return .Err("Unexpected module") }
+    .Ok(())
+}
+
+priv fn delivery_offer(home: str, source: str, text: str, module: Vec<u8>) -> Result<DeliveryReview, str> needs { Store, std.sys.Fs, Extensions } {
+    let parsed = parse_ext_manifest(text, true)
+    if !parsed.ok { return .Err("Invalid manifest") }
+    let slug = parsed.manifest.slug
+    let current = delivery_current(home, slug)?
+    delivery_validate(parsed.manifest, module.view_of())?
+    if !current.is_empty() && ext_raycast(parse_ext_manifest(current, true).manifest.script) && !ext_raycast(parsed.manifest.script) {
+        return .Err("A Raycast update cannot change runtimes")
+    }
+    let origin = if source.starts_with("catalog:") {
+        if source != "catalog:$slug" { return .Err("Catalog identity mismatch") }
+        let index = delivery_catalog() ?? return .Err("Cannot verify bundled catalog")
+        let matches = for entry in index.entries {
+            if entry.slug == slug && entry.version == parsed.manifest.version && delivery_matches(entry, text, module.view_of()) { break true }
+        } else { false }
+        if !matches { return .Err("Package differs from the bundled catalog") }
+        "Bundled sample"
+    } else { "Unverified source. Only install code you trust." }
+    let summary = "$origin\nManifest: ${text.len()} bytes, SHA-256 ${ext_digest(std.bytes.of_str(text).view_of())}\nModule: ${module.len()} bytes, SHA-256 ${ext_digest(module.view_of())}\nProposed:\n${delivery_rights(current, parsed.manifest)}"
+    let (rights, pins) = delivery_asks(home, parsed.manifest, module.view_of(), mut summary)
+    let before = delivery_before(home, slug, current)
+    .Ok(DeliveryReview { slug: slug.clone(), current, summary, rights, pins, before, change: .Publish { source: source.clone(), text: text.clone(), module: module.clone() } })
+}
+
+priv fn delivery_update(home: str, request: DeliveryFetch) -> Result<DeliveryReview, str>
+    needs { AppServices, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let slug = request.slug
+    let old = request.current
+    let source = request.source
+    if old.is_empty() || delivery_current(home, slug)? != old { return .Err("Review the installed version again") }
+    let pkg = ext_update_package(source, home, slug) ?? return .Err("Cannot update $slug")
+    if pkg.manifest.slug != slug { return .Err("Source changed identity for $slug") }
+    let review = delivery_offer(home, source, pkg.text, pkg.wasm)?
+    if review.current != old { return .Err("Extension changed during update") }
+    .Ok(move review)
+}
+
+priv fn delivery_restore(home: str, slug: str) -> Result<DeliveryReview, str> needs { Store, std.sys.Fs, Extensions } {
+    let current = delivery_current(home, slug)?
+    let dest = "${host_extensions_dir(home)}/$slug"
+    let dir = ext_generation_dir(dest, current) ?? return .Err("No previous version")
+    let text = develop_read("$dir/previous.toml", 262_144).to_str() ?? return .Err("No previous version")
+    let parsed = parse_ext_manifest(text, true)
+    if !parsed.ok || parsed.manifest.slug != slug { return .Err("No valid previous version") }
+    let file = ext_module_path(parsed.manifest)
+    let bytes: Vec<u8> = if file.is_empty() { [] } else { Extensions.read_wasm("$dest/$file") }
+    delivery_validate(parsed.manifest, bytes.view_of())?
+    let digest = ext_digest(bytes.view_of())
+    let summary = "Restore $slug\nPrevious:\n${delivery_rights(current, parsed.manifest)}"
+    let (rights, pins) = delivery_asks(home, parsed.manifest, bytes.view_of(), mut summary)
+    let before = delivery_before(home, slug, current)
+    .Ok(DeliveryReview { slug: slug.clone(), current, summary, rights, pins, before, change: .Restore { text, digest } })
+}
+
+priv fn delivery_check_purge(home: str, slug: str) -> Result<(), str> needs { Apps, Extensions, std.sys.Fs } {
+    let reg = ext_load_except(home, host_scan_apps_catalog(home), Platform.detect(), slug)
+    for pack in reg.packs {
+        if pack.slug != slug { continue }
+        let source = match pack.source {
+            .AppBundle => "an app bundle"
+            .Bundled => "a bundled pack"
+            .ProvidersD => "providers.d"
+            _ => "another extension folder"
+        }
+        return .Err("$slug is installed from $source. Remove it there first.")
+    }
+    .Ok(())
+}
+
+priv fn delivery_remove(home: str, slug: str, requested: bool) -> Result<DeliveryReview, str> needs { Store, Apps, Extensions, std.sys.Fs } {
+    if ext_claims_native_pack(slug) { return .Err("$slug is a built-in pack") }
+    let current = delivery_current(home, slug)?
+    let purge = requested || (!current.is_empty() && ext_raycast(parse_ext_manifest(current, true).manifest.script))
+    if purge { delivery_check_purge(home, slug)? }
+    if current.is_empty() && !purge { return .Err("Extension is not installed") }
+    let summary = if purge { "Remove $slug and delete stored data, secrets and logs" } else { "Remove $slug and keep its data" }
+    .Ok(DeliveryReview { slug: slug.clone(), current, summary, change: .Remove { purge } })
+}
+
+/// The rights the person allowed with the installed version, also those its code gives.
+priv fn delivery_before(home: str, slug: str, current: str) -> Option<Vec<ExtRight>> needs { Extensions, std.sys.Fs } {
+    if current.is_empty() { return .None }
+    let m = parse_ext_manifest(current, true).manifest
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    if !reg.register_manifest(mut seen, m, .UserExt, "${host_extensions_dir(home)}/$slug/switchblade.toml", "", "") { return .None }
+    site_fill_registry(home, mut reg)
+    // A package that runs nothing needs no approval.
+    if !ext_reviewable(reg.packs[0]) { return .Some(ext_rights(m)) }
+    let now = ext_approval_review(home, reg.packs[0]) ?? return .None
+    if now.approved { .Some(now.rights.clone()) } else { .None }
+}
+
+/// The rights and programs of a review; the programs stand in its exact details too. A site setting names the site it
+/// will have after the install.
+priv fn delivery_asks(home: str, offered: ExtManifest, code: [u8], mut summary: str) -> (Vec<ExtRight>, Vec<str>) needs { Store, Extensions } {
+    let m = offered.clone()
+    site_fill(mut m.wasm_grants, site_values(m.wasm_grants, plugin_load_kv(plugin_kind_path(home, m.slug, .Settings))))
+    let pins = ext_pins_now(m.wasm_grants)
+    for i: u64 in 0..pins.len() { summary.push("\nProgram ${i + 1}: ${if pins[i].is_empty() { "unavailable" } else { pins[i] }}") }
+    (ext_code_rights(m, code) ?? ext_rights(m), pins)
+}
+
+/// Whether the package now on disk is the one that was reviewed and written: the same manifest, code, rights and programs.
+/// Anything else keeps waiting for its own approval.
+priv fn delivery_allow(home: str, packs: Vec<ExtPackSummary>, review: DeliveryReview, written: str) -> bool needs { Store, Extensions } {
+    let code = match review.change {
+        .Publish { module, .. } => ext_digest(module.view_of())
+        .Restore { digest, .. } => digest.clone()
+        .Remove { .. } => return true
+    }
+    for pack in packs {
+        if pack.slug != review.slug || !(pack.source is .UserExt) { continue }
+        if !ext_reviewable(pack) { return true }
+        let now = ext_approval_review(home, pack) ?? return false
+        if now.manifest_digest != ext_digest(std.bytes.of_str(written).view_of()) || now.module_digest != code { return false }
+        if now.permissions != ext_right_words(review.rights) || now.programs != review.pins { return false }
+        return now.approved || ext_approval_approve(home, pack, now)
+    }
+    false
+}
+
+priv fn delivery_apply(home: str, review: DeliveryReview) -> Result<(), str> needs { Store, Apps, Extensions, std.sys.Fs, std.os.Libc } {
+    match delivery_write(home, review) { .Ok(_) => .Ok(()), .Err(reason) => .Err(reason.clone()) }
+}
+
+/// Carries out a review. Returns the manifest that was written, empty for a removal.
+priv fn delivery_write(home: str, review: DeliveryReview) -> Result<str, str> needs { Store, Apps, Extensions, std.sys.Fs, std.os.Libc } {
+    let written = ""
+    let lock = ext_author_lock(home) ?? return .Err("Extension folder unavailable")
+    defer std.sys.Fs.close_quiet(move lock)
+    let slug = review.slug
+    if delivery_current(home, slug)? != review.current { return .Err("Extension changed. Review again.") }
+    let root = host_extensions_dir(home)
+    let dest = "$root/$slug"
+    match review.change {
+        .Publish { source, text, module } => {
+            if !ext_cli_ensure_real_dir(root) || !ext_cli_ensure_real_dir(dest) { return .Err("Cannot create extension folder") }
+            written = ext_publish_text(dest, text, module, source) ?? return .Err("Cannot publish extension")
+            account_update_sign_out(home, review.current, text)
+        }
+        .Restore { text, digest } => {
+            let parsed = parse_ext_manifest(text, true)
+            let file = ext_module_path(parsed.manifest)
+            if !file.is_empty() && ext_digest(Extensions.read_wasm("$dest/$file").view_of()) != digest { return .Err("Previous module changed") }
+            // Never publish previously approved bytes until the old record is gone.
+            if !ext_approval_revoke(home, slug) { return .Err("Cannot revoke approval. Version unchanged.") }
+            if !Store.write_private("$dest/switchblade.toml", text) { return .Err("Cannot restore extension. Approval revoked.") }
+            written = text.clone()
+            account_update_sign_out(home, review.current, text)
+        }
+        .Remove { purge } => {
+            if purge { delivery_check_purge(home, slug)? }
+            if review.current.is_empty() { delivery_removed(home, slug, true)?; return .Ok("") }
+            let trash = std.os.temp_dir(root, ".removed") ?? return .Err("Cannot stage removal")
+            let cleaned = false
+            defer { if !cleaned { let _ = std.sys.Fs.remove_tree(trash) ?? () } }
+            if !Store.write_private("$trash/.ks-removal", trash[(root.len() + 1)..trash.len()]) { return .Err("Cannot stage removal") }
+            if (try std.sys.Fs.rename(dest, "$trash/package")) is .Err { return .Err("Cannot remove extension") }
+            delivery_removed(home, slug, purge)?
+            if (try std.sys.Fs.remove_tree(trash)) is .Err { return .Err("Removed, but cleanup failed") }
+            cleaned = true
+        }
+    }
+    .Ok(written)
+}

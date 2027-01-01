@@ -1,0 +1,280 @@
+/// Live checks with real children: cancel and close leave nothing running (a slow fake child that
+/// also starts a grandchild), endless output stays bounded, and a differential run of the
+/// installed tools against their own NUL output on a temporary tree. The fakes use /bin/sh,
+/// so the Job Object test below supplies a native Windows alternative.
+namespace switchblade
+
+priv fn tl_pump_until_over(mut s: ToolSession, max_ns: u64) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + max_ns
+    while !tool_phase_is_over(s.run.phase) && std.sys.Clock.now() < deadline {
+        let _ = tool_session_pump(mut s)
+    }
+}
+
+priv fn tl_alive(pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    std.sys.arg(mut cmd, "-0")
+    std.sys.arg(mut cmd, pid)
+    cmd.stderr = std.sys.Stream.Null
+    let ok: bool = try { let _ = std.sys.Process.run(cmd)?; true } catch { std.sys.IoError { .. } => false, std.sys.Nonzero { .. } => false }
+    ok
+}
+
+priv fn tl_gone_within(pid: str, ns: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < deadline {
+        if !tl_alive(pid) { return true }
+    }
+    false
+}
+
+/// A slow child: starts a sleeping grandchild, prints its pid as the first record, then one
+/// record every 50 ms forever.
+priv fn tl_slow() -> ToolLaunch {
+    ToolLaunch { program: "/bin/sh", args: ["-c", "sleep 300 & printf '%s\\0' $$!; while :; do printf 'slow\\0'; sleep 0.05; done"], env: [], cwd: "" }
+}
+
+priv fn tl_first(s: ToolSession) -> str {
+    if s.run.hits.len() == 0 { return "" }
+    match s.run.hits[0] {
+        ToolHit.File { path } => std.text.from_utf8_lossy(path[0..path.len()])
+        _ => ""
+    }
+}
+
+priv fn tl_wait_hits(mut s: ToolSession, n: u64) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while s.run.hits.len() < n && std.sys.Clock.now() < deadline {
+        let _ = tool_session_pump(mut s)
+    }
+}
+
+test "cancel ends the slow child and its grandchild; results stream before the end" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let s = tool_session_start(ToolId.Bfd, tl_slow())
+        let pid = s.pid
+        let child = "$pid"
+        tl_wait_hits(mut s, 3)
+        assert s.run.phase == ToolPhase.Running && s.run.hits.len() >= 3
+        let grand = tl_first(s)
+        assert grand.len() > 0 && tl_alive(grand) && tl_alive(child)
+        tool_session_cancel(mut s)
+        assert s.run.phase == ToolPhase.Cancelled && !tool_session_has_child(s)
+        let n = s.run.hits.len()
+        let _ = tool_session_pump(mut s)
+        assert s.run.hits.len() == n
+        assert tl_gone_within(child, 2_000_000_000) && tl_gone_within(grand, 2_000_000_000)
+        tool_session_close(move s)
+    }
+}
+
+test "a new query closes the old run: nothing of it keeps running" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let old = tool_session_start(ToolId.Bfd, tl_slow())
+        tl_wait_hits(mut old, 1)
+        let grand = tl_first(old)
+        let pid = old.pid
+        let child = "$pid"
+        tool_session_close(move old)
+        let fresh = tool_session_start(ToolId.Bfd, ToolLaunch { program: "/bin/sh", args: ["-c", "printf 'new\\0'"], env: [], cwd: "" })
+        tl_pump_until_over(mut fresh, 10_000_000_000)
+        assert fresh.run.phase == ToolPhase.Done && tl_first(fresh) == "new"
+        assert grand.len() > 0 && tl_gone_within(child, 2_000_000_000) && tl_gone_within(grand, 2_000_000_000)
+        tool_session_close(move fresh)
+    }
+}
+
+test "endless output stays bounded: the run stops at its cap and ends the child" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let s = tool_session_start(ToolId.Bfd, ToolLaunch { program: "/bin/sh", args: ["-c", "yes ab | tr '\\n' '\\0'"], env: [], cwd: "" })
+        let pid = s.pid
+        let child = "$pid"
+        tl_pump_until_over(mut s, 60_000_000_000)
+        assert s.run.phase == ToolPhase.Done && s.run.truncated && s.run.hits.len() == TOOL_RESULTS_MAX
+        assert !tool_session_has_child(s) && tl_gone_within(child, 2_000_000_000)
+        tool_session_close(move s)
+    }
+}
+
+test "a program that cannot start is a failed run, not a crash" {
+    provide { std.sys.Host } {
+        let s = tool_session_start(ToolId.Bgrep, ToolLaunch { program: "/nonexistent/keystack-no-such-tool", args: [], env: [], cwd: "" })
+        assert s.run.phase == ToolPhase.Failed && std.text.contains(s.run.message, "Could not start")
+        tool_session_close(move s)
+    }
+}
+
+priv fn tl_sh(script: str, args: Vec<str>) -> Vec<u8> needs { std.sys.Process } {
+    let words: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(tool_str_bytes("/bin/sh")), std.bytes.Bytes.from_vec(tool_str_bytes("-c")), std.bytes.Bytes.from_vec(tool_str_bytes(script)), std.bytes.Bytes.from_vec(tool_str_bytes("sh"))]
+    for arg in args { words.push(std.bytes.Bytes.from_vec(tool_str_bytes(arg))) }
+    let raw = std.sys.RawCommand.new(words)
+    let outs: Vec<std.sys.BytesOutput> = (try std.sys.run_bytes_batch([raw], 1)).ok() ?? return []
+    if outs.len() == 0 { return [] }
+    outs[0].stdout.clone()
+}
+
+/// A temporary tree with a tab and a newline in names, a name that starts with a dash, a name
+/// that is not UTF-8 where the file system takes one (APFS refuses it) and a folder without permission (made with printf, which writes raw bytes).
+priv fn tl_tree(dir: str) needs { std.sys.Process } {
+    let _ = tl_sh("set -e; d=$$1; mkdir -p \"$$d/a/b\" \"$$d/locked\"; printf 'hello world\\n-x foo\\n' > \"$$d/a/one.txt\"; printf 'tab -x' > \"$$d/a/b/we\tird.txt\"; printf 'bad\\377 -x\\n' > \"$$d/a/new\nline.txt\"; printf '%s' '-x' > \"$$d/-dash.txt\"; printf y > \"$$d/locked/z.txt\"; (printf '%s' '-x' > \"$$d/a/$$(printf 'bad\\377name')\") 2>/dev/null || true; chmod 000 \"$$d/locked\"", [dir.clone()])
+}
+
+priv fn tl_sorted(names: Vec<str>) -> Vec<str> {
+    let out = names.clone()
+    out.sort_by(|a: str, b: str| -> std.Ordering { std.Ord.cmp(a, b) })
+    out
+}
+
+priv fn tl_nul_paths(out: Vec<u8>) -> Vec<str> {
+    let split = ToolNulSplit.new()
+    let items = tool_nul_feed(mut split, out[0..out.len()])
+    for it in tool_nul_finish(mut split) { items.push(it.clone()) }
+    let names: Vec<str> = []
+    for it in items {
+        if it is ToolNulItem.Path { bytes } { names.push(std.enc.hex_str(bytes[0..bytes.len()])) }
+    }
+    tl_sorted(names)
+}
+
+priv fn tl_hit_paths(run: ToolRun) -> Vec<str> {
+    let names: Vec<str> = []
+    for h in run.hits {
+        match h {
+            ToolHit.File { path } => names.push(std.enc.hex_str(path[0..path.len()]))
+            ToolHit.Grep { m } => names.push(std.enc.hex_str(m.path[0..m.path.len()]))
+        }
+    }
+    tl_sorted(names)
+}
+
+priv fn tl_cleanup(dir: str) needs { std.sys.Process } {
+    let _ = tl_sh("chmod 755 \"$$1/locked\"; rm -rf -- \"$$1\"", [dir.clone()])
+}
+
+test "differential: bgrep matches, incomplete scans and inaccessible roots" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let bgrep = tool_locate(ToolId.Bgrep) ?? { test_left_out("bgrep against its own reference: bgrep is not installed here"); return }
+        let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "ks-tools-diff")? }
+        tl_tree(dir)
+        let denied = tl_sh("test -r \"$$1/locked\" || printf denied", [dir.clone()]).len() > 0
+        for root in ["$dir/a", dir.clone(), "$dir/missing"] {
+            for q in ["-x", "zzz-none"] {
+                let s = tool_session_start(ToolId.Bgrep, tool_launch_of(bgrep, ToolRequest { tool: ToolId.Bgrep, query: q.clone(), root: root.clone() }))
+                tl_pump_until_over(mut s, 30_000_000_000)
+                let reference = tl_nul_paths(tl_sh("\"$$1\" --no-config -l -0 -e \"$$2\" -- \"$$3\"", [bgrep.clone(), q.clone(), root.clone()]))
+                assert tl_hit_paths(s.run) == reference
+                if root == "$dir/missing" {
+                    assert s.run.exit_code == .Some(2) && s.run.phase == ToolPhase.Failed && s.run.message.len() > 0
+                } else {
+                    if q == "-x" {
+                        assert reference.len() >= 3
+                        let damaged = false
+                        for h in s.run.hits {
+                            if h is ToolHit.Grep { m } {
+                                if m.column == 6 && m.text.len() == 8 && m.text[3] == 0xff { damaged = true }
+                            }
+                        }
+                        assert damaged
+                    } else { assert reference.len() == 0 }
+                    if root == dir && denied {
+                        assert s.run.exit_code == .Some(2) && s.run.phase == ToolPhase.Partial && s.run.errors.len() > 0
+                    } else if q == "-x" { assert s.run.phase == ToolPhase.Done && s.run.exit_code == .Some(0) }
+                    else { assert s.run.phase == ToolPhase.NoMatch && s.run.exit_code == .Some(1) }
+                }
+                tool_session_close(move s)
+            }
+        }
+        tl_cleanup(dir)
+    }
+}
+
+test "differential: the engine and the installed bfd and bdu agree on a temporary tree" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let dir = provide { std.os.Libc } { std.os.temp_dir("/tmp", "ks-tools-diff")? }
+        tl_tree(dir)
+        assert std.sys.Fs.exists("$dir/a/one.txt") ?? false
+        let missing = ""
+        match tool_locate(ToolId.Bfd) {
+            .Some(bfd) => {
+                for q in [".", "-dash", "zzz-none", "name"] {
+                    let s = tool_session_start(ToolId.Bfd, tool_launch_of(bfd, ToolRequest { tool: ToolId.Bfd, query: q.clone(), root: dir.clone() }))
+                    tl_pump_until_over(mut s, 30_000_000_000)
+                    let reference = tl_nul_paths(tl_sh("\"$$1\" -0 -- \"$$2\" \"$$3\"", [bfd.clone(), q.clone(), dir.clone()]))
+                    assert tl_hit_paths(s.run) == reference
+                    if q == "zzz-none" { assert s.run.phase == ToolPhase.NoMatch && reference.len() == 0 }
+                    if q == "." || q == "-dash" { assert reference.len() > 0 && s.run.phase == ToolPhase.Done }
+                    tool_session_close(move s)
+                }
+            }
+            .None => missing.push(" bfd")
+        }
+        match tool_locate(ToolId.Bdu) {
+            .Some(bdu) => {
+                let s = tool_session_start(ToolId.Bdu, tool_launch_of(bdu, ToolRequest { tool: ToolId.Bdu, query: "", root: dir.clone() }))
+                tl_pump_until_over(mut s, 30_000_000_000)
+                let denied = tl_sh("test -r \"$$1/locked\" || printf denied", [dir.clone()]).len() > 0
+                if denied { assert s.run.phase == ToolPhase.Partial && s.run.errors.len() > 0 }
+                else { assert s.run.phase == ToolPhase.Done }
+                let rep = s.run.du ?? return assert false
+                let mine: Vec<str> = []
+                for e in rep.entries { mine.push(std.enc.hex_str(e.path[0..e.path.len()])) }
+                assert tl_sorted(mine) == tl_nul_paths(tl_sh("\"$$1\" -0 --no-tui -- \"$$2\"", [bdu.clone(), dir.clone()]))
+                tool_session_close(move s)
+            }
+            .None => missing.push(" bdu")
+        }
+        tl_cleanup(dir)
+        if !missing.is_empty() { test_left_out("not installed here:$missing") }
+    }
+}
+
+/// The Windows workflow runs this file through scripts/test.sh. Use the inbox
+/// PowerShell without a profile; start a second process directly (no shell broker),
+/// report its PID as a NUL record, and give both a finite lifetime on test failure.
+priv const TL_PS: str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+
+priv fn tl_windows_launch(script: str) -> ToolLaunch {
+    ToolLaunch { program: TL_PS, args: ["-NoProfile", "-NonInteractive", "-Command", script.clone()], env: [], cwd: "" }
+}
+
+/// Distinguish a failed probe from a successful observation of zero processes.
+priv fn tl_windows_count(parent: u32, grand: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(TL_PS)
+    let probe = tl_windows_launch("@(Get-Process -Id $parent,$grand -ErrorAction SilentlyContinue).Count; exit 0")
+    for a in probe.args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000
+    let out = (try std.sys.Process.run(cmd)).ok() ?? return "probe failed"
+    std.text.trim(out.stdout)
+}
+
+test "Windows Job Object: cancel, close and replacement end both child and grandchild" {
+    if !(std.os.target() is .Windows) { return () }
+    provide { std.sys.Host } {
+        let script = "$$ErrorActionPreference='Stop'; $$info=New-Object System.Diagnostics.ProcessStartInfo; $$info.FileName=Join-Path $$PSHOME 'powershell.exe'; $$info.Arguments='-NoProfile -NonInteractive -Command Start-Sleep 60'; $$info.UseShellExecute=$$false; $$info.CreateNoWindow=$$true; $$p=[Diagnostics.Process]::Start($$info); [Console]::Write([string]$$p.Id + [char]0); [Console]::Out.Flush(); Start-Sleep 60"
+        for action in ["cancel", "close", "replace"] {
+            let s = tool_session_start(ToolId.Bfd, tl_windows_launch(script))
+            tl_wait_hits(mut s, 1)
+            let pid = s.pid
+            let grand = parse_u64(tl_first(s)) ?? 0
+            assert pid > 0 && grand > 0 && tl_windows_count(pid, grand) == "2"
+            if action == "cancel" {
+                tool_session_cancel(mut s)
+                assert s.run.phase == ToolPhase.Cancelled && !tool_session_has_child(s)
+                assert tl_windows_count(pid, grand) == "0"
+            }
+            tool_session_close(move s)
+            if action == "replace" {
+                let fresh = tool_session_start(ToolId.Bfd, tl_windows_launch("[Console]::Write('new' + [char]0)"))
+                tl_pump_until_over(mut fresh, 10_000_000_000)
+                assert fresh.run.phase == ToolPhase.Done && tl_first(fresh) == "new"
+                tool_session_close(move fresh)
+            }
+            assert tl_windows_count(pid, grand) == "0"
+        }
+    }
+}

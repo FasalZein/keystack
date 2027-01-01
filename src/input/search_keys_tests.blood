@@ -1,0 +1,134 @@
+namespace switchblade
+
+/// The fixed keys from before the search keys could be chosen, as the reference. Modified editing,
+/// alternate Return and contextual chords stay in their original handlers (Pass).
+priv fn previous_search_action(platform: Platform, key: u32, bits: u32) -> SearchAction {
+    let m = KeyMods.from_bits(bits)
+    if platform.is_windows() && m.ctrl && !m.cmd { return .Pass }
+    if control_menu_chord(key, m) { return .Actions }
+    if bits == 0 {
+        if key == KEY_RETURN { return .Open }
+        if key == KEY_ESCAPE { return .Back }
+    }
+    if bits == MOD_CTRL && !platform.is_windows() {
+        if key == 'w' { return .DeleteWord }
+        if key == 'c' { return .Clear }
+    }
+    if key == KEY_BACKSPACE && (bits == MOD_ALT || (platform.is_windows() && bits == MOD_CMD)) { return .DeleteWord }
+    if bits == 0 || ((bits == MOD_CMD || bits == MOD_ALT) && (key == KEY_UP || key == KEY_DOWN)) || (bits == MOD_CTRL && key >= 'a' && key <= 'z') {
+        if NavStep.for_key_on(key, m, platform) is .Some(step) {
+            return match step {
+                .Down => .Down
+                .Up => .Up
+                .Top => .First
+                .Bottom => .Last
+                .PageUp => .PageUp
+                .PageDown => .PageDown
+            }
+        }
+    }
+    .Pass
+}
+
+test "search keys default agrees with prior routing for every host key and modifier" {
+    for p in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        for mode in [SearchKeyMode.Search, SearchKeyMode.Normal, SearchKeyMode.AfterG] {
+            for bits: u32 in 0..32 {
+                for k: u32 in 0..182 {
+                    let key = if k < 128 { k } else { KEY_UP + (k - 128) }
+                    assert search_action(SearchKeys {}, p, mode, key, bits) == previous_search_action(p, key, bits & 15)
+                }
+            }
+        }
+    }
+}
+
+test "every other view retains its own keyboard routing regardless of key or modifier" {
+    for mode in DEEP_LINK_ALL_VIEWS {
+        if mode is .Root { continue }
+        let st = test_launcher(mode, true)
+        for p in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+            st.platform = p
+            for neo in [false, true] {
+                st.overrides.search_keys.neovim = neo
+                assert !search_keys_active(st)
+            }
+        }
+    }
+}
+
+test "each preset has disjoint bindings, round trips key names, and exposes every action" {
+    for p in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        for neo in [false, true] {
+            let keys = SearchKeys { neovim: neo }
+            for mode in [SearchKeyMode.Search, SearchKeyMode.Normal, SearchKeyMode.AfterG] {
+                let seen: Vec<SearchStroke> = []
+                for b in SEARCH_BINDINGS {
+                    if !search_binding_active(b, neo, p, mode) { continue }
+                    let c = SearchStroke { key: b.key, bits: b.bits }
+                    assert !seen.contains(c)
+                    seen.push(c)
+                    assert search_parse_stroke(search_key_name(c, p), p) == .Some(c)
+                    let expected = if b.layer is .Normal && b.action is .First && mode is .Normal { SearchAction.Prefix } else { b.action }
+                    assert search_action(keys, p, mode, c.key, c.bits) == expected
+                }
+            }
+            for spec in CONFIG_SPECS {
+                if spec.id is .KeysMap { action } {
+                    let trial = keys.clone()
+                    assert search_set_keys(mut trial, action, p, ["f8"]) is .Ok
+                    assert search_action(trial, p, .Search, KEY_F8, 0) == action
+                    assert search_primary_label(trial, action, p) == "F8"
+                    assert search_current_keys(trial, action, p, .Search)[0] == "f8"
+                    for key in [KEY_RETURN, KEY_ESCAPE, KEY_UP, KEY_DOWN] {
+                        assert search_action(trial, p, .Search, key, 0) == previous_search_action(p, key, 0)
+                    }
+                    search_reset_keys(mut trial, action)
+                    assert search_action(trial, p, .Search, KEY_F8, 0) == SearchAction.Pass
+                }
+            }
+        }
+    }
+}
+
+test "search key persistence omits defaults and rejects a damaged row without losing adjacent settings" {
+    let ov = OverrideStore.new()
+    let base = OverrideStore.encode_tsv(ov)
+    assert !base.contains("KM\t")
+    ov.search_keys.neovim = true
+    assert search_set_keys(mut ov.search_keys, .Down, Platform.detect(), ["f8", "down"]) is .Ok
+    let saved = OverrideStore.encode_tsv(ov)
+    let back = OverrideStore.decode_tsv(saved)
+    assert back.search_keys.neovim && search_action(back.search_keys, Platform.detect(), .Search, KEY_F8, 0) == SearchAction.Down
+    assert OverrideStore.encode_tsv(back) == saved
+    for bad in ["[", "[]", "[1]", "[\"neovim\",\"keys.map.open\"]", "[\"neovim\",\"keys.map.back\",\"return\"]", "[\"neovim\"]\textra"] {
+        let got = OverrideStore.decode_tsv("WG\t22\nKM\t$bad\nS\t1\n")
+        assert got.window_gaps_pt == 22 && got.screen_share_private && !got.search_keys.neovim && got.search_keys.own.len() == 0
+    }
+}
+
+test "key map edits respect table boundaries and diagnose only the bad assignment" {
+    let idx = config_find_idx("keys.map.move-up") ?? CONFIG_SPEC_COUNT
+    for head in ["", "[keys]\n", "[keys]\npreset = 'neovim'\n[keys.map]\n", "[keys.map]\n"] {
+        let src = "# keep\n${head}[search]\nfiles = false\n"
+        let text = settings_edit(src, idx, "[\"f9\"]", .MacOS).ok() ?? ""
+        assert text.starts_with("# keep\n") && text.ends_with("[search]\nfiles = false\n")
+        let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform: .MacOS, login_item: false, oc_password_set: false }
+        if settings_parse(text) is .Ok(doc) {
+            assert settings_overlay(mut snap, doc) == "" && !snap.ov.files_in_search
+            assert search_primary_label(snap.ov.search_keys, .Up, .MacOS) == "F9"
+        } else { assert false }
+    }
+    for bad in ["unknown-action = ['f9']", "move-up = ['bad-key']", "move-up = ['f7']", "move-up = ['down']"] {
+        let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform: .MacOS, login_item: false, oc_password_set: false }
+        if settings_parse("[keys]\npreset = 'neovim'\n[keys.map]\nmove-down = ['f7']\n$bad\nopen = ['f8']") is .Ok(doc) {
+            let error = settings_overlay(mut snap, doc)
+            assert error.starts_with("settings.toml:5:")
+            if bad.contains("bad-key") { assert error.contains("bad-key") }
+            else if bad.contains("unknown-action") { assert error.contains("unknown-action") }
+            else { assert error.contains("move-up") && error.contains("move-down") }
+            assert snap.ov.search_keys.neovim && search_primary_label(snap.ov.search_keys, .Open, .MacOS) == "F8"
+            assert search_primary_label(snap.ov.search_keys, .Down, .MacOS) == "F7"
+        } else { assert false }
+    }
+}

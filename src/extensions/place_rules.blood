@@ -1,0 +1,121 @@
+/// One table of what each place gives a command and what it bars. The reader of a description refuses by it and the
+/// run of a command is held to it (libs/plugin/gate.blood), so the words and the run cannot drift apart.
+namespace switchblade
+
+priv struct PlaceRule {
+    /// What the command gets there, in the words of its right.
+    gives: str
+    hands: PlaceHands = .Rows
+    bars: Vec<plugin.Need> = []
+}
+
+/// What a place hands to the extension: nothing, the words typed in search, or rows of the person's own data.
+@derive(Eq, Copy)
+priv enum PlaceHands { Nothing, Typed, Rows }
+
+/// The four places that start an extension by themselves and hand it no row. They hold what [hooks], [[widgets]] and
+/// mode = "inline" held before them, and never more.
+priv const PLACE_SHOWN: str = "app.shown"
+priv const PLACE_HIDDEN: str = "app.hidden"
+priv const PLACE_CARD: str = "root.widget"
+priv const PLACE_ANSWER: str = "root.answer"
+priv const PLACES_OWN: [str; 4] = [PLACE_SHOWN, PLACE_HIDDEN, PLACE_CARD, PLACE_ANSWER]
+
+@budget(max_heap_allocs: 0)
+priv fn place_own(part: str) -> bool { part == PLACE_SHOWN || part == PLACE_HIDDEN || part == PLACE_CARD || part == PLACE_ANSWER }
+
+/// The panel events keep saved data and nothing else. A card and an answer hold what the package asks for: a card is
+/// handed nothing, and the right of an answer says that what is typed can go to the sites of the package.
+priv fn place_own_rule(part: str) -> Option<PlaceRule> {
+    let lone = plugin.needs_all()
+    lone.retain(|need: plugin.Need| -> bool { !(need is .Store) })
+    if part == PLACE_SHOWN { return .Some(PlaceRule { gives: "nothing but that the panel shows", hands: .Nothing, bars: lone }) }
+    if part == PLACE_HIDDEN { return .Some(PlaceRule { gives: "nothing but that the panel hides", hands: .Nothing, bars: lone }) }
+    if part == PLACE_CARD { return .Some(PlaceRule { gives: "nothing: it draws a card in the empty launcher", hands: .Nothing }) }
+    if part == PLACE_ANSWER { return .Some(PlaceRule { gives: "what you type in search", hands: .Typed }) }
+    .None
+}
+
+/// The entry the gate reads for a run from one of the four places; everything is barred for any other name.
+priv fn place_own_entry(part: str, command: str = "") -> plugin.PlacedCommand {
+    let bars = match place_own_rule(part) { .Some(rule) => rule.bars.clone(), .None => plugin.needs_all() }
+    plugin.PlacedCommand { place: part.clone(), command: command.clone(), bars }
+}
+
+/// The place a start comes from, by what started it: the launcher writes the trigger, never the extension.
+priv fn place_of_trigger(trigger: plugin.Trigger) -> Option<plugin.PlacedCommand> {
+    match trigger {
+        .Lifecycle => .Some(place_own_entry(PLACE_SHOWN))
+        .Widget { name } => .Some(place_own_entry(PLACE_CARD, name))
+        .Inline { name } => .Some(place_own_entry(PLACE_ANSWER, name))
+        _ => .None
+    }
+}
+
+/// Places whose command only answers with a view or a text: nothing it does besides is carried out.
+priv fn place_answers(part: str) -> bool {
+    screen_supported(part) || part == SOURCE_TRANSFORM || part == SOURCE_TOOL || part == FILL_PART || place_root(part)
+}
+
+/// .None for a place Keystack does not have. A row action, like an action of a launcher group, may put text on the
+/// clipboard and show a notice.
+priv fn place_rule(part: str, action: bool = false) -> Option<PlaceRule> {
+    if place_own_rule(part) is .Some(own) { return .Some(move own) }
+    let gives = if screen_spec(part) is .Some(spec) { spec.right.clone() } else { row_permission(part) }
+    if gives.is_empty() { return .None }
+    let bars = plugin.needs_all()
+    if action || !place_answers(part) { bars.retain(|need: plugin.Need| -> bool { !(need is .ClipboardWrite | .Notices) }) }
+    // The footer, a group and a snippet placeholder are handed no row either; they only answer, so they bar the same.
+    let hands: PlaceHands = if place_root(part) || part == FILL_PART { .Nothing } else { .Rows }
+    .Some(PlaceRule { gives, hands, bars })
+}
+
+/// The commands of a package that run from a place. An unknown place bars everything.
+priv fn place_commands(m: ExtManifest) -> Vec<plugin.PlacedCommand> {
+    let out: Vec<plugin.PlacedCommand> = []
+    for r in m.replaces { out.push(place_command(r.part, r.command, false)) }
+    for a in m.adds {
+        out.push(place_command(a.part, a.command, false))
+        for name in a.actions { out.push(place_command(a.part, name, true)) }
+    }
+    out
+}
+
+priv fn place_command(part: str, command: str, action: bool) -> plugin.PlacedCommand {
+    // The four places without rows are never an entry of `places`: an old table that names one is barred from everything.
+    let bars = match place_rule(part, action) { .Some(rule) if !place_own(part) => rule.bars.clone(), _ => plugin.needs_all() }
+    plugin.PlacedCommand { place: part.clone(), command: command.clone(), bars }
+}
+
+/// True when the package asks for `need` under its rights.
+priv fn place_asked(g: plugin.Grants, need: plugin.Need) -> bool {
+    match need {
+        .Internet => !g.http.is_empty(), .ClipboardRead => g.clipboard is .ReadWrite, .Store => g.store, .Passwords => g.secrets,
+        .Links => !g.open_schemes.is_empty(), .ClipboardWrite => !(g.clipboard is .None), .Notices => g.notify, .Launcher => !g.rights.is_empty(),
+        // Refused by the level of the package, in words of its own (ext_v3_check).
+        .Settings => false
+    }
+}
+
+/// What a package with places asks for and may not have. Writing to the clipboard and notices are only withheld at the
+/// run of a place that bars them. Internet is for the commands without a place, so it needs one: the gate keeps
+/// it from every placed command, whatever another command of the package has. Nothing a placed command does is kept
+/// for the others, so the rows it got cannot reach them.
+priv fn place_refused(m: ExtManifest, v3: bool) -> Vec<plugin.Need> {
+    let placed = place_commands(m)
+    let own = v3 && m.commands.any(|c: ExtCommandSpec| -> bool { !placed.any(|p: plugin.PlacedCommand| -> bool { p.command == c.name }) })
+    let out: Vec<plugin.Need> = []
+    for need in plugin.needs_all() {
+        if need is .ClipboardWrite | .Notices | .Launcher || !place_asked(m.wasm_grants, need) || (need is .Internet && own) { continue }
+        if placed.any(|p: plugin.PlacedCommand| -> bool { p.bars.contains(need) }) { out.push(need) }
+    }
+    out
+}
+
+/// True when the package has places or is only looks: its settings open once this version is allowed. Looks beside code do not
+/// count: entering a site ends the approval, and the password after it must still be kept.
+@budget(max_heap_allocs: 0)
+priv fn ext_waits(pack: ExtPackSummary) -> bool { pack.wasm_grants.features == 2 }
+
+/// True when the package runs in places, redraws screens or brings designs or icons: it is reviewed, with code or without.
+priv fn ext_has_parts(pack: ExtPackSummary) -> bool { !pack.adds.is_empty() || !pack.replaces.is_empty() || ext_pack_draws(pack) }

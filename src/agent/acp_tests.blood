@@ -1,0 +1,365 @@
+/// ACP core tests: framing, wire decoding, the phase type, permission policy, backends and env.
+namespace switchblade
+
+priv fn acpt_lines(frames: Vec<AcpFrame>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in frames {
+        if f is AcpFrame.Line { text } { out.push(text.clone()) }
+    }
+    out
+}
+
+priv fn acpt_feed_str(mut f: AcpFramer, s: str) -> Vec<AcpFrame> {
+    let b = std.bytes.of_str(s)
+    acp_frame_feed(mut f, b.view_of())
+}
+
+/// Property: however the byte stream is cut, the framer yields the same lines in order.
+test "acp framing: any split of the byte stream gives the same messages" (seed: u64) {
+    let st: u64 = seed
+    let alphabet: [str; 8] = ["a", "{", "\"", " ", "é", "語", "}", "\\"]
+    let msgs: Vec<str> = []
+    let wire = std.bytes.Bytes.new()
+    st = snip_splitmix(st)
+    let n = 1 + st % 12
+    for _m in 0..n {
+        let line = ""
+        st = snip_splitmix(st)
+        let len = 1 + st % 40
+        for _k in 0..len {
+            st = snip_splitmix(st)
+            line.push(alphabet[st % 8])
+        }
+        msgs.push(line.clone())
+        wire.push_str(line)
+        st = snip_splitmix(st)
+        if st % 3 == 0 { wire.push_str("\r\n") } else { wire.push_str("\n") }
+        if st % 5 == 0 { wire.push_str("\n") }
+    }
+    let f = AcpFramer.new()
+    let got: Vec<str> = []
+    let at: u64 = 0
+    while at < wire.len() {
+        st = snip_splitmix(st)
+        let step = std.num.min(1 + st % 9, wire.len() - at)
+        for l in acpt_lines(acp_frame_feed(mut f, wire.view_range(at, at + step))) { got.push(l.clone()) }
+        at += step
+    }
+    assert got == msgs
+}
+
+test "acp framing: oversize lines are dropped whole and reported; bad UTF-8 is reported" {
+    let f = AcpFramer.new()
+    f.max_line = 8
+    let out = acpt_feed_str(mut f, "0123456789abc\nok\n")
+    assert out.len() == 2
+    assert out[0] is AcpFrame.Oversize { bytes: 13 }
+    assert out[1] is AcpFrame.Line { text } && text == "ok"
+    let g = AcpFramer.new()
+    let raw: Vec<u8> = [0xff, 0xfe, '\n']
+    let bad = acp_frame_feed(mut g, raw.view_of())
+    assert bad.len() == 1 && bad[0] is AcpFrame.BadUtf8 { bytes: 2 }
+    let h = AcpFramer.new()
+    assert acpt_feed_str(mut h, "tail").len() == 0
+    let fin = acp_frame_finish(mut h)
+    assert fin.len() == 1 && fin[0] is AcpFrame.Line { text } && text == "tail"
+}
+
+test "acp wire: decode tolerates junk and unknown fields; encoders round-trip through jsonrpc" {
+    assert acp_decode("not json") is AcpIncoming.Junk { .. }
+    assert acp_decode("[1,2]") is AcpIncoming.Junk { .. }
+    assert acp_decode("{\"half\":") is AcpIncoming.Junk { .. }
+    let r = acp_decode("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"stopReason\":\"end_turn\",\"new\":1}}")
+    assert r is AcpIncoming.Reply { id: 4, .. }
+    let e = acp_decode("{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"x\"}}")
+    assert e is AcpIncoming.ReplyError { id: 5, code: -32601, .. }
+    let c = acp_decode("{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"session/request_permission\",\"params\":{}}")
+    assert c is AcpIncoming.Call { method, .. } && method == "session/request_permission"
+    let line = acp_enc_request(7, "session/prompt", acp_params_prompt("s", "hi \"there\""))
+    assert acp_decode(line) is AcpIncoming.Call { method, .. } && method == "session/prompt"
+    let res = acp_enc_result(jsonrpc.Id.str("p1"), acp_result_permission_cancelled())
+    assert std.text.find_sub_in(res, 0, res.len(), "\"id\":\"p1\"") is .Some
+}
+
+// ---- state machine helpers ----
+
+priv fn acpt_sends(outs: Vec<AcpOutput>) -> Vec<str> {
+    let v: Vec<str> = []
+    for o in outs {
+        if o is AcpOutput.Send { line } { v.push(line.clone()) }
+    }
+    v
+}
+
+priv fn acpt_line(mut c: AcpConn, s: str) -> Vec<AcpOutput> {
+    acp_step(mut c, AcpInput.Line { text: s.clone(), now_ns: 0 })
+}
+
+/// A connection driven to Ready against a scripted agent (initialize id 1, session/new id 2).
+priv fn acpt_ready(caps: str) -> AcpConn {
+    let c = AcpConn.new()
+    let _ = acp_step(mut c, AcpInput.Start { cwd: "/w", open: AcpOpen.New, client_version: "t" })
+    let _ = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":$caps}}")
+    let _ = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"S\"}}")
+    c
+}
+
+priv fn acpt_ask_line(rid: u64, opts: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$rid,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"S\",\"toolCall\":{\"toolCallId\":\"t\"},\"options\":$opts}}"
+}
+
+test "acp state: start, open new, prompt, stream and end turn" {
+    let c = acpt_ready("{}")
+    assert c.phase == AcpPhase.Ready && c.session_id == "S"
+    let p = acp_step(mut c, AcpInput.Prompt { text: "hi" })
+    assert c.phase == AcpPhase.Running && acpt_sends(p).len() == 1
+    let u = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"S\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"yo\"}}}}")
+    assert u.len() == 1 && u[0] is AcpOutput.Text { text, .. } && text == "yo"
+    let e = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert c.phase == AcpPhase.Ready && e[0] is AcpOutput.TurnEnded { .. }
+}
+
+test "acp state: resume and load follow the agent's capabilities" {
+    let c = AcpConn.new()
+    let _ = acp_step(mut c, AcpInput.Start { cwd: "/w", open: AcpOpen.Resume { session_id: "old" }, client_version: "t" })
+    let o = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true}}}")
+    let s = acpt_sends(o)
+    assert s.len() == 1 && std.text.find_sub_in(s[0], 0, s[0].len(), "session/load") is .Some
+    let d = AcpConn.new()
+    let _ = acp_step(mut d, AcpInput.Start { cwd: "/w", open: AcpOpen.Load { session_id: "old" }, client_version: "t" })
+    let o2 = acpt_line(mut d, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}")
+    let s2 = acpt_sends(o2)
+    assert s2.len() == 1 && std.text.find_sub_in(s2[0], 0, s2[0].len(), "session/new") is .Some
+    let v = AcpConn.new()
+    let _ = acp_step(mut v, AcpInput.Start { cwd: "/w", open: AcpOpen.New, client_version: "t" })
+    let _ = acpt_line(mut v, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2}}")
+    assert v.phase == AcpPhase.Failed
+}
+
+test "acp state: agent requests for files or terminals are refused, never performed" {
+    let c = acpt_ready("{}")
+    let o = acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"fs/write_text_file\",\"params\":{\"path\":\"/x\",\"content\":\"y\"}}")
+    let s = acpt_sends(o)
+    assert s.len() == 1 && acp_decode(s[0]) is AcpIncoming.ReplyError { id: 9, code: -32601, .. }
+    // A permission question outside a turn is rejected without asking.
+    let p = acpt_line(mut c, acpt_ask_line(10, "[{\"optionId\":\"y\",\"name\":\"Y\",\"kind\":\"allow_once\"},{\"optionId\":\"n\",\"name\":\"N\",\"kind\":\"reject_once\"}]"))
+    let ps = acpt_sends(p)
+    assert ps.len() == 1 && std.text.find_sub_in(ps[0], 0, ps[0].len(), "\"optionId\":\"n\"") is .Some
+    assert c.phase == AcpPhase.Ready
+}
+
+test "acp state: the initialize reply of opencode 1.19.6 opens a session" {
+    // Captured from "opencode acp" with an empty HOME (initialize only, no prompt).
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"mcpCapabilities\":{\"http\":true,\"sse\":true},\"promptCapabilities\":{\"embeddedContext\":true,\"image\":true},\"sessionCapabilities\":{\"close\":{},\"fork\":{},\"list\":{},\"resume\":{}}},\"authMethods\":[{\"description\":\"Run `opencode auth login` in the terminal\",\"name\":\"Login with opencode\",\"id\":\"opencode-login\"}],\"agentInfo\":{\"name\":\"OpenCode\",\"version\":\"1.19.6\"}}}"
+    let c = AcpConn.new()
+    let _ = acp_step(mut c, AcpInput.Start { cwd: "/w", open: AcpOpen.Resume { session_id: "ses_1" }, client_version: "t" })
+    let o = acpt_line(mut c, reply)
+    assert c.can_load && c.can_resume && c.phase == AcpPhase.Starting
+    let s = acpt_sends(o)
+    assert s.len() == 1 && std.text.find_sub_in(s[0], 0, s[0].len(), "session/resume") is .Some
+}
+
+/// What a client response to a permission question selected, if anything.
+priv fn acpt_selected(line: str) -> Option<(u64, str)> {
+    match acp_decode(line) {
+        AcpIncoming.Reply { id, result } => {
+            let o = acp_get(result, "outcome")
+            if acp_get_str(o, "outcome") == "selected" { .Some((id, acp_get_str(o, "optionId"))) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Property: in any order of events, an allow option goes to the agent only for a question the
+/// user answered with that option; every question is answered at most once; nothing is sent after
+/// the session ended or failed; and AwaitingPermission holds exactly while questions are open.
+test "acp permission: no order of events allows a tool without the user's answer" (seed: u64) {
+    let st: u64 = seed
+    let kinds: [str; 4] = ["allow_once", "allow_always", "reject_once", "reject_always"]
+    let c = acpt_ready("{}")
+    let asked: Vec<(u64, Vec<(str, str)>)> = []
+    let user: Vec<(u64, str)> = []
+    let answered: Vec<u64> = []
+    let next_ask: u64 = 900
+    let next_prompt: u64 = 3
+    let turn_prompt: u64 = 0
+    for _step in 0..60 {
+        st = snip_splitmix(st)
+        let pick = st % 11
+        let before = c.phase
+        let outs: Vec<AcpOutput> = if pick <= 2 {
+            st = snip_splitmix(st)
+            let nopt = st % 4
+            let opts = "["
+            let list: Vec<(str, str)> = []
+            for k in 0..nopt {
+                st = snip_splitmix(st)
+                let kind = kinds[st % 4]
+                let oid = "o$k"
+                if k > 0 { opts.push(",") }
+                opts.push("{\"optionId\":\"$oid\",\"name\":\"n\",\"kind\":\"$kind\"}")
+                list.push((oid.clone(), kind.clone()))
+            }
+            opts.push("]")
+            asked.push((next_ask, list))
+            let l = acpt_ask_line(next_ask, opts)
+            next_ask += 1
+            acpt_line(mut c, l)
+        } else if pick <= 4 {
+            st = snip_splitmix(st)
+            let target: u64 = 900 + st % (next_ask - 899)
+            st = snip_splitmix(st)
+            let r = st % 5
+            let oid = "o$r"
+            user.push((target, oid.clone()))
+            acp_step(mut c, AcpInput.Answer { ask_id: "$target", option_id: oid })
+        } else if pick == 5 {
+            if before == AcpPhase.Ready {
+                turn_prompt = next_prompt
+                next_prompt += 1
+            }
+            acp_step(mut c, AcpInput.Prompt { text: "go" })
+        } else if pick == 6 {
+            acp_step(mut c, AcpInput.Cancel)
+        } else if pick == 7 {
+            acp_step(mut c, AcpInput.PermissionTimeout)
+        } else if pick == 8 {
+            acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"id\":$turn_prompt,\"result\":{\"stopReason\":\"end_turn\"}}")
+        } else if pick == 9 {
+            acpt_line(mut c, "garbage {")
+        } else {
+            st = snip_splitmix(st)
+            if st % 4 == 0 {
+                acp_step(mut c, AcpInput.Close)
+            } else if st % 4 == 1 {
+                acp_step(mut c, AcpInput.ChildLost { reason: "x" })
+            } else {
+                acpt_line(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"_x\"}")
+            }
+        }
+        let sends = acpt_sends(outs)
+        if before == AcpPhase.Ended || before == AcpPhase.Failed { assert sends.len() == 0 }
+        for s in sends {
+            match acpt_selected(s) {
+                .Some(sel) => {
+                    for a in asked {
+                        if a.0 == sel.0 {
+                            for o in a.1 {
+                                if o.0 == sel.1 && acp_option_allows(o.1) {
+                                    let ok = false
+                                    for u in user {
+                                        if u.0 == sel.0 && u.1 == sel.1 { ok = true }
+                                    }
+                                    assert ok
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            if acp_decode(s) is AcpIncoming.Reply { id, .. } && id >= 900 {
+                for prev in answered { assert prev != id }
+                answered.push(id)
+            }
+        }
+        assert (c.phase == AcpPhase.AwaitingPermission) == (c.asks.len() > 0)
+    }
+}
+
+test "acp backends: no permission-skipping flag, plain missing messages, Pi direct" {
+    for b in acp_backends() {
+        let all = b.args.clone()
+        if b.proto == AcpProto.PiRpc { all = acp_pi_args("/k/guard.ts") }
+        for a in all {
+            let low = std.text.lower(a)
+            assert std.text.find_sub_in(low, 0, low.len(), "dangerously") is .None
+            assert std.text.find_sub_in(low, 0, low.len(), "skip") is .None
+            assert std.text.find_sub_in(low, 0, low.len(), "bypass") is .None
+            assert std.text.find_sub_in(low, 0, low.len(), "yolo") is .None
+            assert std.text.find_sub_in(low, 0, low.len(), "auto") is .None
+        }
+        assert b.missing.len() > 20
+    }
+    assert acp_decide(acp_backend(AcpBackendId.Pi), .Some("/bin/pi"), .None) is AcpResolved.Found { .. }
+    assert acp_backend(AcpBackendId.Pi).proto == AcpProto.PiRpc
+    assert acp_decide(acp_backend(AcpBackendId.ClaudeCode), .None, .Some("/bin/claude")) is AcpResolved.Missing { .. }
+    assert acp_decide(acp_backend(AcpBackendId.Codex), .Some("/bin/codex-acp"), .None) is AcpResolved.Missing { .. }
+    match acp_decide(acp_backend(AcpBackendId.ClaudeCode), .Some("/bin/claude-agent-acp"), .Some("/bin/claude")) {
+        AcpResolved.Found { env_extra, .. } => assert env_extra.len() == 1 && env_extra[0].0 == "CLAUDE_CODE_EXECUTABLE"
+        _ => assert false
+    }
+    match acp_decide(acp_backend(AcpBackendId.OpenCode), .Some("/bin/opencode"), .None) {
+        AcpResolved.Found { args, .. } => assert args.len() == 1 && args[0] == "acp"
+        _ => assert false
+    }
+    assert acp_program_name("codex-acp", std.os.Os.Windows) == "codex-acp.exe"
+}
+
+test "acp env: secrets are stripped as for detached scripts" {
+    let base: Vec<(str, str)> = [("PATH", "/bin"), ("HOME", "/h"), ("FOO_TOKEN", "t"), ("ANTHROPIC_API_KEY", "k"), ("SSH_AUTH_SOCK", "s"), ("OPENCODE_SERVER_PASSWORD", "p"), ("X", "old")]
+    let env = acp_clean_env(base, [("X", "new")])
+    assert env == ["PATH=/bin", "HOME=/h", "X=new"]
+}
+
+test "acp windows: cmd.exe line holds only the quoted shim path and our fixed arguments" {
+    let p = "C:\\Users\\A B (x)\\AppData\\Roaming\\npm\\codex-acp.cmd"
+    assert acp_win_cmd_raw(p, []) == .Some("\"$p\"")
+    assert acp_win_cmd_raw(p, ["a\"b"]) is .None
+    assert acp_win_cmd_raw("C:\\npm\\codex-acp.exe", []) is .None
+    for bad in ["C:\\a%PATH%\\x.cmd", "C:\\a\"b\\x.cmd", "C:\\a!b!\\x.cmd", "C:\\a^&b\\x.cmd", "C:\\a\nb\\x.cmd"] {
+        assert acp_win_cmd_raw(bad, []) is .None
+    }
+    assert acp_win_cmd_raw(p, ["C:\\k dir\\guard.ts"]) == .Some("\"$p\" \"C:\\k dir\\guard.ts\"")
+    assert acp_win_cmd_raw(p, ["%TEMP%"]) is .None
+    assert acp_win_cmd_raw(p, ["%A%"]) is .None
+    assert acp_win_cmd_raw(p, [""]) is .None
+    match acp_decide(acp_backend(AcpBackendId.Codex), .Some(p), .Some("C:\\bin\\codex.exe")) {
+        AcpResolved.Found { via_cmd, .. } => assert via_cmd
+        _ => assert false
+    }
+    assert acp_decide(acp_backend(AcpBackendId.Codex), .Some("C:\\a%b\\codex-acp.cmd"), .Some("C:\\codex.exe")) is AcpResolved.Unavailable { .. }
+}
+
+/// Property: a shim path is accepted exactly when it holds no character cmd.exe expands or that
+/// ends the quotes, and an accepted line has its quotes balanced around each piece only.
+test "acp windows: any path is either refused or quoted whole" (seed: u64) {
+    let st: u64 = seed
+    let alphabet: [str; 14] = ["a", "\\", " ", "(", ")", "&", "|", "<", "%", "!", "^", "\"", "é", ";"]
+    let path = "C:\\"
+    let unsafe_char = false
+    st = snip_splitmix(st)
+    let len = st % 30
+    for _ in 0..len {
+        st = snip_splitmix(st)
+        let ch = alphabet[st % 14]
+        if ch == "%" || ch == "!" || ch == "^" || ch == "\"" { unsafe_char = true }
+        path.push(ch)
+    }
+    path.push("\\x.cmd")
+    match acp_win_cmd_raw(path, ["acp"]) {
+        .Some(raw) => {
+            assert !unsafe_char
+            let quotes: u64 = 0
+            for i in 0..raw.len() {
+                if raw.byte(i) == '"' { quotes += 1 }
+            }
+            assert quotes == 4 && raw == "\"$path\" \"acp\""
+        }
+        .None => assert unsafe_char
+    }
+}
+
+test "acp fields: a miss, a wrong type and a value that is no object read as nothing" {
+    let v = json_parse("{\"s\":\"a\",\"n\":7,\"z\":null,\"o\":{\"k\":\"in\"},\"d\":\"one\",\"d\":\"two\"}") ?? return assert false
+    assert acp_get_str(v, "s") == "a" && acp_get_str(acp_get(v, "o"), "k") == "in"
+    for key in ["n", "z", "o", "gone", ""] { assert acp_get_str(v, key) == "" }
+    assert acp_get(v, "n") is std.json.Value.Number { value } && value.text == "7"
+    assert acp_get(v, "z") is std.json.Value.Null && acp_get(v, "gone") is std.json.Value.Null
+    // Twice the same key: both readers take the same one.
+    assert acp_get(v, "d").as_str() == .Some(acp_get_str(v, "d"))
+    for raw in ["null", "true", "7", "\"s\"", "[\"s\",{\"s\":\"a\"}]", "[]"] {
+        let other = json_parse(raw) ?? return assert false
+        assert acp_get(other, "s") is std.json.Value.Null && acp_get_str(other, "s") == ""
+    }
+}

@@ -1,0 +1,431 @@
+/// What a surplus of saved clips loses: nothing without a yes, and with one exactly the clips it named. However
+/// the surplus came (Undo, another running copy, an import taken back, a lower limit, an older file), a copy
+/// pushes out only what it needs for its own place and size, and nothing beside a surplus.
+namespace switchblade
+
+/// A file of `n` rows, newest first, the oldest `pinned_tail` pinned; with `image` each is a picture.
+priv fn cy_raw(n: u64, pinned_tail: u64, image: bool) -> str needs { std.sys.Clock } {
+    let raw = "SWITCHBLADE_CLIP_V2\n"
+    let top = now_epoch_s() - 10
+    for i: u64 in 0..n {
+        let at = top - i.to_i64()
+        let pin = if i + pinned_tail >= n { "1" } else { "0" }
+        if image { raw.push("$pin\t$at\t4\t10\t10\t/demo/$i.png\t\t\t\t100\n") }
+        else { raw.push("$pin\t$at\t0\t0\t0\t\trow-$i\n") }
+    }
+    raw
+}
+
+/// Copies `text` and saves as the app does after a copy.
+priv fn cy_copy(mut st: LauncherState, text: str) needs { AppServices, std.sys.Clock } {
+    assert ClipboardHistory.record(mut st.clipboard, text, now_epoch_s())
+    app_after_clip_recorded(mut st, .None)
+}
+
+priv fn cy_named(st: LauncherState) -> u64 {
+    if st.panel.settings.clip_review is .Some(r) { r.victims.len() } else { 0 }
+}
+
+test "clips that Undo brings back past the limits stay through the next copies, with their pictures" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for image in [false, true] {
+                let td = std.r#test.TempDir.with_prefix("sb-clip-yes-undo")?
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                let home = resolve_store_home("/unused", td.path().clone())
+                assert save_clipboard_tsv_raw(home, cy_raw(1_500, 0, image))
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = ch_start(home, .FiveHundred)
+                let _ = app_clear_unpinned_clips(mut st, 1_000_000_000)
+                cy_copy(mut st, "copied between")
+                app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 2_000_000_000)
+                assert ch_rows(home) == 1_501
+                assert ClipboardHistory.record(mut st.clipboard, "the next copy", now_epoch_s())
+                assert st.clipboard.evicted_image_paths.is_empty()
+                app_after_clip_recorded(mut st, .None)
+                assert ch_rows(home) == 1_502
+                clip_held_ask(mut st, host, 3_000_000_000)
+                assert clip_review_open(st) && cy_named(st) == 1_002
+            }
+        }
+    }
+}
+
+test "clips that another running copy brings back past the limits stay through this copy's next copies" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-two")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(1_500, 0, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let a = ch_start(home, .FiveHundred)
+            let b = ch_start(home, .FiveHundred)
+            let _ = app_clear_unpinned_clips(mut b, 1_000_000_000)
+            cy_copy(mut a, "A one")
+            cy_copy(mut a, "A two")
+            app_handle_key(mut b, mut vs, host, 'z', MOD_CMD, 2_000_000_000)
+            assert ch_rows(home) == 1_502
+            cy_copy(mut a, "A three")
+            cy_copy(mut a, "A four")
+            assert ch_rows(home) == 1_504
+        }
+    }
+}
+
+test "clips that an import pushed out and its Undo brings back stay through the next copy" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-import")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(1_500, 0, false))
+            let st = ch_start(home, .FiveHundred)
+            let base = st.clipboard.clone()
+            let after = base.clone()
+            assert ClipboardHistory.record(mut after, "imported", now_epoch_s())
+            assert ClipboardHistory.enforce_limits(mut after) == 1_001
+            st.clipboard = after.clone()
+            assert app_save_clipboard(mut st)
+            app_set_last_import(mut st, ImportUndo { file: "clipboard.tsv", before: ClipboardHistory.encode_tsv(base), after: ClipboardHistory.encode_tsv(after) })
+            assert clip_keep_undo_import(mut st, 1_000_000_000) && ch_rows(home) == 1_500
+            cy_copy(mut st, "the next copy")
+            assert ch_rows(home) == 1_501
+        }
+    }
+}
+
+test "at the storage limit a big picture makes room for its own size, with no question; beside a surplus it takes nothing" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.visible = true
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.recording = true
+            let small: u64 = 5 * 1024 * 1024
+            // 102 pictures of 5 MB and their paths fit in 512 MB.
+            for i: u64 in 0..102 { assert ClipboardHistory.record_image_sized(mut st.clipboard, "/demo/$i.png", 10, 10, small, 1_000 + i.to_i64()) }
+            assert st.clipboard.items.len() == 102
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, "/demo/big.png", 10, 10, 10 * small, 2_000)
+            // 2 MB were free: 48 more are needed, which is ten pictures.
+            assert st.clipboard.items.len() == 93 && st.clipboard.items[92].image_path == "/demo/10.png"
+            assert st.clipboard.evicted_image_paths.len() == 10
+            clip_held_ask(mut st, host, 10)
+            assert !clip_review_open(st)
+            // The text read in the newest picture belongs to its size too.
+            st.clipboard.items[0].image_bytes += st.clipboard.max_bytes.cap() - clip_pool_stats(st.clipboard.items, false).1
+            assert ClipboardHistory.set_image_ocr(mut st.clipboard, "/demo/big.png", "some text") && st.clipboard.items.len() == 92
+            assert !clip_past_limits(st.clipboard)
+            // Ten come back: now a surplus stands, and the next big picture takes nothing.
+            for i: u64 in 0..11 { st.clipboard.items.push(clip_make_image_entry(ClipId { raw: 5_000 + i.to_u32() }, "/demo/$i.png", 10, 10, small, 1_000)) }
+            assert ClipboardHistory.record_image_sized(mut st.clipboard, "/demo/big2.png", 10, 10, 10 * small, 3_000)
+            assert st.clipboard.items.len() == 104
+            clip_held_ask(mut st, host, 20)
+            assert clip_review_open(st)
+        }
+    }
+}
+
+test "50,000 clips that another running copy brought back join in one walk, at their places" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-join")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(50_000, 0, false))
+            let vs = LauncherViewState.new()
+            let a = ch_start(home, .Unlimited)
+            let b = ch_start(home, .Unlimited)
+            let _ = app_clear_unpinned_clips(mut b, 1_000_000_000)
+            cy_copy(mut a, "A one")
+            assert a.clipboard.items.len() == 1
+            app_handle_key(mut b, mut vs, HostHandle { raw: 0 }, 'z', MOD_CMD, 2_000_000_000)
+            assert ClipboardHistory.record(mut a.clipboard, "A two", now_epoch_s())
+            let t0 = std.perf.now_ns()
+            assert app_save_clipboard(mut a)
+            let took = cm_ms(t0)
+            std.sys.Stdio.eprintln("the join of 50,000 clips took $took ms")
+            assert a.clipboard.items.len() == 50_002 && a.clipboard.items[0].text == "A two" && a.clipboard.items[1].text == "A one"
+            for i: u64 in 0..50_000 { assert a.clipboard.items[i + 2].text == "row-$i" }
+            assert took < 1_500
+        }
+    }
+}
+
+test "an import into a history past the limits pushes nothing out" {
+    provide { std.sys.Host } {
+        let base = ClipboardHistory.new()
+        base.recording = true
+        base.retention = .Forever
+        base.max_items = .Unlimited
+        for i: u64 in 0..520 { assert ClipboardHistory.record(mut base, "saved $i", 1_000 + i.to_i64()) }
+        base.max_items = .FiveHundred
+        let clips: Vec<MigrationClip> = [MigrationClip { text: "imported", copied_at_s: 5_000, has_timestamp: true, pinned: false }]
+        let plan = import_clipboard_plan(clips, base, 6_000)
+        assert plan.would_evict == 0 && plan.after.items.len() == 521
+    }
+}
+
+test "a lower limit from outside Settings deletes nothing; No is the answer until the limit changes" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-lower")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(3_000, 0, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveThousand)
+            clip_held_ask(mut st, host, 10)
+            assert !clip_review_open(st)
+            st.overrides.clip_max_items = .FiveHundred
+            app_clip_apply_limits(mut st, host, now_epoch_s())
+            assert ch_rows(home) == 3_000 && st.clipboard.items.len() == 3_000
+            clip_held_ask(mut st, host, 20)
+            assert clip_review_open(st) && cy_named(st) == 2_500
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 30)
+            cy_copy(mut st, "after no")
+            clip_held_ask(mut st, host, 40)
+            assert ch_rows(home) == 3_001 && !clip_review_open(st)
+            // The Clipboard part off and on reads the file again: the clips and the answer stay.
+            for off in [true, false] {
+                part_set(mut st.overrides.parts, screen_part(.Clipboard).slot, off)
+                part_clipboard_switch(mut st, host)
+            }
+            assert st.clipboard.items.len() == 3_001
+            st.mode = .Clipboard
+            clip_held_ask(mut st, host, 50)
+            assert !clip_review_open(st)
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            cy_copy(mut st, "after the part came back")
+            assert ch_rows(home) == 3_002
+            // Another limit, and back: each is asked anew.
+            st.overrides.clip_max_items = .Unlimited
+            app_clip_apply_limits(mut st, host, now_epoch_s())
+            st.overrides.clip_max_items = .FiveHundred
+            app_clip_apply_limits(mut st, host, now_epoch_s())
+            clip_held_ask(mut st, host, 60)
+            assert clip_review_open(st) && cy_named(st) == 2_502
+        }
+    }
+}
+
+test "a yes never takes a clip that was unpinned after it" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-unpin")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(521, 1, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 10)
+            let id = st.clipboard.items[520].id
+            assert cy_named(st) == 20
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, id)
+            undo_run_due(mut st, host, 20 + CH_WAIT)
+            assert clip_find_id(st.clipboard.items, id) is .Some
+            assert ch_rows(home) == 501 && st.overlay.toast == "Deleted 20 clips"
+        }
+    }
+}
+
+test "a yes skips a named clip that was pinned, renamed, copied again, or deleted and brought back since" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-skip")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(520, 0, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 10)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            assert st.overlay.toast.starts_with("Deleting 20 clips")
+            st.clipboard.items[519].pinned = true
+            st.clipboard.items[518].name = "keep me"
+            assert app_clip_delete_kept(mut st, st.clipboard.items[517].id, 1_000_000_000)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 2_000_000_000)
+            cy_copy(mut st, "row-516")
+            undo_run_due(mut st, host, 20 + CH_WAIT)
+            for row in ["row-519", "row-518", "row-517", "row-516"] { assert clip_find_text(st.clipboard.items, row) is .Some }
+            assert clip_find_text(st.clipboard.items, "row-515") is .None && ch_rows(home) == 504
+            assert st.overlay.toast == "Deleted 16 clips; the rest changed meanwhile"
+        }
+    }
+}
+
+test "a yes never takes a clip that another running copy brought back after it" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-back")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(1_500, 0, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let a = ch_start(home, .FiveHundred)
+            let b = ch_start(home, .FiveHundred)
+            assert app_clip_delete_kept(mut b, b.clipboard.items[1_499].id, 1_000_000_000)
+            cy_copy(mut a, "A one")
+            clip_held_ask(mut a, host, 10)
+            assert cy_named(a) == 1_000
+            app_handle_key(mut a, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            app_handle_key(mut b, mut vs, host, 'z', MOD_CMD, 2_000_000_000)
+            cy_copy(mut a, "A two")
+            undo_run_due(mut a, host, 20 + CH_WAIT)
+            assert clip_find_text(a.clipboard.items, "row-1499") is .Some && clip_find_text(a.clipboard.items, "A two") is .Some
+            assert ch_rows(home) == 502 && a.overlay.toast == "Deleted 1,000 clips"
+        }
+    }
+}
+
+test "a yes never takes a long clip that was edited far down since, nor one that another running copy pinned under a lower limit" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-late")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(501, 0, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            st.clipboard.items[500].text = "${std.text.repeat("x", 6_000)}a"
+            clip_held_ask(mut st, host, 10)
+            assert cy_named(st) == 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            st.clipboard.items[500].text = "${std.text.repeat("x", 6_000)}b"
+            undo_run_due(mut st, host, 20 + CH_WAIT)
+            assert st.clipboard.items.len() == 501
+
+            assert save_clipboard_tsv_raw(home, cy_raw(1_500, 0, false))
+            let a = ch_start(home, .Unlimited)
+            let b = ch_start(home, .Unlimited)
+            ssn_select_clip_row(mut a, mut vs, host, .ClipMaxItems)
+            app_clip_change(mut a, host, .Select { row: .ClipMaxItems, index: ClipMaxItems.FiveHundred.ix() }, 10)
+            assert cy_named(a) == 1_000
+            app_handle_key(mut a, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            assert a.overlay.toast.starts_with("Deleting 1,000 clips")
+            let prev = b.clipboard.clone()
+            assert ClipboardHistory.toggle_pin(mut b.clipboard, b.clipboard.items[1_499].id)
+            assert app_commit_clipboard(mut b, move prev, 30)
+            undo_run_due(mut a, host, 20 + CH_WAIT)
+            assert clip_find_text(a.clipboard.items, "row-1499") is .Some && ch_rows(home) == 1_500
+            // The question comes again, with the clips that are left to go.
+            assert cy_named(a) == 999
+        }
+    }
+}
+
+/// Oldest eligible entry past index zero in the requested storage class.
+priv fn cy_oldest(items: Vec<ClipEntry>, temporary: bool) -> Option<u64> {
+    if items.len() <= 1 { return .None }
+    let last = items.len() - 1
+    for step: u64 in 0..last {
+        let idx = last - step
+        if !items[idx].pinned && items[idx].temporary == temporary { return .Some(idx) }
+    }
+    .None
+}
+
+/// The plain way to hold the limits: delete the oldest clip of the pool and count everything again.
+priv fn cy_plain_limits(mut h: ClipboardHistory) {
+    for temporary in [false, true] {
+        loop {
+            let (n, bytes) = clip_pool_stats(h.items, temporary)
+            if n <= h.max_items.cap() && bytes <= h.max_bytes.cap() { break }
+            let oldest = cy_oldest(h.items, temporary) ?? break
+            let _ = (try h.items.remove(oldest)).ok()
+        }
+    }
+}
+
+test "the limits cut the same clips as deleting the oldest one by one, for 200 made-up histories" {
+    let x: u64 = 12_345
+    for turn in 0..200u64 {
+        let h = ClipboardHistory.new()
+        h.max_items = .FiveHundred
+        let n = 480 + turn % 60
+        for i: u64 in 0..n {
+            x = (x * 1_103_515_245 + 12_345) % 2_147_483_648
+            let e = clip_make_entry(ClipId { raw: (i + 1).to_u32() }, "clip $i", 1_000)
+            e.pinned = x / 64 % 7 == 0
+            e.temporary = x / 1024 % 5 == 0
+            // Every third history is over the storage limit too, one of them with an endless size.
+            if turn % 3 == 0 { e.image_bytes = x / 4096 % 4_000_000 }
+            if turn == 9 && i == 200 { e.image_bytes = std.u64.MAX }
+            h.items.push(e)
+        }
+        let plain = h.clone()
+        cy_plain_limits(mut plain)
+        let gone = ClipboardHistory.enforce_limits(mut h)
+        assert gone == n - h.items.len() && h.items.len() == plain.items.len()
+        for i: u64 in 0..h.items.len() { assert h.items[i].id == plain.items[i].id }
+        assert !clip_past_limits(h)
+    }
+}
+
+test "the question, the yes and the delete of 50,000 clips with 2,000 old pinned ones take no walk per clip" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-many")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, cy_raw(50_000, 2_000, false))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            let t0 = std.perf.now_ns()
+            clip_held_ask(mut st, host, 10)
+            let ask = cm_ms(t0)
+            assert cy_named(st) == 47_500
+            let t1 = std.perf.now_ns()
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            let agree = cm_ms(t1)
+            let t2 = std.perf.now_ns()
+            undo_run_due(mut st, host, 20 + CH_WAIT)
+            let finish = cm_ms(t2)
+            std.sys.Stdio.eprintln("50,000 clips, 2,000 pinned: question $ask ms, yes $agree ms, delete $finish ms")
+            assert ch_rows(home) == 2_500 && ask + agree + finish < 1_500
+        }
+    }
+}
+
+test "waiting pictures leave in one step when reading becomes forbidden, and none of them is read" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore, OcrLogLive, OcrRecordLookup } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-yes-ocr")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            let host = HostHandle { raw: 0 }
+            // 0: the setting goes off. 1: encryption goes on. 2: the app they came from is ignored from now on.
+            for (turn, n) in [(0u64, 50_000u64), (1, 20_000), (2, 20_000)] {
+                assert save_clipboard_tsv_raw(home, cy_raw(n, 0, true))
+                let st = ch_start(home, .Unlimited)
+                st.platform = Platform.MacOS
+                st.overrides.image_text = true
+                for i: u64 in 0..st.clipboard.items.len() { st.clipboard.items[i].src_bundle = "com.example.paint" }
+                ocr_auto_read_skipped(mut st, host)
+                let asked = OcrLog.take()
+                assert asked.len() == 32
+                match turn {
+                    0 => st.overrides.image_text = false
+                    1 => st.overrides.clip_encrypt = true
+                    _ => assert OverrideStore.ignore_clip_source(mut st.overrides, "com.example.paint")
+                }
+                assert ocr_auto_take(mut st, asked[9])
+                let t0 = std.perf.now_ns()
+                ocr_auto_read_next(mut st, host)
+                let took = cm_ms(t0)
+                std.sys.Stdio.eprintln("$n pictures waiting, turn $turn: dropped in $took ms")
+                assert OcrLog.take().is_empty() && st.overlay.ocr_auto_later.is_empty() && took < 800
+            }
+        }
+    }
+}

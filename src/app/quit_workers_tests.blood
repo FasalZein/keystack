@@ -1,0 +1,150 @@
+namespace switchblade
+
+/// Quit while a worker runs for 600 ms; Quit waits `wait_ms` for a reader. Returns how long after the start Quit
+/// left from inside the join (0: it did not, and the loop quits the normal way).
+priv fn quit_with_busy_worker(reader: bool, wait_ms: u64, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) -> u64
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let host = HostHandle { raw: 0 }
+    st.should_quit = true
+    st.rt.quit_exit = .Record
+    st.rt.quit_reader_wait_ns = wait_ms * 1_000_000
+    let done = std.sync.WaitFlag.new()
+    let began = std.sys.Clock.now()
+    let joined = scope {
+        let task = fork {
+            // A disk that answers after 600 ms.
+            std.sys.Clock.sleep(std.time.millis(600))
+            done.notify_all()
+            7u64
+        }
+        if reader { join_pumping_reader(move task, done, host, mut st, mut vs, mut events, mut clip) }
+        else { join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip) }
+    }
+    std.sync.WaitFlag.close(move done)
+    assert joined is .Ok(value) && value == 7
+    if st.rt.quit_left_ns == 0 { 0 } else { st.rt.quit_left_ns - began }
+}
+
+test "Quit waits for a reader that ends in time and for a writer, then the loop quits the normal way" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        let vs = LauncherViewState.new()
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let reader = test_launcher(ViewMode.Root, true)
+        reader.rt.settings_unsaved = true
+        let began = std.sys.Clock.now()
+        assert quit_with_busy_worker(true, 3000, mut reader, mut vs, mut events, mut clip) == 0
+        // Back in the loop with Quit still asked: its questions (the Settings window's first) and saves follow.
+        assert reader.should_quit
+        assert std.sys.Clock.now() - began < 1_500_000_000
+        let writer = test_launcher(ViewMode.Root, true)
+        assert quit_with_busy_worker(false, 100, mut writer, mut vs, mut events, mut clip) == 0
+    }
+}
+
+test "Quit past a reader that does not answer warns once about the Settings window's changes, and a second Quit leaves" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        let vs = LauncherViewState.new()
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let st = test_launcher(ViewMode.Root, true)
+        st.rt.settings_unsaved = true
+        assert quit_with_busy_worker(true, 100, mut st, mut vs, mut events, mut clip) == 0
+        assert !st.should_quit
+        assert st.overlay.toast == "Settings has unsaved changes and a disk does not answer. Quit again to leave without them."
+        // The second Quit while the same reader hangs goes on.
+        let host = HostHandle { raw: 0 }
+        let again = test_launcher(ViewMode.Root, true)
+        again.rt.settings_unsaved = true
+        again.rt.quit_exit = .Record
+        let warned = false
+        again.should_quit = true
+        quit_past_reader(host, mut again, mut vs, mut warned)
+        assert warned && !again.should_quit && again.rt.quit_left_ns == 0
+        again.should_quit = true
+        quit_past_reader(host, mut again, mut vs, mut warned)
+        assert again.should_quit && again.rt.quit_left_ns > 0
+    }
+}
+
+/// Quit while a reader walks 600 folders of 1 ms and looks at its stop flag before each; returns the folders walked.
+priv fn quit_with_stopping_reader(mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8]) -> u64
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let host = HostHandle { raw: 0 }
+    st.should_quit = true
+    st.rt.quit_exit = .Record
+    let done = std.sync.WaitFlag.new()
+    let stop = std.tasks.CancelSource.new()
+    let joined = scope {
+        let task = fork {
+            let n: u64 = 0
+            while n < 600 && !stop.is_cancelled() { std.sys.Clock.sleep(std.time.millis(1)); n = n + 1 }
+            done.notify_all()
+            n
+        }
+        join_pumping_reader_stop(move task, done, stop, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    std.tasks.CancelSource.close(move stop)
+    match joined { .Ok(n) => n, .Err(_) => 600 }
+}
+
+test "Quit tells a reader that looks at its stop flag to stop, so a healthy walk does not hold Quit" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        let vs = LauncherViewState.new()
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let st = test_launcher(ViewMode.Root, true)
+        let began = std.sys.Clock.now()
+        assert quit_with_stopping_reader(mut st, mut vs, mut events, mut clip) < 600
+        assert std.sys.Clock.now() - began < 300_000_000
+        // Back in the loop with Quit still asked: the normal Quit follows.
+        assert st.should_quit && st.rt.quit_left_ns == 0
+    }
+}
+
+test "the index walk ends before its next folder once stop is set" {
+    provide { std.sys.Host, std.os.Libc, IdxDirGuardNone } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks_idxstop")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        idxt_write_files(["$tmp/Projects/a/b/deep.txt", "$tmp/Projects/c/other.txt"])
+        let stop = std.tasks.CancelSource.new()
+        let full = idx_files_soa_stop(tmp, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {}, IndexRules {}, stop)
+        stop.cancel()
+        let cut = idx_files_soa_stop(tmp, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {}, IndexRules {}, stop)
+        std.tasks.CancelSource.close(move stop)
+        assert full.entries.len() > cut.entries.len()
+    }
+}
+
+test "Quit past a reader that does not answer writes settings.toml as a normal Quit, and the next start keeps it" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_quitrd")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            let path = settings_file_path(st.home)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 3\n")
+            assert settings_file_poll(mut st, host, 1) && st.overrides.window_gaps_pt == 3
+            // A change made in the panel while the reader runs: in overrides.tsv, and the document only at the flush.
+            st.overrides.window_gaps_pt = 17
+            save_override_store(st.home, mut st.overrides)
+            let left = quit_with_busy_worker(true, 100, mut st, mut vs, mut events, mut clip)
+            // It waited for the reader, then left before the reader's disk answered.
+            assert left >= 100_000_000 && left < 550_000_000
+            assert std.sys.Fs.read_text(path)? == "window_gaps = 17\n"
+            let next = test_launcher(ViewMode.Root, true)
+            next.home = st.home.clone()
+            next.overrides = load_override_store(next.home)
+            next.settings_file.enabled = true
+            assert settings_file_poll(mut next, host, 2)
+            assert next.overrides.window_gaps_pt == 17
+        }
+    }
+}

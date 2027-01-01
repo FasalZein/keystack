@@ -1,0 +1,363 @@
+/// One draft for Create, Edit and Save as Snippet. Only a successful save publishes it.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum SnippetField {
+    Name,
+    Keyword,
+    Tags,
+    Content,
+    Symbol,
+}
+
+/// One field's text with its caret and selection anchor, as byte offsets.
+pub struct SnipEdField {
+    pub text: str = ""
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+}
+
+pub struct SnippetDraftFill { pub name: str = "", pub keyword: str = "", pub content: str = "" }
+
+pub struct SnippetEditorState {
+    pub literal: bool = false
+    pub question: SnipQuestion = .None
+    pub revision: Option<SnipRevision> = .None
+    pub open: bool = false
+    /// Keep the original record: a reload can reuse a row id for a different snippet.
+    pub editing: Option<Snippet> = Option<Snippet>.None
+    pub from_clip: bool = false
+    /// What a new draft was filled with: until something differs there is nothing to lose.
+    pub filled: SnippetDraftFill = SnippetDraftFill {}
+    pub symbol: SnipEdField = SnipEdField {}
+    pub tags: ControlTags = ControlTags {}
+    pub editor: Option<ControlEditor> = .None
+    pub conflict: Option<SnippetConflict> = .None
+    pub picker: Option<u64> = .None
+    pub field: SnippetField = SnippetField.Name
+    pub name: SnipEdField = SnipEdField {}
+    pub keyword: SnipEdField = SnipEdField {}
+    pub content: SnipEdField = SnipEdField {}
+    /// Why the last save was refused, shown under the fields.
+    pub note: str = ""
+    /// Cached safe preview, synchronized with the launcher wall clock.
+    pub local_s: i64 = 0
+    pub preview_start: u64 = 0
+    pub preview_clock: bool = false
+    pub preview_valid: bool = false
+    pub preview_issue: str = ""
+    pub preview_line: str = ""
+}
+
+/// What ↵ does with the editor's fields.
+pub enum SnippetEditVerdict {
+    Save { keyword: str, name: str, symbol: str, content: str },
+    Refused { field: SnippetField, note: str },
+}
+
+/// `text` with the caret at its end, all of it selected when `select`.
+priv fn snip_field_at_end(text: str, select: bool) -> SnipEdField {
+    SnipEdField { text: text.clone(), cursor: text.len(), anchor: if select { 0 } else { text.len() } }
+}
+
+/// A short name for a snippet made from `text`: its first non-blank line, cut to 40 bytes.
+priv fn snippet_name_from_text(text: str) -> str {
+    let first = snippet_preview_line(text)
+    if first.len() <= 40 { first } else { "${first[0..utf8_floor(first, 39)]}…" }
+}
+
+/// Sample preview line for `text` when `issue` is empty and at least one placeholder is present.
+priv fn snippet_editor_compute_preview(text: str, issue: str, local_s: i64) -> str {
+    if issue.len() == 0 && (tpl_has_args(text) || snippet_present_tokens(text).len() > 0) {
+        snippet_editor_preview_line(text, local_s)
+    } else {
+        ""
+    }
+}
+
+priv fn snip_editor_mode(mut st: LauncherState) {
+    let literal = part_off(st.overrides.parts, PART_PLACEHOLDERS)
+    if literal == st.overlay.snip_ed.literal { return }
+    st.overlay.snip_ed.literal = literal
+    st.overlay.snip_ed.picker = .None
+    if st.overlay.snip_ed.open { SnippetEditorState.refresh_preview(mut st.overlay.snip_ed) }
+}
+
+/// Recompute the cached placeholder issue and sample preview for `ed.content.text`.
+priv fn SnippetEditorState.refresh_preview(mut ed: SnippetEditorState) {
+    let issue = if ed.literal { "" } else { snippet_editor_placeholder_issue(ed.content.text) }
+    let preview = if ed.literal { "" } else { snippet_editor_compute_preview(ed.content.text, issue, ed.local_s) }
+    ed.preview_start = 0
+    ed.preview_clock = preview.len() > 0 && (ed.content.text.contains("{date") || ed.content.text.contains("{time") || ed.content.text.contains("{day"))
+    ed.preview_issue = issue
+    ed.preview_line = preview
+    ed.preview_valid = true
+}
+
+/// Open prefilled from `text`: its first line as the name (selected, so typing replaces it), a fresh
+/// `;word` keyword no snippet in `store` uses, and the text itself.
+pub fn SnippetEditorState.open_from_text(mut ed: SnippetEditorState, store: SnippetStore, text: str) {
+    if ed.open { return () }
+    ed = SnippetEditorState { literal: ed.literal, open: true, from_clip: true, revision: .Some(snip_revision(store)) }
+    ed.name = snip_field_at_end(snippet_name_from_text(text), true)
+    ed.keyword = snip_field_at_end(SnippetStore.fresh_keyword(store, text), false)
+    ed.content = snip_field_at_end(text, false)
+    ed.filled = SnippetDraftFill { name: ed.name.text.clone(), keyword: ed.keyword.text.clone(), content: ed.content.text.clone() }
+    SnippetEditorState.refresh_preview(mut ed)
+}
+
+pub fn SnippetEditorState.open_edit(mut ed: SnippetEditorState, item: Snippet) {
+    ed = SnippetEditorState {
+        literal: ed.literal, open: true, editing: .Some(item.clone()),
+        name: snip_field_at_end(item.name, true),
+        keyword: snip_field_at_end(item.keyword, false),
+        content: snip_field_at_end(item.content, false),
+        symbol: snip_field_at_end(item.symbol, false),
+        tags: ControlTags { tags: [snip_tag_option(name) for name in item.tags] },
+    }
+    SnippetEditorState.refresh_preview(mut ed)
+}
+
+pub fn SnippetEditorState.set_active(mut ed: SnippetEditorState, text: str, cursor: u64, anchor: u64) {
+    let refresh = (ed.field is SnippetField.Content) && (!ed.preview_valid || text != ed.content.text)
+    let next = SnipEdField { text: text.clone(), cursor, anchor }
+    match ed.field {
+        SnippetField.Tags => ed.tags.input.set(next.text),
+        SnippetField.Name => ed.name = next,
+        SnippetField.Keyword => ed.keyword = next,
+        SnippetField.Content => ed.content = next,
+        SnippetField.Symbol => ed.symbol = next,
+    }
+    ed.note = ""
+    if refresh { SnippetEditorState.refresh_preview(mut ed) }
+}
+
+/// Update the active field's caret and anchor without cloning its text or refreshing the preview cache.
+pub fn SnippetEditorState.set_selection(mut ed: SnippetEditorState, cursor: u64, anchor: u64) {
+    match ed.field {
+        SnippetField.Tags => ed.tags.input.selection = ui.FieldSelection { caret: cursor, anchor },
+        SnippetField.Name => { ed.name.cursor = cursor; ed.name.anchor = anchor }
+        SnippetField.Keyword => { ed.keyword.cursor = cursor; ed.keyword.anchor = anchor }
+        SnippetField.Content => { ed.content.cursor = cursor; ed.content.anchor = anchor }
+        SnippetField.Symbol => { ed.symbol.cursor = cursor; ed.symbol.anchor = anchor }
+    }
+    ed.note = ""
+}
+
+pub fn SnippetEditorState.focus(mut ed: SnippetEditorState, f: SnippetField) {
+    ed.picker = .None
+    ed.field = f
+    ed.note = ""
+}
+
+/// Tab traverses visible fields; Cmd Shift S opens the legacy Symbol field.
+pub fn SnippetEditorState.step_field(mut ed: SnippetEditorState, backward: bool) {
+    let next = match ed.field {
+        SnippetField.Name => if backward { SnippetField.Content } else { SnippetField.Keyword },
+        SnippetField.Keyword => if backward { SnippetField.Name } else { SnippetField.Tags },
+        SnippetField.Tags | SnippetField.Symbol => if backward { SnippetField.Keyword } else { SnippetField.Content },
+        SnippetField.Content => if backward { SnippetField.Tags } else { SnippetField.Name },
+    }
+    SnippetEditorState.focus(mut ed, next)
+}
+
+priv fn snip_ed_insert_in(f: SnipEdField, clean: str) -> (str, u64, u64) {
+    ti_replace_sel(f.text, f.cursor, f.anchor, clean)
+}
+
+/// End byte of the line containing `from`, stopping before a trailing `\r\n` or `\n`.
+priv fn snip_ed_line_end(text: str, from: u64) -> u64 {
+    match find_byte_at(text, '\n', from) {
+        .Some(nl) => if nl > 0 && text.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        .None => text.len()
+    }
+}
+
+priv fn snip_ed_line_bounds(text: str, pos: u64) -> (u64, u64) {
+    let c = ti_clamp(text, pos)
+    let (_, start) = snip_line_of(text, c)
+    (start, snip_ed_line_end(text, c))
+}
+
+priv fn snip_ed_backspace_in(f: SnipEdField, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    let (start, _) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_backspace_at(f.text, f.cursor, f.anchor, start, mods, win)
+}
+
+priv fn snip_ed_delete_in(f: SnipEdField, mods: KeyMods, win: bool) -> (str, u64, u64) {
+    ti_delete_forward_at(f.text, f.cursor, f.anchor, mods, win)
+}
+
+priv fn snip_ed_move_in(f: SnipEdField, right: bool, mods: KeyMods, win: bool) -> (u64, u64) {
+    let (start, end) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_move_horiz(f.text, f.cursor, f.anchor, start, end, right, mods, win)
+}
+
+priv fn snip_ed_line_edge_in(f: SnipEdField, end_edge: bool, extend: bool) -> (u64, u64) {
+    let (start, end) = snip_ed_line_bounds(f.text, f.cursor)
+    ti_move(f.text, f.cursor, f.anchor, if end_edge { end } else { start }, extend)
+}
+
+priv fn snip_ed_selected_in(f: SnipEdField) -> str {
+    if ti_has_sel(f.text, f.cursor, f.anchor) { ti_selected_text(f.text, f.cursor, f.anchor) } else { f.text.clone() }
+}
+
+priv fn snip_ed_cut_in(f: SnipEdField) -> Option<(str, str, u64, u64)> {
+    if !ti_has_sel(f.text, f.cursor, f.anchor) { return .None }
+    let picked = ti_selected_text(f.text, f.cursor, f.anchor)
+    let (s, c, a) = ti_replace_sel(f.text, f.cursor, f.anchor, "")
+    .Some((picked, s, c, a))
+}
+
+/// Type or paste `ins` over the selection; metadata fields stay one line (line breaks become spaces).
+pub fn SnippetEditorState.insert_text(mut ed: SnippetEditorState, ins: str) {
+    let clean = if ed.field is SnippetField.Content { ins.clone() } else { ti_flat_line(ins) }
+    let (s, c, a) = match ed.field {
+        SnippetField.Tags => return (),
+        SnippetField.Name => snip_ed_insert_in(ed.name, clean),
+        SnippetField.Keyword => snip_ed_insert_in(ed.keyword, clean),
+        SnippetField.Content => snip_ed_insert_in(ed.content, clean),
+        SnippetField.Symbol => snip_ed_insert_in(ed.symbol, clean),
+    }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+}
+
+pub fn SnippetEditorState.backspace(mut ed: SnippetEditorState, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
+    let (s, c, a) = match ed.field {
+        SnippetField.Tags => return (),
+        SnippetField.Name => snip_ed_backspace_in(ed.name, mods, win),
+        SnippetField.Keyword => snip_ed_backspace_in(ed.keyword, mods, win),
+        SnippetField.Content => snip_ed_backspace_in(ed.content, mods, win),
+        SnippetField.Symbol => snip_ed_backspace_in(ed.symbol, mods, win),
+    }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+}
+
+pub fn SnippetEditorState.delete_forward(mut ed: SnippetEditorState, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
+    let (s, c, a) = match ed.field {
+        SnippetField.Tags => return (),
+        SnippetField.Name => snip_ed_delete_in(ed.name, mods, win),
+        SnippetField.Keyword => snip_ed_delete_in(ed.keyword, mods, win),
+        SnippetField.Content => snip_ed_delete_in(ed.content, mods, win),
+        SnippetField.Symbol => snip_ed_delete_in(ed.symbol, mods, win),
+    }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+}
+
+/// ←/→ by character, word (⌥ or Windows Ctrl), or current line edge (⌘); ⇧ extends the selection.
+pub fn SnippetEditorState.move_cursor(mut ed: SnippetEditorState, right: bool, mods: KeyMods, platform: Platform) {
+    let win = platform.is_windows()
+    let (nc, na) = match ed.field {
+        SnippetField.Tags => return (),
+        SnippetField.Name => snip_ed_move_in(ed.name, right, mods, win),
+        SnippetField.Keyword => snip_ed_move_in(ed.keyword, right, mods, win),
+        SnippetField.Content => snip_ed_move_in(ed.content, right, mods, win),
+        SnippetField.Symbol => snip_ed_move_in(ed.symbol, right, mods, win),
+    }
+    SnippetEditorState.set_selection(mut ed, nc, na)
+}
+
+/// Move to the start or end of the current line (Home/End); ⇧ extends the selection.
+pub fn SnippetEditorState.move_line_edge(mut ed: SnippetEditorState, end_edge: bool, mods: KeyMods) {
+    let extend = mods.shift
+    let (nc, na) = match ed.field {
+        SnippetField.Tags => return (),
+        SnippetField.Name => snip_ed_line_edge_in(ed.name, end_edge, extend),
+        SnippetField.Keyword => snip_ed_line_edge_in(ed.keyword, end_edge, extend),
+        SnippetField.Content => snip_ed_line_edge_in(ed.content, end_edge, extend),
+        SnippetField.Symbol => snip_ed_line_edge_in(ed.symbol, end_edge, extend),
+    }
+    SnippetEditorState.set_selection(mut ed, nc, na)
+}
+
+/// Remove and return the focused field's selection, or `""` when nothing is selected.
+pub fn SnippetEditorState.cut_selection(mut ed: SnippetEditorState) -> str {
+    let cut = match ed.field {
+        SnippetField.Tags => return "",
+        SnippetField.Name => snip_ed_cut_in(ed.name),
+        SnippetField.Keyword => snip_ed_cut_in(ed.keyword),
+        SnippetField.Content => snip_ed_cut_in(ed.content),
+        SnippetField.Symbol => snip_ed_cut_in(ed.symbol),
+    }
+    let .Some((picked, s, c, a)) = cut else { return "" }
+    SnippetEditorState.set_active(mut ed, s, c, a)
+    picked
+}
+
+pub fn SnippetEditorState.select_all(mut ed: SnippetEditorState) {
+    let n = match ed.field {
+        SnippetField.Tags => ed.tags.input.value.len(),
+        SnippetField.Name => ed.name.text.len(),
+        SnippetField.Keyword => ed.keyword.text.len(),
+        SnippetField.Content => ed.content.text.len(),
+        SnippetField.Symbol => ed.symbol.text.len(),
+    }
+    SnippetEditorState.set_selection(mut ed, n, 0)
+}
+
+/// The focused field's selection, or all of it when nothing is selected.
+pub fn SnippetEditorState.selected_text(ed: SnippetEditorState) -> str {
+    match ed.field {
+        SnippetField.Tags => ed.tags.input.value.clone(),
+        SnippetField.Name => snip_ed_selected_in(ed.name),
+        SnippetField.Keyword => snip_ed_selected_in(ed.keyword),
+        SnippetField.Content => snip_ed_selected_in(ed.content),
+        SnippetField.Symbol => snip_ed_selected_in(ed.symbol),
+    }
+}
+
+/// The line (0-based) holding byte `pos` of `text`, and the byte where that line starts.
+@budget(max_heap_allocs: 0)
+priv fn snip_line_of(text: str, pos: u64) -> (u64, u64) {
+    let line: u64 = 0
+    let start: u64 = 0
+    for i: u64 in 0..std.num.min(pos, text.len()) {
+        if text.byte(i) == '\n' {
+            line = line + 1
+            start = i + 1
+        }
+    }
+    (line, start)
+}
+
+/// ↵: save with a name and some text; the keyword is optional but must be one word no other snippet uses.
+priv fn snippet_edit_verdict(store: SnippetStore, ed: SnippetEditorState) -> SnippetEditVerdict {
+    // Match macOS snip_parse_tsv and ctl snippets add, which trim Unicode whitespace (including U+00A0).
+    let name = mig_trim_ws(ed.name.text)
+    let kw = mig_trim_ws(ed.keyword.text)
+    if name.len() == 0 {
+        SnippetEditVerdict.Refused { field: SnippetField.Name, note: "Type a name for the snippet." }
+    } else if kw.starts_with("#") || (kw.len() == 0 && name.starts_with("#")) {
+        SnippetEditVerdict.Refused { field: SnippetField.Keyword, note: "A keyword or a name without a keyword cannot start with #. Use a keyword like ;note." }
+    } else if clip_is_blank(ed.content.text) {
+        SnippetEditVerdict.Refused { field: SnippetField.Content, note: "Type the text this snippet inserts." }
+    } else if std.text.contains(kw, " ") || std.text.contains(kw, "\t") {
+        SnippetEditVerdict.Refused { field: SnippetField.Keyword, note: "Remove spaces from the keyword." }
+    } else {
+        if snippet_keyword_owner(store, ed.editing, kw) is .Some(i) {
+            SnippetEditVerdict.Refused { field: SnippetField.Keyword, note: "“$kw” already expands ${store.items[i].name}" }
+        } else {
+            SnippetEditVerdict.Save { keyword: kw, name, symbol: ed.symbol.text.clone(), content: ed.content.text.clone() }
+        }
+    }
+}
+
+/// Keep clock work out of drawing. Only re-expand a time-dependent preview at
+/// a minute boundary, or once a second for a custom seconds format.
+priv fn snip_editor_clock(mut st: LauncherState, now_s: i64) {
+    if !st.visible || !snip_editor_open(st) { return }
+    let local = now_s + st.rt.tz_offset_s
+    let before = st.overlay.snip_ed.local_s
+    if local == before { return }
+    st.overlay.snip_ed.local_s = local
+    if !st.overlay.snip_ed.preview_clock { return }
+    if before / 60 == local / 60 && !st.overlay.snip_ed.content.text.contains("format=") { return }
+    let preview = snippet_editor_preview_line(st.overlay.snip_ed.content.text, local)
+    if st.overlay.snip_ed.preview_line != preview {
+        st.overlay.snip_ed.preview_start = 0
+        st.overlay.snip_ed.preview_line = preview
+        st.dirty = true
+    }
+}

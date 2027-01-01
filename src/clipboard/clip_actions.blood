@@ -1,0 +1,206 @@
+/// Clipboard History's ⌘K actions, and what Paste as Plain Text, Save as Snippet and Ask AI About
+/// This Clip (#182) take from a clip.
+namespace switchblade
+
+/// Most clip text Ask AI attaches as context, in bytes.
+priv const CLIP_AI_CONTEXT_MAX: u64 = 16_384
+
+/// The text Ask AI attaches for a clip: a text clip's text, an image's recognized text, cut to
+/// `CLIP_AI_CONTEXT_MAX` on a UTF-8 boundary; "" when there is none.
+priv fn clip_ai_context(e: ClipEntry) -> str {
+    let src = if e.kind is ClipKind.Image { e.ocr_text.clone() } else { e.text.clone() }
+    if clip_is_blank(src) { "" } else if src.len() <= CLIP_AI_CONTEXT_MAX { src } else { src[0..utf8_floor(src, CLIP_AI_CONTEXT_MAX)].clone() }
+}
+
+/// The file Quick Look shows for a copied file group: its first path. A path is no secret
+/// image bytes, so encryption leaves it previewable.
+priv fn clip_preview_file(e: ClipEntry) -> Option<str> {
+    if !e.files || !clip_file_paths_valid(e.text) { return .None }
+    let first = std.text.split(e.text, "\n")
+    if first.is_empty() { .None } else { .Some(first[0].clone()) }
+}
+
+/// True when an action of the Clipboard menu is about the one clip the menu was opened for, rather than the whole
+/// history, the Paste Stack or an option.
+@budget(max_heap_allocs: 0)
+priv fn clip_action_targets_entry(kind: RowActionKind) -> bool {
+    kind is .PasteClip | .PastePlainClip | .CopyResult | .QuickLook | .CopyOcrText | .OpenUrl | .CopyMarkdownLink | .CopyLinkBody
+        | .PinClip | .ClipMovePin { .. } | .DeleteClip | .EditClip | .RenameClip | .SaveClipSnippet | .SaveClipQuicklink | .SaveClipNote
+        | .AskAiAboutClip | .StackEnqueue | .ClipCopyFiles | .ClipCopyPaths | .ClipIndexFile | .ClipPasteStay | .PasteAsMenu | .PasteAs { .. }
+        | .ClipStripUrl | .ClipPrettyJson | .ClipSingleLine | .ClipTrim | .ClipTitleCase | .ClipUpper | .ClipLower
+}
+
+/// Write the number of the clip into each of its actions: a menu that outlives its clip never acts on another.
+priv fn clip_bind_entry_actions(mut out: Vec<RowAction>, id: ClipId) {
+    let raw = id.raw.to_u64()
+    for i: u64 in 0..out.len() {
+        if clip_action_targets_entry(out[i].kind) { out[i].payload_idx = raw }
+    }
+}
+
+/// Contextual Cmd+K actions for Clipboard History entries (including Quick Look for images & Open URL for links).
+priv fn build_clipboard_actions(entry: ClipEntry) -> Vec<RowAction> {
+    let pin_lbl = if entry.pinned { "Unpin Entry" } else { "Pin Entry" }
+    let pin_sym = if entry.pinned { "pin.slash" } else { "pin" }
+    let out: Vec<RowAction> = [
+        act_make(RowActionKind.PasteClip, "Paste", "doc.on.clipboard", "↵"),
+        act_make(RowActionKind.CopyResult, "Copy to Clipboard", "doc.on.doc", "⌘C"),
+    ]
+    let g_ctx = out.len()
+    if entry.kind is ClipKind.Image {
+        out.push(act_make(RowActionKind.QuickLook, if std.os.windows() { "Preview Image" } else { "Quick Look Image" }, "eye", "⌘Y"))
+        if entry.ocr_text.len() > 0 {
+            out.push(act_make(RowActionKind.CopyOcrText, "Copy Image Text", "text.viewfinder", "⌘⇧C"))
+        }
+    } else if clip_preview_file(entry) is .Some {
+        out.push(act_make(RowActionKind.QuickLook, if std.os.windows() { "Preview File" } else { "Quick Look File" }, "eye", "⌘Y"))
+    } else if entry.kind is ClipKind.Link {
+        out.push(act_make(RowActionKind.OpenUrl, "Open in Browser", "globe", "⌘O"))
+        out.push(act_make(RowActionKind.CopyMarkdownLink, "Copy Markdown Link", "link", "⌘⇧M"))
+        if clip_has_link_body(entry) {
+            out.push(act_make(RowActionKind.CopyLinkBody, "Copy Body Text", "doc.text", "⌘⇧C"))
+        }
+    }
+    act_mark_group(mut out, g_ctx)
+    out.push(act_with_divider(act_make(RowActionKind.PinClip, pin_lbl, pin_sym, "⌘P")))
+    out.push(act_with_divider(act_make(RowActionKind.DeleteClip, "Delete Entry", "trash", "⌘⌫")))
+    out.push(act_make(RowActionKind.ClearClips, "Clear Unpinned", "xmark.bin", clip_clear_unpinned_shortcut(Platform.MacOS)))
+    out
+}
+
+/// Shortcut label shown next to Clear Unpinned in Clipboard History's ⌘K menu.
+/// Windows and Linux shells map physical Ctrl to `MOD_CMD`, so avoid `⌃` (Win/Super) there.
+@budget(max_heap_allocs: 0)
+priv fn clip_clear_unpinned_shortcut(platform: Platform) -> str {
+    if platform.is_macos() { "⌃⇧X" } else { "Ctrl+Shift+X" }
+}
+
+/// True when `(key, mods)` is the Clear Unpinned chord (`⌃⇧X` on macOS, `Ctrl+Shift+X` on Windows/Linux).
+@budget(max_heap_allocs: 0)
+priv fn is_clip_clear_unpinned_chord(platform: Platform, key: u32, mods: KeyMods) -> bool {
+    if key != 'x' || !mods.shift || mods.alt { return false }
+    if platform.is_macos() { mods.ctrl && !mods.cmd } else { mods.cmd && !mods.ctrl }
+}
+
+/// True when Clipboard History can accept the Clear Unpinned shortcut (no modal, editor, or recorder open).
+priv fn clip_can_clear_unpinned_shortcut(st: LauncherState) -> bool {
+    (st.mode is ViewMode.Clipboard)
+        && !st.overlay.paste_deck.open
+        && !snip_editor_open(st)
+        && !clip_edit_open(st)
+        && !clip_review_open(st)
+        && !st.overlay.actions.recording()
+        && !alias_editor_open(st)
+        && (st.overlay.card is PanelCard.None)
+}
+
+/// What Clear Unpinned asks: how many clips go under any filter, the saved rows this version cannot
+/// show, and how to get them back.
+priv fn clip_clear_ask_words(h: ClipboardHistory, platform: Platform) -> str {
+    let n = ClipboardHistory.unpinned_count(h)
+    let hidden = clip_hidden_unpinned(h)
+    let rows = if hidden == 0 { "" } else if hidden == 1 { " and 1 saved row not shown" } else { " and $hidden saved rows not shown" }
+    let undo = if clip_undo_too_big(h) { "This can’t be undone" } else { "${undo_key_words(platform)} brings them back" }
+    "Clear $n unpinned ${if n == 1 { "clip" } else { "clips" }}$rows. $undo"
+}
+
+/// The question as drawn: the row holds the count, the heading over it the rest. One line cannot hold both.
+priv fn clip_clear_row_words(h: ClipboardHistory) -> str {
+    let n = ClipboardHistory.unpinned_count(h)
+    "Confirm: Clear $n unpinned ${if n == 1 { "clip" } else { "clips" }}"
+}
+
+priv fn clip_clear_heading(h: ClipboardHistory, platform: Platform) -> str {
+    let hidden = clip_hidden_unpinned(h)
+    let first = if hidden == 0 { "Pinned clips stay" } else if hidden == 1 { "Also 1 saved row not shown" } else { "Also $hidden saved rows not shown" }
+    let undo = if clip_undo_too_big(h) { "This can’t be undone" } else { "${undo_key_words(platform)} brings them back" }
+    "$first. $undo"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clip_clear_asked(m: ActionsMenuState) -> bool {
+    m.open && m.filtered.len() == 1 && m.filtered[0].kind is .ClearClips && m.filtered[0].confirmation is .Some
+}
+
+/// Open the question of Clear Unpinned over the list, or say that nothing would go.
+priv fn app_ask_clear_clips(mut st: LauncherState, now_ns: u64) {
+    if row_actions_off(st) { return () }
+    if ClipboardHistory.unpinned_count(st.clipboard) == 0 {
+        ActionsMenuState.close(mut st.overlay.actions)
+        app_set_toast(mut st, "No unpinned clips to clear", now_ns)
+        return ()
+    }
+    app_ask_dangerous_action(mut st, .ClearClips, "Clear Unpinned", 0)
+}
+
+/// Full Clipboard Cmd+K actions: Paste as Plain Text and the text transforms, Save as Snippet and Ask
+/// AI About This Clip, then the FIFO Paste Stack.
+priv fn build_clipboard_actions_full(entry: ClipEntry, stack_len: u64) -> Vec<RowAction> {
+    let base = build_clipboard_actions(entry)
+    let split = base.len() - 3
+    let out: Vec<RowAction> = []
+    for i: u64 in 0..split { out.push(base[i].clone()) }
+    let g_tr = out.len()
+    if !(entry.kind is ClipKind.Image) {
+        paste_as_clip_rows(mut out, entry)
+        let _ = (try out.insert(g_tr + 1, paste_as_menu_row())).ok()
+    }
+    if split == 2 { act_mark_group(mut out, g_tr) }
+    if !(entry.kind is .Image) { out.push(act_make(.EditClip, "Edit Clip", "pencil", "⌘E")) }
+    out.push(RowAction { keywords: "name title label rename", ..act_make(.RenameClip, "Rename Clip…", "square.and.pencil", "") })
+    if entry.kind is .Link { out.push(act_make(.SaveClipQuicklink, "Save as Quicklink", "link", "")) }
+    if note_clip_allowed(entry) { out.push(act_make(.SaveClipNote, "Save as Note", "note.text", "")) }
+    let g_reuse = out.len()
+    if !(entry.kind is ClipKind.Image) {
+        out.push(RowAction { keywords: "snippet template save keyword", ..act_make(RowActionKind.SaveClipSnippet, "Save as Snippet", "text.quote", "⌘S") })
+    }
+    if clip_ai_context(entry).len() > 0 {
+        out.push(RowAction { keywords: "ask ai chat question opencode explain", ..act_make(RowActionKind.AskAiAboutClip, "Ask AI About This Clip", "bubble.left.and.text.bubble.right", "⌘J") })
+    }
+    act_mark_group(mut out, g_reuse)
+    out.push(base[split].clone())
+    if entry.pinned {
+        out.push(act_make(.ClipMovePin { up: true }, "Move Pin Up", "arrow.up", "⌘⌥↑"))
+        out.push(act_make(.ClipMovePin { up: false }, "Move Pin Down", "arrow.down", "⌘⌥↓"))
+    }
+    out.push(act_make(RowActionKind.StackEnqueue, "Add to Paste Stack", "square.stack.3d.up", "⌥↵"))
+    out.push(act_make(RowActionKind.DeckOpen, if stack_len > 0 { "Open Paste Deck ($stack_len)" } else { "Open Paste Deck" }, "square.stack.3d.up.fill", "⌘D"))
+    if stack_len > 0 {
+        out.push(act_make(RowActionKind.StackPasteNext, "Paste Next from Stack ($stack_len)", "text.insert", "⇧↵"))
+        out.push(act_make(RowActionKind.StackClear, "Clear Paste Stack", "xmark.square", ""))
+    }
+    out.push(base[split + 1].clone())
+    out.push(base[split + 2].clone())
+    for mins in CLIP_CLEAR_WINDOWS { out.push(act_make(.ClearClipsSince { mins }, clip_clear_since_label(mins), "clock.arrow.circlepath", "")) }
+    out
+}
+
+/// Full Clipboard Cmd+K actions formatted for `platform` and the configured Return Key action.
+priv fn build_clipboard_actions_full_for(entry: ClipEntry, stack_len: u64, platform: Platform, enter_action: ClipEnterAction) -> Vec<RowAction> {
+    let out = build_clipboard_actions_full(entry, stack_len)
+    if enter_action is ClipEnterAction.Copy && out.len() >= 2 {
+        out[0] = act_make(RowActionKind.CopyResult, "Copy to Clipboard", "doc.on.doc", "↵")
+        out[1] = act_make(RowActionKind.PasteClip, "Paste", "doc.on.clipboard", "")
+    }
+    if !platform.is_macos() {
+        let sc = clip_clear_unpinned_shortcut(platform)
+        for i: u64 in 0..out.len() {
+            if out[i].kind is RowActionKind.ClearClips { out[i].shortcut = sc.clone() }
+        }
+    }
+    clip_bind_entry_actions(mut out, entry.id)
+    out
+}
+
+/// Contextual Cmd+K actions when no Clipboard History entry is visible (Paste Stack controls only).
+priv fn build_clipboard_empty_actions(stack_len: u64) -> Vec<RowAction> {
+    if stack_len > 0 {
+        [
+            act_make(RowActionKind.DeckOpen, "Open Paste Deck ($stack_len)", "square.stack.3d.up.fill", "⌘D"),
+            act_make(RowActionKind.StackPasteNext, "Paste Next from Stack ($stack_len)", "text.insert", "⇧↵"),
+            act_with_divider(act_make(RowActionKind.StackClear, "Clear Paste Stack", "xmark.square", "")),
+        ]
+    } else {
+        []
+    }
+}

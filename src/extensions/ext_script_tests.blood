@@ -1,0 +1,75 @@
+namespace switchblade
+
+test "only unambiguous feature-one foreground scripts register on all platforms" {
+    let text = ext_script_manifest("demo")
+    for file in ["main.ts", "src/main.js", "../main.ts", "main.wasm", "/main.ts", "dir/../x.js", "", "a:b.ts"] {
+        let p = parse_ext_manifest(std.text.replace(text, "main.ts", file), true)
+        assert p.ok == (file == "main.ts" || file == "src/main.js")
+        if !p.ok { continue }
+        let reg = ExtRegistry.new()
+        let seen: Map<str, bool> = Map.new()
+        assert reg.register_manifest(mut seen, p.manifest, .UserExt, "/tmp/switchblade.toml", "", "")
+        assert reg.items[0].exec is .Script { command } && command == "open"
+        assert reg.packs[0].wasm_path == "/tmp/$file"
+    }
+    for item in ["", "features = 1\nwasm = 'p.wasm'", "features = 1\nscript = 'other.js'"] {
+        assert !parse_ext_manifest(std.text.replace(text, "features = 1", item), false).ok
+    }
+    for mode in ["inline", "no-view"] { assert !parse_ext_manifest(std.text.replace(text, "view", mode), true).ok }
+}
+
+test "script generation preserves language and invalidates approval on any edit" {
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-script")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        for suffix in ["ts", "js", "raycast"] {
+            let text = std.text.replace(ext_script_manifest("demo"), "main.ts", "main.$suffix")
+            let header = if suffix == "raycast" { "// github.com/raycast/extensions/0123456789abcdef0123456789abcdef01234567\n" } else { "" }
+            let data = std.bytes.of_str("${header}function main() { return 'first' }")
+            assert ext_publish_install(tmp, text, data, "")
+            let path = "$tmp/switchblade.toml"
+            let p = parse_ext_manifest(std.sys.Fs.read_text(path)?, true)
+            assert p.ok && p.manifest.script.ends_with(".$suffix") && p.manifest.wasm.is_empty()
+            let reg = ExtRegistry.new()
+            let seen: Map<str, bool> = Map.new()
+            assert reg.register_manifest(mut seen, p.manifest, .UserExt, path, "", "")
+            let pack = reg.packs[0]
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert !shown.approved && shown.module_digest == ext_digest(data.view_of())
+            if suffix == "raycast" {
+                assert shown.permissions.any(|s: str| -> bool { s.contains("0123456789abcdef0123456789abcdef01234567") })
+                assert ext_review_bytes(home, pack, std.bytes.of_str("// github.com/raycast/extensions/nope\n").view_of()) is .None
+            }
+            assert ext_approval_approve(home, pack, shown)
+            assert ext_approval_review(home, pack) is .Some(now) && now.approved
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("${header}function main() { return 'next' }"))?
+            assert !ext_approval_approve(home, pack, shown)
+            assert ext_approval_review(home, pack) is .Some(next) && !next.approved && ext_review_digest(next) != ext_review_digest(shown)
+        }
+    }
+}
+
+test "a recipe.txt in schema 3 registers as a script, keeps its name on install and goes to the helper as recipe.txt" {
+    let v3 = "schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'recipe.txt'\n[needs]\ninternet = ['crates.io']\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n"
+    let p = parse_ext_manifest(v3, true)
+    assert p.ok && p.manifest.script == "recipe.txt" && p.manifest.wasm.is_empty()
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert reg.register_manifest(mut seen, p.manifest, .UserExt, "/tmp/switchblade.toml", "", "")
+    assert reg.items[0].exec is .Script { command } && command == "open"
+    assert ext_script_file(reg.packs[0].wasm_path) == "recipe.txt"
+    for file in ["recipe.md", "notrecipe.txt", "recipe.txt/x.js.txt", "a/../recipe.txt"] {
+        assert !parse_ext_manifest(std.text.replace(v3, "recipe.txt", file), true).ok
+    }
+    assert ext_script_file("/x/main.ts") == "main.ts" && ext_script_file("/x/main.js") == "main.js" && ext_script_file("/x/main.raycast") == "session.ray.js"
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-recipe")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let data = std.bytes.of_str("[open]\nrow {typed}\n")
+        assert ext_publish_install(tmp, v3, data, "")
+        let installed = parse_ext_manifest(std.sys.Fs.read_text("$tmp/switchblade.toml")?, true)
+        assert installed.ok && installed.manifest.script.ends_with("/recipe.txt")
+    }
+}

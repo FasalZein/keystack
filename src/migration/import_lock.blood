@@ -1,0 +1,241 @@
+/// The password line for an encrypted Raycast export (.rayconfig): the page asks for the password
+/// itself, tries it at most five times and wipes what was typed after every try and on close.
+/// The typed bytes never become a str: the page draws one dot per character.
+namespace switchblade
+
+/// Host answer for an encrypted export: the tag, the file's name, a zero byte, then the export's bytes as hex.
+priv const IMPORT_LOCK_TAG: str = "LOCK\0"
+priv const IMPORT_PW_CAP: u64 = 1024
+priv const IMPORT_PW_TRIES: u64 = 5
+priv const IMPORT_PW_WRONG: str = "That password didn’t open this file."
+
+pub struct ImportLock {
+    /// The name of the picked file, for the page.
+    pub file: str = ""
+    /// The encrypted export as it was read.
+    pub payload: Vec<u8> = []
+    /// Fixed buffer, so typing never copies the password elsewhere.
+    pub pw: Vec<u8> = []
+    pub pw_len: u64 = 0
+    /// Characters typed, for the dots.
+    pub pw_chars: u64 = 0
+    pub tries: u64 = 0
+}
+
+priv fn import_lock_open(raw: str) -> Option<ImportLock> {
+    if !raw.starts_with(IMPORT_LOCK_TAG) { return .None }
+    let start = IMPORT_LOCK_TAG.len()
+    let end = std.text.find_sub_in(raw, start, raw.len(), "\0") ?? return .None
+    let payload = (try std.enc.hex_decode_vec(raw[(end + 1)..raw.len()])).ok() ?? return .None
+    if payload.len() == 0 { return .None }
+    .Some(ImportLock { file: raw[start..end].clone(), payload, pw: std.Vec.zeroed_u8(IMPORT_PW_CAP) })
+}
+
+priv fn import_lock_wipe(mut lock: ImportLock) {
+    std.crypto.Wipe.wipe_in_place(mut lock.pw)
+    if lock.pw.len() != IMPORT_PW_CAP { lock.pw = std.Vec.zeroed_u8(IMPORT_PW_CAP) }
+    lock.pw_len = 0
+    lock.pw_chars = 0
+}
+
+/// Append one typed character as UTF-8; a full buffer takes nothing more.
+priv fn import_lock_type(mut lock: ImportLock, ch: u32) -> bool {
+    if ch < ' ' || ch == 0x7f { return false }
+    let n: u64 = if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x1_0000 { 3 } else { 4 }
+    if lock.pw_len + n > lock.pw.len() { return false }
+    let at = lock.pw_len
+    if n == 1 {
+        lock.pw[at] = ch.to_u8()
+    } else if n == 2 {
+        lock.pw[at] = (0xc0 | (ch >> 6)).to_u8()
+        lock.pw[at + 1] = (0x80 | (ch & 0x3f)).to_u8()
+    } else if n == 3 {
+        lock.pw[at] = (0xe0 | (ch >> 12)).to_u8()
+        lock.pw[at + 1] = (0x80 | ((ch >> 6) & 0x3f)).to_u8()
+        lock.pw[at + 2] = (0x80 | (ch & 0x3f)).to_u8()
+    } else {
+        lock.pw[at] = (0xf0 | (ch >> 18)).to_u8()
+        lock.pw[at + 1] = (0x80 | ((ch >> 12) & 0x3f)).to_u8()
+        lock.pw[at + 2] = (0x80 | ((ch >> 6) & 0x3f)).to_u8()
+        lock.pw[at + 3] = (0x80 | (ch & 0x3f)).to_u8()
+    }
+    lock.pw_len += n
+    lock.pw_chars += 1
+    true
+}
+
+/// Cmd V: the clipboard's text goes from the system straight behind what was typed, whole or not at all;
+/// no str, message or history holds it on the way. False when nothing came.
+priv fn import_lock_paste(mut lock: ImportLock, host: HostHandle) -> bool needs { Clipboard } {
+    let start = lock.pw_len
+    let room = lock.pw.len() - start
+    if room == 0 { return false }
+    let n = {
+        let dst: [u8] = Vec.slice_mut<u8>(mut lock.pw, start, room)
+        std.num.min(Clipboard.read_password(host, mut dst), room)
+    }
+    // A line end copied along at the end goes; a break inside is not one password, so nothing is taken.
+    let end = start + n
+    while end > start && (lock.pw[end - 1] == '\n' || lock.pw[end - 1] == '\r') { end -= 1; lock.pw[end] = 0 }
+    let broken = false
+    for i in start..end { if lock.pw[i] == '\n' || lock.pw[i] == '\r' { broken = true } }
+    if broken {
+        for i in start..end { lock.pw[i] = 0 }
+        return false
+    }
+    // Valid UTF-8: keep all but control characters, count a character at each lead byte.
+    for i in start..end {
+        let b = lock.pw[i]
+        lock.pw[i] = 0
+        if b < ' ' || b == 0x7f { continue }
+        lock.pw[lock.pw_len] = b
+        lock.pw_len += 1
+        if (b & 0xc0) != 0x80 { lock.pw_chars += 1 }
+    }
+    lock.pw_len > start
+}
+
+/// Backspace takes the last character and zeroes its bytes.
+priv fn import_lock_back(mut lock: ImportLock) -> bool {
+    if lock.pw_len == 0 { return false }
+    let i = lock.pw_len - 1
+    while i > 0 && (lock.pw[i] & 0xc0) == 0x80 { i -= 1 }
+    for k in i..lock.pw_len { lock.pw[k] = 0 }
+    lock.pw_len = i
+    lock.pw_chars -= 1
+    true
+}
+
+/// What one try gave: the export's text, a wrong password with tries left, or the end.
+pub enum ImportLockTry { Open { text: str }, Wrong, Stop { why: str } }
+
+/// One try with what was typed; the typed bytes are wiped whatever the result.
+priv fn import_lock_try(mut lock: ImportLock) -> ImportLockTry {
+    let res = import_rayconfig_unwrap_with_password(lock.payload.view_of(), .Some(lock.pw.view_of()[0..lock.pw_len]))
+    import_lock_wipe(mut lock)
+    match res {
+        .Ok(text) => ImportLockTry.Open { text }
+        .Err(issue) => {
+            if issue != RAYCONFIG_WRONG_PASSWORD_ISSUE { return ImportLockTry.Stop { why: issue } }
+            lock.tries += 1
+            if lock.tries >= IMPORT_PW_TRIES { return ImportLockTry.Stop { why: "That password didn’t open this file, so nothing was imported." } }
+            ImportLockTry.Wrong
+        }
+    }
+}
+
+/// The note under the field: nothing before the first try, then the plain reason and the tries left.
+priv fn import_lock_note(lock: ImportLock) -> str {
+    if lock.tries == 0 { return "" }
+    let left = IMPORT_PW_TRIES - lock.tries
+    "${IMPORT_PW_WRONG} ${left} ${if left == 1 { "try" } else { "tries" }} left."
+}
+
+/// One dot per typed character: the only form of the password that is ever drawn.
+priv fn import_lock_dots(lock: ImportLock) -> str {
+    let s = ""
+    for _i in 0..lock.pw_chars { s = "${s}•" }
+    s
+}
+
+/// What the page asks, with the file the password is for.
+priv fn import_lock_ask(file: str) -> str {
+    let what = if file.is_empty() { "This export" } else { "“$file”" }
+    "$what has a password. Type or paste the one you set in Raycast."
+}
+
+priv const IMPORT_LOCK_FIELD_Y: f32 = 44.0
+
+priv fn import_lock_field_rect() -> ui.Rect {
+    control_field_rect(INSET_OUTER, LIST_TOP + IMPORT_LOCK_FIELD_Y, PANEL_W - INSET_OUTER * 2.0)
+}
+
+priv fn render_import_lock(mut vs: LauncherViewState, st: LauncherState, lock: ImportLock, clip: ui.Rect) needs { TextMeasure } {
+    view_emit_back_btn(mut vs, clip)
+    view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 300.0, h: 22.0 }, clip, "Open Raycast Export", size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    let w = PANEL_W - SPINE_X * 2.0
+    view_text(mut vs, ui.Rect { x: SPINE_X, y: LIST_TOP + 12.0, w, h: 20.0 }, clip, import_lock_ask(view_fit_text_middle(lock.file, w - view_text_w(import_lock_ask(" "), TYPE_ROW, 0), TYPE_ROW, 0)), size: TYPE_ROW)
+    let r = import_lock_field_rect()
+    let field = ui.TextField {}
+    field.set(import_lock_dots(lock))
+    view_control_field(mut vs, r, clip, field, "Password", FieldStyle { state: .Focus, invalid: lock.tries > 0 })
+    view_control_note(mut vs, r, r.w, clip, import_lock_note(lock), lock.tries > 0)
+    let hints: Vec<FooterHint> = [
+        FooterHint { label: "Cancel", keys: ["⎋"], fixed: true },
+        FooterHint { label: "Open", keys: ["↵"], primary: lock.pw_len > 0 },
+    ]
+    view_emit_footer(mut vs, FooterLeft { symbol: "lock", label: "" }, st.overlay.toast, hints, clip)
+}
+
+/// Keys on the password line: Return tries, Backspace takes a character, Esc wipes and closes.
+priv fn import_lock_keys(mut lock: ImportLock, key: u32) -> ImportPageKey {
+    if key == KEY_ESCAPE {
+        import_lock_wipe(mut lock)
+        return .Close
+    }
+    if key == KEY_RETURN { return if lock.pw_len > 0 { .Commit } else { .Stay } }
+    if key == KEY_BACKSPACE { let _ = import_lock_back(mut lock) }
+    .Stay
+}
+
+/// After a try: open the export's rows on the page, say a wrong password plainly, or stop.
+priv fn app_import_lock_try(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, move page: ImportPage, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let lock = std.mem.replace(mut page.lock, .None) ?? return ()
+    match import_lock_try(mut lock) {
+        ImportLockTry.Open { text } => app_import_text(mut st, mut vs, host, "$LAUNCHER_IMPORT_RAY_TAG$text", now_ns)
+        ImportLockTry.Wrong => {
+            page.lock = .Some(lock)
+            st.overlay.import_page = .Some(page)
+        }
+        ImportLockTry.Stop { why } => app_fail_toast(mut st, why, now_ns)
+    }
+}
+
+/// Typed characters reach the password line and nothing behind the page.
+priv fn import_page_text(mut st: LauncherState, ch: i32) -> bool {
+    if !(st.overlay.import_page is .Some) { return false }
+    let page = std.mem.replace(mut st.overlay.import_page, .None) ?? return false
+    if page.lock is .Some {
+        let l = std.mem.replace(mut page.lock, .None) ?? return false
+        if ch >= 0 { let _ = import_lock_type(mut l, ch.to_u32()) }
+        page.lock = .Some(l)
+        st.dirty = true
+    }
+    st.overlay.import_page = .Some(page)
+    true
+}
+
+priv const LIT_AX_IMPORT: u64 = 0x4b53_494d_504f_0000
+
+/// The page is its own tree for the screen reader: the title, the rows (with their section and
+/// choice) or the password field. The field says it holds a password, never its text or length.
+priv fn lit_collect_import_page(mut vs: LauncherViewState, page: ImportPage) {
+    vs.lit_nodes.clear()
+    let panel = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+    let title = if page.lock is .Some { "Open Raycast Export" } else if page.snippets { "Import Snippets" } else { "Import Quicklinks" }
+    vs.lit_nodes.push(LitElement { id: LIT_AX_IMPORT, parent: 0, role: .Dialog, rect: panel, label: title,
+        guidance: if page.lock is .Some(asked) { import_lock_ask(asked.file) } else { "" } })
+    if page.lock is .Some(lock) {
+        vs.lit_nodes.push(LitElement { id: LIT_AX_IMPORT + 1, parent: LIT_AX_IMPORT, role: .TextField, rect: import_lock_field_rect(),
+            label: "Password", guidance: if lock.tries > 0 { import_lock_note(lock) } else { "" } })
+        return ()
+    }
+    let order = import_page_order(page)
+    let (ys, _, _, sy) = import_page_layout(page)
+    let list = ui.Rect.new(0.0, LIST_TOP, PANEL_W, PANEL_H - FOOTER_H - LIST_TOP)
+    vs.lit_nodes.push(LitElement { id: LIT_AX_IMPORT + 2, parent: LIT_AX_IMPORT, role: .List, rect: list, label: "Rows in the file" })
+    for k in 0..order.len() {
+        let y = LIST_TOP - sy + ys[k]
+        if y + IMPORT_ROW_H < LIST_TOP || y > PANEL_H - FOOTER_H { continue }
+        let row = page.plan.rows[order[k]]
+        let choice = page.choices[order[k]]
+        let what = if row.conflict { import_choice_label(choice) } else if row.section is ImportSection.New { if choice is ImportChoice.Add { "Add" } else { "Leave out" } } else { "" }
+        let section = import_section_title(row.section)
+        vs.lit_nodes.push(LitElement {
+            id: LIT_AX_IMPORT + 3 + order[k], parent: LIT_AX_IMPORT + 2, role: .ListItem,
+            rect: ui.slab.clip_to(list, ui.Rect.new(INSET_OUTER, y, PANEL_W - INSET_OUTER * 2.0, IMPORT_ROW_H)).offset(0.0, -LIST_TOP),
+            label: row.name.clone(), guidance: if what.len() > 0 { "${section}, ${what}" } else { section },
+            selected: k == page.sel, position: (k + 1).to_u32(), count: order.len().to_u32(),
+        })
+    }
+}

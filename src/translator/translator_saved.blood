@@ -1,0 +1,109 @@
+/// What the translator keeps on disk: the languages in `translator.tsv`, the service in both files. Another
+/// copy of Keystack may save at any time, and its choice of the service holds until a person changes it here.
+namespace switchblade
+
+/// Both files as they are now, and what they say over the choices of `tr`.
+priv struct TrSaved {
+    langs: Option<str> = .None
+    apple: Option<str> = .None
+    choice: TranslatorState = TranslatorState {}
+}
+
+priv fn tr_file_apply(mut tr: TranslatorState, file: str, got: ConfigRead) {
+    match got {
+        .Text { text } => if file == TR_APPLE_FILE { tr_apple_decode(mut tr, text) } else { tr_prefs_decode(mut tr, text) }
+        .Missing => ()
+        .Failed => if file == TR_APPLE_FILE { tr_apple_close(mut tr) } else { tr.prefs_unreadable = true; tr.opencode_only = true }
+    }
+}
+
+priv fn tr_read_saved(home: str, tr: TranslatorState) -> TrSaved needs { Store } {
+    let out = TrSaved { choice: TranslatorState { apple_on_device: tr.apple_on_device, opencode_only: tr.opencode_only } }
+    for file in [TR_PREFS_FILE, TR_APPLE_FILE] {
+        let got = Store.read_private_checked(host_data_path(home, file))
+        if got is .Text { text } { if file == TR_APPLE_FILE { out.apple = .Some(text.clone()) } else { out.langs = .Some(text.clone()) } }
+        tr_file_apply(mut out.choice, file, got)
+    }
+    out
+}
+
+/// The service as it is now is the one both files hold; a later difference is a choice made here.
+priv fn tr_service_saved(mut tr: TranslatorState) {
+    tr.apple_saved = tr.apple_on_device
+    tr.policy_saved = tr.opencode_only
+}
+
+/// Save with the compare-and-swap notes use, never over a file this version cannot read. This copy's
+/// languages win; the service is written only when it was chosen here, else the files keep theirs.
+/// `translator.tsv` goes first: when the second save fails, the stricter of the two policies stays.
+priv fn app_tr_save_prefs(st: LauncherState) -> bool needs { Store } {
+    if !st.is_live() { return true }
+    let tr = st.live.translator
+    if tr.prefs_unreadable || st.home.is_empty() { return false }
+    for _ in 0..3 {
+        let disk = tr_read_saved(st.home, tr)
+        if disk.choice.prefs_unreadable { return false }
+        let next = TranslatorState {
+            src_lang: tr.src_lang,
+            dst_lang: tr.dst_lang,
+            apple_on_device: if tr.apple_on_device != tr.apple_saved { tr.apple_on_device } else { disk.choice.apple_on_device },
+            opencode_only: if tr.opencode_only != tr.policy_saved { tr.opencode_only } else { disk.choice.opencode_only },
+        }
+        match host_commit_data(st.home, TR_PREFS_FILE, disk.langs, tr_prefs_encode(next)) {
+            .Saved => ()
+            .Changed { .. } => continue
+            .Failed => return false
+        }
+        // Who never used Apple's translation gets no second file.
+        if !next.apple_on_device && disk.apple is .None { return true }
+        match host_commit_data(st.home, TR_APPLE_FILE, disk.apple, tr_apple_encode(next)) {
+            .Saved => return true
+            .Changed { .. } => ()
+            .Failed => return false
+        }
+    }
+    false
+}
+
+/// The person chose the service while its file could not be read: the choice replaces that file. `translator.tsv`
+/// is only written when it can be read; while it cannot, the next start stays with OpenCode at most.
+priv fn app_tr_save_choice(mut st: LauncherState) -> bool needs { Store } {
+    if !st.is_live() { return true }
+    if st.home.is_empty() { return false }
+    let text = tr_apple_encode(st.live.translator)
+    let saved = false
+    for _ in 0..3 {
+        match Store.read_private_checked(host_data_path(st.home, TR_APPLE_FILE)) {
+            .Failed => saved = host_write_private_data(st.home, TR_APPLE_FILE, text)
+            .Text { text: old } => saved = host_commit_data(st.home, TR_APPLE_FILE, .Some(old), text) is .Saved
+            .Missing => saved = host_commit_data(st.home, TR_APPLE_FILE, .None, text) is .Saved
+        }
+        if saved { break () }
+    }
+    if !saved { return false }
+    st.live.translator.prefs_unreadable = tr_read_saved(st.home, st.live.translator).choice.prefs_unreadable
+    // Both parts were chosen here just now, so neither is taken from the other file.
+    st.live.translator.apple_saved = !st.live.translator.apple_on_device
+    st.live.translator.policy_saved = !st.live.translator.opencode_only
+    let both = st.live.translator.prefs_unreadable || app_tr_save_prefs(st)
+    tr_service_saved(mut st.live.translator)
+    both
+}
+
+/// Before text goes anywhere: take over a stricter service another copy saved since. A looser one waits
+/// for the next start, and a service chosen here but not saved stays.
+priv fn app_tr_follow_service(mut st: LauncherState) needs { Store } {
+    if !st.is_live() || st.home.is_empty() || st.live.translator.apple_on_device { return () }
+    let disk = tr_read_saved(st.home, st.live.translator).choice
+    if disk.apple_on_device && !st.live.translator.apple_saved {
+        st.live.translator.apple_on_device = true
+        st.live.translator.apple_saved = true
+        st.live.translator.apple_unreadable = disk.apple_unreadable
+        st.live.translator.prefs_unreadable = st.live.translator.prefs_unreadable || disk.prefs_unreadable
+        if disk.apple_unreadable { st.live.translator.opencode_only = true }
+    }
+    if disk.opencode_only && !st.live.translator.opencode_only && !st.live.translator.policy_saved {
+        st.live.translator.opencode_only = true
+        st.live.translator.policy_saved = true
+    }
+}

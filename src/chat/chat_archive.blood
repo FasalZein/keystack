@@ -1,0 +1,241 @@
+/// Only the Save Chat chord writes transcripts. Keep the visible conversation,
+/// not raw attachment bytes or command expansion. Never add it to Root search.
+namespace switchblade
+
+@derive(std.Json)
+pub struct SavedTurn {
+    pub question: str
+    pub answer: str
+}
+
+@derive(std.Json)
+pub struct SavedChat {
+    pub id: str
+    pub assistant: str
+    pub model: str
+    pub no_tools: bool
+    pub turns: Vec<SavedTurn>
+    pub pi: Option<PiThread>
+}
+
+priv const AI_ARCHIVE_NAME: str = "saved-chats.json"
+priv const AI_ARCHIVE_CAP: u64 = 4_194_304
+
+priv fn archive_load(mut st: LauncherState) -> bool needs { Store } {
+    if !st.is_live() { return true }
+    if st.home.len() == 0 { return false }
+    match Store.read_private_checked(host_data_path(st.home, AI_ARCHIVE_NAME)) {
+        .Missing => { st.live.ai.archive = []; st.live.ai.archive_raw = .None }
+        .Failed => return false
+        .Text { text } => {
+            if text.len() > AI_ARCHIVE_CAP { return false }
+            let saved = (try std.json.decode<Vec<SavedChat>>(text)).ok() ?? return false
+            if saved.len() > 128 { return false }
+            st.live.ai.archive = saved
+            st.live.ai.archive_raw = .Some(text.clone())
+        }
+    }
+    true
+}
+
+priv fn archive_write(mut st: LauncherState, move next: Vec<SavedChat>, now: u64) -> bool needs { Store } {
+    let raw = std.json.encode<Vec<SavedChat>>(next)
+    if next.len() > 128 || raw.len() > AI_ARCHIVE_CAP {
+        app_set_toast(mut st, "Chat storage full. Could not save another conversation.", now)
+        return false
+    }
+    if st.is_live() {
+        let path = host_data_path(st.home, AI_ARCHIVE_NAME)
+        let ok = match st.live.ai.archive_raw {
+            .Some(expected) => Store.replace_private_if_equal(path, raw, expected)
+            .None => Store.create_private(path, raw)
+        }
+        if !ok {
+            app_fail_toast(mut st, "Could not save. Check permissions or reopen History.", now)
+            return false
+        }
+    }
+    st.live.ai.archive_raw = .Some(raw)
+    st.live.ai.archive = next
+    true
+}
+
+priv fn archive_assistant(chat: ChatState) -> str {
+    if chat.assistant_choice.len() > 0 { return chat.assistant_choice.clone() }
+    let id = chat.agent.backend ?? return "opencode"
+    match id {
+        .Pi => "pi"
+        .ClaudeCode => "claude"
+        .Codex => "codex"
+        .OpenCode => "opencode-acp"
+    }
+}
+
+priv fn archive_save(mut st: LauncherState, now: u64) needs { Store } {
+    if st.chat.phase != ChatPhase.Complete || !ChatState.has_assistant_text(st.chat) || ChatState.is_adopted(st.chat) || app_ai_result_open(st) {
+        return app_set_toast(mut st, "Save a completed Ask AI chat.", now)
+    }
+    if !archive_load(mut st) { return app_fail_toast(mut st, "Could not read saved chats. Nothing changed.", now) }
+    let id = if st.chat.archive_id.len() > 0 { st.chat.archive_id.clone() } else { "saved-$now" }
+    if st.chat.archive_id.is_empty() && st.live.ai.archive.any(|saved: SavedChat| -> bool { saved.id == id }) { return app_set_toast(mut st, "Try Save again.", now) }
+    let turns: Vec<SavedTurn> = []
+    for turn in st.chat.turns {
+        turns.push(SavedTurn { question: turn.user_prompt.clone(), answer: turn.raw_md.clone() })
+    }
+    let assistant = archive_assistant(st.chat)
+    let model = if st.chat.agent.backend is .Some { (st.chat.model ?? "").clone() } else { ChatState.active_model(st.chat) }
+    let item = SavedChat { id: id.clone(), assistant, model, no_tools: st.chat.pi_no_tools, turns, pi: st.chat.pi_thread.clone() }
+    let next = st.live.ai.archive.clone()
+    next.retain(|old: SavedChat| -> bool { old.id != id })
+    let _ = (try next.insert(0, move item)).ok()
+    if !archive_write(mut st, next, now) { return () }
+    st.chat.archive_id = id
+    app_set_toast(mut st, "Saved chat. Find it in a new chat with the History shortcut.", now)
+}
+
+priv fn archive_rows(items: Vec<SavedChat>, query: str) -> Vec<OcModelChoice> {
+    let rows: Vec<OcModelChoice> = []
+    let needle = std.text.lower(std.text.trim(query[7..query.len()]))
+    for item in items {
+        if item.turns.len() == 0 || !item.id.starts_with("saved-") { continue }
+        if needle.len() > 0 && !item.turns.any(|t: SavedTurn| -> bool {
+            std.text.lower(t.question).contains(needle) || std.text.lower(t.answer).contains(needle)
+        }) { continue }
+        let text = item.turns[0].question.clone()
+        let title = plugin.sanitize_text(text[0..utf8_floor(text, std.num.min(80, text.len()))].clone(), false).clone()
+        rows.push(OcModelChoice { title, subtitle: "Saved · ${item.assistant}", assistant: item.assistant.clone(), ref_str: item.model.clone(), resume: item.id.clone() })
+    }
+    rows
+}
+
+priv fn archive_open(mut st: LauncherState, choice: OcModelChoice, now: u64) {
+    if !chat_can_pick_assistant(st.chat) || ai_command_staged(st.chat) { return () }
+    for item in st.live.ai.archive {
+        if item.id != choice.resume { continue }
+        let backend = agent_backend(item.assistant)
+        if backend is .None && item.assistant != "opencode" && item.assistant != "remote" && item.assistant != "local" { break () }
+        let chat = app_chat_reset_state(st, st.chat.gen)
+        chat.archive_id = item.id.clone()
+        chat.assistant_choice = item.assistant.clone()
+        chat.model = .Some(item.model.clone())
+        chat.agent = AgentPanel { backend }
+        if item.assistant == "pi" {
+            chat.pi_no_tools = item.no_tools
+            if item.pi is .Some(thread) && pi_session_path(thread.path, thread.id) {
+                chat.pi_thread = .Some(thread.clone())
+                chat.pi_no_tools = true
+            }
+        }
+        for t in item.turns { chat.turns.push(ChatTurn { user_prompt: t.question.clone(), sent_prompt: t.question.clone(), raw_md: t.answer.clone() }) }
+        chat.phase = .Complete
+        chat_relayout(mut chat)
+        ChatState.follow(mut chat, chat_viewport_h(chat))
+        st.chat = chat
+        app_set_query_plain(mut st, "")
+        let message = if chat_is_direct(st.chat) { "Next question includes this saved conversation." }
+            else if st.chat.pi_thread is .Some { "Pi will resume with tools off when you send." }
+            else { "Saved transcript. Your next message starts a fresh session." }
+        app_set_toast(mut st, message, now)
+        return ()
+    }
+    app_fail_toast(mut st, "Could not reopen the saved chat.", now)
+}
+
+priv fn archive_keys(mut st: LauncherState, key: u32, m: KeyMods, now: u64) -> bool needs { Store } {
+    if m.only_cmd() && key == 's' {
+        archive_save(mut st, now)
+        return true
+    }
+    if m.cmd && m.shift && !m.alt && !m.ctrl && key == 'j' {
+        if !chat_can_pick_assistant(st.chat) || app_ai_result_open(st) {
+            app_set_toast(mut st, "Start a new chat to open History.", now)
+        } else if !archive_load(mut st) {
+            app_fail_toast(mut st, "Could not read saved chats.", now)
+        } else {
+            app_chat_picker_open(mut st)
+            app_chat_picker_set_query(mut st, "history ")
+        }
+        return true
+    }
+    false
+}
+
+/// Confirmation belongs to this picker, and Undo expires with it. Never
+/// change the list (or lose Undo) until compare-and-replace has succeeded.
+pub enum ArchiveAction {
+    Idle
+    Confirm { id: str }
+    Undo { previous: Vec<SavedChat> }
+}
+
+priv fn archive_history(p: OcModelPicker) -> bool {
+    p.open && (p.query == "history" || p.query.starts_with("history "))
+}
+
+priv fn archive_selected(p: OcModelPicker) -> bool {
+    p.sel < p.items.len() && p.items[p.sel].resume.starts_with("saved-")
+}
+
+priv fn archive_delete_key(mut st: LauncherState, key: u32, m: KeyMods, now: u64) -> bool needs { Store } {
+    if !archive_history(st.chat.picker) { return false }
+    if st.chat.picker.action is .Confirm { id } {
+        if key == KEY_ESCAPE {
+            st.chat.picker.action = .Idle
+            st.dirty = true
+        } else if key == KEY_RETURN && m.only_cmd() {
+            let all = id.is_empty()
+            let next = st.live.ai.archive.clone()
+            if id.is_empty() { next = [] } else {
+                next.retain(|row: SavedChat| -> bool { row.id != id })
+                if next.len() + 1 != st.live.ai.archive.len() { return true }
+            }
+            let previous = st.live.ai.archive.clone()
+            if archive_write(mut st, next, now) {
+                st.chat.picker.action = .Undo { previous }
+                let q = st.chat.picker.query.clone()
+                app_chat_picker_set_query(mut st, q)
+                app_set_toast(mut st, if all { "Deleted all saved chats" } else { "Deleted saved chat" }, now)
+            }
+        }
+        return true
+    }
+    if key == 'z' && m.only_cmd() && st.chat.picker.action is .Undo { previous } {
+        let next = previous.clone()
+        if archive_write(mut st, next, now) {
+            st.chat.picker.action = .Idle
+            let q = st.chat.picker.query.clone()
+            app_chat_picker_set_query(mut st, q)
+            app_set_toast(mut st, "Restored saved chats", now)
+        }
+        return true
+    }
+    if key != KEY_DELETE && key != KEY_BACKSPACE { return false }
+    let all = m.cmd && m.shift && !m.alt && !m.ctrl
+    if !all && !(key == KEY_DELETE || m.only_cmd()) { return false }
+    if all && !st.live.ai.archive.is_empty() {
+        st.chat.picker.action = .Confirm { id: "" }
+    } else if !all && archive_selected(st.chat.picker) {
+        let id = st.chat.picker.items[st.chat.picker.sel].resume.clone()
+        st.chat.picker.action = .Confirm { id }
+    } else { return false }
+    st.dirty = true
+    true
+}
+
+priv fn archive_hints(p: OcModelPicker) -> Vec<FooterHint> {
+    let hints: Vec<FooterHint> = []
+    if p.action is .Confirm { id } {
+        let label = if id.is_empty() { "Delete All Saved Chats" } else { "Delete Saved Chat" }
+        hints.push(FooterHint { label, keys: ["⌘", "↵"], primary: true })
+        hints.push(FooterHint { label: "Cancel", keys: ["Esc"] })
+        return hints
+    }
+    if p.action is .Undo { hints.push(FooterHint { label: "Undo", keys: ["⌘", "Z"], primary: true }) }
+    else if archive_selected(p) { hints.push(FooterHint { label: "Open", keys: ["↵"], primary: true }) }
+    else if p.sel < p.items.len() && !p.items[p.sel].resume.is_empty() { hints.push(FooterHint { label: "Resume", keys: ["↵"], primary: true }) }
+    if archive_selected(p) { hints.push(FooterHint { label: "Delete", keys: ["⌘", "⌫"] }) }
+    if p.items.any(|row: OcModelChoice| -> bool { row.resume.starts_with("saved-") }) {
+        hints.push(FooterHint { label: "Delete All…", keys: ["⌘", "⇧", "⌫"] })
+    }
+    hints
+}

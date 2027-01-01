@@ -1,0 +1,144 @@
+/// Keep directory scans off the typing path. The only writer compares the complete
+/// base revision under one cross-process lock, including moves to and from Trash.
+namespace switchblade
+
+priv enum NoteChange { Save(str), Trash, Restore }
+pub enum NoteResult { Saved(str), Changed, Failed }
+
+/// Mode transitions and the quit boundary don't carry raw filesystem access.
+pub service NoteDisk {
+    fn save(home: str, base: QuickNote, text: str) -> NoteResult
+}
+
+pub layer NoteDisk.Live: NoteDisk needs { Store, std.sys.Fs } {
+    fn save(home: str, base: QuickNote, text: str) -> NoteResult {
+        commit_note(home, base, .Save(text.clone()))
+    }
+}
+
+pub layer NoteDisk.None: NoteDisk {
+    fn save(home: str, base: QuickNote, text: str) -> NoteResult {
+        let _ = home
+        let _ = base
+        let _ = text
+        .Failed
+    }
+}
+
+priv fn note_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) ?? return false
+    meta.kind is .Dir && (std.os.windows() || meta.mode & 63u16 == 0)
+}
+
+priv fn note_ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    if !note_dir_ok(path) && (try std.sys.Fs.create_dir_mode(path, 448)) is .Err { return false }
+    let meta = std.sys.Fs.lstat(path) ?? return false
+    note_dir_ok(path) && (std.os.windows() || meta.mode & 448u16 == 448u16)
+}
+
+priv fn note_read(dir: str, file: str) -> ConfigRead needs { Store, std.sys.Fs } {
+    if !note_leaf(file) || !note_dir_ok(dir) { return .Failed }
+    let path = "$dir/$file"
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { ConfigRead.Missing } else { ConfigRead.Failed }
+    }
+    if !(meta.kind is .File) || (!std.os.windows() && (meta.mode & 256u16) == 0) { return .Failed }
+    Store.read_private_checked(path)
+}
+
+priv fn load_notes(home: str) -> NoteBook needs { Store, std.sys.Fs, std.sys.Clock } {
+    if home.len() == 0 { return NoteBook { failed: true } }
+    let dir = host_data_path(home, "notes")
+    if !note_dir_ok(dir) {
+        return try { let _ = std.sys.Fs.lstat(dir)?; NoteBook { failed: true } } catch {
+            std.sys.IoError { kind, .. } => NoteBook { failed: !(kind is .NotFound), loaded: true }
+        }
+    }
+    let entries = std.sys.Fs.list(dir) ?? return NoteBook { failed: true }
+    let files: Vec<str> = []
+    for entry in entries { if note_leaf(entry.name) { files.push(entry.name.clone()) } }
+    files.sort()
+    let now = now_epoch_s()
+    let offset = clip_local_offset_at(now, 0)
+    let today = sched_local_day(now, offset)
+    let book = NoteBook { loaded: true }
+    for line in std.text.split(host_read_config_text(home, "note-pins.tsv"), "\n") {
+        if !saved_known_row("note-pins.tsv", line) { continue }
+        for token in std.text.split_whitespace(line) {
+            if parse_u64(token) is .Some(key) && book.pins.len() < 4096 { book.pins.push(key) }
+        }
+    }
+    let bytes: u64 = 0
+    for file in files {
+        if note_read(dir, file) is .Text { text } {
+            bytes = bytes + text.len()
+            if bytes > STORE_PRIVATE_MAX_BYTES || book.items.len() >= 4096 { book.failed = true; break () }
+            book.items.push(quick_note(file, text))
+            if (try std.sys.Fs.lstat("$dir/$file")).ok() is .Some(meta) && meta.kind is .File {
+                let at = meta.modified.ns / 1_000_000_000
+                let day = sched_local_day(at, clip_local_offset_at(at, offset))
+                book.dates.insert(file.clone(), note_changed(.Some(day), today))
+            }
+        } else { book.failed = true }
+    }
+    book
+}
+
+/// A deleted note still owns its original leaf until restored. Check names
+/// without loading all previous revisions of a frequently reused title.
+priv fn note_path_free(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; false } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
+    }
+}
+
+/// An empty file name requests a fresh note; it never means replace by title.
+priv fn commit_note(home: str, base: QuickNote, change: NoteChange) -> NoteResult needs { Store, std.sys.Fs } {
+    if home.len() == 0 || (base.file.len() > 0 && !note_leaf(base.file)) { return .Failed }
+    let lock = host_try_commit_lock(home, "notes") ?? return .Failed
+    defer std.sys.Fs.close_quiet(move lock)
+    let dir = host_data_path(home, "notes")
+    if (try std.sys.Fs.make_dir_all(host_data_dir(home))) is .Err || !note_ensure_dir(dir) { return .Failed }
+    let file = base.file
+    if change is .Save(body) {
+        if body.len() > STORE_PRIVATE_MAX_BYTES { return .Failed }
+        if file.len() == 0 {
+            let trash = "$dir/trash"
+            let reserved = !note_path_free(trash)
+            if reserved && !note_dir_ok(trash) { return .Failed }
+            for i: u64 in 0..NOTE_NAME_TRIES {
+                let fresh = note_filename(body, i)
+                if reserved && !note_path_free("$trash/$fresh") { continue }
+                if note_path_free("$dir/$fresh") && note_read(dir, fresh) is .Missing {
+                    if !Store.create_private("$dir/$fresh", body) { return .Failed }
+                    return .Saved(fresh)
+                }
+            }
+            return .Failed
+        }
+        if note_read(dir, file) != (ConfigRead.Text { text: base.text.clone() }) { return .Changed }
+        // The expensive write and flush must precede the final base check. A
+        // crashed writer leaves a hidden non-note; never reuse another file.
+        let staged = for i: u64 in 0..NOTE_NAME_TRIES {
+            let path = "$dir/.note-pending-$i"
+            if !note_path_free(path) { continue }
+            if !Store.create_private(path, body) { return .Failed }
+            break path
+        } else { return .Failed }
+        let published = false
+        defer { if !published { Store.unlink(staged) } }
+        if note_read(dir, file) != (ConfigRead.Text { text: base.text.clone() }) { return .Changed }
+        if (try std.sys.Fs.rename(staged, "$dir/$file")) is .Err { return .Failed }
+        published = true
+        return .Saved(file.clone())
+    }
+    let trash = "$dir/trash"
+    if !note_ensure_dir(trash) { return .Failed }
+    let (from, to) = if change is .Trash { (dir.clone(), trash.clone()) } else { (trash.clone(), dir.clone()) }
+    if note_read(from, file) != (ConfigRead.Text { text: base.text.clone() }) { return .Changed }
+    // The source is already staged. Recheck it after inspecting the destination.
+    if !(note_read(to, file) is .Missing) { return .Failed }
+    if note_read(from, file) != (ConfigRead.Text { text: base.text.clone() }) { return .Changed }
+    if (try std.sys.Fs.rename("$from/$file", "$to/$file")) is .Err { return .Failed }
+    .Saved(file.clone())
+}

@@ -1,0 +1,92 @@
+/// Only the existing read-only host probes cross the worker boundary. Never
+/// send a window, the live service table, approval writes or launch operations.
+namespace switchblade
+
+priv shareable extern service InventoryDisk {
+    fn manifest(path: [u8], mut out: [u8]) -> u64 = "switchblade_mac_ext_read_manifest"
+    fn scripts(dir: [u8], mut out: [u8]) -> u64 = "switchblade_mac_scan_scripts"
+    fn lookup(bin: [u8], path: [u8], mut out: [u8]) -> u64 = "switchblade_mac_ext_check_exec"
+}
+
+priv layer InventoryReads: Extensions needs { InventoryDisk, std.sys.Fs } {
+    fn read_manifest(path: str) -> str {
+        let pb = std.bytes.of_str(path)
+        let out = Vec.zeroed_u8(262_144)
+        let n = InventoryDisk.manifest(pb.view_of(), mut out)
+        host_bytes_to_str(out.view_of(), n, false)
+    }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str {
+        let pb = std.bytes.of_str(dir)
+        let out = Vec.zeroed_u8(cap)
+        let n = InventoryDisk.scripts(pb.view_of(), mut out)
+        host_bytes_to_str(out.view_of(), n, false)
+    }
+    fn resolve_exec(bin: str, path: str) -> str {
+        if bin.is_empty() || bin.len() >= 1024 { return "" }
+        let bb = std.bytes.of_str(bin)
+        let pb = std.bytes.of_str(path)
+        let out = Vec.zeroed_u8(2048)
+        let n = InventoryDisk.lookup(bb.view_of(), pb.view_of(), mut out)
+        host_bytes_to_str(out.view_of(), n, true)
+    }
+    fn stamp(_path: str) -> Option<std.sys.Stat> { .None }
+    fn approval_matches(path: str, expected: str) -> bool { ext_approval_matches(path, expected) ?? false }
+    fn approved_programs(path: str) -> Vec<str> { ext_saved_programs(path) ?? [] }
+    fn read_wasm(_path: str) -> Vec<u8> { [] }
+    fn publish(_home: str, _change: PluginPublication) -> plugin.host.SaveResult { .Failed }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn program_digest(_path: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(_path: str) -> str { "" }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(_path: str) -> bool { false }
+    fn run_argv(_host: HostHandle, _tag: str, _argv: Vec<str>, _mode: u64, _ctx: ExtRunContext) -> bool { false }
+    fn open_url(_url: str) -> bool { false }
+    fn run_script(_host: HostHandle, _path: str, _mode: u64, _ctx: ScriptRunContext) -> bool { false }
+    fn script_read(_host: HostHandle) -> str { "" }
+}
+
+/// Only schedule after the input batch. The nested pump still handles edits,
+/// closing the window and quit; none can start a second worker. A new request
+/// supersedes these results even if the user is back on the same page.
+priv fn ks_inventory_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], mut full: KsSlot)
+    needs { InventoryDisk, KsExpansionDefaults, AppServices, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if !st.is_live() || st.should_quit || st.rt.synthetic_catalog { return () }
+    let taken = std.mem.replace(mut full.shell, .None)
+    let .Some(k) = move taken else { return () }
+    let start = ks_ext_list(k.win.app) && k.win.app.pages.settings.ext.inventory is .Pending
+    if start { k.win.app.pages.settings.ext.inventory = .Reading }
+    full.shell = .Some(move k)
+    if !start { return () }
+    let home = st.home.clone()
+    let cat = st.catalog.cat.clone()
+    let ov = st.overrides.clone()
+    let platform = st.platform
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let task = fork {
+            let files = provide { std.sys.SystemFs, std.os.Libc, InventoryDisk, InventoryReads } { ext_inventory(home, cat, platform, ov) }
+            done.notify_all()
+            files
+        }
+        while !done.is_set() && !st.should_quit {
+            app_pump_frame(host, mut st, mut vs, 8, mut events, mut clip)
+            app_quit_request(host, mut st, mut vs)
+            ks_window_quit(host, mut st, mut full)
+            ks_window_live_step(host, mut st, mut vs, mut full)
+        }
+        std.tasks.Task.join(move task)
+    }
+    std.sync.WaitFlag.close(move done)
+    let after = std.mem.replace(mut full.shell, .None)
+    let .Some(open) = move after else { return () }
+    if open.win.app.pages.settings.ext.inventory is .Reading {
+        match result {
+            .Ok(files) => ks_inventory_publish(mut open.win.app, st, move files)
+            .Err => open.win.app.pages.settings.ext.inventory = .Failed
+        }
+        open.win.win.invalidate()
+    }
+    full.shell = .Some(move open)
+}

@@ -1,0 +1,167 @@
+/// Civil deadlines are resolved on Enter, never by guessing the current zone offset.
+namespace switchblade
+
+priv fn timer_exact_span(s: str, label: str) -> Option<TimerSpec> {
+    let (secs, end) = timer_read_span(s, 0) ?? return .None
+    if end != s.len() { return .None }
+    .Some(TimerSpec { secs, label: timer_label_of(label, 0) })
+}
+
+priv struct WallReminder {
+    local_s: i64
+    label: str
+}
+
+/// The first "to" separates a leading time, or the last preposition starts a trailing
+/// time. Only split original word boundaries: lowercasing a Unicode label can change length.
+priv fn reminder_parts(t: str) -> Option<(str, str)> {
+    if t.len() > 512 || t.len() < 14 || t.byte(9) != ' ' || !t[0..9].eq_ignore_ascii_case("remind me") { return .None }
+    let body = std.text.trim(t[10..t.len()])
+    let words = cal_words(body)
+    let n = words.len()
+    if n < 3 { return .None }
+    if body[0..words[0].1].eq_ignore_ascii_case("to") {
+        let split = n
+        for j: u64 in 2..(n - 1) {
+            let w = words[j]
+            let word = body[w.0..w.1]
+            if word.eq_ignore_ascii_case("on") || word.eq_ignore_ascii_case("in") || (split == n && word.eq_ignore_ascii_case("at")) { split = j }
+        }
+        if split == n { return .None }
+        return .Some((body[words[split].0..body.len()].clone(), body[words[1].0..words[split - 1].1].clone()))
+    }
+    for i: u64 in 1..(n - 1) {
+        let w = words[i]
+        if body[w.0..w.1].eq_ignore_ascii_case("to") {
+            return .Some((body[0..words[i - 1].1].clone(), body[words[i + 1].0..body.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn alarm_subtitle(day: i64, fmt: LocaleFormat) -> str {
+    "${dt_long_date_in(day, fmt)} · Rings on time on power; on battery, after waking"
+}
+
+/// Try both offsets surrounding the civil target, round-tripping each candidate. A gap
+/// has no solution. During a fold take the first occurrence that hasn't passed.
+priv fn timer_resolve_at(r: WallReminder, now_s: i64, tz_s: i64) -> Option<TimerSpec> needs { std.sys.Clock } {
+    let guess = r.local_s - tz_s
+    let target = guess
+    if dt_local_offset_at(now_s, tz_s) == tz_s {
+        let found = false
+        for shift: i64 in 0..2 {
+            let offset = dt_local_offset_at(guess + (shift * 2 - 1) * DT_DAY_S, tz_s)
+            let candidate = r.local_s - offset
+            if candidate > now_s && (!found || candidate < target) && dt_local_offset_at(candidate, tz_s) == offset {
+                target = candidate
+                found = true
+            }
+        }
+        if !found { return .None }
+    }
+    if target <= now_s { return .None }
+    .Some(TimerSpec { secs: target - now_s, label: r.label.clone() })
+}
+
+priv fn timer_end_label(it: TimerItem, now_s: i64, zone_s: i64, fmt: LocaleFormat) -> str {
+    let offset = it.due_tz_s ?? zone_s
+    let time = timer_format_wall_clock_in(it.ends_s, offset, fmt)
+    let day = dt_floor_div(it.ends_s + offset, DT_DAY_S)
+    if day == dt_floor_div(now_s + zone_s, DT_DAY_S) { return "Ends $time" }
+    "${dt_short_date_in(day, fmt)} · $time"
+}
+
+/// Only start the civil date shown in the selected row. Re-reading the clock after
+/// midnight must not silently turn a missed alarm into one for a different day.
+priv fn app_start_root_timer(mut st: LauncherState, host: HostHandle, row_idx: u64, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let now_ms = now_epoch_ms()
+    let now_s = dt_floor_div(now_ms, 1000)
+    let tz_s = st.rt.tz_offset_s
+    let query = if zh_intent(std.text.trim(st.query)) is .Some(.Timer(text)) { text.clone() } else { st.query.clone() }
+    if timer_parse_entry_query_local(query, now_s, tz_s) is .Some(entry) {
+        if entry.unsupported.len() > 0 {
+            app_set_toast(mut st, entry.unsupported, now_ns)
+            return false
+        }
+        if !entry.wall_clock || entry.repeat.repeats() || (row_idx < st.rows.len() && alarm_subtitle(dt_floor_div(entry.ends_s + (entry.due_tz_s ?? tz_s), DT_DAY_S), st.rt.locale) == st.rows[row_idx].subtitle) {
+            app_start_timer_entry_ms(mut st, host, entry, now_ms, now_ns)
+            return true
+        }
+    }
+    app_set_toast(mut st, "Time passed or unavailable. Choose another time", now_ns)
+    false
+}
+
+priv fn timer_due_notice(label: str, item: TimerItem, now_s: i64) -> str {
+    if item.ends_s >= now_s { return label.clone() }
+    let offset = item.due_tz_s ?? 0
+    let day = dt_floor_div(item.ends_s + offset, DT_DAY_S)
+    "$label · late since ${dt_short_date_in(day, LocaleFormat {})} · ${timer_format_wall_clock(item.ends_s, offset)}"
+}
+
+/// What near rings ask of the computer: a running countdown within a day holds it from idle
+/// system sleep; an alarm or reminder at a clock time within a day only while on mains power.
+@derive(Eq, Copy)
+priv enum TimerHold { Free, OnMains, Always }
+
+@budget(max_heap_allocs: 0)
+priv fn timers_hold_need(timers: TimersState, now_s: i64) -> TimerHold {
+    let need = TimerHold.Free
+    for it in timers.items {
+        if it.run != TimerRun.Running || it.kind == TimerKind.Stopwatch || it.ends_s - now_s > DT_DAY_S { continue }
+        if it.kind.is_scheduled() { need = .OnMains } else { return .Always }
+    }
+    need
+}
+
+/// On battery an alarm lets the computer sleep and is told after waking, as before.
+@budget(max_heap_allocs: 0)
+priv fn timers_hold_want(need: TimerHold, on_battery: bool) -> bool {
+    need is .Always || (need is .OnMains && !on_battery)
+}
+
+/// After the timers step: the timer hold of its own (never the person's Keep Awake), taken while a
+/// ring is near and given back when nothing is due. The display still sleeps and locks.
+priv fn timers_awake_tick(st: LauncherState, now_s: i64) needs { System } {
+    if !st.is_live() { return }
+    let need = if screen_off(st.overrides.parts, .Timers) { TimerHold.Free } else { timers_hold_need(st.live.timers, now_s) }
+    let _ = System.timer_hold(timers_hold_want(need, need is .OnMains && System.on_battery()))
+}
+
+priv fn timers_advance(mut st: TimersState, now_s: i64) -> Vec<(TimerKind, str)> {
+    let fired: Vec<(TimerKind, str)> = []
+    let missed: u64 = 0
+    let first: u64 = 0
+    for i: u64 in 0..st.items.len() {
+        if st.items[i].run == TimerRun.Done && st.items[i].kind == TimerKind.Countdown && !st.items[i].notified {
+            if missed == 0 || st.items[i].ends_s < st.items[first].ends_s { first = i }
+            missed = missed + 1
+            st.items[i].notified = true
+        } else if st.items[i].run == TimerRun.Running && st.items[i].kind != TimerKind.Stopwatch {
+            if now_s >= st.items[i].ends_s && st.items[i].repeat.repeats() && st.items[i].kind.is_scheduled() {
+                // It rings and sets itself to its next day; Stop (remove) ends the series.
+                fired.push((st.items[i].kind, timer_due_notice(timer_item_name(st.items[i]), st.items[i], now_s)))
+                let next = alarm_repeat_ring_after(st.items[i], now_s)
+                st.items[i].ends_s = next
+                st.items[i].started_s = now_s
+                st.items[i].total_s = next - now_s
+                st.items[i].left_s = next - now_s
+                st.items[i].notified = false
+            } else if now_s >= st.items[i].ends_s {
+                st.items[i].run = TimerRun.Done
+                st.items[i].left_s = 0
+                st.items[i].notified = true
+                fired.push((st.items[i].kind, timer_due_notice(timer_item_name(st.items[i]), st.items[i], now_s)))
+            } else {
+                st.items[i].left_s = st.items[i].ends_s - now_s
+            }
+        }
+    }
+    // One catch-up notice instead of a burst after a long absence.
+    if missed > 0 {
+        let label = if missed == 1 { st.items[first].label.clone() } else { "$missed missed timers" }
+        fired.push((TimerKind.Countdown, timer_due_notice(label, st.items[first], now_s)))
+    }
+    fired
+}

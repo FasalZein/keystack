@@ -1,0 +1,349 @@
+/// Share Develop’s filter, keyboard focus, scroll and footer. Only the review
+/// transition can queue a write, never typing, selecting or pressing Return.
+namespace switchblade
+
+priv fn delivery_settings_row() -> ExtToggleRow {
+    ExtToggleRow { key: "discover:", title: "Find Extensions", detail: "Install, update or remove", symbol: "magnifyingglass", pack: true }
+}
+
+priv fn delivery_browsing(d: Develop) -> bool {
+    d.finding || d.phase is .Browse | .Inspect(_) | .Consent(_) | .Commit(_)
+}
+
+priv fn delivery_rows(mut d: Develop, st: LauncherState) needs { Extensions, Store, std.sys.Fs } {
+    d.finding = true
+    d.report = DevelopReport {}
+    d.found.clear()
+    d.lines.clear()
+    d.opened = false
+    d.fields[3].set("")
+    if st.is_live() { delivery_fill(mut d, st) } else { delivery_samples(mut d) }
+    develop_refilter(mut d)
+}
+
+priv fn delivery_open(mut st: LauncherState) needs { Extensions, Store, std.sys.Fs } { develop_home_find(mut st, .Launcher) }
+
+priv fn delivery_prepare(home: str, action: str) -> Result<DeliveryReview, str>
+    needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if action.starts_with("Remove:") { return delivery_remove(home, action[7..action.len()].clone(), false) }
+    if action.starts_with("Purge:") { return delivery_remove(home, action[6..action.len()].clone(), true) }
+    if action.starts_with("Restore:") { return delivery_restore(home, action[8..action.len()].clone()) }
+    if action.starts_with("Update:") {
+        let slug = action[7..action.len()].clone()
+        let old = delivery_current(home, slug)?
+        let source = ext_recorded_source("${host_extensions_dir(home)}/$slug", old) ?? return .Err("No recorded source. Choose a folder instead.")
+        if source.starts_with("dev:") || source.starts_with("github:") { return .Err("Use keystack ext update $slug for builds or downloads") }
+        return delivery_update(home, DeliveryFetch { slug: slug.clone(), source, current: old.clone() })
+    }
+    if !action.starts_with("catalog:") && !develop_absolute(action) { return .Err("Enter a full folder path") }
+    let pkg = ext_load_package(action) ?? return .Err("Cannot read or verify this package")
+    delivery_offer(home, action, pkg.text, pkg.wasm)
+}
+
+/// Put a prepared review or question on screen, at `now`.
+priv fn delivery_show(mut d: Develop, move next: Result<DeliveryReview, str>, now: u64) needs { TextMeasure } {
+    match move next {
+        .Err(reason) => { let _ = develop_step(mut d, .Browse); d.notice = reason.clone() }
+        .Ok(plan) => {
+            d.review = delivery_review_item(plan)
+            // A removal's question stands over its page or the list, which keeps its lines.
+            if !(plan.change is .Remove { .. }) { d.lines = delivery_lay(delivery_review_lines(plan, d.review)); d.preview = 0 }
+            // A removal asked from Settings has its package chosen behind the question.
+            delivery_select_slug(mut d, plan.slug)
+            d.asked_ns = now
+            let _ = develop_step(mut d, .Consent(move plan))
+        }
+    }
+}
+
+/// The title of the package a review is about, read from its own manifest: the list may hold only a row of its saved
+/// data, named by the slug.
+priv fn delivery_name(review: DeliveryReview, found: Vec<DeliveryItem>) -> str {
+    let text = match review.change {
+        .Publish { text, .. } | .Restore { text, .. } => text.clone()
+        .Remove { .. } => review.current.clone()
+    }
+    let title = plugin.sanitize_text(parse_ext_manifest(text, true).manifest.title, false)
+    if !title.is_empty() { return title }
+    for it in found { if it.slug == review.slug { return it.title.clone() } }
+    review.slug.clone()
+}
+
+/// The one way from a review or a question to its write, for a key and a press, in the launcher and in Settings.
+/// Whatever comes before the person could see what is asked, or as the second half of a double click, is not an answer.
+priv fn delivery_confirm(mut d: Develop, now: u64) -> bool {
+    delivery_settled(d.asked_ns, now) && develop_step(mut d, .Commit)
+}
+
+/// Whether what came on screen at `since` stood long enough to be answered: the one rule of every question.
+@budget(max_heap_allocs: 0)
+priv fn delivery_settled(since: u64, now: u64) -> bool { now >= since + DELIVERY_SETTLE_NS }
+
+priv fn delivery_notice(review: DeliveryReview, name: str) -> str {
+    match review.change {
+        .Publish { .. } => if review.current.is_empty() { "Installed $name" } else { "Updated $name" }
+        .Restore { .. } => "Set back $name"
+        .Remove { .. } => if review.current.is_empty() { "Deleted the data of $name" } else { "Removed $name" }
+    }
+}
+
+priv fn delivery_pump(mut st: LauncherState, host: HostHandle, mut d: Develop)
+    needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !develop_shown(st, d.home) || !st.is_live() || st.should_quit || part_off(st.overrides.parts, PART_EXTENSIONS) {
+        let _ = develop_step(mut d, .Browse)
+        d.notice = "Preview only. No changes made."
+    } else if d.phase is .Inspect(action) {
+        match delivery_download_request(st.home, action) {
+            .Err(reason) => { let _ = develop_step(mut d, .Browse); d.notice = reason.clone() }
+            .Ok(.Some(fetch)) => { let _ = develop_step(mut d, .Queue(DevelopRequest { folder: "", fetch: .Some(move fetch) })) }
+            .Ok(.None) => {
+                let next = delivery_prepare(st.home, action)
+                delivery_show(mut d, move next, std.sys.Clock.now())
+            }
+        }
+    } else if d.phase is .Commit(review) {
+        let slug = review.slug.clone()
+        let name = delivery_name(review, d.found)
+        let success = delivery_notice(review, name)
+        let removing = review.change is .Remove { .. }
+        let written = ""
+        let result: Result<(), str> = if review.change is .Remove { purge } { delivery_remove_open(mut st, host, review, purge) } else {
+            match delivery_write(st.home, review) { .Ok(text) => { written = text.clone(); .Ok(()) }, .Err(reason) => .Err(reason.clone()) }
+        }
+        let reviewed = review.clone()
+        let opened = d.opened
+        let _ = develop_step(mut d, .Browse)
+        d.lines.clear()
+        if result is .Ok || Store.read_private_checked("${host_extensions_dir(st.home)}/$slug/switchblade.toml") is .Missing {
+            if !removing { app_extension_deactivate(mut st, host, slug) }
+            app_reload_extensions(mut st, host)
+            // The answer to this review allows what it showed, and only that.
+            if result is .Ok && !removing && st.catalog.exts.packs.any(|p: ExtPackSummary| -> bool { p.slug == slug }) && !delivery_allow(st.home, st.catalog.exts.packs, reviewed, written) {
+                success = "$success. Approve it under Installed before it runs."
+            }
+            app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+        }
+        if Store.read_private_checked("${host_extensions_dir(st.home)}/$slug/switchblade.toml") is .Missing { plugin_used_removed(mut st, slug) }
+        delivery_rows(mut d, st)
+        delivery_select_slug(mut d, slug)
+        // The page stays when its package is still in the list; a removed one leaves the list.
+        if opened && delivery_current_item(d) is .Some(it) && it.slug == slug { delivery_open_page(mut d) }
+        d.notice = match result { .Ok => success, .Err(reason) => reason.clone() }
+    }
+    st.dirty = true
+}
+
+/// Open the page of the chosen package, or draw it again after something changed.
+priv fn delivery_open_page(mut d: Develop) needs { TextMeasure } {
+    let it = delivery_current_item(d) ?? return
+    d.lines = delivery_lay(delivery_page_lines(it, d.exact))
+    d.opened = true
+    d.preview = std.num.min(d.preview, delivery_scroll_limit(d))
+}
+
+/// Back to the list. The filter, the scroll place and the chosen row are as they were.
+priv fn delivery_close_page(mut d: Develop) {
+    d.opened = false
+    d.exact = false
+    d.preview = 0
+    d.lines.clear()
+}
+
+/// Two presses this close together are one double click: it never confirms a review it opened.
+priv const DELIVERY_SETTLE_NS: u64 = 700_000_000
+
+priv fn delivery_back(mut d: Develop) -> bool needs { TextMeasure } {
+    if d.phase is .Browse {
+        if !d.opened { return false }
+        delivery_close_page(mut d)
+        return true
+    }
+    // A running download stops: its result finds no page waiting for it.
+    let stopped = d.phase is .Queued(_) | .Running
+    if stopped { let _ = develop_step(mut d, .Cancel) }
+    let _ = develop_step(mut d, .Browse)
+    if stopped { d.notice = "Cancelled. Nothing was installed." }
+    if d.opened { delivery_open_page(mut d) } else { d.lines.clear() }
+    true
+}
+
+/// Prepare the review of one action. Preparing reads and checks; it never writes.
+priv fn delivery_inspect(mut d: Develop, action: u64) needs { TextMeasure } {
+    if action == DELIVERY_FILTER { d.choice.preview = .Some(d.choice.value); return }
+    if action == DELIVERY_PAGE { d.notice = ""; d.preview = 0; delivery_open_page(mut d); return }
+    if action == DELIVERY_EXACT { d.exact = !d.exact; delivery_open_page(mut d); if d.exact { delivery_reveal_exact(mut d) }; return }
+    let path = std.text.trim(d.fields[3].value)
+    if action == DELIVERY_REVIEW && !d.opened && delivery_typed_source(d) { let _ = develop_step(mut d, .Inspect(path.clone())); return }
+    let it = delivery_current_item(d) ?? return
+    if action == DELIVERY_REVIEW && delivery_action_label(it).is_empty() { return }
+    let next = match action {
+        DELIVERY_BACK => "Restore:${it.slug}"
+        DELIVERY_REMOVE => "Remove:${it.slug}"
+        DELIVERY_PURGE => "Purge:${it.slug}"
+        _ => delivery_action(it)
+    }
+    let _ = develop_step(mut d, .Inspect(next))
+}
+
+/// Details unfolded below the view would change nothing on screen: show their row and the first of them.
+priv fn delivery_reveal_exact(mut d: Develop) needs { TextMeasure } {
+    let at = for i: u64 in 0..d.lines.len() { if d.lines[i].kind == .Fold { break i } } else { return }
+    let last = std.num.min(at + 1, d.lines.len() - 1)
+    let most = std.num.min(at, delivery_scroll_limit(d))
+    while d.preview < most && delivery_line_rect(d, last) is .None { d.preview += 1 }
+}
+
+/// Return, a click on a row and the bar: a typed place is reviewed, a row opens its page, a page acts.
+priv fn delivery_go(mut d: Develop) needs { TextMeasure } {
+    delivery_inspect(mut d, if d.opened || delivery_typed_source(d) { DELIVERY_REVIEW } else { DELIVERY_PAGE })
+}
+
+priv fn delivery_scroll(mut d: Develop, down: bool, amount: u64) needs { TextMeasure } {
+    if down { d.preview = std.num.min(delivery_scroll_limit(d), d.preview + amount) } else { d.preview -= std.num.min(amount, d.preview) }
+}
+
+priv fn delivery_choose(mut d: Develop, i: u64) {
+    d.choice.preview = .None
+    d.choice.value = i
+    develop_refilter(mut d)
+}
+
+priv fn delivery_keys(mut d: Develop, host: HostHandle, ev: ui.HostEvent, now: u64) -> bool needs { Panel, Clipboard, TextMeasure } {
+    let key = if ev.kind == ui.EV_KEY { ev.a.to_u32() } else { 0 }
+    let mods = KeyMods.from_bits(if ev.kind == ui.EV_KEY { ev.mods } else { 0 })
+    if d.phase is .Browse && d.menu.open {
+        if control_menu_key(mut d.menu, key, mods) is .Some(item) { delivery_inspect(mut d, item.payload_idx) }
+        return true
+    }
+    if d.phase is .Browse && d.choice.preview is .Some {
+        if key == KEY_TAB { d.choice.preview = .None }
+        else if d.choice.key(ev, .Focus, 3) is .Changed { develop_refilter(mut d) }
+        return true
+    }
+    if key == KEY_ESCAPE { return delivery_back(mut d) }
+    if d.phase is .Consent(review) {
+        // A question about removal answers plain Return with its safe side.
+        if review.change is .Remove { .. } && key == KEY_RETURN && !mods.cmd && (ev.mods & MOD_REPEAT) == 0 { return delivery_back(mut d) }
+        // Under a question the page stays where it is.
+        if delivery_question(d, review) is .None { delivery_scroll_key(mut d, key) }
+        if key == KEY_RETURN && mods.only_cmd() && (ev.mods & MOD_REPEAT) == 0 { let _ = delivery_confirm(mut d, now) }
+        return true
+    }
+    if !(d.phase is .Browse) { return true }
+    if control_menu_chord(key, mods) {
+        if delivery_current_item(d) is .Some(it) { let _ = control_menu_open(mut d.menu, delivery_menu_items(it, d.opened), key, mods, false) }
+    } else if d.opened {
+        if key == KEY_RETURN && ev.mods == 0 { delivery_go(mut d) }
+        else if key == 'y' && mods.only_cmd() { delivery_inspect(mut d, DELIVERY_EXACT) }
+        else { delivery_scroll_key(mut d, key) }
+    } else if (key == 'l' && mods.only_cmd()) || key == KEY_TAB { d.choice.preview = .Some(d.choice.value) }
+    else if key == KEY_UP { if d.selected > 0 { let i = d.selected - 1; develop_select(mut d, i) } }
+    else if key == KEY_DOWN { let i = d.selected + 1; develop_select(mut d, i) }
+    else if key == KEY_RETURN { if (ev.mods & MOD_REPEAT) == 0 { delivery_go(mut d) } }
+    else { develop_field(mut d, 3, host, ev) }
+    true
+}
+
+priv fn delivery_scroll_key(mut d: Develop, key: u32) needs { TextMeasure } {
+    if key == KEY_DOWN || key == KEY_UP { delivery_scroll(mut d, key == KEY_DOWN, 1) }
+    if key == KEY_HOME || key == KEY_END { delivery_scroll(mut d, key == KEY_END, d.lines.len()) }
+}
+
+priv fn delivery_press(mut d: Develop, vs: LauncherViewState, x: f32, y: f32, again: bool, now: u64) -> bool needs { TextMeasure } {
+    let hint = hit_test_footer_hint(vs, x, y)
+    if d.phase is .Consent(review) {
+        if delivery_question(d, review) is .Some(q) {
+            let layout = control_dialog_layout(q, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), vs.linux_keys)
+            if hit_test_rect(layout.cancel, 0.0, x, y) { return delivery_back(mut d) }
+            if hit_test_rect(layout.action, 0.0, x, y) && !again { let _ = delivery_confirm(mut d, now) }
+            return true
+        }
+        if hit_test_mode_back(x, y) || hint is .Some("Cancel") { return delivery_back(mut d) }
+        if hint is .Some(_) && !again { let _ = delivery_confirm(mut d, now) }
+        return true
+    }
+    if d.menu.open {
+        let hit = control_menu_hit(d.menu, develop_menu_rect(d, vs.linux_keys), x, y)
+        let action = if hit is .Some(i) && i < d.menu.filtered.len() { d.menu.filtered[i].payload_idx } else { 0 }
+        d.menu.close()
+        if action > 0 { delivery_inspect(mut d, action) }
+        return true
+    }
+    if d.choice.preview is .Some {
+        let at = for i: u64 in 0..3 { if hit_test_rect(delivery_show_row(i), 0.0, x, y) { break i } } else { d.choice.value }
+        if at == d.choice.value { d.choice.preview = .None } else { delivery_choose(mut d, at) }
+        return true
+    }
+    if hit_test_mode_back(x, y) { return delivery_back(mut d) }
+    if hint is .Some(label) {
+        if label == "Cancel" || label == "Back" { return delivery_back(mut d) }
+        if label != "Actions" { if !again { delivery_go(mut d) } }
+        else if delivery_current_item(d) is .Some(it) { d.menu.open_with(delivery_menu_items(it, d.opened)) }
+        return true
+    }
+    if !(d.phase is .Browse) { return true }
+    if d.opened {
+        // The second press of a double click on a row lands here: it presses nothing.
+        if again { return true }
+        if delivery_current_item(d) is .Some(it) && delivery_button_rect(it).contains(x, y) { delivery_go(mut d) }
+        else if delivery_fold_at(d) is .Some(r) && hit_test_rect(r, 0.0, x, y) { delivery_inspect(mut d, DELIVERY_EXACT) }
+        return true
+    }
+    if hit_test_rect(DELIVERY_SHOW_RECT, 0.0, x, y) { d.choice.preview = .Some(d.choice.value); return true }
+    for i in d.first..std.num.min(d.filtered.len(), d.first + DELIVERY_ROWS) {
+        if hit_test_rect(delivery_rect(i - d.first), 0.0, x, y) { develop_select(mut d, i); delivery_inspect(mut d, DELIVERY_PAGE); break }
+    }
+    true
+}
+
+/// What stands under the pointer: the list, a page, or a review being prepared or open over either.
+@budget(max_heap_allocs: 0)
+priv fn delivery_stage(d: Develop) -> u64 {
+    let page: u64 = if d.opened { 1 } else { 0 }
+    page + if d.phase is .Inspect(_) { 2 } else if d.phase is .Consent(_) { 4 } else { 0 }
+}
+
+priv fn delivery_event(mut d: Develop, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, keyboard: bool, now: u64) -> bool needs { Panel, Clipboard, TextMeasure } {
+    if keyboard { return delivery_keys(mut d, host, ev, now) }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    let kind = host_event_kind(ev)
+    if kind is .Move { let _ = vs.point_at(x, y); return true }
+    if kind is .Scroll {
+        let covered = d.menu.open || d.choice.preview is .Some || d.phase is .Consent(review) && delivery_question(d, review) is .Some
+        if covered { d.scroll_delta = 0.0; return true }
+        let _ = vs.rest_pointer()
+        d.scroll_delta += y
+        let amount = (std.f32.abs(d.scroll_delta) / 18.0).to_u64()
+        if amount == 0 { return true }
+        let down = d.scroll_delta < 0.0
+        d.scroll_delta = 0.0
+        if d.phase is .Consent(_) || d.opened { delivery_scroll(mut d, down, amount) }
+        else {
+            // The list moves under the pointer; the choice stays.
+            let most = d.filtered.len() - std.num.min(d.filtered.len(), DELIVERY_ROWS)
+            d.first = if down { std.num.min(most, d.first + amount) } else { d.first - std.num.min(amount, d.first) }
+        }
+        return true
+    }
+    if kind is .RightDown && d.phase is .Browse && d.opened {
+        if delivery_current_item(d) is .Some(it) { d.menu.open_with(delivery_menu_items(it, true)) }
+        return true
+    }
+    if kind is .RightDown && d.phase is .Browse {
+        for i in d.first..std.num.min(d.filtered.len(), d.first + DELIVERY_ROWS) {
+            if !hit_test_rect(delivery_rect(i - d.first), 0.0, x, y) { continue }
+            develop_select(mut d, i)
+            if delivery_current_item(d) is .Some(it) { d.menu.open_with(delivery_menu_items(it, false)) }
+            break
+        }
+        return true
+    }
+    if !(kind is .Down) { return true }
+    let again = d.pressed_ns > 0 && ev.t_ns >= d.pressed_ns && ev.t_ns - d.pressed_ns < DELIVERY_SETTLE_NS
+    let before = delivery_stage(d)
+    let keep = delivery_press(mut d, vs, x, y, again, now)
+    // Only a press that puts something else under the pointer can have a second half that lands on it.
+    if delivery_stage(d) != before { d.pressed_ns = ev.t_ns }
+    keep
+}

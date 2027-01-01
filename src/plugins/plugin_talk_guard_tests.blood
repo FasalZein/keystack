@@ -1,0 +1,299 @@
+namespace switchblade
+
+/// A talk of an extension with the password "deadbeef", as the launcher sends it.
+priv fn tkr_send(to: str, req: u64, steps: str, all_ms: u64) -> bool needs { ScriptImage } {
+    let body = std.bytes.of_str(steps)
+    talk_send(TK_HOST, req, HttpSpec { method: plugin.TALK, url: to.clone(), timeout_ms: all_ms,
+        headers: [HttpHeader { name: "screen", value: "77" }, HttpHeader { name: "secret", value: "deadbeef" }] }, body.view_of())
+}
+
+/// For what has no sign to wait for: a gap on the wire, a handshake that is held up.
+priv fn tkr_rest(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Until an answer lies in the queue, which is left there.
+priv fn tkr_queued(host: HostHandle) -> bool needs { ScriptImage, std.sys.Clock } {
+    let none: [u8; 1] = [0u8]
+    for _ in 0..1000 { if ScriptImage.talk_drain(host.raw, mut none) > 0 { return true }; tkr_rest(5) }
+    false
+}
+
+/// What the service read, waited for as long as it takes to say `end`, at most 1.5 seconds.
+priv fn tkr_got(path: str, end: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let got = ""
+    for _ in 0..150 {
+        got = if (try std.sys.Fs.read(path)).ok() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+        if got.ends_with(end) { return got }
+        tkr_rest(10)
+    }
+    got
+}
+
+test "a guess at the password gets the same answer whether it is right or wrong" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } { provide { plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        let spec = plugin.InputSpec { name: "pass", kind: .Password, sites: [to.clone()] }
+        let g = plugin.Grants { features: 1, rights: [.Talk], talk: [to.clone()], secrets: true, settings: [spec] }
+        let prefs = plugin.host.PluginKv.new()
+        let secrets = plugin.host.PluginKv.new()
+        assert plugin.host.edit_setting(g, "", plugin.SettingEntry { id: "pass", value: "deadbeef" }, mut prefs, mut secrets) is .Ok
+        let host = plugin.host.ScriptHost.new(g, plugin.host.PluginKv.new(), secrets)
+        for guess in ["d", "x", "de", "deadbeef", "?eadbeef", "xeadbeef", "ZGVhZ"] { for all_ms in [400u64, 4000] {
+            let out = script_empty_outcome()
+            let steps = "[{\"tell\":\"{secret:pass}\"},{\"hear\":\"$guess\"}]"
+            let call = plugin.HostCall.HttpSend(plugin.HttpRequest { method: plugin.TALK, url: to.clone(), body: std.bytes.of_str(steps), timeout_ms: all_ms.to_u32() })
+            let .Req(id) = plugin.host.dispatch_script(mut host, call, plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }, .User, 0, mut out) else { assert false; return }
+            assert out.effects[0] is .HttpSend(h) && h.secrets == ["deadbeef"] && tkr_send(to, id.raw, std.text.from_utf8_lossy(h.body.view_of()), all_ms)
+            let c = tk_accept(p)
+            tk_say(c, tk_until(c, "\n"))
+            let got = tk_answer(id.raw)
+            let _ = host.finish_http(id)
+            let _ = talk_cancel(TALK_SCREEN | 77)
+            tk_end(c)
+            // The answer comes when the time is over. On a busy computer the device may not have been heard by then: an
+            // empty answer gives nothing away, and the guess is asked again with more time. Any other answer stands.
+            if all_ms == 400 && got.1 == "[]" { continue }
+            assert got == (206, "[\"[hidden]\"]", "talk=other-line\n")
+            break
+        } }
+        tk_end(p.fd)
+    } }
+}
+
+test "a password cut over two lines or two messages is hidden in both, and neither half is heard" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        for (n, wait) in [(1u64, 0i64), (2, 15)] {
+            assert tkr_send(to, n, "[{\"hear\":\"\"},{\"hear\":\"\"},{\"hear\":\"ok\"}]", 4000)
+            let c = tk_accept(p)
+            tk_say(c, "say dead\r\n")
+            if wait > 0 { tkr_rest(wait) }
+            tk_say(c, "beef end\r\nok\r\n")
+            assert tk_answer(n) == (200, "[\"say [hidden]\",\"[hidden] end\",\"ok\"]", "")
+            // The next talk of the line knows what came before it.
+            tk_say(c, "dead")
+            assert tkr_send(to, n + 10, "[{\"hear\":\"dead\"}]", 800)
+            tk_say(c, "\r\nbeef\r\n")
+            assert tk_answer(n + 10) == (206, "[\"[hidden]\\r\\n[hidden]\"]", "talk=other-line\n")
+            let _ = talk_cancel(TALK_SCREEN | 77)
+            tk_end(c)
+        }
+        let ws = "ws://127.0.0.1:${p.port}"
+        assert tkr_send(ws, 30, "[{\"hear\":\"dead\"}]", 800)
+        let c = tk_accept(p)
+        let _ = tk_until(c, "\r\n\r\n")
+        tk_say(c, "HTTP/1.1 101 x\r\n\r\n")
+        tk_bytes(c, [0x81, 4, 'd', 'e', 'a', 'd', 0x81, 5, 'b', 'e', 'e', 'f', '!'])
+        assert tk_answer(30) == (206, "[\"[hidden]!\"]", "talk=other-line\n")
+        let _ = talk_cancel(TALK_SCREEN | 77)
+        tk_end(c)
+        tk_end(p.fd)
+    }
+}
+
+test "half a password without its end is never given out, however long the other half takes or when it never comes" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        for (n, half, rest, want) in [(1u64, "say dead", "beef end\r\n", (200u16, "[\"say [hidden] end\"]", "")), (2, "say dead", "", (502, "[]", "talk=cut\n")), (3, "login: ", "", (502, "[]", "talk=cut\n"))] {
+            // None of the three waits for the end of its time, so a busy computer may take longer.
+            assert tkr_send(to, n, "[{\"hear\":\"say\"}]", 5000)
+            let c = tk_accept(p)
+            tk_say(c, half)
+            tkr_rest(200)
+            if rest.is_empty() { tk_end(c) } else { tk_say(c, rest) }
+            assert tk_answer(n) == want
+            let _ = talk_cancel(TALK_SCREEN | 77)
+            if !rest.is_empty() { tk_end(c) }
+        }
+        tk_end(p.fd)
+    }
+}
+
+test "a line that was not waited for is given back, and empty pieces are not free" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        assert tk_send(1, 7, to, "[{\"tell\":\"RCPT\"},{\"hear\":\"250 \"}]", 300)
+        let c = tk_accept(p)
+        tk_say(c, "550-no\r\n550 no such user\r\n")
+        assert tk_answer(1) == (206, "[\"550-no\\r\\n550 no such user\"]", "talk=other-line\n")
+        // Nothing is left in the middle: the same line goes on.
+        assert tk_send(2, 7, to, "[{\"hear\":\"\"}]", 3000)
+        tk_say(c, "next\r\n")
+        assert tk_answer(2) == (200, "[\"next\"]", "")
+        let _ = talk_cancel(TALK_SCREEN | 7)
+        tk_end(c)
+        // Pieces of one message, then whole messages: both end long before the wait does.
+        for (n, first, count) in [(3u64, 0x01u8, 6000u64), (4, 0x81, 20_000)] {
+            assert tk_send(n, 7, "ws://127.0.0.1:${p.port}", "[{\"hear\":\"x\"}]", 9000)
+            let d = tk_accept(p)
+            let _ = tk_until(d, "\r\n\r\n")
+            tk_say(d, "HTTP/1.1 101 x\r\n\r\n")
+            let flood: Vec<u8> = []
+            for i in 0..count { flood.push(if i > 0 && first == 0x01 { 0 } else { first }); flood.push(0) }
+            let began = std.sys.Clock.now()
+            tk_bytes(d, flood)
+            assert tk_answer(n).0 == 413 && std.sys.Clock.now() - began < 5_000_000_000
+            tk_end(d)
+        }
+        tk_end(p.fd)
+    }
+}
+
+test "closed during a slow handshake: the service receives nothing" {
+    // The device of this test is OpenSSL under /bin/sh, held with a signal; Windows has neither.
+    if std.os.windows() { return }
+    if !std.os.macos() { return () }
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let p = tk_peer()
+        tk_end(p.fd)
+        // `got` is what the service read. It stands still while the talk begins, so the handshake waits for it.
+        let start = "cd '$tmp' && /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj /CN=demo >/dev/null 2>&1 && /usr/bin/openssl x509 -in c.pem -noout -fingerprint -sha256 | sed 's/.*=//' | tr -d ':\n' | tr A-F a-f > pin && { sleep 30 | /usr/bin/openssl s_server -quiet -accept ${p.port} -key k.pem -cert c.pem > got 2>/dev/null & echo $! > pid; }"
+        assert shell_exec_ok("/bin/sh", ["-c", start])
+        defer { let _ = shell_exec_ok("/bin/sh", ["-c", "kill -9 $(cat '$tmp/pid')"]) }
+        let up = false
+        for _ in 0..400 {
+            if (try std.os.tcp_connect(0x7f00_0001, p.port.to_u16(), .Some(std.os.Timespec { sec: 1, nsec: 0 }))).ok() is .Some(fd) { std.os.close_quiet(move fd); up = true; break }
+            tkr_rest(10)
+        }
+        assert up
+        let pin = std.text.from_utf8_lossy(std.sys.Fs.read("$tmp/pin")?.view_of())
+        let body = std.bytes.of_str("[{\"tell\":\"PASS demo\"},{\"tell\":\"DELETE\"},{\"hear\":\"\"}]")
+        for (req, closed) in [(1u64, true), (2, false)] {
+            assert shell_exec_ok("/bin/sh", ["-c", "kill -STOP $(cat '$tmp/pid')"])
+            assert talk_send(TK_HOST, req, HttpSpec { method: plugin.TALK, url: "tls://localhost:${p.port}", timeout_ms: 9000,
+                headers: [HttpHeader { name: "screen", value: "5" }, HttpHeader { name: "certificate", value: pin.clone() }] }, body.view_of())
+            tkr_rest(400)
+            // Quit closes every line, whoever it belongs to.
+            if closed { assert talk_cancel(std.u64.MAX) }
+            assert shell_exec_ok("/bin/sh", ["-c", "kill -CONT $(cat '$tmp/pid')"])
+            let got = tkr_got("$tmp/got", "DELETE\r\n")
+            // The second talk shows that the service would have told us.
+            assert got == (if closed { "" } else { "PASS demo\r\nDELETE\r\n" })
+        }
+        let _ = talk_cancel(TALK_SCREEN | 5)
+    }
+}
+
+test "the certificate question counts from the frame that drew it, stays while a person types, and comes back when asked again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let _pack = tkf_open(mut st, mut vs, tmp, "tls://localhost:4433")?
+            let s: u64 = 1_000_000_000
+            let place = "localhost:4433"
+            let shown = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            // Behind a question of the extension: the press that answers that one cannot answer ours too.
+            st.live.plugin.pending_confirm = .Some(PendingPluginConfirm { action_id: "save", item_id: "x", title: "Save?", prompt: "Save the list?" })
+            talk_ask(mut st, place, shown)
+            plugin_talk_drawn(mut st, 2 * s)
+            assert st.live.plugin.pending_confirm is .Some(pc) && pc.title == "Save?"
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 60 * s)
+            assert st.live.plugin.pending_confirm is .Some(pc) && pc.title == "Is this device yours?"
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 61 * s)
+            plugin_talk_drawn(mut st, 62 * s)
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 62 * s + 1)
+            assert st.live.plugin.pending_confirm is .Some && talk_devices(st).get(place) is .None
+            // Typing and a new view leave it; a later frame does not begin its wait anew.
+            st.query = "a"
+            app_plugin_on_query(mut st, TKF_HOST, 62 * s)
+            plugin_present_view(mut st, plugin.list(items: [plugin.item("a", "Demo")]), "")
+            plugin_talk_drawn(mut st, 63 * s)
+            assert st.live.plugin.pending_confirm is .Some(pc) && pc.title == "Is this device yours?"
+            // Whatever took it away: asked again, it is there again, and has to be drawn again.
+            st.live.plugin.pending_confirm = .None
+            talk_ask(mut st, place, shown)
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 64 * s)
+            assert talk_devices(st).get(place) is .None
+            plugin_talk_drawn(mut st, 65 * s)
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 66 * s)
+            assert talk_devices(st).get(place) == .Some(std.bytes.of_str(shown)) && st.live.plugin.pending_confirm is .None
+            app_plugin_close(mut st, TKF_HOST)
+        }
+    }
+}
+
+test "an approval taken back in another program ends the talk that waits, before its device says a word" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let p = tk_peer()
+            let to = "tcp://127.0.0.1:${p.port}"
+            let pack = tkf_open(mut st, mut vs, tmp, to)?
+            assert tkf_talk(mut st, 1, to, "[{\"hear\":\"\"},{\"tell\":\"DELETE\"}]") is .None
+            let c = tk_accept(p)
+            let s: u64 = 1_000_000_000
+            plugin_talk_tick(mut st, TKF_HOST, 10 * s)
+            assert plugin_talk_wait_ms(st) == .Some(1000) && talk_under_way(st.live.plugin.talk)
+            assert ext_approval_revoke(st.home, pack.slug)
+            plugin_talk_tick(mut st, TKF_HOST, 11 * s)
+            assert st.live.plugin.script is .Reply(.HttpDone { result: .Err(e), .. }) && e.kind is .Io
+            assert st.live.plugin.talk.talks.is_empty() && st.live.plugin.req_map.is_empty() && plugin_talk_wait_ms(st) is .None
+            tk_say(c, "go on\r\n")
+            assert tk_until(c, "never").is_empty()
+            tk_end(c)
+            tk_end(p.fd)
+            app_plugin_close(mut st, TKF_HOST)
+        }
+    }
+}
+
+/// Talks when it starts and writes a line into its log for each event.
+priv fn tkr_guest(to: str) -> Vec<u8> {
+    let data: Vec<u8> = [0, 0, 0, 0]
+    let init: Vec<u8> = []
+    ptt_push_call(mut init, mut data, .HttpSend(plugin.HttpRequest { method: plugin.TALK, url: to.clone(), body: std.bytes.of_str("[{\"hear\":\"\"}]") }))
+    init.push(0x42)
+    init.push(0x01)
+    let update: Vec<u8> = []
+    ptt_push_call(mut update, mut data, .LogWrite { level: .Info, message: "event" })
+    ptt_push_i32(mut update, 0)
+    let view: Vec<u8> = []
+    let (p, l) = ptt_append_data(mut data, plugin.encode_view(plugin.list(items: [plugin.item("a", "Demo")])))
+    ptt_push_write(mut view, p, l)
+    ptt_push_i32(mut view, 0)
+    ptt_build_wasm(init, update, view, data)
+}
+
+test "a hidden WebAssembly extension gets no answer, also none that waited already, and is told once it is shown again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            for answered in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = tkf_state(tmp)
+                let vs = LauncherViewState.new()
+                let p = tk_peer()
+                let to = "tcp://127.0.0.1:${p.port}"
+                tkx_open(mut st, mut vs, tmp, to)?
+                let c = tk_accept(p)
+                if answered { tk_say(c, "private\r\n"); assert tkr_queued(TKF_HOST) }
+                app_plugin_suspend(mut st, TKF_HOST, 2)
+                let logs = ptt_log_count(st.live.plugin.inst)
+                assert host_http_drain(TKF_HOST).is_empty() && st.live.plugin.req_map.is_empty()
+                app_plugin_tick(mut st, TKF_HOST, 3)
+                assert ptt_log_count(st.live.plugin.inst) == logs
+                // While hidden it may not begin one either.
+                let more = plugin.host.OutboundHttp { req_id: plugin.ReqId { raw: 9 }, method: plugin.TALK, url: to.clone(), headers: [], body: std.bytes.of_str("[{\"tell\":\"x\"}]"), stream: false, timeout_ms: 1000 }
+                assert plugin_send_talk(mut st, TKF_HOST, more) is .Some(.HttpDone { result: .Err(e), .. }) && e.kind is .Denied
+                app_plugin_resume(mut st, TKF_HOST, 4)
+                assert app_plugin_in_flight(st) == 0 && st.live.plugin.talk.talks.is_empty()
+                assert ptt_log_count(st.live.plugin.inst) == logs + 2
+                assert tk_until(c, "never").is_empty()
+                tk_end(c)
+                tk_end(p.fd)
+                app_plugin_close(mut st, TKF_HOST)
+            }
+        }
+    }
+}

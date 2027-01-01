@@ -1,0 +1,128 @@
+/// The `Open In…` lookup of a live file runs on a worker: a file on a sleeping disk never holds the frame.
+namespace switchblade
+
+priv const OW_ROW: str = "1\tTextEdit\t/System/Applications/TextEdit.app\n0\tXcode\t/Applications/Xcode.app\n"
+
+/// Launch Services on a sleeping network disk: it answers after 300 ms.
+priv layer SlowOpenWith: SlowReads needs { std.sys.Clock } {
+    fn apps_for_file_raw(path: str) -> str {
+        std.sys.Clock.sleep(std.time.millis(300))
+        if path.len() == 0 { "" } else { OW_ROW.clone() }
+    }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str { let _ = dir; let _ = cap; "" }
+}
+
+priv fn ow_live(platform: Platform) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = platform
+    st.visible = true
+    st
+}
+
+/// Runs the Open With mail frame once per 1 ms turn until nothing is pending or `ms` passed; every turn returns at once.
+priv fn ow_mail_land(mut st: LauncherState, ms: u64) needs { std.os.Libc, SlowReads, std.sys.Threads, std.sys.Clock } {
+    let reads = read_mailboxes_new()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until && st.overlay.open_with.pending_path.len() > 0 {
+        let t0 = std.sys.Clock.now()
+        app_open_with_mail_frame(mut st, mut reads, t0)
+        assert std.sys.Clock.now() - t0 < 50_000_000
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    st.rt.quit_exit = .Record
+    let _ = quit_close_readers(mut st, move reads)
+}
+
+test "a live Open In… only queues, and its slow lookup lands from a worker" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        for platform in [Platform.MacOS, Platform.Windows] {
+            let st = ow_live(platform)
+            let began = std.sys.Clock.now()
+            app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+            // The action asks nothing: no card, no toast, one pending lookup.
+            assert std.sys.Clock.now() - began < 100_000_000
+            assert st.overlay.card is .None && st.overlay.toast.is_empty()
+            assert st.overlay.open_with.pending_path == "/Volumes/NAS/report.pdf"
+            provide { SlowOpenWith } { ow_mail_land(mut st, 2000) }
+            assert std.sys.Clock.now() - began >= 300_000_000
+            assert st.overlay.card is .OpenWith { .. }
+            assert st.overlay.open_with.apps.len() == 2 && st.overlay.open_with.apps[0].name == "TextEdit"
+            assert st.overlay.open_with.file_path == "/Volumes/NAS/report.pdf"
+            assert st.overlay.open_with.pending_path.is_empty()
+        }
+    }
+}
+
+test "an Open In… answer lands only for the newest ask on a shown panel with no other card" {
+    provide { std.sys.Host, AppTest } {
+        let st = ow_live(Platform.MacOS)
+        app_open_with_path(mut st, "/Volumes/NAS/a.txt", "a.txt", 100)
+        app_open_with_path(mut st, "/Volumes/NAS/b.txt", "b.txt", 110)
+        // A newer ask replaced it.
+        assert !app_open_with_land(mut st, "/Volumes/NAS/a.txt", OW_ROW, 120)
+        assert st.overlay.card is .None && st.overlay.open_with.pending_path == "/Volumes/NAS/b.txt"
+        // The panel hid meanwhile: dropped, and nothing is left pending.
+        st.visible = false
+        assert !app_open_with_land(mut st, "/Volumes/NAS/b.txt", OW_ROW, 130)
+        assert st.overlay.card is .None && st.overlay.open_with.pending_path.is_empty()
+        // Another card opened meanwhile.
+        st.visible = true
+        app_open_with_path(mut st, "/Volumes/NAS/c.txt", "c.txt", 140)
+        st.overlay.card = .AxPrimer { copied: "it", emoji: false, window_mgmt: false }
+        assert !app_open_with_land(mut st, "/Volumes/NAS/c.txt", OW_ROW, 150)
+        assert st.overlay.card is .AxPrimer { .. }
+        // No app answers: today's words.
+        st.overlay.card = .None
+        app_open_with_path(mut st, "/Volumes/NAS/d.bin", "d.bin", 160)
+        assert app_open_with_land(mut st, "/Volumes/NAS/d.bin", "", 170)
+        assert st.overlay.card is .None && st.overlay.toast == "No apps can open d.bin"
+        // Linux and demo stay at once: no host call to wait for.
+        let lin = ow_live(Platform.Linux)
+        app_open_with_path(mut lin, "/mnt/nas/e.txt", "e.txt", 180)
+        assert lin.overlay.open_with.pending_path.is_empty()
+        let demo = test_launcher(ViewMode.Root, true)
+        demo.platform = Platform.MacOS
+        app_open_with_path(mut demo, "/tmp/demo/main.blood", "main.blood", 190)
+        assert demo.overlay.card is .OpenWith { .. } && demo.overlay.open_with.pending_path.is_empty()
+    }
+}
+
+/// Launch Services on a disk that wakes slowly: 900 ms.
+priv layer SleepyOpenWith: SlowReads needs { std.sys.Clock } {
+    fn apps_for_file_raw(path: str) -> str {
+        std.sys.Clock.sleep(std.time.millis(900))
+        if path.len() == 0 { "" } else { OW_ROW.clone() }
+    }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str { let _ = dir; let _ = cap; "" }
+}
+
+/// Runs the Open With mail frame until the lookup landed; (the line showed, it showed before 300 ms).
+priv fn ow_looking_turns(mut st: LauncherState) -> (bool, bool) needs { std.os.Libc, SlowReads, std.sys.Threads, std.sys.Clock } {
+    let reads = read_mailboxes_new()
+    let began = std.sys.Clock.now()
+    let looked = false
+    let early = false
+    while std.sys.Clock.now() - began < 3_000_000_000 && st.overlay.open_with.pending_path.len() > 0 {
+        let t0 = std.sys.Clock.now()
+        app_open_with_mail_frame(mut st, mut reads, t0)
+        assert std.sys.Clock.now() - t0 < 50_000_000
+        let shown = st.overlay.toast == "Looking for apps…"
+        if shown && t0 - began < 300_000_000 { early = true }
+        if shown { looked = true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    st.rt.quit_exit = .Record
+    let _ = quit_close_readers(mut st, move reads)
+    (looked, early)
+}
+
+test "a slow Open In… lookup shows Looking for apps… until its apps land" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SleepyOpenWith } {
+        let st = ow_live(Platform.MacOS)
+        app_open_with_path(mut st, "/Volumes/NAS/report.pdf", "report.pdf", 100)
+        let (looked, early) = ow_looking_turns(mut st)
+        // Not for a quick lookup, but while a slow one is out; gone once the apps are there.
+        assert looked && !early
+        assert st.overlay.card is .OpenWith { .. } && st.overlay.toast.is_empty()
+    } }
+}

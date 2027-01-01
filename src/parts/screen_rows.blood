@@ -1,0 +1,156 @@
+/// The rows of a replaced screen: what is sent, and what comes back onto it.
+namespace switchblade
+
+/// Only the name cell belongs to the guest. Navigation, confirmation, the
+/// action menu and effects always operate on the underlying native model.
+priv fn screen_row(id: str, title: str, subtitle: str) -> str {
+    "{\"id\":${jstr(id)},\"title\":${jstr(title)},\"subtitle\":${jstr(subtitle)}}"
+}
+
+priv fn screen_rows(rows: Vec<str>) -> str {
+    let body = std.text.join(rows, ",")
+    "{\"rows\":[$body]}"
+}
+
+/// What leaves the host. Native identities can be derived from addresses, file
+/// names or card IDs, and a guest could test guesses against them. It only gets
+/// row numbers; screen_keyed puts the native identities back.
+priv fn screen_sent(part: str, input: str) -> str {
+    if !(screen_mapping(part) is .Keyed) { return input.clone() }
+    let source = json_parse(input) ?? return ""
+    let .Some(.List { items }) = json_get(source, "rows") else { return "" }
+    let rows: Vec<str> = []
+    for i in 0..items.len() { rows.push(screen_row("$i", json_str(items[i], "title"), json_str(items[i], "subtitle"))) }
+    screen_rows(rows)
+}
+
+/// The rows of a record that a package may read. A row that holds a key, or words of the person's own
+/// ignore rules, is left out; the list says of each row whether it was.
+priv fn screen_open_rows(st: LauncherState, part: str, input: str) -> (str, Vec<bool>) {
+    if !(screen_mapping(part) is .Keyed) { return (input.clone(), []) }
+    let source = json_parse(input) ?? return ("", [])
+    let .Some(.List { items }) = json_get(source, "rows") else { return ("", []) }
+    let rows: Vec<str> = []
+    let kept: Vec<bool> = []
+    let behind = screen_addresses(st, part)
+    for i in 0..items.len() {
+        let title = json_str(items[i], "title")
+        let subtitle = json_str(items[i], "subtitle")
+        let private = row_private(st, "\"title\":${jstr(title)},\"subtitle\":${jstr(subtitle)},\"address\":${jstr(if i < behind.len() { behind[i] } else { "" })}")
+        kept.push(private)
+        if !private { rows.push(screen_row(json_str(items[i], "id"), title, subtitle)) }
+    }
+    (screen_rows(rows), kept)
+}
+
+/// The addresses behind the rows of a record, in its order. A package never sees them, and a row whose address holds a
+/// key stays away whole, as in the actions of that row.
+priv fn screen_addresses(st: LauncherState, part: str) -> Vec<str> {
+    match part {
+        "bookmarks.screen" => [st.live.bookmarks.rows[i].leaf.url.clone() for i in st.live.bookmarks.filtered]
+        "quicklinks.screen" => [st.catalog.quicklinks[i].url.clone() for i in st.catalog.quicklink_indices]
+        "tabs.screen" => [st.live.tabs.items[i].url.clone() for i in screen_tabs_open(st)]
+        _ => []
+    }
+}
+
+/// Puts the rows that were left out back in their places, under their own names.
+priv fn screen_fill_rows(move body: ScreenBody, input: str, kept: Vec<bool>) -> ScreenBody {
+    if !kept.any(|k: bool| -> bool { k }) { return body }
+    let .Rows(named) = body else { return body }
+    let source = json_parse(input) ?? return .Rows(named.clone())
+    let .Some(.List { items }) = json_get(source, "rows") else { return .Rows(named.clone()) }
+    let out: Vec<plugin.ListItem> = []
+    let next: u64 = 0
+    for i in 0..items.len() {
+        if kept[i] { out.push(plugin.item(json_str(items[i], "id"), json_str(items[i], "title"))) }
+        else if next < named.len() { out.push(named[next].clone()); next += 1 }
+    }
+    .Rows(move out)
+}
+
+/// Check the entire bijection off the input path. A fabricated, duplicated,
+/// missing or reordered number rejects the view; a row cannot supply an action.
+priv fn screen_keyed(v: plugin.View, input: str) -> Result<ScreenBody, str> {
+    let .List(list) = v else { return .Err("Expected list") }
+    if list.loading || !list.error.is_empty() || !list.actions.is_empty() || list.sections.len() != 1 { return .Err("Invalid list") }
+    let rows = list.sections[0].items
+    let source = json_parse(input) ?? return .Err("Invalid record")
+    let .Some(.List { items }) = json_get(source, "rows") else { return .Err("Missing rows") }
+    if rows.is_empty() || rows.len() != items.len() { return .Err("Missing rows") }
+    let named = rows.clone()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let native = json_str(items[i], "id")
+        if native.is_empty() || row.id != "$i" || !row.actions.is_empty()
+            || row.title.len() > 96 || std.text.trim(row.title).is_empty() || plugin.sanitize_text(row.title, false) != row.title {
+            return .Err("Invalid screen row")
+        }
+        named[i].id = native
+    }
+    .Ok(.Rows(move named))
+}
+
+/// Rows with the same content (one address open twice) share an identity. Show
+/// the native name when the guest named them differently.
+priv fn screen_title(screen: ScreenPhase, part: str, key: str, native: str) -> str {
+    if screen is .Shown { id, body: .Rows(items), .. } && id == part {
+        let found = ""
+        for item in items {
+            if item.id != key { continue }
+            if !found.is_empty() && found != item.title { return native.clone() }
+            found = item.title.clone()
+        }
+        if !found.is_empty() { return found }
+    }
+    native.clone()
+}
+
+priv fn screen_footer(screen: ScreenPhase, part: str, native: str) -> str {
+    if screen is .Shown { id, body: .Footer(text), .. } && id == part { return text.clone() }
+    native.clone()
+}
+
+priv fn screen_timers_ready(st: LauncherState) -> bool { !st.live.timers.items.is_empty() }
+
+priv fn screen_timers(st: LauncherState) -> str {
+    let rows: Vec<str> = []
+    for it in st.live.timers.items {
+        let name = if it.label.is_empty() { "Timer" } else { it.label.clone() }
+        let clock = timer_format_clock(it.left_s)
+        let status = match it.run { .Done => "Done", .Paused => "Paused $clock", .Running => clock.clone() }
+        rows.push(screen_row("timer:${it.id}", name, status))
+    }
+    screen_rows(rows)
+}
+
+/// Direct shortcuts and pointer dismissals must ask the same native question
+/// as Cmd K. Capture identities, not positions or a guest's displayed label.
+priv fn screen_timer_question(mut st: LauncherState, act: RowActionKind, id: u32) {
+    for it in st.live.timers.items {
+        if act is .TimerRemove && it.id == id {
+            let name = if it.label.is_empty() { "Timer" } else { it.label.clone() }
+            app_ask_dangerous_action(mut st, act, "Remove $name", id.to_u64())
+            return
+        }
+        if act is .TimerClearDone && it.run is .Done {
+            let first = it.id.to_u64()
+            app_ask_dangerous_action(mut st, act, "Clear Finished Timers", first)
+            return
+        }
+    }
+}
+
+priv fn screen_finished_names(timers: TimersState) -> str {
+    let names: Vec<str> = []
+    for it in timers.items {
+        if it.run is .Done { names.push(if it.label.is_empty() { "Timer" } else { it.label.clone() }) }
+    }
+    std.text.join(names, ", ")
+}
+
+priv fn screen_timer_stamp(timers: TimersState) -> str {
+    let ids: Vec<str> = []
+    for it in timers.items { ids.push("${it.id}:${it.run == TimerRun.Done}") }
+    std.text.join(ids, ",")
+}

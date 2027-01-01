@@ -1,0 +1,97 @@
+/// Programs an extension may run: found, checked and pinned by their contents.
+namespace switchblade
+
+/// Paths are absolute, never searched on PATH. Reject interpreters and common command
+/// trampolines, including versioned names; the native reader rejects links at every level.
+priv fn plugin_direct_program(path: str) -> bool {
+    if !plugin.program_valid(path) || path.len() >= 1024 || std.os.windows() == path.starts_with("/") { return false }
+    let name = ""
+    for part in std.text.split(path, "/") { name = std.text.lower(part) }
+    if name.ends_with(".exe") { name = name[0..name.len() - 4].clone() }
+    for interpreter in ["sh", "bash", "zsh", "ksh", "ash", "dash", "mksh", "pdksh", "fish", "csh", "tcsh", "nu", "xonsh", "elvish",
+        "cmd", "powershell", "pwsh", "powershell_ise", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "wsl", "wt", "conhost",
+        "osascript", "osacompile", "automator", "open", "env", "busybox", "toybox", "xargs", "arch", "nohup", "nice", "sudo", "doas", "su",
+        "time", "timeout", "gtimeout", "caffeinate", "script", "launchctl", "xcrun", "stdbuf", "setsid", "ionice", "taskset", "chroot", "systemd-run", "watch", "ssh",
+        "sandbox-exec", "screen", "tmux", "flock", "unshare", "nsenter", "prlimit", "chrt", "numactl", "firejail", "bwrap",
+        "gdb", "lldb", "strace", "ltrace", "forfiles", "schtasks", "wmic", "msiexec", "explorer", "pcalua", "runas", "cmstp",
+        "python", "pythonw", "pypy", "py", "ruby", "irb", "perl", "php", "node", "nodejs", "bun", "deno", "js", "jsc", "d8", "qjs",
+        "tclsh", "wish", "lua", "luajit", "java", "jshell", "dotnet", "mono", "swift", "swiftc", "swift-frontend", "scala", "groovy",
+        "awk", "gawk", "mawk", "nawk", "sed", "make", "gmake", "find", "parallel", "expect", "julia", "r", "rscript", "zig", "npx", "npm"] {
+        if !name.starts_with(interpreter) { continue }
+        if name.len() == interpreter.len() { return false }
+        let b = name.byte(interpreter.len())
+        if b == '.' || b == '-' || (b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn plugin_image_digest(path: str, program: bool, mut stamp: [u8]) -> str needs { std.sys.Fs, ScriptImage } {
+    if program && !plugin_direct_program(path) { return "" }
+    let meta = std.sys.Fs.lstat(path) ?? return ""
+    let limit: u64 = if program { 134_217_728 } else if ext_script_path(path) { 65_536 } else { EXT_MAX_WASM_BYTES }
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > limit { return "" }
+    let raw = std.bytes.of_str(path)
+    let saved = Vec.zeroed_u8(64)
+    let empty: Vec<u8> = []
+    let kind: u64 = if program { 1 } else { 0 }
+    if ScriptImage.read_image(raw.view_of(), kind, mut empty, mut stamp, mut saved) == 1 { return std.text.from_utf8(saved) ?? "" }
+    let data = Vec.zeroed_u8(meta.len)
+    if ScriptImage.read_image(raw.view_of(), kind, mut data, mut stamp, mut saved) != meta.len { return "" }
+    let digest = ext_digest(data.view_of())
+    let encoded = std.bytes.of_str(digest)
+    let _ = ScriptImage.remember(stamp, encoded.view_of())
+    digest
+}
+
+priv fn plugin_system_digest(path: str, program: bool) -> str needs { std.sys.Fs, ScriptImage } {
+    let stamp = Vec.zeroed_u8(64)
+    plugin_image_digest(path, program, mut stamp)
+}
+
+/// Where a named tool is looked for, in this order and nowhere else: never PATH, never the person's own folders.
+priv const TOOL_PLACES: [str; 5] = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/Library/Developer/CommandLineTools/usr/bin"]
+priv const TOOL_PLACES_WINDOWS: [str; 3] = ["C:/Windows/System32", "C:/Program Files/Git/cmd", "C:/Program Files/GitHub CLI"]
+
+/// Asked only while a version is reviewed. The link of a package manager is followed once here; what is pinned
+/// and run later is the real path, under the same rules as a listed program.
+priv fn plugin_find_tool(name: str) -> str needs { std.sys.Fs, ScriptImage } {
+    if !plugin.tool_name_valid(name) || !plugin_direct_program(if std.os.windows() { "C:/$name.exe" } else { "/$name" }) { return "" }
+    let places: Vec<str> = []
+    if std.os.windows() { for dir in TOOL_PLACES_WINDOWS { places.push("$dir/$name.exe") } }
+    else { for dir in TOOL_PLACES { places.push("$dir/$name") } }
+    for at in places {
+        let found = (try std.sys.Fs.resolve(at)).ok() ?? continue
+        let path = if std.os.windows() { at.clone() } else { found }
+        if plugin.sanitize_text(path, false) != path { continue }
+        let digest = plugin_system_digest(path, true)
+        if !digest.is_empty() { return "$digest $path" }
+    }
+    ""
+}
+
+/// The path and digest a person approved for `program`, a listed path or a listed tool name.
+/// Pins stand in one list: first the programs, then the tools, each as "<digest> <path>", then the apps (plugin_app.blood).
+priv fn plugin_approved_program(review: ExtApproval, grants: plugin.Grants, program: str) -> Option<(str, str)> {
+    if review.programs.len() != ext_pins(grants) { return .None }
+    for i in 0..grants.programs.len() { if grants.programs[i] == program { return .Some((program.clone(), review.programs[i].clone())) } }
+    for i in 0..grants.tools.len() {
+        if grants.tools[i] != program { continue }
+        let pin = review.programs[grants.programs.len() + i].clone()
+        let cut = std.text.find_sub_in(pin, 0, pin.len(), " ") ?? return .None
+        return .Some((pin[cut + 1..pin.len()].clone(), pin[0..cut].clone()))
+    }
+    .None
+}
+
+priv fn plugin_run_approved(host: HostHandle, review: ExtApproval, grants: plugin.Grants, program: str, args: Vec<str>) -> plugin.HostReply needs { Extensions } {
+    if !review.approved { return plugin_refusal(.Denied) }
+    let (path, digest) = plugin_approved_program(review, grants, program) ?? return plugin_refusal(.Denied)
+    if digest.is_empty() || !plugin_direct_program(path) { return plugin_refusal(.Denied) }
+    if args.len() >= 63 { return plugin_refusal(.InvalidInput) }
+    let argv: Vec<str> = [path]
+    for arg in args {
+        for i in 0..arg.len() { if arg.byte(i) == 0 { return plugin_refusal(.InvalidInput) } }
+        argv.push(arg.clone())
+    }
+    Extensions.run_program(host, review.id, argv, digest)
+}

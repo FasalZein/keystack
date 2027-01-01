@@ -1,0 +1,126 @@
+/// Both files use the layouts commit lock, including the upgrade from a shared file.
+namespace switchblade
+
+priv const WIN_PROJECTS_FILE: str = "window-projects.tsv"
+priv const WIN_PROJECTS_HEADER: str = "SWITCHBLADE_WIN_PROJECTS_V1"
+
+priv fn win_file_source(home: str, file: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    match host_read_config(home, file) {
+        ConfigRead.Missing => .Some(.None)
+        ConfigRead.Text { text } => .Some(.Some(text))
+        ConfigRead.Failed => .None
+    }
+}
+
+priv fn win_file_write(home: str, file: str, raw: str) -> bool needs { Store, std.sys.Fs } {
+    let path = host_resolve_config_target(home, file) ?? return false
+    host_write_private_path(path, raw)
+}
+
+/// Copy first. A crash before removing the original leaves the exact same row in
+/// both files; repeating this step recognizes it and finishes the cleanup.
+priv fn win_move_projects(home: str) -> bool needs { Store, std.sys.Fs } {
+    let lock = host_try_commit_lock(home, WIN_LAYOUTS_FILE) ?? return false
+    defer std.sys.Fs.close_quiet(move lock)
+    let source = win_file_source(home, WIN_LAYOUTS_FILE) ?? return false
+    let previous = win_file_source(home, WIN_PROJECTS_FILE) ?? return false
+    let layouts = source ?? return true
+    let projects = previous ?? "$WIN_PROJECTS_HEADER\n"
+    if saved_newer(WIN_LAYOUTS_FILE, layouts) || saved_newer(WIN_PROJECTS_FILE, projects) { return false }
+    let keep = std.bytes.Bytes.with_capacity(layouts.len())
+    let copy = std.bytes.Bytes.with_capacity(projects.len())
+    copy.push_str(projects)
+    if !projects.ends_with("\n") { copy.push_byte('\n') }
+    let moved = false
+    let pos: u64 = 0
+    for row in std.text.split(layouts, "\n") {
+        pos = pos + row.len()
+        if row.starts_with("PROJECT_V1\t") && win_project_decode(std.text.split(strip_cr(row), "\t")) is .Some {
+            moved = true
+            if !projects.contains("\n$row\n") { copy.push_str("$row\n") }
+        } else {
+            keep.push_str(row)
+            if pos < layouts.len() { keep.push_byte('\n') }
+        }
+        pos = pos + 1
+    }
+    if !moved { return true }
+    let next = bytes_into_str(copy)
+    if next != projects && !win_file_write(home, WIN_PROJECTS_FILE, next) { return false }
+    win_file_write(home, WIN_LAYOUTS_FILE, bytes_into_str(keep))
+}
+
+priv fn load_win_layouts_store(home: str) -> WindowLayoutsStore needs { Store, std.sys.Fs } {
+    let failed = WindowLayoutsStore { loaded: true, read_failed: true }
+    let source = win_file_source(home, WIN_LAYOUTS_FILE) ?? return failed
+    let projects = win_file_source(home, WIN_PROJECTS_FILE) ?? return failed
+    if saved_newer(WIN_LAYOUTS_FILE, source ?? "") || saved_newer(WIN_PROJECTS_FILE, projects ?? "") {
+        return WindowLayoutsStore { loaded: true, read_failed: true, newer: true }
+    }
+    if source is .Some(text) && text.contains("PROJECT_V1\t") {
+        if !win_move_projects(home) { return failed }
+        source = win_file_source(home, WIN_LAYOUTS_FILE) ?? return failed
+        projects = win_file_source(home, WIN_PROJECTS_FILE) ?? return failed
+    }
+    let s = WindowLayoutsStore.decode_tsv(source ?? "")
+    if projects is .Some(raw) {
+        for lay in WindowLayoutsStore.decode_tsv(raw).items {
+            if lay.project is WindowProject.None { continue }
+            // A downgraded writer can fill all layout slots. The cap limits
+            // creation, never visibility of an already parked project.
+            // Downgrades can also reuse a project name. Keep both records,
+            // reserving the original name (and shortcut) for Restore.
+            for i: u64 in 0..s.items.len() {
+                if wl_name_key(s.items[i].name) == wl_name_key(lay.name) {
+                    let stem = draft_append_capped("", lay.name, WIN_LAYOUT_NAME_MAX - 6)
+                    for n: u64 in 2..100 {
+                        let candidate = "$stem ($n)"
+                        if win_layout_validate_name(s, candidate) is .Ok { .. } { s.items[i].name = candidate; break }
+                    }
+                }
+            }
+            s.items.push(lay.clone())
+        }
+    }
+    s.source = source
+    s.project_source = projects
+    s.loaded = true
+    s
+}
+
+priv fn win_save_failure(store: WindowLayoutsStore) -> str {
+    if store.newer { SAVED_NEWER } else { "Couldn't save. Reopen layouts to refresh." }
+}
+
+priv fn save_win_layouts_store(home: str, mut store: WindowLayoutsStore) -> bool needs { Store, std.sys.Fs } {
+    if store.read_failed || home.len() == 0 { return false }
+    let lock = host_try_commit_lock(home, WIN_LAYOUTS_FILE) ?? return false
+    defer std.sys.Fs.close_quiet(move lock)
+    save_window_files_locked(home, mut store)
+}
+
+priv fn save_window_files_locked(home: str, mut store: WindowLayoutsStore) -> bool needs { Store, std.sys.Fs } {
+    if store.read_failed { return false }
+    let source = win_file_source(home, WIN_LAYOUTS_FILE) ?? return false
+    let previous = win_file_source(home, WIN_PROJECTS_FILE) ?? return false
+    store.newer = saved_newer(WIN_LAYOUTS_FILE, source ?? "") || saved_newer(WIN_PROJECTS_FILE, previous ?? "")
+    if store.newer || source != store.source || previous != store.project_source { return false }
+    let layouts = WindowLayoutsStore { repeat_display: store.repeat_display }
+    let projects = std.bytes.Bytes.with_capacity(128)
+    projects.push_str("$WIN_PROJECTS_HEADER\n")
+    for lay in store.items {
+        if lay.project is WindowProject.None { layouts.items.push(lay.clone()) }
+        else { win_project_encode(mut projects, lay) }
+    }
+    let rows = saved_merge(WIN_PROJECTS_FILE, previous ?? "", bytes_into_str(projects))
+    let raw = saved_merge(WIN_LAYOUTS_FILE, source ?? "", WindowLayoutsStore.encode_tsv(layouts))
+    if rows != (store.project_source ?? "$WIN_PROJECTS_HEADER\n") {
+        if !win_file_write(home, WIN_PROJECTS_FILE, rows) { return false }
+        store.project_source = .Some(rows)
+    }
+    if store.source != .Some(raw.clone()) {
+        if !win_file_write(home, WIN_LAYOUTS_FILE, raw) { return false }
+        store.source = .Some(raw)
+    }
+    true
+}

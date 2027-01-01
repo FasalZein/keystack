@@ -1,0 +1,161 @@
+name: Windows
+
+# Secret-free Windows 11/Server 2025 x64 build and test gate.
+# No environment, no secrets, no id-token.
+on:
+  pull_request:
+    branches: [dev]
+    types: [opened, synchronize, reopened, closed]
+    paths-ignore: ["docs/**", "**/*.md"]
+  workflow_dispatch:
+    inputs:
+      worker_only:
+        description: Run only the script worker gate
+        type: boolean
+        default: false
+      tests:
+        description: Test files to run alone, without the build and the other checks (space separated; the full suite runs in 16 parallel parts)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-windows:
+    name: Windows x64 part ${{ matrix.part }} (part 1 builds, smokes, lints and tests libs; the others test the app)
+    if: github.event.action != 'closed'
+    runs-on: windows-2025
+    # Each part starts the compiler once for the app's tests: one start took 18 to 61 minutes (run 53108422132), so
+    # two do not fit for certain. A part that failed can be run again alone.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((inputs.worker_only || inputs.tests != '') && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]') }}
+    steps:
+      - name: Configure Git LF line endings
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate LLVM and configure Blood cache
+        run: |
+          set -euo pipefail
+          llvm_bin=""
+          for dir in "/c/Program Files/LLVM/bin" "$(dirname "$(command -v clang.exe 2>/dev/null || echo /nonexistent)")"; do
+            if [ -x "$dir/clang.exe" ] && [ -x "$dir/lld-link.exe" ]; then
+              llvm_bin="$dir"
+              break
+            fi
+          done
+          if [ -z "$llvm_bin" ]; then
+            echo "::error::Could not find LLVM clang.exe and lld-link.exe on this runner."
+            exit 1
+          fi
+          tmp_u="$(cygpath -u "$RUNNER_TEMP")"
+          mkdir -p "$tmp_u/blood-cache" "$tmp_u/blood-store" "$tmp_u/sb-home"
+          printf '%s\n' "$(cygpath -w "$llvm_bin")" >> "$GITHUB_PATH"
+          {
+            printf 'BLOOD_CC=%s\n' "$(cygpath -w "$llvm_bin/clang.exe")"
+            printf 'BLOOD_CACHE_DIR=%s\n' "$(cygpath -w "$tmp_u/blood-cache")"
+            printf 'BLOOD_DB=%s\n' "$(cygpath -w "$tmp_u/blood-store")"
+            printf 'SWITCHBLADE_HOME=%s\n' "$(cygpath -w "$tmp_u/sb-home")"
+            printf 'SWITCHBLADE_HEADLESS=1\n'
+            printf 'SOURCE_DATE_EPOCH=1700000000\n'
+          } >> "$GITHUB_ENV"
+          "$llvm_bin/clang.exe" --version
+          "$llvm_bin/lld-link.exe" --version
+
+      - name: Install the pinned Blood Windows toolchain
+        run: bash scripts/install-toolchain.sh windows-x86_64
+
+      - name: Make room in memory for the Blood compiler
+        # It takes 14 GB for the app and 20 to 27 GB for a group of 60 test files. A runner of a private repository has
+        # 2 cores and 8 GB, and the compiler stopped with arena_out_of_memory before the first test.
+        if: ${{ !inputs.worker_only }}
+        shell: pwsh
+        run: ./scripts/windows-ci-pagefile.ps1
+
+      - name: Standalone Windows C23 host tests
+        if: ${{ matrix.part == 1 && !inputs.worker_only && inputs.tests == '' }}
+        run: bash scripts/test-win-host.sh
+
+      - name: Run JS worker AppContainer probes and broker flows
+        if: ${{ matrix.part == 1 && inputs.tests == '' }}
+        run: bash src/exthost/build.sh test
+
+      - name: Build keystack.exe and keystack.com
+        if: ${{ !cancelled() && matrix.part == 1 && !inputs.worker_only && inputs.tests == '' }}
+        env:
+          SWITCHBLADE_RUN_TESTS: "0"
+        run: bash scripts/build-windows.sh --release -o "$RUNNER_TEMP/out/keystack.exe"
+
+      - name: Smoke test CLI, motion trace, and headless D3D12 render
+        if: ${{ !cancelled() && matrix.part == 1 && !inputs.worker_only && inputs.tests == '' }}
+        run: |
+          set -euo pipefail
+          out="$(cygpath -u "$RUNNER_TEMP")/out"
+          "$out/keystack.com" --version
+          "$out/keystack.com" --help >/dev/null
+          "$out/keystack.com" --demo --motion-trace
+          "$out/keystack.com" --demo --headless-render "$(cygpath -w "$out/root.png")"
+          test -s "$out/root.png"
+
+      - name: Run Blood test suite
+        if: ${{ !cancelled() && !inputs.worker_only }}
+        env:
+          BLOOD_TEST_PROFILE: "1"
+          BLOOD_TEST_TIMEOUT_MS: "120000"
+          TESTS: ${{ inputs.tests }}
+          PART: ${{ matrix.part }}
+          # The app's test files go to parts 2 to 16. Every start compiles the app again, and its memory grows with the
+          # files it is given: 27 GB for 60, 41 GB for 112, and a runner can promise 42. Fewer groups save compiling
+          # (112 files take a third less work than twice 60), but try that only with the paging file's use below in hand.
+          APP_GROUPS: "15"
+        run: |
+          # The assistant tests start these with "blood run": compile them before a test's clock runs.
+          ROOT="$PWD"
+          . scripts/toolchain.sh
+          for fake in acp_fake_agent pi_fake_rpc; do "$BLOOD" run "tools/$fake.blood" -- stream < /dev/null || echo "::warning::$fake did not start"; done
+          read -ra files <<< "$TESTS"
+          if [ ${#files[@]} -gt 0 ]; then
+            bash scripts/test.sh "${files[@]}"
+            exit
+          fi
+          # The shared packages need no compiled app: a few minutes together, and minutes in every group beside it.
+          if [ "$PART" = 1 ]; then shard=libs; else shard="src:$((PART - 1))/$APP_GROUPS"; fi
+          start=$SECONDS
+          code=0
+          TEST_SHARD="$shard" bash scripts/test.sh || code=$?
+          echo "windows: tests $shard: exit $code, $((SECONDS - start)) s"
+          # shellcheck disable=SC2016 # These names are PowerShell's.
+          powershell.exe -NoProfile -Command 'Get-CimInstance Win32_PageFileUsage | ForEach-Object { "windows: paging file $($_.Name): at most $($_.PeakUsage) MB used" }' || true
+          exit "$code"
+
+      - name: Style lint, DXIL check, and Blood lint
+        # Last, so a finding never hides the build and test results.
+        if: ${{ !cancelled() && matrix.part == 1 && !inputs.worker_only && inputs.tests == '' }}
+        run: |
+          set -euo pipefail
+          bash scripts/style-lint.sh
+          sh libs/ui/win/build-dxil.sh --check
+          bash scripts/store.sh check --all-errors src libs/switchblade_host libs/ui
+          bash scripts/store.sh lint src libs/switchblade_host
+          bash scripts/store.sh dead

@@ -1,0 +1,338 @@
+/// Measure the ink of the frames `src/devtools/gridlines_pictures.blood` captured, name each container's
+/// lines, list what misses them by more than a point, and draw the guides over the picture.
+/// Usage: blood run tools/gridlines.blood -- DIR [guides]. Needs ImageMagick (magick) on PATH.
+namespace gridlines
+
+@derive(Copy)
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+
+priv fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+priv fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+priv fn Rect.cx(r: Rect) -> f64 { r.x + r.w * 0.5 }
+priv fn Rect.cy(r: Rect) -> f64 { r.y + r.h * 0.5 }
+priv fn Rect.holds(r: Rect, o: Rect) -> bool { o.cx() >= r.x && o.cx() <= r.right() && o.cy() >= r.y && o.cy() <= r.bottom() }
+priv fn Rect.meet(a: Rect, b: Rect) -> Rect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    Rect { x, y, w: std.num.max(std.num.min(a.right(), b.right()) - x, 0.0), h: std.num.max(std.num.min(a.bottom(), b.bottom()) - y, 0.0) }
+}
+
+struct Item {
+    /// t text, i icon, b box, p row plate, r rule
+    kind: u8
+    r: Rect
+    ink: Rect
+    over: bool
+    size: f64 = 0.0
+    face: u64 = 0
+    rgb: str = ""
+    text: str = ""
+    boxed: bool = false
+    /// Set to end on a line: right aligned text.
+    ends: bool = false
+}
+
+struct Shot { w: u64, h: u64, px: Vec<u8> }
+
+priv fn num(s: str) -> f64 { (try std.num.parse_f64(s)).ok() ?? 0.0 }
+
+priv fn rect_of(s: str) -> Rect {
+    let p = s.split(",")
+    Rect { x: num(p[0]), y: num(p[1]), w: num(p[2]), h: num(p[3]) }
+}
+
+priv fn clipped(r: Rect, clip: Rect) -> Rect { if clip.w == 0.0 && clip.h == 0.0 { r } else { r.meet(clip) } }
+
+/// One decimal, no sign tricks: every coordinate here is on screen.
+priv fn f1(v: f64) -> str {
+    let n = (std.num.max(v, 0.0) * 10.0 + 0.5).floor().to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+priv fn far(px: Vec<u8>, a: u64, b: [u64; 3], t: u64) -> bool {
+    for c: u64 in 0..3 {
+        let v = px[a + c].to_u64()
+        let d = if v > b[c] { v - b[c] } else { b[c] - v }
+        if d > t { return true }
+    }
+    false
+}
+
+/// The ink inside `r`: pixels that differ from the ground. Text takes the most common colour as its
+/// ground, a picture the colour of its corners.
+priv fn ink_in(s: Shot, r: Rect, text: bool) -> Rect {
+    let x0 = (std.num.max(r.x, 0.0) * 2.0).floor().to_u64()
+    let y0 = (std.num.max(r.y, 0.0) * 2.0).floor().to_u64()
+    let x1 = std.num.min((r.right() * 2.0).ceil().to_u64(), s.w)
+    let y1 = std.num.min((r.bottom() * 2.0).ceil().to_u64(), s.h)
+    if x1 <= x0 + 1 || y1 <= y0 + 1 { return Rect { x: r.x, y: r.y, w: 0.0, h: 0.0 } }
+    let ground: [u64; 3] = [0, 0, 0]
+    if text {
+        let counts = Vec.filled<u32>(4096, 0)
+        let best: u64 = 0
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let a = (y * s.w + x) * 4
+                let k = (s.px[a].to_u64() / 16) * 256 + (s.px[a + 1].to_u64() / 16) * 16 + s.px[a + 2].to_u64() / 16
+                counts[k] = counts[k] + 1
+                if counts[k] > counts[best] { best = k }
+            }
+        }
+        ground = [best / 256 * 16 + 8, best / 16 % 16 * 16 + 8, best % 16 * 16 + 8]
+    } else {
+        for c: u64 in 0..3 {
+            let sum: u64 = 0
+            for at in [(y0 * s.w + x0) * 4, (y0 * s.w + x1 - 1) * 4, ((y1 - 1) * s.w + x0) * 4, ((y1 - 1) * s.w + x1 - 1) * 4] { sum += s.px[at + c].to_u64() }
+            ground[c] = sum / 4
+        }
+    }
+    let lo_x = x1
+    let hi_x = x0
+    let lo_y = y1
+    let hi_y = y0
+    let limit: u64 = if text { 36 } else { 22 }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if !far(s.px, (y * s.w + x) * 4, ground, limit) { continue }
+            lo_x = std.num.min(lo_x, x)
+            hi_x = std.num.max(hi_x, x + 1)
+            lo_y = std.num.min(lo_y, y)
+            hi_y = std.num.max(hi_y, y + 1)
+        }
+    }
+    if hi_x <= lo_x { return Rect { x: r.x, y: r.y, w: 0.0, h: 0.0 } }
+    Rect { x: lo_x.to_f64() / 2.0, y: lo_y.to_f64() / 2.0, w: (hi_x - lo_x).to_f64() / 2.0, h: (hi_y - lo_y).to_f64() / 2.0 }
+}
+
+priv fn load(png: str) -> Shot needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let raw = "$png.rgba"
+    let cmd = std.sys.command("magick")
+    for a: str in ["$png", "-depth", "8", "RGBA:$raw"] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+    let head = std.sys.Fs.read(png)?
+    let w = head[18].to_u64() * 256 + head[19].to_u64()
+    let h = head[22].to_u64() * 256 + head[23].to_u64()
+    Shot { w, h, px: std.sys.Fs.read(raw)? }
+}
+
+priv fn read_items(body: str, s: Shot) -> Vec<Item> {
+    let quads: Vec<Item> = []
+    let marks: Vec<Item> = []
+    let view = Rect { x: 0.0, y: 0.0, w: s.w.to_f64() / 2.0, h: s.h.to_f64() / 2.0 }
+    for line in body.lines() {
+        let f = line.split("\t")
+        if f.len() < 4 { continue }
+        let r = rect_of(f[1])
+        let seen = clipped(clipped(r, rect_of(f[2])), view)
+        if seen.w < 0.5 || seen.h < 0.5 { continue }
+        let over = f[3] == "1"
+        if f[0] == "quad" {
+            let k: u8 = if f[4] == "4" || f[4] == "5" || f[4] == "6" || r.w >= view.w - 1.0 { 'x' }
+                else if r.w <= 1.5 || r.h <= 1.5 { 'r' }
+                else if num(f[5]) > 0.0 && r.h >= 14.0 && r.w >= 14.0 {
+                    if r.h <= 34.0 && r.w <= 34.0 && (r.w - r.h).abs() < 1.0 && num(f[5]) >= r.w * 0.45 { 'i' } else { 'b' }
+                } else { 'x' }
+            if k != 'x' { quads.push(Item { kind: k, r: seen, ink: seen, over }) }
+        } else if f[0] == "text" {
+            let adv = num(f[8])
+            let x = if f[4] == "1" { r.x + (r.w - adv) * 0.5 } else if f[4] == "2" { r.right() - adv } else { r.x }
+            let one = r.h <= num(f[5]) * 2.2
+            let at = if one { clipped(Rect { x: x - 0.5, y: r.y, w: std.num.min(adv, r.w + 1.0) + 1.0, h: r.h }, seen) } else { seen }
+            // Half-hidden rows at a scroll edge do not say where a line is.
+            if one && seen.h < r.h * 0.8 { continue }
+            let ink = ink_in(s, at, true)
+            if ink.w > 0.0 { marks.push(Item { kind: 't', r: at, ink, over, size: num(f[5]), face: num(f[6]).to_u64(), rgb: f[7].clone(), text: f[9].clone(), ends: f[4] == "2" }) }
+        } else if f[0] == "icon" || f[0] == "image" {
+            if seen.h < r.h * 0.8 || r.w > 120.0 { continue }
+            let ink = ink_in(s, seen, false)
+            if ink.w > 0.0 { marks.push(Item { kind: 'i', r: seen, ink, over, text: if f[0] == "icon" { f[5].clone() } else { "tile" } }) }
+        }
+    }
+    // The topmost card: what lies under it is hidden, and it is a container of its own.
+    let out: Vec<Item> = []
+    for q in quads { out.push(q.clone()) }
+    for m in marks {
+        let inside = false
+        for q in quads {
+            if q.kind == 'i' && q.r.holds(m.r) && m.kind == 'i' { inside = true }
+        }
+        if !inside { out.push(m.clone()) }
+    }
+    out
+}
+
+struct Pane { name: str, r: Rect, over: bool = false }
+
+priv fn panes(items: Vec<Item>, w: f64, h: f64, window: bool) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    let top: f64 = 58.0
+    let foot = h - 46.0
+    let left: f64 = 0.0
+    if window {
+        left = if w < 760.0 { 184.0 } else { 219.0 }
+        out.push(Pane { name: "side", r: Rect { x: 0.0, y: 0.0, w: left, h } })
+        foot = h - 45.0
+    }
+    let sheet: Option<Rect> = .None
+    for it in items {
+        if it.kind == 'b' && it.over && it.r.w >= 200.0 && it.r.h >= 80.0 && it.r.w < w - 20.0 { sheet = .Some(it.r) }
+    }
+    if window {
+        for it in items { if it.kind == 'b' && it.r.w >= 200.0 && it.r.w < 420.0 && it.r.h > 90.0 && it.r.x > left + 60.0 && it.r.right() < w - 10.0 && it.over { sheet = .Some(it.r) } }
+    }
+    if sheet is .Some(r) { out.push(Pane { name: "sheet", r, over: true }) }
+    out.push(Pane { name: "head", r: Rect { x: left, y: 0.0, w: w - left, h: top - 2.0 } })
+    out.push(Pane { name: "foot", r: Rect { x: left, y: foot, w: w - left, h: h - foot } })
+    let cuts: Vec<f64> = [left]
+    for it in items {
+        if it.kind == 'r' && it.r.w <= 1.5 && it.r.h >= 150.0 && it.r.x > left + 100.0 && it.r.x < w - 100.0 && !cuts.any(|c: f64| -> bool { (c - it.r.x).abs() < 2.0 }) { cuts.push(it.r.x) }
+    }
+    for i in 0..cuts.len() {
+        let end = if i + 1 < cuts.len() { cuts[i + 1] } else { w }
+        out.push(Pane { name: if cuts.len() == 1 { "body" } else if i == 0 { "list" } else { "detail" }, r: Rect { x: cuts[i], y: top, w: end - cuts[i], h: foot - top } })
+    }
+    out
+}
+
+struct Mark { edge: str, at: f64, y: f64, what: str }
+
+/// Lines most rows sit on, and the rows that sit elsewhere.
+priv fn line_of(marks: Vec<Mark>, edge: str) -> Option<f64> {
+    let best: Option<f64> = .None
+    let most: u64 = 0
+    for m in marks {
+        if m.edge != edge { continue }
+        let n: u64 = 0
+        for o in marks { if o.edge == edge && (o.at - m.at).abs() <= 1.0 { n += 1 } }
+        if n > most { most = n; best = .Some(m.at) }
+    }
+    best
+}
+
+priv fn rows_of(p: Pane, all: Vec<Item>, sheet: Option<Rect>) -> Vec<Mark> {
+    let mine: Vec<Item> = []
+    for it in all {
+        if it.kind == 'r' || !p.r.holds(it.r) || (p.over && !it.over && it.kind != 't') { continue }
+        if !p.over && sheet is .Some(top) && top.holds(it.r) { continue }
+        if it.kind == 'b' && it.r.w >= p.r.w - 1.0 && it.r.h >= p.r.h - 1.0 { continue }
+        mine.push(it.clone())
+    }
+    let out: Vec<Mark> = []
+    // Text in a small box belongs to the box; a wide plate behind a row does not.
+    for i in 0..mine.len() {
+        if mine[i].kind == 'b' {
+            let plate = mine[i].r.w > p.r.w * 0.6 || mine[i].r.h > 48.0
+            if plate { mine[i].kind = 'p' }
+        }
+    }
+    for i in 0..mine.len() {
+        if mine[i].kind != 't' && mine[i].kind != 'i' { continue }
+        let held = mine.any(|q: Item| -> bool { q.kind == 'b' && q.r.holds(mine[i].r) && q.r.w > mine[i].ink.w - 1.0 })
+        mine[i].boxed = held
+    }
+    let done = Vec.filled<bool>(mine.len(), false)
+    for i in 0..mine.len() {
+        if mine[i].kind == 'p' {
+            out.push(Mark { edge: "box", at: mine[i].r.x, y: mine[i].r.cy(), what: "plate" })
+            out.push(Mark { edge: "box-end", at: mine[i].r.right(), y: mine[i].r.cy(), what: "plate" })
+            continue
+        }
+        if done[i] || mine[i].boxed { continue }
+        let row: Vec<u64> = []
+        for j in 0..mine.len() {
+            if done[j] || mine[j].boxed || mine[j].kind == 'p' || (mine[j].r.cy() - mine[i].r.cy()).abs() > 4.0 { continue }
+            done[j] = true
+            row.push(j)
+        }
+        row.sort_by(|a: u64, b: u64| -> std.Ordering { if mine[a].ink.x < mine[b].ink.x { .Less } else { .Greater } })
+        let a = mine[row[0]]
+        let z = mine[row[row.len() - 1]]
+        let y = a.r.cy()
+        if a.kind == 'i' {
+            out.push(Mark { edge: "icon", at: a.ink.cx(), y, what: a.text.clone() })
+            out.push(Mark { edge: "icon-lead", at: a.ink.x, y, what: a.text.clone() })
+            for j in row { if mine[j].kind == 't' { out.push(Mark { edge: "label", at: mine[j].ink.x, y, what: mine[j].text.clone() }); break () } }
+        } else if a.kind == 'b' {
+            out.push(Mark { edge: "box-lead", at: a.r.x, y, what: "box" })
+        } else { out.push(Mark { edge: "lead", at: a.ink.x, y, what: a.text.clone() }) }
+        if z.ends || (row.len() > 1 && z.kind != 't') || z.ink.right() > p.r.right() - 30.0 {
+            out.push(Mark { edge: if z.kind == 'b' { "trail-box" } else { "trail" }, at: z.ink.right(), y, what: if z.text.len() > 0 { z.text.clone() } else { "box" } })
+        }
+        if p.name == "head" || p.name == "foot" {
+            for j in row { out.push(Mark { edge: "centre", at: mine[j].r.cy(), y, what: if mine[j].text.len() > 0 { mine[j].text.clone() } else { "box" } }) }
+        }
+    }
+    out
+}
+
+priv fn measure(dir: str, name: str, guides: bool, mut flat: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let body = std.sys.Fs.read_text("$dir/$name.tsv")?
+    let png = "$dir/$name.png"
+    let shot = load(png)?
+    let items = read_items(body, shot)
+    let w = shot.w.to_f64() / 2.0
+    let h = shot.h.to_f64() / 2.0
+    let out = "## $name\n"
+    let draw: Vec<str> = []
+    for it in items { if it.kind == 't' { flat.push("$name\ttype\t${f1(it.size)}\t${it.face}\t${it.rgb}\t${it.text}\n") } }
+    let areas = panes(items, w, h, name.starts_with("win-"))
+    let sheet: Option<Rect> = .None
+    for p in areas { if p.over { sheet = .Some(p.r) } }
+    for p in areas {
+        let marks = rows_of(p, items, sheet)
+        for m in marks { flat.push("$name\t${p.name}\t${m.edge}\t${f1(m.at - 0.0)}\t${f1(m.y)}\t${m.what}\n") }
+        let head = "${p.name}:"
+        for e: str in ["lead", "box", "icon", "label", "trail", "trail-box", "box-end", "centre"] {
+            if line_of(marks, e) is .Some(v) {
+                head.push(" $e ${f1(v)}")
+                let ink = match e { "lead" | "label" => "#ff3b30", "box" | "box-end" | "trail-box" => "#ff3b3088", "icon" => "#ff3b3055", "trail" => "#0a84ff", _ => "" }
+                if ink.len() > 0 { draw.push("-stroke"); draw.push(ink); draw.push("-draw"); draw.push("line ${f1(v * 2.0)},${f1(p.r.y * 2.0)} ${f1(v * 2.0)},${f1(p.r.bottom() * 2.0)}") }
+            }
+        }
+        out.push("$head\n")
+        for m in marks {
+            if m.edge == "icon-lead" { continue }
+            let v = line_of(marks, m.edge) ?? continue
+            if (m.at - v).abs() > 1.0 {
+                out.push("  MISS ${m.edge} ${f1(m.at)} should be ${f1(v)} at y ${f1(m.y)}: ${m.what}\n")
+                if m.edge != "centre" { draw.push("-stroke"); draw.push("#ffd60a"); draw.push("-draw"); draw.push("line ${f1(m.at * 2.0)},${f1(m.y * 2.0 - 16.0)} ${f1(m.at * 2.0)},${f1(m.y * 2.0 + 16.0)}") }
+            }
+        }
+    }
+    if guides {
+        let cmd = std.sys.command("magick")
+        std.sys.arg(mut cmd, png)
+        std.sys.arg(mut cmd, "-strokewidth")
+        std.sys.arg(mut cmd, "2")
+        for d in draw { std.sys.arg(mut cmd, d) }
+        std.sys.arg(mut cmd, "$dir/guides-$name.jpg")
+        let _ = std.sys.Process.run(cmd)?
+    }
+    let rm = std.sys.command("rm")
+    std.sys.arg(mut rm, "$png.rgba")
+    let _ = std.sys.Process.run(rm)?
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 { std.sys.Stdio.eprintln("usage: gridlines.blood DIR [guides] [name-prefix]"); return 2 }
+        let dir = args[0].clone()
+        let guides = args.len() > 1 && args[1] == "guides"
+        let only = if args.len() > 2 { args[2].clone() } else { "" }
+        let names: Vec<str> = []
+        for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.ends_with(".tsv") && !e.name.starts_with("_") && e.name.starts_with(only) { names.push(e.name[0..(e.name.len() - 4)].clone()) } }
+        names.sort()
+        let flat = ""
+        let report = ""
+        for n in names {
+            let part: Option<str> = try measure(dir, n, guides, mut flat)
+            let .Some(s) = part else { std.sys.Stdio.eprintln("could not measure $n"); return 1 }
+            report.push(s)
+        }
+        let _ = try std.sys.write_text("$dir/_lines.tsv", flat)
+        let _ = try std.sys.write_text("$dir/_report.txt", report)
+        0
+    }
+}

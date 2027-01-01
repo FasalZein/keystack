@@ -1,0 +1,395 @@
+/// One reader thread per kind of slow read (a folder listing, the process list, an app scan, an Open With lookup,
+/// a scripts rescan, a password search, the painting of picked icons). The loop never waits on it: it asks, then polls once per turn.
+///
+/// States, and the one place that moves them (`read_mailbox_ask`, `read_mailbox_poll`, `read_mailbox_close`):
+/// - Off: no thread yet; the first ask starts it.
+/// - Idle: the thread waits for an ask.
+/// - Busy: one ask is out (its ticket and when it went out). A newer ask while Busy waits in `next`, replacing an
+///   older waiting one, and goes out when the answer of the busy one comes back.
+/// Every ask gets a new ticket. An answer whose ticket is not the newest one asked is dropped, never shown.
+/// Close never joins a thread that still reads: it is kept in `left` and joined once it ended (or the process ends).
+namespace switchblade
+
+/// A read owed this long counts as hung: the loop then polls it only every READ_HUNG_POLL_MS.
+priv const READ_HUNG_NS: u64 = 1_000_000_000
+priv const READ_HUNG_POLL_MS: u64 = 250
+priv const READ_POLL_MS: u64 = 16
+
+/// One stay on one screen. An answer lands only on the screen that asked and was not left since: every asker keeps
+/// this stamp with its question and compares. `left` counts `app_hide` and `app_enter_mode`; mode and scope are
+/// there for the few ways to another screen that go past them.
+@derive(Copy, Eq)
+pub struct ScreenVisit { pub left: u64 = 0, pub mode: ViewMode = .Root, pub scope: SearchScope = .Root }
+
+@budget(max_heap_allocs: 0)
+priv fn screen_visit(st: LauncherState) -> ScreenVisit { ScreenVisit { left: st.panel.left, mode: st.mode, scope: st.scope } }
+
+/// One ask. A reader thread cannot take a callback or a service of the loop (it may outlive the caller's frame),
+/// so every kind of read is a case here, and each kind has its own thread entry with its own needs
+/// (`read_folder_run`, `read_procs_run`). `Wait` stands in for a disk that answers late, on any kind.
+priv enum ReadQ {
+    Folder { req: FolderRequest, home: str, win: bool, env: WinEnv },
+    Procs,
+    OpenWith { path: str },
+    Scripts { home: str, scan_path: bool },
+    /// The forms of a password to take out of a large answer (src/plugins/plugin_pwsearch.blood). They live only in
+    /// this ask and the search; nothing logs them.
+    PwSearch { forms: Vec<str>, result: Result<plugin.HttpResponse, plugin.Error> },
+    /// Drawings of an icon package to paint in every size (src/design/icon_paint.blood).
+    Icons { drawings: Vec<IconDrawing> },
+    Wait { ms: u64, value: u64 },
+}
+
+priv enum ReadR { Folder(FolderListing), Procs(Option<ProcScan>), OpenWith(str), Scripts(ScriptCatalog), PwSearch(Result<plugin.HttpResponse, plugin.Error>), Icons(Vec<Vec<u8>>), Wait(u64) }
+
+priv fn read_wait(ms: u64, value: u64) -> ReadR needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    .Wait(value)
+}
+
+priv fn read_folder_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock, std.sys.Fs } {
+    match move q {
+        .Folder { req, home, win, env } => .Folder(folder_read(req, home, win, env))
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv fn read_procs_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock, ProcFactsIo } {
+    match move q {
+        .Procs => .Procs(proc_scan_worker())
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv fn read_open_with_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock, SlowReads } {
+    match move q {
+        .OpenWith { path } => .OpenWith(SlowReads.apps_for_file_raw(path))
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv fn read_scripts_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock, std.sys.Fs, SlowReads } {
+    match move q {
+        .Scripts { home, scan_path } => .Scripts(provide { ScriptScanReads } { ScriptCatalog.load_from_dir(home, scan_path) })
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv fn read_pw_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock } {
+    match move q {
+        .PwSearch { forms, result } => .PwSearch(plugin.host.search_answer(forms, result))
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv fn read_icons_answer(move q: ReadQ) -> ReadR needs { std.sys.Clock } {
+    match move q {
+        .Icons { drawings } => .Icons(icon_masks(drawings))
+        .Wait { ms, value } => read_wait(ms, value)
+        _ => .Wait(0)
+    }
+}
+
+priv struct ReadAsk { ticket: u64, req: ReadQ }
+priv struct ReadAnswer { pub ticket: u64, pub reply: ReadR }
+
+@derive(Copy, Eq)
+priv enum ReadPhase { Off, Idle, Busy { ticket: u64, since: u64 } }
+
+priv struct ReadThread {
+    thread: std.sys.Thread<()>,
+    asks: std.sync.Sink<ReadAsk>,
+    answers: std.sync.Channel<ReadAnswer>,
+}
+
+priv struct ReadWork {
+    asks: std.sync.Channel<ReadAsk>,
+    answers: std.sync.Sink<ReadAnswer>,
+}
+
+/// One kind of reader. `spawned` counts threads ever started: one per mailbox, not one per ask.
+priv struct ReadMailbox {
+    worker: Vec<ReadThread>,
+    phase: ReadPhase,
+    next: Option<ReadAsk>,
+    asked: u64,
+    pub spawned: u64,
+}
+
+priv fn read_mailbox_new() -> ReadMailbox {
+    ReadMailbox { worker: Vec.new_linear<ReadThread>(), phase: .Off, next: .None, asked: 0, spawned: 0 }
+}
+
+priv fn read_folder_run(move work: ReadWork) needs { std.sys.Clock, std.sys.Fs } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_folder_answer(move ask.req)
+        // The loop closed the mailbox meanwhile: nobody wants this answer.
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_procs_run(move work: ReadWork) needs { std.sys.Clock, ProcFactsIo } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_procs_answer(move ask.req)
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_open_with_run(move work: ReadWork) needs { std.sys.Clock, SlowReads } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_open_with_answer(move ask.req)
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_scripts_run(move work: ReadWork) needs { std.sys.Clock, std.sys.Fs, SlowReads } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_scripts_answer(move ask.req)
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_pw_run(move work: ReadWork) needs { std.sys.Clock } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_pw_answer(move ask.req)
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+priv fn read_icons_run(move work: ReadWork) needs { std.sys.Clock } {
+    let ReadWork { asks, answers } = move work
+    loop {
+        let ask = asks.recv() ?? break ()
+        let reply = read_icons_answer(move ask.req)
+        if answers.try_send(ReadAnswer { ticket: ask.ticket, reply }) is .Err { break () }
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+}
+
+/// The loop's ends of a new thread's channels, and the thread's.
+priv struct ReadEnds { work: ReadWork, sender: std.sync.Sink<ReadAsk>, answers: std.sync.Channel<ReadAnswer> }
+
+priv fn read_ends() -> ReadEnds {
+    let asks = std.sync.Channel.new<ReadAsk>(1)
+    let answers = std.sync.Channel.new<ReadAnswer>(1)
+    let sender = asks.sink()
+    let back = answers.sink()
+    ReadEnds { work: ReadWork { asks: move asks, answers: move back }, sender: move sender, answers: move answers }
+}
+
+/// Keeps a started thread, or releases every end when it could not start (the mailbox stays Off).
+priv fn read_mailbox_adopt(mut mb: ReadMailbox, move spawned: std.Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<ReadWork>>, move sender: std.sync.Sink<ReadAsk>, move answers: std.sync.Channel<ReadAnswer>) -> bool {
+    match move spawned {
+        .Ok(thread) => {
+            mb.worker.push_linear(ReadThread { thread: move thread, asks: move sender, answers: move answers })
+            mb.spawned += 1
+            mb.phase = .Idle
+            true
+        }
+        .Err(e) => {
+            let ReadWork { asks: a, answers: s } = move e.arg
+            std.sync.Channel.release(move a)
+            std.sync.Sink.release(move s)
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move answers)
+            false
+        }
+    }
+}
+
+/// Starts the folder thread at first use. False when it could not start.
+priv fn read_start_folder(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock, std.sys.Fs } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_folder_run), move sender, move answers)
+}
+
+/// Starts the process-list thread at first use. False when it could not start.
+priv fn read_start_procs(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock, ProcFactsIo } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_procs_run), move sender, move answers)
+}
+
+/// Starts the Open With thread at first use. False when it could not start.
+priv fn read_start_open_with(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock, SlowReads } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_open_with_run), move sender, move answers)
+}
+
+/// Starts the scripts-rescan thread at first use. False when it could not start.
+priv fn read_start_scripts(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock, std.sys.Fs, SlowReads } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_scripts_run), move sender, move answers)
+}
+
+/// Starts the password-search thread at first use. False when it could not start.
+priv fn read_start_pw(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_pw_run), move sender, move answers)
+}
+
+/// Starts the icon thread at first use. False when it could not start.
+priv fn read_start_icons(mut mb: ReadMailbox) -> bool needs { std.sys.Threads, std.sys.Clock } {
+    if !(mb.phase is .Off) { return true }
+    let ReadEnds { work, sender, answers } = read_ends()
+    read_mailbox_adopt(mut mb, std.sys.Thread.spawn(move work, read_icons_run), move sender, move answers)
+}
+
+/// Asks for `req` on a started mailbox (`read_start_*`); returns its ticket, 0 when no thread runs.
+/// Only the newest ask is ever answered.
+priv fn read_mailbox_ask(mut mb: ReadMailbox, move req: ReadQ, now: u64) -> u64 {
+    if mb.phase is .Off { return 0 }
+    mb.asked += 1
+    mb.next = .Some(ReadAsk { ticket: mb.asked, req: move req })
+    read_mailbox_send(mut mb, now)
+    mb.asked
+}
+
+/// Drops an ask that still waits for its turn, with all it holds. A read that is out goes on; its answer is dropped as before.
+priv fn read_mailbox_forget(mut mb: ReadMailbox) { mb.next = .None }
+
+priv fn read_mailbox_send(mut mb: ReadMailbox, now: u64) {
+    if !(mb.phase is .Idle) { return () }
+    let ask = std.mem.replace(mut mb.next, .None) ?? return ()
+    let ticket = ask.ticket
+    let worker = mb.worker.view_linear()
+    if worker[0].asks.try_send(ask) is .Ok { mb.phase = .Busy { ticket, since: now } }
+}
+
+/// What one poll found. `Lost`: the thread ended without an answer (it failed); the mailbox starts a new one at the next ask.
+priv enum ReadPoll { Nothing, Answer(ReadR), Lost }
+
+/// Once per loop turn: the newest answer, or nothing. A stale answer is dropped and the waiting ask goes out.
+priv fn read_mailbox_poll(mut mb: ReadMailbox, now: u64) -> ReadPoll {
+    if !(mb.phase is .Busy) { return .Nothing }
+    let worker = mb.worker.view_linear()
+    let got = worker[0].answers.try_recv()
+    let answer = match got {
+        .Ok(a) => a
+        .Err(_) => {
+            if !std.sys.Thread.is_finished(worker[0].thread) { return .Nothing }
+            read_mailbox_reset(mut mb)
+            return .Lost
+        }
+    }
+    mb.phase = .Idle
+    read_mailbox_send(mut mb, now)
+    if answer.ticket == mb.asked { .Answer(answer.reply) } else { .Nothing }
+}
+
+/// Back to Off after the thread ended on its own: joins it and forgets every ask.
+priv fn read_mailbox_reset(mut mb: ReadMailbox) {
+    let workers = std.mem.replace(mut mb.worker, Vec.new_linear<ReadThread>())
+    for w in move workers {
+        let ReadThread { thread, asks, answers } = move w
+        std.sync.Sink.release(move asks)
+        std.sync.Channel.release(move answers)
+        std.sys.Thread.join(move thread)
+    }
+    mb.phase = .Off
+    mb.next = .None
+}
+
+/// True while an ask of this mailbox has no answer yet.
+priv fn read_mailbox_waiting(mb: ReadMailbox) -> bool {
+    mb.phase is .Busy || mb.next is .Some
+}
+
+/// Ends the mailbox without waiting on a read: an idle thread only waits for an ask, so releasing its sink ends it
+/// and it is joined; a reading one goes to `left`.
+priv fn read_mailbox_close(move mb: ReadMailbox, mut left: Vec<std.sys.Thread<()>>) {
+    let ReadMailbox { worker, phase, .. } = move mb
+    for w in move worker {
+        let ReadThread { thread, asks, answers } = move w
+        std.sync.Sink.release(move asks)
+        std.sync.Channel.release(move answers)
+        if !(phase is .Busy) || std.sys.Thread.is_finished(thread) { std.sys.Thread.join(move thread) } else { left.push_linear(move thread) }
+    }
+}
+
+/// Joins the threads in `left` that have ended; the others stay.
+priv fn read_left_reap(mut left: Vec<std.sys.Thread<()>>) {
+    let all = std.mem.replace(mut left, Vec.new_linear<std.sys.Thread<()>>())
+    for t in move all {
+        if std.sys.Thread.is_finished(t) { std.sys.Thread.join(move t) } else { left.push_linear(move t) }
+    }
+}
+
+/// The loop's readers, owned by `app_run` (a thread handle cannot live in `LauncherState`).
+priv struct ReadMailboxes {
+    folder: ReadMailbox,
+    /// The folder the newest folder ask is for, until its answer came back.
+    folder_req: Option<FolderRequest>,
+    folder_visit: ScreenVisit,
+    procs: ReadMailbox,
+    /// What the newest process-list ask was for, until its answer came back.
+    procs_ticket: Option<ProcReadTicket>,
+    open_with: ReadMailbox,
+    /// The file the newest Open With ask is for ("" when none is out).
+    open_with_path: str,
+    open_with_visit: ScreenVisit,
+    scripts: ReadMailbox,
+    /// The rescan ask (`ScriptsRescan.asked`) the newest scan is for (0 when none is out).
+    scripts_asked: u64,
+    /// The rescan ask whose slow read the person was told about.
+    scripts_told: u64,
+    /// The password search of held extension answers, and the answer whose search is out.
+    pw: ReadMailbox,
+    pw_out: Option<PwOut>,
+    icons: ReadMailbox,
+    /// The pick (`IconJob.asked`) the newest painting is for (0 when none is out).
+    icons_asked: u64,
+    left: Vec<std.sys.Thread<()>>,
+}
+
+priv fn read_mailboxes_new() -> ReadMailboxes {
+    ReadMailboxes { folder: read_mailbox_new(), folder_req: .None, folder_visit: ScreenVisit {}, procs: read_mailbox_new(), procs_ticket: .None, open_with: read_mailbox_new(), open_with_path: "", open_with_visit: ScreenVisit {}, scripts: read_mailbox_new(), scripts_asked: 0, scripts_told: 0, pw: read_mailbox_new(), pw_out: .None, icons: read_mailbox_new(), icons_asked: 0, left: Vec.new_linear<std.sys.Thread<()>>() }
+}
+
+/// True when the read that is out is owed `limit_ns` or longer.
+@budget(max_heap_allocs: 0)
+priv fn read_mailbox_past(mb: ReadMailbox, now: u64, limit_ns: u64) -> bool { mb.phase is .Busy { since, .. } && now >= since + limit_ns }
+
+/// How long the loop may sleep before it polls the readers again: often while an answer is due, every
+/// READ_HUNG_POLL_MS once a read is owed past READ_HUNG_NS (no idle cost while a disk hangs), unbounded with none owed.
+priv fn read_mailboxes_wait_ms(reads: ReadMailboxes, now: u64) -> u64 {
+    let a = std.num.min<u64>(read_mailbox_wait_ms(reads.folder, now), read_mailbox_wait_ms(reads.procs, now))
+    let b = std.num.min<u64>(read_mailbox_wait_ms(reads.open_with, now), read_mailbox_wait_ms(reads.scripts, now))
+    let c = std.num.min<u64>(read_mailbox_wait_ms(reads.pw, now), read_mailbox_wait_ms(reads.icons, now))
+    std.num.min<u64>(std.num.min<u64>(a, b), c)
+}
+
+priv fn read_mailbox_wait_ms(mb: ReadMailbox, now: u64) -> u64 {
+    if !(mb.phase is .Busy) { return 0xffff_ffff_ffff_ffff }
+    if read_mailbox_past(mb, now, READ_HUNG_NS) { READ_HUNG_POLL_MS } else { READ_POLL_MS }
+}

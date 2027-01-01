@@ -1,0 +1,322 @@
+/// Cmd+Z in Settings: one stack of setting changes for every page. Each step keeps the settings.toml
+/// value of each setting it changed, before and after; Undo and Redo write them back through the
+/// same merging save as a person's own change, so parts, hooks and files follow.
+namespace switchblade
+
+pub const KS_UNDO_MOST: u64 = 50
+/// Slider moves closer together than this are one step.
+pub const KS_UNDO_QUIET_NS: u64 = 500_000_000
+
+/// One setting of a step. A secret keeps no value: only that it changed.
+pub struct KsUndoPart {
+    pub id: ConfigKey
+    pub old: str = ""
+    pub new: str = ""
+    pub secret: bool = false
+}
+
+pub struct KsUndoStep {
+    /// The Settings section the change was made on.
+    pub page: str = ""
+    pub parts: Vec<KsUndoPart> = []
+    pub at: u64 = 0
+    /// A change that cannot be taken back, by the name of its row: Cmd+Z says so and stops here.
+    pub stop: str = ""
+    /// A choice for a part ("part:<id>"): Cmd+Z chooses the earlier one the same way.
+    pub part: str = ""
+    /// What was chosen before and after: off, built-in or a package's slug.
+    pub part_old: str = ""
+    pub part_new: str = ""
+    /// Its place among every undoable step of both windows ([[undo_turn]]).
+    pub turn: u64 = 0
+}
+
+pub struct KsUndo {
+    pub past: Vec<KsUndoStep> = []
+    pub ahead: Vec<KsUndoStep> = []
+    /// The mass changes from outside the list has seen (SettingsWatch.outside).
+    pub outside: u64 = 0
+    /// A delete agreed in either window still waits for its Undo time, or the message on screen names a done
+    /// one (undo_offer.blood); Cmd+Z takes it first.
+    pub wait_open: bool = false
+}
+
+/// Take in settings.toml before a batch, so a change from outside is never this person's step, and
+/// end the list after a mass change from outside. The count of files taken in, for ks_undo_follow.
+pub fn ks_undo_take_in(mut u: KsUndo, mut st: LauncherState, host: HostHandle, now: u64) -> u64 needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && st.settings_file.enabled { let _ = settings_file_poll(mut st, host, now) }
+    ks_undo_follow(mut u, st)
+    st.settings_file.loads
+}
+
+/// End the list when a reset of all settings, a whole new settings.toml or another mass change
+/// from outside came since it was made.
+pub fn ks_undo_follow(mut u: KsUndo, st: LauncherState) {
+    if u.outside != st.settings_file.outside { u = KsUndo { outside: st.settings_file.outside } }
+}
+
+/// What a batch of wants does to the stack.
+@derive(Eq, Copy)
+pub enum KsUndoWatch { Skip, Record, Forget }
+
+/// The one list of changes Cmd+Z cannot take back. Rights and approvals are never given back;
+/// shortcuts, the summon hotkey and the encryption switch have their own undo or migration; going
+/// back on a clipboard limit could delete clips without the question; the glass preset and launch at
+/// login are not in overrides.tsv. Each of them puts a stop on the list (KsUndoStep.stop).
+priv fn ks_undo_kept(spec: ConfigSpec) -> bool {
+    if ks_undo_secret(spec) { return true }
+    if !(spec.store is ConfigStoreKind.Overrides) { return false }
+    !(spec.id is .ExtensionsDisabled | .KeysPreset | .KeysMap { .. } | .SummonHotkey | .ClipEncrypt | .ClipRetention | .ClipMaxItems | .ClipMaxBytes)
+}
+
+priv fn ks_undo_secret(spec: ConfigSpec) -> bool {
+    spec.id is .OpenCodePasswordSet | .GifKlipyKey | .GifGiphyKey || settings_secret(spec.key)
+}
+
+/// Every setting as settings.toml writes it; a secret as whether it is set, never its text.
+pub fn ks_undo_values(st: LauncherState) -> Vec<str> needs { std.sys.Fs } {
+    let snap = ctl_config_live_snapshot(st)
+    let out: Vec<str> = []
+    for spec in CONFIG_SPECS {
+        // The history switch shows whether recording runs; undo gives back what the person saw.
+        if spec.id == .ClipEnabled { out.push(jbool(st.clipboard.recording)); continue }
+        out.push(if spec.store is ConfigStoreKind.ReadOnly && !ks_undo_secret(spec) { "" } else { config_value_json(spec.id, snap) })
+    }
+    out
+}
+
+/// Give the newest step its turn when a batch made or remade it.
+pub fn ks_undo_stamp(mut u: KsUndo, mut st: LauncherState) {
+    let n = u.past.len()
+    if n > 0 && u.past[n - 1].turn == 0 { u.past[n - 1].turn = undo_turn(mut st) }
+}
+
+/// Whether a batch is only moves of the glass slider, by drag or a held key: those join.
+pub fn ks_undo_drag(wants: Vec<KsWant>) -> bool {
+    for w in wants {
+        let KsWant.Settings { want } = w
+        if !(want is .Glass { .. }) { return false }
+    }
+    !wants.is_empty()
+}
+
+pub fn ks_undo_watch(wants: Vec<KsWant>) -> KsUndoWatch {
+    let watch = KsUndoWatch.Skip
+    for w in wants {
+        let KsWant.Settings { want } = w
+        match want {
+            .Undo { .. } | .Forget | .ClearClips { .. } => return .Skip
+            .Ext { .. } => watch = .Record
+            .Clips { change, .. } => if change is .Section { return .Forget } else { watch = .Record }
+            .Glass { .. } | .Select { .. } | .Language { .. } | .Layout { .. } | .Package { .. } | .Assistant { .. } | .SaveEditor | .Contrast { .. }
+            | .Currency { .. } | .Activate { .. } | .Step { .. } | .Reset { .. } => watch = .Record
+            _ => ()
+        }
+    }
+    watch
+}
+
+/// A later move of some of the same settings: every part of `parts` is in `a` and no secret.
+priv fn ks_undo_same_keys(a: KsUndoStep, parts: Vec<KsUndoPart>) -> bool {
+    for p in parts {
+        if p.secret || !a.parts.any(|q: KsUndoPart| -> bool { q.id == p.id }) { return false }
+    }
+    true
+}
+
+/// Record what one batch changed. A slider move (`drag`) within `KS_UNDO_QUIET_NS` of the last
+/// one, of the same settings, joins it: a drag is one step; every other change is a step of its own.
+pub fn ks_undo_record(mut u: KsUndo, page: str, before: Vec<str>, after: Vec<str>, drag: bool, now: u64, platform: Platform) {
+    let parts: Vec<KsUndoPart> = []
+    for i: u64 in 0..std.num.min(before.len(), after.len()) {
+        if before[i] == after[i] { continue }
+        let spec = CONFIG_SPECS[i]
+        if !ks_undo_kept(spec) {
+            let name = if ks_undo_row(spec.id, platform) is .Some(row) { row.title_for(platform) } else { "This change" }
+            u.ahead = []
+            ks_undo_push(mut u, KsUndoStep { page: page.clone(), at: now, stop: name })
+            return ()
+        }
+        parts.push(if ks_undo_secret(spec) { KsUndoPart { id: spec.id, secret: true } }
+            else { KsUndoPart { id: spec.id, old: before[i].clone(), new: after[i].clone() } })
+    }
+    if parts.is_empty() { return () }
+    u.ahead = []
+    let n = u.past.len()
+    if drag && n > 0 && u.past[n - 1].stop.is_empty() && now - u.past[n - 1].at < KS_UNDO_QUIET_NS && ks_undo_same_keys(u.past[n - 1], parts) {
+        let top = u.past[n - 1].clone()
+        let joined: Vec<KsUndoPart> = []
+        let same = true
+        for q in top.parts {
+            let new = q.new.clone()
+            for p in parts { if p.id == q.id { new = p.new.clone() } }
+            if q.old != new { same = false }
+            joined.push(KsUndoPart { id: q.id, old: q.old.clone(), new })
+        }
+        ks_undo_drop(mut u.past, n - 1)
+        if !same { u.past.push(KsUndoStep { page: top.page.clone(), parts: move joined, at: now }) }
+        return ()
+    }
+    ks_undo_push(mut u, KsUndoStep { page: page.clone(), parts: move parts, at: now })
+}
+
+/// The part a batch chooses for, by its switch, its row or a name in its menu.
+priv fn ks_undo_part_of(wants: Vec<KsWant>) -> Option<PartDef> {
+    for w in wants {
+        let KsWant.Settings { want } = w
+        let .Ext { action } = want else { continue }
+        match action {
+            .Switch { key } | .Open { key } | .Pick { key, .. } => if part_of_key(key) is .Some(part) { return .Some(part) }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// A choice for a part is one step of its own, with what was chosen before it. True when one was made.
+pub fn ks_undo_part(mut u: KsUndo, page: str, part: PartDef, old: str, new: str, now: u64) -> bool {
+    if old == new { return false }
+    u.ahead = []
+    ks_undo_push(mut u, KsUndoStep { page: page.clone(), at: now, part: "part:${part.id}", part_old: old.clone(), part_new: new.clone() })
+    true
+}
+
+/// Add a step; the oldest goes when the list is full.
+priv fn ks_undo_push(mut u: KsUndo, step: KsUndoStep) {
+    u.past.push(step.clone())
+    if u.past.len() > KS_UNDO_MOST { ks_undo_drop(mut u.past, 0) }
+}
+
+priv fn ks_undo_drop(mut v: Vec<KsUndoStep>, i: u64) {
+    let kept: Vec<KsUndoStep> = []
+    for j: u64 in 0..v.len() { if j != i { kept.push(v[j].clone()) } }
+    v = move kept
+}
+
+priv fn ks_undo_index(id: ConfigKey) -> Option<u64> {
+    for i: u64 in 0..CONFIG_SPEC_COUNT { if CONFIG_SPECS[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The listed row that shows `id`, to select after an undo.
+priv fn ks_undo_row(id: ConfigKey, platform: Platform) -> Option<SettingRow> {
+    for s in [SettingsSection.General, .Search, .Hotkeys, .Appearance, .OpenCode, .Clipboard, .Extensions, .Labs] {
+        for row in ks_section_rows(s, platform) {
+            if ks_registry_row(row) is .Some(r) && r == id { return .Some(row) }
+        }
+    }
+    .None
+}
+
+/// Write one side of a step in one save, as `ks_save_setting` does for one setting.
+priv fn ks_undo_write(mut st: LauncherState, host: HostHandle, step: KsUndoStep, redo: bool, now: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let next = st.overrides.clone()
+    for p in step.parts {
+        if p.secret { continue }
+        let json = if redo { p.new.clone() } else { p.old.clone() }
+        let idx = ks_undo_index(p.id) ?? return "Can’t undo this change."
+        let val = json_parse(json) ?? return "Can’t undo this change."
+        if config_set_on_overrides(mut next, idx, val, st.platform) is .Err(_) { return "Can’t undo this change." }
+    }
+    let error = ks_publish_settings(mut st, host, move next, now)
+    if !error.is_empty() { return error }
+    for p in step.parts { if !p.secret { ctl_config_apply_live_effect(mut st, host, p.id, now) } }
+    host_haptic(host, HapticKind.Alignment)
+    ""
+}
+
+/// Undo (or redo) the last step and select the row it changed. A setting changed since, by another
+/// copy or the file, is left alone: that step is dropped and the person is told.
+pub fn ks_undo_run(mut m: KsModel, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, redo: bool, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    // The window shows the launcher's message: what that names goes first.
+    if !redo && undo_named_run(mut st, mut vs, host, now) { return () }
+    // Then a waiting delete newer than the last settings step: nothing of it is saved yet.
+    let past = m.pages.settings.undo.past
+    let step_turn = if past.is_empty() { 0 } else { past[past.len() - 1].turn }
+    if !redo && undo_wait_newest_turn(st) > step_turn && undo_wait_take_back(mut st, now) { return () }
+    let from = if redo { m.pages.settings.undo.ahead.clone() } else { m.pages.settings.undo.past.clone() }
+    if from.is_empty() { return () }
+    let step = from[from.len() - 1].clone()
+    // A redone step is the newest again: it gets a new turn (ks_undo_stamp).
+    if redo { step.turn = 0 }
+    if !step.stop.is_empty() {
+        // Said once; nothing older is reached past it.
+        m.pages.settings.undo = KsUndo { outside: m.pages.settings.undo.outside }
+        app_set_toast(mut st, "${step.stop} can’t be undone.", now)
+        return ()
+    }
+    if !step.part.is_empty() {
+        // The switch says what it did; a refusal keeps the step for another try.
+        let back = if redo { part_take_back(mut st, mut vs, host, step.part, step.part_old, step.part_new, now) }
+            else { part_take_back(mut st, mut vs, host, step.part, step.part_new, step.part_old, now) }
+        if back is .Refused { return () }
+        ks_undo_drop(mut from, from.len() - 1)
+        if !(back is .Done) {
+            if redo { m.pages.settings.undo.ahead = move from } else { m.pages.settings.undo.past = move from }
+            return app_set_toast(mut st, if back is .Gone { title } { "Can’t undo: $title is off, removed or not approved." } else { "Can’t undo: this setting was changed elsewhere." }, now)
+        }
+        if redo { m.pages.settings.undo.ahead = move from; m.pages.settings.undo.past.push(step.clone()) }
+        else { m.pages.settings.undo.past = move from; m.pages.settings.undo.ahead.push(step.clone()) }
+        return ()
+    }
+    ks_undo_drop(mut from, from.len() - 1)
+    if redo { m.pages.settings.undo.ahead = move from } else { m.pages.settings.undo.past = move from }
+    let now_values = ks_undo_values(st)
+    let changed = false
+    let writes = false
+    for p in step.parts {
+        if p.secret { continue }
+        writes = true
+        let i = ks_undo_index(p.id) ?? continue
+        if now_values[i] != (if redo { p.old } else { p.new }) { changed = true }
+    }
+    if changed { app_set_toast(mut st, "Can’t undo: this setting was changed elsewhere.", now); return () }
+    if writes {
+        let error = ks_undo_write(mut st, host, step, redo, now)
+        if !error.is_empty() {
+            if redo { m.pages.settings.undo.ahead.push(step.clone()) } else { m.pages.settings.undo.past.push(step.clone()) }
+            app_set_toast(mut st, error, now)
+            return ()
+        }
+    }
+    let secret = step.parts.any(|p: KsUndoPart| -> bool { p.secret })
+    if secret { app_set_toast(mut st, if writes { "Undone, except the password, which stays as it is." } else { "A password change can’t be undone." }, now) }
+    else { app_clear_toast(mut st) }
+    if !writes { return () }
+    if redo { m.pages.settings.undo.past.push(step.clone()) } else { m.pages.settings.undo.ahead.push(step.clone()) }
+    let row: Option<SettingRow> = .None
+    for p in step.parts { if !p.secret && row is .None { row = ks_undo_row(p.id, st.platform) } }
+    let sub = if row is .Some(r) { ks_section_of(r).slug() } else { step.page.clone() }
+    let _ = ks_go(mut m, KsRoute { page: "settings", sub, setting: row })
+}
+
+pub fn ks_undo_actions(m: KsModel, mut out: Vec<KsAction>) {
+    if !(m.pages.settings.keys.undo is .None) || !(m.overlay is .None | .Actions { .. }) { return () }
+    let u = m.pages.settings.undo
+    if u.past.len() > 0 {
+        out.push(KsAction { title: "Undo", symbol: "arrow.uturn.backward", msg: ks_set_msg(.Undo { redo: false }), chord: .Some(ks_undo_chord(false)), hint: "Undo" })
+    }
+    if u.ahead.len() > 0 {
+        out.push(KsAction { title: "Redo", symbol: "arrow.uturn.forward", msg: ks_set_msg(.Undo { redo: true }), chord: .Some(ks_undo_chord(true)) })
+    }
+}
+
+/// ⌘Z reaches the settings even from an empty search field with nothing to undo, which would
+/// otherwise take it; while the field holds text or typing to undo, the key stays with the field.
+pub fn ks_undo_key(mut k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods) -> bool {
+    if !(key is .Char { ch } && ch == 'z') || !mods.cmd || mods.opt || mods.ctrl { return false }
+    if !(k.app.overlay is .None) || !(k.app.pages.settings.keys.recording is .Off) { return false }
+    if !ks_undo_owns_text(k.app, mods.shift) { return false }
+    let u = k.app.pages.settings.undo
+    if mods.shift && u.ahead.is_empty() || !mods.shift && u.past.is_empty() && !u.wait_open { return false }
+    k.send(ks_set_msg(.Undo { redo: mods.shift }))
+    true
+}
+
+/// Whether ⌘Z (⌘⇧Z with `redo`) may undo a setting: a text field with focus has its own undo
+/// first. Only a search field that is empty and has no typing to take back lets it through.
+pub fn ks_undo_owns_text(m: KsModel, redo: bool) -> bool {
+    if !m.editing { return true }
+    let field = if m.focus == ks_find_id() { m.find } else if m.focus == ks_filter_id() { m.filter } else { return false }
+    field.value.is_empty() && !field.has_history(redo)
+}

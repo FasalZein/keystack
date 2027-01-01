@@ -1,0 +1,370 @@
+/// Standard windows use the launcher's text controls, palette and transcript.
+namespace switchblade
+
+priv const OWN_MIN_W: f32 = 420.0
+priv const OWN_MIN_H: f32 = 280.0
+priv const OWN_HEADER: f32 = 54.0
+priv const OWN_FOOT: f32 = 44.0
+priv const OWN_MENU_H: f32 = 36.0
+
+priv fn own_field(w: OwnWindow) -> ui.Rect {
+    let bottom = w.h - OWN_FOOT
+    let top = if w.target is .Chat { bottom - 2.0 * EDITOR_PAD_Y - w.rows.to_f32() * EDITOR_LINE_H } else { OWN_HEADER }
+    ui.Rect.new(INSET_OUTER, top, w.w - 2.0 * INSET_OUTER, bottom - top)
+}
+
+/// Longer drafts are not broken: every key would measure all of them.
+priv const OWN_SOFT_MAX: u64 = 4096
+
+/// `s` with the space before each word that does not fit `room` turned into a line break. Every byte keeps its
+/// place, so a caret or selection of the draft stands at the same number in the lines a person sees.
+priv fn own_soft(s: str, room: f32) -> str needs { TextMeasure } {
+    if s.len() > OWN_SOFT_MAX { return s.clone() }
+    let out = ""
+    let done: u64 = 0
+    let start: u64 = 0
+    let gap: Option<u64> = .None
+    for i: u64 in 0..=s.len() {
+        let at_end = i == s.len()
+        if !at_end && s.byte(i) != ' ' && s.byte(i) != '\n' { continue }
+        if gap is .Some(p) && view_text_w(s[start..i], TYPE_ROW, 0) > room {
+            out.push(s[done..p])
+            out.push("\n")
+            done = p + 1
+            start = p + 1
+        }
+        if at_end { break }
+        if s.byte(i) == '\n' { start = i + 1; gap = .None } else { gap = .Some(i) }
+    }
+    out.push(s[done..s.len()])
+    out
+}
+
+/// The draft of the chat window in the lines a person sees.
+priv fn own_seen(w: OwnWindow, ed: ControlEditor) -> ControlEditor needs { TextMeasure } {
+    let text = note_editor_body(ed)
+    let seen = ControlEditor.new(own_soft(text, own_field(w).w - 2.0 * EDITOR_PAD_X - 2.0))
+    seen.selection = ed.selection
+    seen
+}
+
+/// The transcript, clear of the field below it.
+priv fn own_chat_area(w: OwnWindow) -> ui.Rect {
+    ui.Rect.new(0.0, OWN_HEADER, w.w, own_field(w).y - 2.0 * GAP_PART - OWN_HEADER)
+}
+
+priv fn own_menu_box(w: OwnWindow) -> ui.Rect {
+    ui.Rect.new(w.w - INSET_OUTER - 264.0, w.h - OWN_FOOT - 3.0 * OWN_MENU_H - 12.0, 264.0, 3.0 * OWN_MENU_H + 12.0)
+}
+
+priv fn own_menu_item(box: ui.Rect, i: u64) -> ui.Rect {
+    box.inset(6.0).with_h(OWN_MENU_H).offset(0.0, i.to_f32() * OWN_MENU_H)
+}
+
+priv fn own_menu_label(i: u64, top: bool, reopen: bool, linux: bool) -> str {
+    if i == 0 {
+        if linux { return "Use system menu for On Top" }
+        return if top { "Stop Keeping on Top" } else { "Keep on Top" }
+    }
+    if i == 1 { return if reopen { "Don’t Reopen at Startup" } else { "Reopen Windows at Startup" } }
+    "Close Window"
+}
+
+/// A link or the Copy of a code block that Tab stops at. `y` and `h` are its lines in the transcript.
+priv struct OwnStop {
+    /// Its name for a screen reader: which one of how many, never a word of the answer.
+    name: str = ""
+    y: f32 = 0.0
+    h: f32 = 0.0
+    x: f32 = 0.0
+    url: str = ""
+    link: u32 = 0
+    fence: Option<u32> = .None
+}
+
+priv fn own_link_stop(mut out: Vec<OwnStop>, sp: ChatSpan, y: f32, h: f32, x: f32) {
+    if sp.url.is_empty() { return }
+    let n = out.len()
+    // A link in several pieces, or broken at the end of a line, is one stop. Two links are two, also to one address.
+    if n > 0 && out[n - 1].link == sp.link {
+        out[n - 1].h = std.num.max(out[n - 1].h, y + h - out[n - 1].y)
+        return
+    }
+    out.push(OwnStop { y, h, x: x + sp.x_pt, url: sp.url.clone(), link: sp.link })
+}
+
+/// Every stop of the transcript, as it reads.
+priv fn own_stops(chat: ChatState) -> Vec<OwnStop> {
+    let out: Vec<OwnStop> = []
+    for line in chat.lines { for sp in line.spans { own_link_stop(mut out, sp, line.y_pt, line.h_pt, 0.0) } }
+    for tbl in chat.tables {
+        for row in tbl.rows {
+            for c: u64 in 0..row.cells.len() {
+                for line in row.cells[c].lines { for sp in line.spans { own_link_stop(mut out, sp, row.top_y, row.h_pt, tbl.col_x[c]) } }
+            }
+        }
+    }
+    for fence in chat.fences { out.push(OwnStop { y: fence.top_y, h: CHAT_FENCE_HDR_H, x: CHAT_WASH_W, fence: .Some(fence.idx) }) }
+    out.sort_by(|a: OwnStop, b: OwnStop| -> std.Ordering {
+        if a.y < b.y || (a.y == b.y && a.x < b.x) { .Less } else if a.y == b.y && a.x == b.x { .Equal } else { .Greater }
+    })
+    let blocks = chat.fences.len()
+    let links = out.len() - blocks
+    let (link, block): (u64, u64) = (0, 0)
+    for i: u64 in 0..out.len() {
+        if out[i].fence is .Some { block += 1; out[i].name = if blocks == 1 { "Copy code" } else { "Copy code $block of $blocks" } }
+        else { link += 1; out[i].name = if links == 1 { "Open link" } else { "Open link $link of $links" } }
+    }
+    out
+}
+
+/// What the lines of the window were laid out from.
+@derive(Eq, Copy)
+priv struct OwnLaid {
+    gen: u64 = 0
+    turns: u64 = 0
+    bytes: u64 = 0
+    activity: u64 = 0
+    phase: ChatPhase = .Staged
+    width: f32 = 0.0
+}
+
+priv fn own_laid(chat: ChatState, width: f32) -> OwnLaid {
+    let n = chat.turns.len()
+    OwnLaid { gen: chat.gen, turns: n, bytes: if n > 0 { chat.turns[n - 1].raw_md.len() } else { 0 }, activity: chat.last_activity_ns, phase: chat.phase, width: std.num.max(width, PANEL_W) }
+}
+
+/// About 80 characters, at the left line that title, question and field share.
+priv const OWN_PROSE_W: f32 = 480.0
+
+/// Lay the transcript out for this window when words or width changed. A running drag stays on its words.
+priv fn own_chat_lay(mut chat: ChatState, mut w: OwnWindow) {
+    let laid = own_laid(chat, w.w)
+    if laid == w.laid { return }
+    if laid.gen != w.laid.gen || laid.turns < w.laid.turns { chat.sel = ChatSelection {}; w.vs.chat_drag = .None; w.stop = .None }
+    let drag = match w.vs.chat_drag {
+        .Some(d) => Option<ChatDrag>.Some(chat_drag_copy(d))
+        .None => Option<ChatDrag>.None
+    }
+    let (lo, hi): (u64, u64) = if drag is .Some(d) { (chat_sel_flat(chat.lines, d.anchor_lo), chat_sel_flat(chat.lines, d.anchor_hi)) } else { (0, 0) }
+    chat.prose_w = OWN_PROSE_W
+    chat.plate_w = laid.width - 2.0 * INSET_OUTER
+    chat.even_tables = true
+    chat_relayout(mut chat)
+    if drag is .Some(d) {
+        let moved = chat_drag_copy(d)
+        chat_sel_keep(mut moved.anchor_lo, lo, false, chat.lines)
+        chat_sel_keep(mut moved.anchor_hi, hi, moved.unit != .Char, chat.lines)
+        w.vs.chat_drag = .Some(move moved)
+    }
+    let stops = own_stops(chat)
+    if w.stop is .Some(i) && (i >= stops.len() || i >= w.stops.len() || stops[i].url != w.stops[i].url || stops[i].fence != w.stops[i].fence) { w.stop = .None }
+    w.stops = move stops
+    w.laid = laid
+}
+
+/// The Copy of a code block where a chat window of this area draws it.
+priv fn own_copy_rect(fence: ChatCodeFence, area: ui.Rect, scroll: f32) -> ui.Rect {
+    chat_fence_copy_rect(fence, area.y, scroll).offset(chat_wash_w(area) - CHAT_WASH_W, 0.0)
+}
+
+/// The ring around what Return would open or copy.
+priv fn own_stop_ring(mut vs: LauncherViewState, chat: ChatState, stop: OwnStop, area: ui.Rect, scroll: f32) {
+    let ring = form_color(vs, .FocusRing)
+    let wide = std.num.max(ember_focus_w(vs.th.mode, vs.more_contrast), 2.0)
+    if stop.fence is .Some(idx) {
+        for fence in chat.fences {
+            if fence.idx == idx { view_box(mut vs, own_copy_rect(fence, area, scroll).inset(-2.0), area, 8.0, wide, ui.Color.clear(), ring) }
+        }
+        return
+    }
+    for i: u64 in 0..vs.chat_links.len() {
+        let r = vs.chat_links[i].rect
+        // The same room on both sides and a line below the underline. A full stop after the link lies over the ring.
+        if vs.chat_links[i].link == stop.link { view_box(mut vs, r.offset(-3.0, -0.5).with_w(r.w + 6.0).with_h(r.h + 2.0), area, 4.0, wide, ui.Color.clear(), ring) }
+    }
+}
+
+priv fn own_chat_view(mut vs: LauncherViewState, chat: ChatState, area: ui.Rect, scroll: f32, most: f32) needs { TextMeasure } {
+    vs.chat_links.clear()
+    vs.scrollbar_hits.clear()
+    let t = ChatClock { t_ns: vs.frame_ns, motion: false }
+    if chat.turns.is_empty() {
+        // Who answers, where the panel says it. The field below says what to do.
+        view_text(mut vs, area.offset(0.0, area.h * 0.47 - 10.0).with_h(20.0), area, "Ask ${agent_label(chat)}", size: TYPE_HEADLINE, weight: 2, align: 1, ink: .Title)
+        return
+    }
+    chat_emit_cards(mut vs, chat, area.y, area, scroll, t)
+    chat_emit_fences(mut vs, chat, area.y, area, scroll, t)
+    chat_emit_tables(mut vs, chat, area.y, area, scroll, t)
+    chat_emit_lines(mut vs, chat, area.y, area, scroll, t)
+    chat_emit_statuses(mut vs, chat, area.y, area, scroll, t)
+    if chat.phase is .Failed { chat_emit_error_card(mut vs, chat, area.y, area, scroll) }
+    if most > 0.0 {
+        let whole = area.h + most
+        view_emit_overlay_scrollbar(mut vs, area.right() - SCROLLBAR_X_INSET, area.y + 4.0, area.h - 8.0, scroll, most, area.h / whole, 1.0, area)
+    }
+    if vs.more_contrast && scroll > 0.5 {
+        // No fade with more contrast: a line says that the words go on under the title.
+        view_fill(mut vs, area.with_h(RULE_W), area, 0.0, form_color(vs, .Hairline))
+    }
+    if most > 0.0 && !vs.more_contrast {
+        // As in the panel, with less room: the next line shows its head above the field.
+        let ink = ScrollInk { boxes: true, ..scroll_ink(area, scroll, most, 6.0, 14.0) }
+        scroll_frame_ink(ink, mut vs.buffers)
+        scroll_icon_ink(ink, mut vs.icons)
+    }
+}
+
+priv const OWN_AX: u64 = 0x4b53_4f57_4e00_0000
+/// The links and the Copy of each code block, by their place in the transcript.
+priv const OWN_AX_STOP: u64 = OWN_AX + 0x1_0000
+
+/// Where a stop is drawn now; none when it is out of sight.
+priv fn own_stop_rect(w: OwnWindow, chat: ChatState, stop: OwnStop) -> Option<ui.Rect> {
+    let area = own_chat_area(w)
+    let top = area.y + CHAT_VP_PAD_TOP + stop.y - snap_scroll_y(w.scroll)
+    if top + stop.h <= area.y || top >= area.bottom() { return .None }
+    if stop.fence is .Some(idx) {
+        for fence in chat.fences { if fence.idx == idx { return .Some(own_copy_rect(fence, area, w.scroll)) } }
+        return .None
+    }
+    for i: u64 in 0..w.vs.chat_links.len() {
+        let r = w.vs.chat_links[i].rect
+        if w.vs.chat_links[i].link == stop.link { return .Some(r) }
+    }
+    .None
+}
+
+priv fn own_actions_rect(w: OwnWindow) -> ui.Rect {
+    ui.Rect.new(w.w - INSET_OUTER - 130.0, w.h - OWN_FOOT, 130.0, OWN_FOOT)
+}
+
+/// The first word of the chat window's footer, with its keys.
+priv fn own_hint_rect(w: OwnWindow) -> ui.Rect { ui.Rect.new(INSET_OUTER, w.h - OWN_FOOT, 160.0, OWN_FOOT) }
+
+/// What the first word of the footer says and does now: its keys as they are drawn, and the key it stands for.
+priv struct OwnHint {
+    label: str
+    keys: str = "↵"
+    key: u32 = KEY_RETURN
+    mods: u32 = 0
+}
+
+priv fn own_hint_now(w: OwnWindow, chat: ChatState, empty: bool) -> OwnHint {
+    if !(w.target is .Chat) { return OwnHint { label: "Save", keys: "⌘S", key: 's', mods: MOD_CMD } }
+    if w.stop is .Some(i) && i < w.stops.len() { return OwnHint { label: if w.stops[i].fence is .Some { "Copy code" } else { "Open link" } } }
+    // While it answers, Return sends nothing: the one key that does something is the one that stops it.
+    if ChatState.is_live(chat) { return OwnHint { label: "Stop", keys: "⌘.", key: '.', mods: MOD_CMD } }
+    if empty && chat.phase is .Failed && chat.turns.len() > 0 { return OwnHint { label: "Retry" } }
+    // With words in the field the one button that sends stays.
+    if empty && chat_sel_non_empty(chat.sel) { return OwnHint { label: "Copy selection", keys: "⌘C", key: 'c', mods: MOD_CMD } }
+    // With an empty field Return sends nothing after an answer, as in the panel. A new chat still says what it is for.
+    OwnHint { label: if empty && chat.turns.len() > 0 { "" } else { "Send" } }
+}
+
+/// Private document and transcript bytes never enter labels, values or announcements.
+priv fn own_access(mut w: OwnWindow, st: LauncherState, reopen: bool) {
+    w.vs.lit_nodes.clear()
+    if w.menu is .Some(selected) {
+        let box = own_menu_box(w)
+        w.vs.lit_nodes.push(LitElement { id: OWN_AX + 2, parent: 0, rect: box, role: .List, label: "Window Actions" })
+        for i: u64 in 0..3 {
+            let label = own_menu_label(i, w.top, reopen, st.platform.is_linux())
+            let row = own_menu_item(box, i).offset(-box.x, -box.y)
+            w.vs.lit_nodes.push(LitElement { id: OWN_AX + 3 + i, parent: OWN_AX + 2, rect: row, role: .ListItem, label,
+                selected: selected == i, position: (i + 1).to_u32(), count: 3 })
+        }
+    } else {
+        let field = own_field(w)
+        let button = own_actions_rect(w)
+        w.vs.lit_nodes.push(LitElement { id: OWN_AX, parent: 0, rect: field, role: .TextField,
+            label: if w.target is .Chat { "Message" } else { "Edit Note" }, actions_hint: true })
+        w.vs.lit_nodes.push(LitElement { id: OWN_AX + 1, parent: 0, rect: button, role: .Button, label: "Window Actions" })
+        if w.target is .Chat {
+            if !w.hint.is_empty() { w.vs.lit_nodes.push(LitElement { id: OWN_AX + 6, parent: 0, rect: own_hint_rect(w), role: .Button, label: w.hint.clone() }) }
+            for i: u64 in 0..w.stops.len() {
+                let rect = own_stop_rect(w, st.chat, w.stops[i]) ?? continue
+                w.vs.lit_nodes.push(LitElement { id: OWN_AX_STOP + i, parent: 0, rect, role: .Button, label: w.stops[i].name.clone(), selected: w.stop == .Some(i) })
+            }
+        }
+    }
+    if w.vs.lit_nodes != w.vs.lit_sent { lit_pack_access(mut w.vs, st) }
+}
+
+/// A word of the footer and its keys, as the panel's footer draws them, from the left line or to the right one.
+priv fn own_hint(mut vs: LauncherViewState, line: ui.Rect, clip: ui.Rect, label: str, keys: str, trailing: bool) needs { TextMeasure } {
+    let w = view_text_w(label, TYPE_LABEL, 0)
+    let keys_w: f32 = 0.0
+    for key in view_name_keycaps(vs.linux_keys, shortcut_keycap_labels(keys)) { keys_w += root_keycap_w(key) + (if keys_w > 0.0 { GAP_KEY } else { 0.0 }) }
+    let right = if trailing { line.right() } else { line.x + w + GAP_PART + keys_w }
+    let left = view_emit_root_keys(mut vs, right, line.y, keys, clip, LAYER_BASE)
+    view_text(mut vs, line.with_w(w + 4.0).offset(left - GAP_PART - w - line.x, 0.0), clip, label, size: TYPE_LABEL, ink: if trailing { .Quiet } else { .Title })
+}
+
+priv fn own_draw(mut w: OwnWindow, st: LauncherState, ed: ControlEditor, reopen: bool, now: u64) needs { TextMeasure } {
+    let full = ui.Rect.new(0.0, 0.0, w.w, w.h)
+    let chat = w.target is .Chat
+    let marking = !ed.ime.marked_line.is_empty()
+    let room = own_field(w).w - 2.0 * EDITOR_PAD_X - 2.0
+    let (shown, caret, marked): (str, ui.FieldSelection, ui.FieldSelection) = if !chat { ("", ed.selection, ui.FieldSelection {}) } else if marking {
+        let from = ed.selection.start()
+        let (all, end, _) = ti_replace_sel(ed.doc.text(), ed.selection.caret, ed.selection.anchor, ed.ime.marked_line)
+        (own_soft(all, room), ui.FieldSelection { anchor: from + ed.ime.clause.anchor, caret: from + ed.ime.clause.caret }, ui.FieldSelection { anchor: from, caret: end })
+    } else {
+        let text = note_editor_body(ed)
+        (own_soft(text, room), ed.selection, ui.FieldSelection {})
+    }
+    w.rows = if find_byte_at(shown, '\n', 0) is .Some { 2 } else { 1 }
+    let field = own_field(w)
+    let header = full.inset_xy(INSET_OUTER + EDITOR_PAD_X, 0.0).with_h(22.0).offset(0.0, (OWN_HEADER - 22.0) * 0.5)
+    let footer = header.with_h(20.0).offset(0.0, w.h - OWN_FOOT - header.y + 12.0)
+    let menu = own_menu_box(w)
+    w.vs.buffers.clear()
+    w.vs.icons.clear()
+    w.vs.text.clear()
+    w.vs.frame_ns = now
+    w.vs.linux_keys = !st.platform.is_macos()
+    w.vs.th = app_palette(st, false, glass_theme(st.panel.glass))
+    w.vs.more_contrast = launcher_more_contrast(st)
+    w.vs.ember_panel = st.panel.glass.preset is .Dusk
+    view_emit_ember_panel(mut w.vs, st.panel.glass, true, st.platform, full)
+    let heading = if chat { "Chat" } else { "Quick Note" }
+    view_text(mut w.vs, header, full, heading, size: TYPE_ROW, weight: 2, ink: .Title)
+    let status = if w.notice.len() > 0 { w.notice } else if chat && ChatState.needs_permission(st.chat) { "Review in the launcher" }
+        else if w.top { "On top" } else { "" }
+    let after = view_text_w(heading, TYPE_ROW, 2) + ROOT_GAP
+    view_text(mut w.vs, header.offset(after, 0.0).with_w(header.w - after), header, status, size: TYPE_LABEL, ink: .Quiet)
+    if chat {
+        let area = own_chat_area(w)
+        let limit = ChatState.max_scroll(st.chat, area.h - CHAT_VP_PAD_TOP)
+        w.limit = limit
+        w.scroll = if w.follow { limit } else { std.num.clamp(w.scroll, 0.0, limit) }
+        own_chat_view(mut w.vs, st.chat, area, w.scroll, limit)
+        if w.stop is .Some(i) && i < w.stops.len() { own_stop_ring(mut w.vs, st.chat, w.stops[i], area, w.scroll) }
+    }
+    let typing: State = if w.stop is .Some { .Rest } else { .Focus }
+    editor_page_shell(mut w.vs, field, full, typing)
+    if chat {
+        editor_rows_from(mut w.vs, field, full, shown, caret, marked, typing, .Prose, if marking { .None } else { w.first_line })
+    } else if w.first_line is .Some && !marking {
+        editor_rows_from(mut w.vs, field, full, ed.doc.text(), ed.selection, ui.FieldSelection {}, typing, .Prose, w.first_line)
+    } else { editor_inside(mut w.vs, field, full, ed, typing, .Prose) }
+    // Before the first question the page above says whom to ask.
+    if chat && shown.is_empty() && !st.chat.turns.is_empty() {
+        let line = form_hint_rect(field.inset_xy(EDITOR_PAD_X, EDITOR_PAD_Y).with_h(EDITOR_LINE_H), typing is .Focus)
+        form_placeholder(mut w.vs, line, full, "Ask a follow-up…", TYPE_ROW, 0, 0)
+    }
+    let hint = own_hint_now(w, st.chat, std.text.trim(ed.doc.text()).is_empty())
+    w.hint = hint.label.clone()
+    if !hint.label.is_empty() { own_hint(mut w.vs, footer, full, hint.label, hint.keys, false) }
+    own_hint(mut w.vs, footer, full, "Actions", "⌘K", true)
+    if w.menu is .Some(selected) {
+        view_emit_card_frame(mut w.vs, menu, full, panel_corner_radius(st.platform, st.panel.glass.backdrop))
+        for i: u64 in 0..3 {
+            let row = own_menu_item(menu, i)
+            if i == selected { view_emit_selection_surface_on(mut w.vs, st.panel.glass, row, POP_ROW_RADIUS, full, LAYER_OV) }
+            view_text(mut w.vs, row.inset_xy(PAD_INNER, 8.0), menu, own_menu_label(i, w.top, reopen, st.platform.is_linux()), size: TYPE_BODY, ink: .Text, align: RUN_OV)
+        }
+    }
+}

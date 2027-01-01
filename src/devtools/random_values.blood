@@ -1,0 +1,155 @@
+/// Typed random requests; parsing never draws entropy. Bounds also cap work per keystroke.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum DevToolRandomKind {
+    Uuid, Password(u64), Pin(u64), Coin, Range { lo: i64, hi: i64 }, Dice { count: u64, sides: u64 },
+    BadRange, BadDice, BadPassword, BadPin,
+}
+
+priv fn dt_random_kind(query: str) -> Option<DevToolRandomKind> {
+    dt_random_low(std.text.lower(std.text.trim(query)))
+}
+
+priv fn dt_random_low(low: str) -> Option<DevToolRandomKind> {
+    if low == "uuid" || low == "uuid4" || low == "guid" { return .Some(.Uuid) }
+    if low == "pw" || zh_password(low) || low == "password" || low == "genpass" || low == "new password" { return .Some(.Password(DT_PASSWORD_LEN)) }
+    if low == "pin" { return .Some(.Pin(6)) }
+    if low == "coin" || low == "flip a coin" || low == "flip coin" { return .Some(.Coin) }
+    if low == "dice" || low == "roll dice" { return .Some(.Dice { count: 1, sides: 6 }) }
+    if low.starts_with("password ") || low.starts_with("pw ") || low.starts_with("pin ") {
+        let space = find_sub_from(low, " ", 0) ?? return .None
+        let len = parse_u64(std.text.trim(low[space + 1..low.len()])) ?? 0
+        if low.starts_with("pin ") {
+            if len < 4 || len > 32 { return .Some(.BadPin) }
+            return .Some(.Pin(len))
+        }
+        if len < 8 || len > 128 { return .Some(.BadPassword) }
+        return .Some(.Password(len))
+    }
+    if low.starts_with("random ") {
+        let range = std.text.trim(low[7..low.len()])
+        let dash = find_sub_from(range, "-", 1) ?? return .Some(.BadRange)
+        let lo = (try std.num.parse_i64(std.text.trim(range[0..dash]))).ok() ?? return .Some(.BadRange)
+        let hi = (try std.num.parse_i64(std.text.trim(range[dash + 1..range.len()]))).ok() ?? return .Some(.BadRange)
+        if lo > hi || lo < -2147483648 || hi > 2147483647 { return .Some(.BadRange) }
+        return .Some(.Range { lo, hi })
+    }
+    if low.len() >= 3 && std.text.is_ascii_digit(low.byte(0)) {
+        let d = std.text.skip_bytes(low, 0, |b: u8| -> bool { std.text.is_ascii_digit(b) })
+        if d + 1 >= low.len() || low.byte(d) != 'd' { return .None }
+        let suffix = low[d + 1..low.len()]
+        if std.text.skip_bytes(suffix, 0, |b: u8| -> bool { std.text.is_ascii_digit(b) }) != suffix.len() { return .None }
+        let count = parse_u64(low[0..d]) ?? 0
+        let sides = parse_u64(suffix) ?? 0
+        if count == 0 || count > 100 || sides < 2 || sides > 1000000 { return .Some(.BadDice) }
+        return .Some(.Dice { count, sides })
+    }
+    .None
+}
+
+/// A uniform 32-bit word has an exact multiple of n outcomes below limit. Discard the rest.
+priv fn dt_draw(n: u64, count: u64) -> Option<u64> needs { std.sys.Random } {
+    let limit = (4_294_967_296 / n) * n
+    let size = (count + 16) * 4
+    let bytes = std.sys.Random.bytes(size) ?? return .None
+    if bytes.len() != size { return .None }
+    let total: u64 = 0
+    let accepted: u64 = 0
+    for i: u64 in 0..size / 4 {
+        let v: u64 = 0
+        for j: u64 in 0..4 { v = v * 256 + bytes[4 * i + j].to_u64() }
+        if v >= limit { continue }
+        total = total + v % n
+        accepted = accepted + 1
+        if accepted == count { return .Some(total) }
+    }
+    .None
+}
+
+priv fn dt_generate(kind: DevToolRandomKind) -> Option<str> needs { std.sys.Random } {
+    match kind {
+        .Uuid => dt_gen_uuid()
+        .Password(len) => dt_gen_secret(len, DT_PASSWORD_ALPHA)
+        .Pin(len) => dt_gen_secret(len, "0123456789")
+        .Coin => if (dt_draw(2, 1) ?? return .None) == 0 { .Some("Heads") } else { .Some("Tails") }
+        .Range { lo, hi } => {
+            let offset = dt_draw((hi - lo + 1).to_u64(), 1) ?? return .None
+            .Some("${lo + offset.to_i64()}")
+        }
+        .Dice { count, sides } => {
+            let total = count + (dt_draw(sides, count) ?? return .None)
+            .Some("$total")
+        }
+        .BadRange | .BadDice | .BadPassword | .BadPin => .None
+    }
+}
+
+priv fn dt_random_answer(kind: DevToolRandomKind, move val: str) -> DevToolAnswer {
+    let issue = match kind {
+        .BadRange => "Use a range from low to high, like random 1-100 (32-bit integers)"
+        .BadDice => "Roll 1–100 dice with 2–1,000,000 sides"
+        .BadPassword => "Choose a password length from 8 to 128"
+        .BadPin => "Choose a PIN length from 4 to 32"
+        _ => ""
+    }
+    if issue.len() > 0 || val.len() == 0 {
+        let title = if issue.len() > 0 { issue } else { "Secure randomness unavailable" }
+        return DevToolAnswer { title, category: "Random", subtitle: "", copy_text: "", symbol: "exclamationmark.triangle" }
+    }
+    match kind {
+        .Password(len) => DevToolAnswer { title: "$len-character password", subtitle: "Press Return to copy securely", copy_text: val, category: "Password", symbol: "lock.fill", sensitive: true }
+        .Pin(len) => DevToolAnswer { title: "$len-digit PIN", subtitle: "Press Return to copy securely", copy_text: val, category: "PIN", symbol: "lock.fill", sensitive: true }
+        .Uuid => DevToolAnswer { title: val.clone(), subtitle: "UUID v4 · press Enter to copy", copy_text: val, category: "UUID", symbol: "number.square" }
+        _ => {
+            let subtitle = match kind {
+                .Range { lo, hi } => "Random number from $lo to $hi"
+                .Dice { count, sides } => "Total of ${count}d$sides"
+                _ => "Coin flip"
+            }
+            DevToolAnswer { title: val.clone(), subtitle, copy_text: val, category: "Random", symbol: "shuffle" }
+        }
+    }
+}
+
+/// Failure is memoized too: redraws and equivalent edits must not retry a refused request.
+priv fn dt_sync_memo(mut memo: DevToolMemo, query: str) needs { std.sys.Random } {
+    let key = std.text.lower(std.text.trim(query))
+    if key == memo.query { return () }
+    if dt_random_low(key) is .Some(kind) {
+        memo.query = key
+        memo.value = dt_generate(kind) ?? ""
+    } else {
+        memo.query = ""
+        memo.value = ""
+    }
+}
+
+priv fn random_request_row(low: str, memo: DevToolMemo) -> Option<DisplayRow> {
+    let kind = dt_random_low(low) ?? return .None
+    let value = if memo.query == low { memo.value.clone() } else { "" }
+    let a = dt_random_answer(kind, move value)
+    let invalid = kind is .BadRange | .BadDice | .BadPassword | .BadPin
+    let key = if invalid { "random:invalid" } else { "random:again" }
+    .Some(row_inline(.Convert, a.title, a.category, a.copy_text, subtitle: a.subtitle, sf_symbol: a.symbol, sensitive: a.sensitive, uri_key: key))
+}
+
+priv fn random_can_repeat(row: DisplayRow) -> bool {
+    row.kind is .Convert && row.uri_key == "random:again"
+}
+
+priv fn random_again(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if !(st.mode is .Root) || st.selected >= root_visible_count(st) || !random_can_repeat(st.rows[st.selected]) { return () }
+    st.input.dt_memo = DevToolMemo {}
+    dt_sync_memo(mut st.input.dt_memo, st.query)
+    app_refresh_results(mut st, mut vs, host)
+    st.dirty = true
+}
+
+priv fn random_status(row: DisplayRow) -> bool {
+    row.kind is .Convert && row.uri_key.starts_with("random:") && row.copy_text.len() == 0
+}
+
+priv fn inline_status(row: DisplayRow) -> bool {
+    row.is_quote_status() || random_status(row)
+}

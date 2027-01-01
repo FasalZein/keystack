@@ -1,0 +1,85 @@
+/// The settings of an extension as the host keeps them: which values fit a field, and where each is stored.
+namespace plugin.host
+
+/// Host-managed preferences are separate from guest KV. Passwords only use the
+/// package secret store. Persist the selected candidate only after a successful edit.
+pub fn edit_setting(
+    grants: plugin.Grants, command: str, entry: plugin.SettingEntry,
+    mut preferences: PluginKv, mut secrets: PluginKv,
+) -> Result<u64, plugin.Error> {
+    if grants.features == plugin.FEATURE_LEVEL {
+        for spec in grants.settings {
+            if spec.command != command || spec.name != entry.id { continue }
+            let problem = setting_problem(spec, entry.value)
+            if !problem.is_empty() { return .Err(plugin.Error { kind: .InvalidInput, detail: problem }) }
+            let ops: Vec<plugin.StoreOp> = [plugin.StoreOp { key: setting_key(spec), value: .Some(std.bytes.of_str(entry.value)) }]
+            if spec.kind is .Password {
+                if !grants.secrets { return .Err(plugin.Error { kind: .Denied }) }
+                if !is_sited_password(spec) { return secrets.commit(ops, .None) }
+                // Value and sites in one commit: the old one stays until the new one is saved.
+                return secrets.commit(sited_ops(spec, entry.value), .None)
+            }
+            return preferences.commit(ops, .None)
+        }
+    }
+    .Err(plugin.Error { kind: .Denied })
+}
+
+/// Why this value cannot be kept for this setting, in words for the person; empty when it can.
+pub fn setting_problem(spec: plugin.InputSpec, value: str) -> str {
+    if !spec.accepts(value) { return "This setting cannot keep that value." }
+    if is_sited_password(spec) && value.len() < MIN_SITED_PASSWORD { return "This password must be at least 8 characters long." }
+    ""
+}
+
+pub fn setting_key(spec: plugin.InputSpec) -> str { "setting/${spec.command}/${spec.name}" }
+
+pub fn filter_key(spec: plugin.InputSpec) -> str { "filter/${spec.command}/${spec.name}" }
+
+/// Project only the applicable settings; reject corrupt data without logging values.
+pub fn settings_for(
+    grants: plugin.Grants, trigger: plugin.Trigger, preferences: PluginKv, secrets: PluginKv,
+) -> Result<Vec<plugin.SettingEntry>, str> {
+    // A command without a place reads the settings of its package; a placed one gets them in its input.
+    if grants.features != plugin.FEATURE_LEVEL && grants.places.is_empty() { return .Err("settings require features = 1") }
+    let scope = plugin.input_scope(trigger)
+    let entries: Vec<plugin.SettingEntry> = []
+    let total: u64 = 0
+    for spec in grants.settings {
+        if !spec.command.is_empty() && spec.command != scope { continue }
+        let secret = spec.kind is .Password
+        if secret && !grants.secrets { return .Err("password settings require secrets") }
+        if (secret && secrets.is_corrupt()) || (!secret && preferences.is_corrupt()) { return .Err("settings unavailable") }
+        if is_sited_password(spec) {
+            // The extension learns only whether the password is set, never its value.
+            let set = if sited_value(spec, secrets).is_some() { "set" } else { "" }
+            entries.push(plugin.SettingEntry { id: spec.name.clone(), value: set })
+            continue
+        }
+        let key = setting_key(spec)
+        let stored = if secret { secrets.get(key) } else { preferences.get(key) }
+        let value = match stored {
+            .Some(bytes) => try { std.text.from_utf8(bytes)? } catch {
+                std.Malformed { .. } => return .Err("invalid saved setting"),
+            },
+            .None => spec.initial.clone(),
+        }
+        if !spec.accepts(value) { return .Err("invalid saved setting") }
+        total += spec.name.len() + value.len()
+        if total > plugin.MAX_PAYLOAD_BYTES { return .Err("settings exceed payload limit") }
+        entries.push(plugin.SettingEntry { id: spec.name.clone(), value: move value })
+    }
+    for spec in grants.filters {
+        if spec.command != scope { continue }
+        // The launcher puts the choice here for this start only; it is never saved.
+        let chosen = match preferences.get(filter_key(spec)) { .Some(raw) => (try std.text.from_utf8(raw)).ok() ?? "", .None => "" }
+        entries.push(plugin.SettingEntry { id: spec.name.clone(), value: if spec.accepts(chosen) { chosen } else { spec.initial.clone() } })
+    }
+    .Ok(move entries)
+}
+
+pub fn settings_event(
+    grants: plugin.Grants, trigger: plugin.Trigger, preferences: PluginKv, secrets: PluginKv,
+) -> Result<plugin.Event, str> {
+    .Ok(.SettingsChanged { settings: settings_for(grants, trigger, preferences, secrets)? })
+}

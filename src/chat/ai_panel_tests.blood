@@ -1,0 +1,390 @@
+/// Drive the chat permission panel with the launcher's keyboard dispatch and scripted Http.Sim.
+namespace switchblade
+
+test "OpenCode only permits a fully displayed target and rechecks every pattern" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        for item in ["\"metadata\":{\"filePath\":\"notes.txt\"}", "\"url\":\"https://example.org/notes.txt\"", "\"directory\":\"notes.txt\"", "\"patterns\":[\"src/*\",\"notes.txt\"]", "\"metadata\":{}"] {
+            let raw = "[{\"id\":\"per_demo\",\"sessionID\":\"ses_demo\",\"action\":\"edit\",$item}]"
+            let .Some(perms) = oc_parse_perms(raw) else { assert false; return }
+            assert perms.len() == 1
+            for changed in [true, false] {
+                HttpSimControl.reset()
+                let vs = LauncherViewState.new()
+                let st = oct_launcher()
+                st.mode = ViewMode.Chat
+                st.live.oc_sessions = []
+                ChatState.adopt(mut st.chat, "ses_demo", "Demo", "")
+                let out: Vec<OcEffect> = []
+                occ_emit(mut st.live.http.oc, mut out, 0, OcEvent.LiveStatus { live: OcLiveStatus {
+                    id: "ses_demo", status: OcStatus.Permission, perm_id: "per_demo", perm_action: "edit", question: perms[0].question.clone(),
+                } })
+                let events = oc_net_drain(mut st.live.http.oc)
+                app_apply_opencode_ready(mut st, HostHandle { raw: 1 }, events, 10)
+                render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, 11)
+                let labels = bytes_into_str(vs.text)
+                let missing = !item.contains("notes.txt")
+                assert labels.contains("notes.txt") == !missing
+                assert labels.contains("Only Deny is available") == missing
+                let snap = build_ui_snapshot(st, vs)
+                assert snap.audit_warnings.len() == 0
+                assert snap_find(snap, "ai:choice:1") is .Some(once) && once.disabled == missing
+                assert snap_find(snap, "ai:choice:2") is .Some(always) && always.disabled == missing
+                ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, 600_000_020)
+                if missing {
+                    ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_SHIFT, 600_000_021)
+                    assert HttpSimControl.requests().len() == 0
+                    ai_test_key(mut st, mut vs, KEY_RETURN, 0, 600_000_022)
+                }
+                let gets = HttpSimControl.requests()
+                assert gets.len() == 1
+                let response = std.text.replace(raw, "notes.txt", if changed { "other.txt" } else { "notes.txt" })
+                HttpSimControl.push_event(sim_http_resp(gets[0].req_id, 200, response, 0), false)
+                app_http_on_ready(mut st, mut vs, HostHandle { raw: 1 }, 600_000_025)
+                assert (HttpSimControl.requests().any(|r: HttpSimRequest| -> bool { r.method == "POST" })) == (missing || !changed)
+            }
+        }
+    } }
+}
+
+test "Ask AI never approves an unbound request by looking up the next permission" {
+    let s = OcNetState {}
+    let out = oc_net_reply_permission(mut s, "ses_demo", "", "always", OcEnv {})
+    assert out.len() == 0
+}
+
+priv const AI_PENDING_BODY: str = "[{\"id\":\"per_demo\",\"sessionID\":\"ses_demo\",\"action\":\"Ports\",\"command\":\"stop 123\"}]"
+
+priv fn ai_test_ask(mut s: OcNetState) {
+    let out: Vec<OcEffect> = []
+    occ_emit(mut s, mut out, 0, OcEvent.LiveStatus { live: OcLiveStatus {
+        id: "ses_demo", status: OcStatus.Permission, perm_id: "per_demo", perm_action: "Ports",
+        question: AiQuestion { id: "per_demo", command: "stop 123" },
+    } })
+}
+
+test "Ask AI never transfers Always to a different tool, request, session or wildcard" {
+    provide { std.sys.Host } {
+        for fault in 0..10 {
+            let s = OcNetState { last_now_ns: 10 }
+            let env = OcEnv {}
+            ai_test_ask(mut s)
+            let eff = oc_net_reply_permission(mut s, "ses_demo", "per_demo", "always", env)
+            let (op, spec, _) = oct_send(eff, "/ses_demo/permission")
+            assert spec.method == "GET"
+            assert oc_net_reply_permission(mut s, "ses_demo", "per_demo", "once", env).len() == 0
+            let body = match fault {
+                0 => std.text.replace(AI_PENDING_BODY, "Ports", "Files")
+                1 => std.text.replace(AI_PENDING_BODY, "per_demo", "per_other")
+                2 => std.text.replace(AI_PENDING_BODY, "ses_demo", "ses_other")
+                3 => "[]"
+                4 => std.text.replace(AI_PENDING_BODY, "Ports", "*")
+                _ => AI_PENDING_BODY
+            }
+            if fault == 5 || fault == 6 {
+                let out: Vec<OcEffect> = []
+                occ_emit(mut s, mut out, 0, OcEvent.LiveStatus { live: OcLiveStatus { id: "ses_demo", status: OcStatus.Busy } })
+                if fault == 6 { ai_test_ask(mut s) }
+            }
+            if fault == 7 { let _ = oc_net_interrupt(mut s, "ses_demo", env) }
+            let now = if fault == 8 { ACP_PERMISSION_TIMEOUT_NS + 10 } else { 20 }
+            let reply = oc_net_on_http(mut s, op, oct_resp(op, 200, body, ""), env, now)
+            if fault == 9 {
+                let (_, post, answer) = oct_send(reply, "/ses_demo/permission/per_demo/reply")
+                assert post.method == "POST" && answer == "{\"decision\":\"always\"}"
+            } else { assert oct_count_sends(reply, "POST", "/reply") == 0 }
+            assert oc_net_reply_permission(mut s, "ses_demo", "per_demo", "always", env).len() == 0
+        }
+    }
+}
+
+priv fn ai_test_key(mut st: LauncherState, mut vs: LauncherViewState, key: u32, mods: u32, now: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let ev = ui.HostEvent { kind: 7, mods, a: key.to_i32(), t_ns: now, ..host_event_zero() }
+    app_dispatch_event(mut st, mut vs, HostHandle { raw: 1 }, ev, now)
+}
+
+priv fn ai_test_waiting() -> LauncherState needs { AppServices, std.sys.Clock } {
+    let st = oct_launcher()
+    st.mode = ViewMode.Chat
+    st.live.oc_sessions = []
+    ChatState.adopt(mut st.chat, "ses_demo", "Demo", "")
+    st.live.http.oc.last_now_ns = 10
+    ai_test_ask(mut st.live.http.oc)
+    let events = oc_net_drain(mut st.live.http.oc)
+    app_apply_opencode_ready(mut st, HostHandle { raw: 1 }, events, 10)
+    st
+}
+
+test "Ask AI keyboard decisions reach the exact scripted endpoint once across platforms" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let vs = LauncherViewState.new()
+        let platforms: Vec<Platform> = [.MacOS, .Windows, .Linux]
+        let answers: Vec<str> = ["reject", "once", "always"]
+        for platform in platforms {
+            for i in 0..answers.len() {
+                HttpSimControl.reset()
+                let st = ai_test_waiting()
+                st.platform = platform
+                render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, 11)
+                assert ai_panel(st.chat) == AiPanel.Permission
+                let mods = if i == 0 { 0 } else if i == 1 { MOD_CMD } else { MOD_CMD | MOD_SHIFT }
+                ai_test_key(mut st, mut vs, KEY_RETURN, mods, 600_000_020)
+                ai_test_key(mut st, mut vs, KEY_RETURN, mods | MOD_REPEAT, 600_000_021)
+                let gets = HttpSimControl.requests()
+                assert gets.len() == 1 && gets[0].method == "GET"
+                HttpSimControl.push_event(sim_http_resp(gets[0].req_id, 200, AI_PENDING_BODY, 0), false)
+                app_http_on_ready(mut st, mut vs, HostHandle { raw: 1 }, 600_000_025)
+                let posts = HttpSimControl.requests()
+                assert posts.len() == 2 && posts[1].method == "POST"
+                assert posts[1].url.ends_with("/api/session/ses_demo/permission/per_demo/reply")
+                assert st.live.http.oc.inflight.len() == 1
+                assert st.live.http.oc.inflight[0].body_text == "{\"decision\":${jstr(answers[i])}}"
+                assert ChatState.needs_permission(st.chat)
+                HttpSimControl.push_event(sim_http_resp(posts[1].req_id, 200, "{}", 0), false)
+                app_http_on_ready(mut st, mut vs, HostHandle { raw: 1 }, 600_000_030)
+                assert !ChatState.needs_permission(st.chat)
+            }
+        }
+    } }
+}
+
+test "Ask AI escape keeps a request; timeout or an external answer precludes approval" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 1 }
+        let st = ai_test_waiting()
+        ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD | MOD_ALT, 11)
+        ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 12)
+        assert st.mode is ViewMode.Root && st.chat.pending_perm_id == "per_demo"
+        app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+        ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, ACP_PERMISSION_TIMEOUT_NS + 10)
+        assert HttpSimControl.requests().len() == 0
+        let other = ai_test_waiting()
+        let out: Vec<OcEffect> = []
+        occ_emit(mut other.live.http.oc, mut out, 0, OcEvent.LiveStatus { live: OcLiveStatus { id: "ses_demo", status: OcStatus.Busy } })
+        let events = oc_net_drain(mut other.live.http.oc)
+        app_apply_opencode_ready(mut other, host, events, 101)
+        ai_test_key(mut other, mut vs, KEY_RETURN, MOD_CMD | MOD_SHIFT, 102)
+        assert HttpSimControl.requests().len() == 0
+    } }
+}
+
+test "Ask AI offline recovery keeps the prompt and exposes model and server settings" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        st.chat.server.conn = OcConnState.OfflineInstalled
+        app_set_query_plain(mut st, "Why is port 5173 busy?")
+        ai_test_key(mut st, mut vs, KEY_RETURN, 0, 15)
+        assert st.live.http.oc_pending_start && st.query == "Why is port 5173 busy?"
+        ai_test_key(mut st, mut vs, 'm', MOD_CMD, 20)
+        assert st.chat.picker.open
+        ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 25)
+        ai_test_key(mut st, mut vs, ',', MOD_CMD, 30)
+        assert st.mode is ViewMode.Settings && st.panel.settings.tab == settings_effective_tab(SettingRow.OpenCodeUrl.section(), st.platform)
+    }
+}
+
+test "Ask AI working can stop at the keyboard" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        let _ = ChatState.begin_turn(mut st.chat, "Explain this", 5)
+        ai_test_key(mut st, mut vs, '.', MOD_CMD, 15)
+        assert !ChatState.is_live(st.chat)
+    }
+}
+
+test "Esc stops the first answer and a follow-up, an open list closes before that, and the next Esc goes back" {
+    provide { std.sys.Host, AppTest } {
+        for earlier in [0u64, 1] {
+            let st = oct_launcher()
+            let vs = LauncherViewState.new()
+            st.mode = ViewMode.Chat
+            if earlier == 1 {
+                let _ = ChatState.begin_turn(mut st.chat, "First", 1)
+                let _ = ChatState.apply_batch(mut st.chat, [OcEvent.TextDelta { msg_id: "one", ordinal: 0, text: "Yes." }, OcEvent.Idle], 2)
+            }
+            let _ = ChatState.begin_turn(mut st.chat, "Explain this", 5)
+            let _ = ChatState.apply_event(mut st.chat, OcEvent.TextDelta { msg_id: "two", ordinal: 0, text: "So far" }, 6)
+            ai_test_key(mut st, mut vs, 'm', MOD_CMD, 10)
+            assert st.chat.picker.open
+            ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 11)
+            assert !st.chat.picker.open && ChatState.is_live(st.chat)
+            ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 12)
+            assert !ChatState.is_live(st.chat) && st.mode is .Chat
+            assert st.chat.turns[earlier].raw_md == "So far" && st.chat.turns[earlier].status.note == "Stopped"
+            ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 13)
+            assert st.mode is .Root
+        }
+    }
+}
+
+test "the page of a short first answer stays where it is when tools come, text comes and it ends" {
+    provide { TextMeasure.Proportional } {
+        // A question of the assistant comes: question, status line and answer keep their places.
+        let asks = oct_launcher()
+        asks.mode = ViewMode.Chat
+        ai_demo_seed(mut asks, "ai-permission")
+        let places: Vec<ui.Rect> = []
+        for asked in [true, false] {
+            if !asked { asks.chat.pending_perm_id = ""; asks.chat.adopted_status = .Busy }
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, asks, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS + 9_000_000_000)
+            for words in ["Why is port 5173 busy? Free it if nothing needs it.", "vite"] {
+                let .Some(r) = vt_find_run(vs, words) else { assert false; return }
+                places.push(vt_rect(r.rect))
+            }
+        }
+        assert places[0] == places[2] && places[1] == places[3]
+        let st = oct_launcher()
+        st.mode = ViewMode.Chat
+        st.chat.server.conn = OcConnState.Connected
+        let _ = ChatState.begin_turn(mut st.chat, "What is left?", SNAP_T0_NS)
+        let asked: Vec<ui.Rect> = []
+        let answered: Vec<ui.Rect> = []
+        for step in 0..4 {
+            if step == 1 { let _ = ChatState.apply_event(mut st.chat, OcEvent.Tool { state: .Running, call_id: "a", name: "read" }, SNAP_T0_NS + 1) }
+            if step == 2 { let _ = ChatState.apply_event(mut st.chat, OcEvent.TextDelta { msg_id: "m", ordinal: 0, text: "Two points." }, SNAP_T0_NS + 2) }
+            if step == 3 { let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, SNAP_T0_NS + 3) }
+            chat_relayout(mut st.chat)
+            let vs = LauncherViewState.new()
+            render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS + 9_000_000_000)
+            let .Some(q) = vt_find_run(vs, "What is left?") else { assert false; return }
+            asked.push(vt_rect(q.rect))
+            if vt_find_run(vs, "Two points.") is .Some(a) { answered.push(vt_rect(a.rect)) }
+        }
+        assert asked.len() == 4 && answered.len() == 2 && answered[0] == answered[1]
+        for r in asked { assert r == asked[0] }
+    }
+}
+
+test "a screen reader hears each state of an answer once, and never what stands in it" {
+    let chat = ChatState.new(1)
+    assert chat_say(mut chat) == ""
+    for how in ["Answer ready", "Answer failed", "Answer stopped"] {
+        let _ = ChatState.begin_turn(mut chat, "A private question", 10)
+        assert chat_say(mut chat) == "Working" && chat_say(mut chat) == ""
+        let _ = ChatState.apply_event(mut chat, OcEvent.Tool { state: .Running, call_id: "t", name: "read /private/path" }, 20)
+        let _ = ChatState.apply_event(mut chat, OcEvent.TextDelta { msg_id: how.clone(), ordinal: 0, text: "A private answer" }, 30)
+        assert chat_say(mut chat) == ""
+        if how == "Answer ready" { let _ = ChatState.apply_event(mut chat, OcEvent.Idle, 40) }
+        else if how == "Answer failed" { let _ = ChatState.apply_event(mut chat, OcEvent.Error { code: 500, msg: "private" }, 40) }
+        else { ChatState.interrupt(mut chat, 40) }
+        assert chat_say(mut chat) == how && chat_say(mut chat) == ""
+    }
+    let _ = ChatState.begin_turn(mut chat, "Again", 50)
+    assert chat_say(mut chat) == "Working"
+    chat.pending_perm_id = "per_demo"
+    assert chat_say(mut chat) == "Needs your OK" && chat_say(mut chat) == ""
+    chat.pending_perm_id = ""
+    assert chat_say(mut chat) == "Working"
+    // A saved chat that is opened again is no news.
+    let old = ChatState.demo()
+    assert chat_say(mut old) == ""
+}
+
+test "Ask AI native panel layouts and fixture keys" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        for mode in ["ai-permission", "ai-working", "ai-offline", "ai-demo", "ai-empty", "ai-one", "ai-huge", "ai-disabled", "ai-review", "ai-worst"] {
+            ai_demo_seed(mut st, mode)
+            let snap = snap_render(mut st, ViewMode.Chat)
+            assert snap.audit_warnings.len() == 0
+            if mode == "ai-working" { assert ai_panel(st.chat) == AiPanel.Transcript && snap_find(snap, "chat:status") is .Some(el) && el.label == "Working"; continue }
+            assert (snap_find(snap, "ai:model") is .Some) == (mode == "ai-offline")
+            if mode != "ai-review" { assert snap_find(snap, "ai:choice:0") is .Some }
+        }
+        ai_test_key(mut st, mut vs, '1', MOD_CMD, 2_000_000_000)
+        assert st.chat.panel_fixture == "ai-demo" && st.chat.tools.len() == 2
+        ai_test_key(mut st, mut vs, '5', MOD_CMD, 2_100_000_000)
+        assert st.chat.tools.len() == 1000
+    }
+}
+
+test "Ask AI pointer cannot allow a newly arrived request or hit Allow in the Stop slot" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let vs = LauncherViewState.new()
+        let st = ai_test_waiting()
+        let now: u64 = 10_000_000_000
+        render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, now)
+        let host = HostHandle { raw: 1 }
+        let y = ai_row_rect(vs.ai_review, .Permission, 1).y + 20.0
+        assert ai_panel_click(mut st, mut vs, host, 108.0, y, now + 1)
+        assert HttpSimControl.requests().len() == 0
+        let .Some(stop) = vs.footer_hits.find(|h: FooterHit| -> bool { h.label == "Stop" }) else { assert false; return }
+        assert !hit_test_rect(stop.rect, 0.0, 108.0, y) && hit_test_footer_hint(vs, stop.rect.x + 20.0, ROOT_CAP_Y + 10.0) == Option<str>.Some("Stop")
+        assert ai_panel_click(mut st, mut vs, host, 108.0, y, now + 550_000_000)
+        assert HttpSimControl.requests().len() == 1
+    } }
+}
+
+test "Ask AI counts the tools above a question and never writes their names out" {
+    provide { TextMeasure.Proportional } {
+        let st = oct_launcher()
+        st.mode = ViewMode.Chat
+        ai_demo_seed(mut st, "ai-huge")
+        let vs = LauncherViewState.new()
+        render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, SNAP_T0_NS)
+        let labels = bytes_into_str(vs.text)
+        assert !labels.contains("Looked up process") && labels.contains("Waiting") && st.chat.turns[0].status.tally[0].n == 1000
+    }
+}
+
+test "Ask AI full answer, unavailable command and screen-reader names on a PC" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        let vs = LauncherViewState.new()
+        st.mode = ViewMode.Chat
+        st.platform = Platform.Linux
+        ai_demo_seed(mut st, "ai-wrap")
+        let lines = ai_command_lines(st.chat.question.command)
+        assert lines.len() == 2 && lines[1].starts_with("preview/") && "${lines[0]}${lines[1]}" == st.chat.question.command
+        let snap = snap_render(mut st, .Chat)
+        assert snap_find(snap, "ai:choice:2") is .Some(btn) && btn.shortcut == "Ctrl+Shift+Enter" && !btn.disabled
+        assert snap_find(snap, "ai:question") is .Some(info) && info.label.contains("--process-id 48213")
+        assert snap_find(snap, "ai:footer:Read full answer") is .Some
+        ai_test_key(mut st, mut vs, 'y', MOD_CMD, 2_000_000_000)
+        assert st.chat.review_answer
+        ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, 2_010_000_000)
+        assert st.chat.pending_perm_id == "per_preview"
+        ai_test_key(mut st, mut vs, KEY_ESCAPE, 0, 2_050_000_000)
+        assert !st.chat.review_answer && st.chat.pending_perm_id == "per_preview"
+        ai_demo_seed(mut st, "ai-disabled")
+        render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, 1_000_000_000)
+        ai_test_key(mut st, mut vs, KEY_RETURN, MOD_CMD, 2_060_000_000)
+        assert st.chat.pending_perm_id == "per_preview"
+        let disabled = snap_render(mut st, .Chat)
+        assert snap_find(disabled, "ai:question") is .Some(q) && q.label.contains("stop vite on port 5173")
+        assert snap_find(disabled, "ai:choice:1") is .Some(btn) && btn.label.contains("unavailable")
+        assert snap_find(disabled, "ai:choice:1") is .Some(deny) && deny.disabled && !deny.selected
+        ai_test_key(mut st, mut vs, KEY_RETURN, 0, 2_080_000_000)
+        assert st.chat.pending_perm_id == ""
+    }
+}
+
+test "Ask AI rechecks command identity across the permission lookup" {
+    provide { std.sys.Host } {
+        let s = OcNetState { last_now_ns: 12 }
+        let env = OcEnv {}
+        let out: Vec<OcEffect> = []
+        let live = OcLiveStatus { id: "ses_demo", status: OcStatus.Permission, perm_id: "per_demo", perm_action: "Ports", question: AiQuestion { id: "per_demo", command: "stop 123" } }
+        occ_emit(mut s, mut out, 0, OcEvent.LiveStatus { live })
+        let lookup = oc_net_reply_permission(mut s, "ses_demo", "per_demo", "always", env)
+        let (id, _, _) = oct_send(lookup, "/permission")
+        let raw = "[{\"action\":\"Ports\",\"id\":\"per_demo\",\"command\":\"stop 321\"}]"
+        let response = oc_net_on_http(mut s, id, oct_resp(id, 200, raw, ""), env, 30)
+        assert oct_count_sends(response, "POST", "/reply") == 0
+    }
+}
+
+test "the offline assistant panel says what to do without naming ports" {
+    let local = ai_offline_explanation("http://127.0.0.1:4096")
+    assert local == "Start OpenCode on this Mac, then retry." && !local.contains("127.0.0.1")
+    assert ai_offline_explanation("").contains("Start OpenCode")
+    assert ai_offline_explanation("https://oc.example.org").contains("server address")
+    assert AI_OFFLINE_TITLE == "The assistant isn’t running"
+}

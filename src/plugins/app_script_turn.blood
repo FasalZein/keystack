@@ -1,0 +1,408 @@
+/// Foreground scripts reuse plugin chrome, command routing, approvals, storage and HTTP.
+/// The scoped task owns the process and its pipes. The frame pump owns every side effect.
+namespace switchblade
+
+/// Shareable: program_native.c keeps its cache per thread and folder_native.c keeps none.
+pub shareable extern service ScriptImage {
+    fn directory(mut buf: [u8]) -> u64 = "ks_script_dir"
+    fn read_image(path: [u8], program: u64, mut data: [u8], mut key: [u8], mut digest: [u8]) -> u64 = "ks_image_read"
+    fn remember(key: [u8], digest: [u8]) -> u64 = "ks_image_remember"
+    fn folder_open(path: [u8], trusted: u64, folder: u64, mut real: [u8]) -> i64 = "folder_native_open"
+    fn folder_read(handle: i64, mut out: [u8]) -> i64 = "folder_native_read"
+    fn folder_list(handle: i64, most: u64, mut out: [u8]) -> i64 = "folder_native_list"
+    fn folder_put(handle: i64, name: [u8], data: [u8], replace: u64) -> i64 = "folder_native_put"
+    fn folder_kind(path: [u8]) -> i64 = "folder_native_kind"
+    fn folder_far(path: [u8]) -> i64 = "folder_native_far"
+    fn folder_close(handle: i64) = "folder_native_close"
+    fn app_pin(path: [u8], mut out: [u8]) -> u64 = "ks_app_pin"
+    fn app_run(job: u64, argv: [u8], text: [u8], limit_ms: u64, mut out: [u8]) -> i64 = "ks_app_run"
+    fn app_stop(job: u64) = "ks_app_stop"
+    fn talk_send(host: u64, req: u64, screen: u64, all_ms: u64, address: [u8], certificate: [u8], steps: [u8]) -> u64 = "talk_native_send"
+    fn talk_close(req: u64, screen: u64) -> u64 = "talk_native_close"
+    fn talk_drain(host: u64, mut out: [u8]) -> u64 = "talk_native_drain"
+    fn talk_clean(req: u64, pieces: [u8]) -> u64 = "talk_native_clean"
+}
+
+priv fn script_worker() -> str needs { ScriptImage } {
+    let buf = Vec.zeroed_u8(32_768)
+    let n = ScriptImage.directory(mut buf)
+    if n == 0 || n > buf.len() { return "" }
+    buf.truncate(n)
+    let dir = std.text.from_utf8(buf) ?? return ""
+    if std.os.windows() { "${dir}keystack-js.exe" } else { "${dir}keystack-js" }
+}
+
+priv enum ScriptTurn {
+    Off
+    Idle
+    Queued(plugin.Event)
+    Running
+    Reply(plugin.Event)
+    QueuedReply { input: plugin.Event, reply: plugin.Event }
+}
+
+priv enum ScriptStep { Open, Close, Event(plugin.Event), Begin, Continue, Resume, Finish }
+
+/// One pending input, replaced by newer input. A response can never replace a queued key.
+priv fn script_step(mut ps: PluginState, step: ScriptStep) {
+    match step {
+        .Close => ps.script = .Off
+        .Open => ps.script = .Queued(.Query { text: ps.last_arg.clone(), composing: false })
+        .Event(event) => {
+            if ps.script is .Off { return () }
+            let session = ext_raycast(ps.wasm_path)
+            if event is .HttpDone { .. } | .Answered { .. } {
+                if ps.script is .Running { ps.script = .Reply(event.clone()) }
+                else if session && ps.script is .Queued(input) { ps.script = .QueuedReply { input: input.clone(), reply: event.clone() } }
+            } else if (event is .Query | .Action | .Answer | .Submit | .Back | .Refresh | .Launch) || (session && event is .FieldChange { .. }) {
+                if session && ps.script is .Reply(reply) | .QueuedReply { reply, .. } {
+                    ps.script = .QueuedReply { input: event.clone(), reply: reply.clone() }
+                } else { ps.script = .Queued(event.clone()) }
+            }
+        }
+        .Begin => {
+            if ps.script is .Queued(_) { ps.script = .Running }
+            else if ps.script is .QueuedReply { reply, .. } { ps.script = .Reply(reply.clone()) }
+        }
+        .Continue => if ps.script is .Idle { ps.script = .Running }
+        .Resume => if ps.script is .Reply(_) { ps.script = .Running }
+        .Finish => if ps.script is .Running | .Reply(_) { ps.script = .Idle }
+    }
+}
+
+priv fn script_active(ps: PluginState) -> bool { !(ps.script is .Off) }
+
+priv fn plugin_needs_confirmation(grants: plugin.Grants) -> bool {
+    grants.allows(.Program) || grants.allows(.Apps) || grants.allows(.StartCommand) || grants.allows(.AskAi) || grants.allows(.SnippetsAdd)
+        || grants.folders.any(|f: plugin.FolderGrant| -> bool { f.may is .Change })
+}
+
+priv fn script_open(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, meta: PluginLaunchMeta,
+    bytes: [u8], ctx: plugin.InitContext, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let auth = plugin_issue_authority(st, st.live.plugin.instance_id, bytes, meta.grants, ctx)
+    if !(auth is .Some(a) && a.pack.wasm_path == meta.wasm_path) || ext_script_source(bytes) is .None {
+        app_plugin_fail_launch(mut st, mut vs, host, meta, "Review this version with keystack ext approve ${meta.slug}", now_ns)
+        return ()
+    }
+    st.live.plugin.authority = move auth
+    if !meta.no_view {
+        if !(st.mode is .Plugin) { app_enter_mode(mut st, mut vs, host, .Plugin) }
+        else { app_set_query_plain(mut st, ""); st.selected = 0; st.scroll_y = 0.0 }
+    }
+    script_step(mut st.live.plugin, .Open)
+    if ext_raycast(meta.wasm_path) {
+        let event = ray_launch(st, meta)
+        script_step(mut st.live.plugin, .Event(move event))
+    }
+    st.dirty = true
+}
+
+/// Never execute a replacement as a probe. Publish the validated registry entry, then
+/// require its own review. A second reload after approval restarts the visible command.
+priv fn script_reload(mut st: LauncherState, host: HostHandle, index: u64, local: ExtRegistry) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    let pack = local.packs[0]
+    let id = pack.slug
+    let review = ext_approval_review(st.home, pack) ?? return .Err("Invalid script. Kept the previous extension.")
+    if local.items.len() != 1 { return .Err("Missing script entry point. Kept the previous extension.") }
+    let cmd = local.items[0]
+    let .Script { command } = cmd.exec else { return .Err("Invalid script target") }
+    let active = st.live.plugin.slug == id && st.mode is .Plugin && st.visible
+    let next = st.catalog.exts.clone()
+    plugin_replace_pack(mut next, index, local)
+    plugin_drop_providers(mut st, host, id)
+    app_replace_extensions(mut st, host, move next)
+    if st.live.plugin.slug == id { app_plugin_close(mut st, host) }
+    if active {
+        let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin = PluginState { slug: id.clone(), command: command.clone(), instance_id, title: cmd.title.clone(),
+            version: pack.version.clone(), wasm_path: pack.wasm_path.clone(), grants: pack.wasm_grants.clone(), symbol: cmd.symbol.clone(),
+            tint: cmd.tint, last_arg: st.query.clone(), last_query: st.query.clone() }
+        if review.approved && ext_raycast(pack.wasm_path) {
+            st.live.plugin.error_msg = "Extension changed. Open the command again."
+        } else if review.approved && OverrideStore.ext_allows(st.overrides, "ext:$id/$command") {
+            st.live.plugin.authority = .Some(PluginAuthority { pack: pack.clone(), review: review.clone(), command: command.clone(), instance_id, inline: false })
+            script_step(mut st.live.plugin, .Open)
+        } else { st.live.plugin.error_msg = "Review this version with keystack ext approve $id" }
+    }
+    if st.input.active_arg is .Some(.Ext { .. }) { app_clear_staged_root_args(mut st) }
+    app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+    st.dirty = true
+    if review.approved { .Ok("Reloaded $id") } else { .Ok("Review this version with keystack ext approve $id") }
+}
+
+priv fn script_approved(st: LauncherState, auth: PluginAuthority) -> bool needs { Extensions } {
+    if !st.is_live() || !OverrideStore.ext_allows(st.overrides, "ext:${auth.pack.slug}/${auth.command}") { return false }
+    plugin_snapshot_current(st.home, auth)
+}
+
+/// `script_approved` at a gate of a running script. A refusal is counted: the extension may not go on.
+priv fn script_refused(mut st: LauncherState, auth: PluginAuthority) -> bool needs { Extensions, std.sys.Clock } {
+    if script_approved(st, auth) { return false }
+    plugin_used_refused(mut st, auth.pack.slug, plugin.host.USE_START)
+    true
+}
+
+priv const SCRIPT_RECIPE_WAIT_NS: u64 = 120_000_000
+
+priv fn script_current(st: LauncherState, id: u64) -> bool {
+    st.visible && !st.should_quit && (st.mode is .Plugin || st.live.plugin.no_view) && st.live.plugin.instance_id == id
+        && (st.live.plugin.script is .Running | .Reply(_))
+}
+
+priv fn script_empty_outcome() -> plugin.host.TurnOutcome { plugin.host.TurnOutcome { dirty: false, effects: [], pending_events: [] } }
+
+priv fn script_dispatch(mut st: LauncherState, host: HostHandle, run: JsRun, mut broker: JsBroker, auth: PluginAuthority,
+    mut out: plugin.host.TurnOutcome, gesture: bool, mut spent: PluginMessages) -> PluginSaved needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let input = plugin_make_turn(st, host, now)
+    input.command_scope = auth.command.clone()
+    // What the run asked of folders so far: a script gets the limits of one turn for all its calls.
+    let mailbox = std.sync.Shared.new_mutex<PluginMessages>(spent.clone())
+    defer std.sync.Shared.release_mutex<PluginMessages>(move mailbox)
+    let slug = auth.pack.slug
+    provide { ScriptPersistence(st.home, plugin_manifest(st, slug), slug, ext_raycast(auth.pack.wasm_path)), TurnMailbox(mailbox), LauncherBroker(st.home, host, st.overrides.parts, auth, gesture, false) } {
+        let ok = js_dispatch_connected(run, mut broker, input, mut out, gesture)
+        // Counted now: the turn can still end early below.
+        plugin_used_turn(mut st, slug, out.used)
+        out.used = []
+        let asked = PluginMailbox.take()
+        spent = PluginMessages { folder_calls: asked.folder_calls, folder_listed: asked.folder_listed, app_calls: asked.app_calls }
+        PluginMailbox.put(asked)
+        plugin_apply_messages(mut st, host, auth.instance_id, ok, mut out.effects)
+    }
+    script_settle(mut st, host, mut broker, auth, mut out)
+}
+
+/// Saves what the script changed, and only then carries out what it asked for and says. .Busy: a lock is taken. Its changes
+/// wait with the other saves of the app then, for the installation the script came from, and script_landed goes on.
+priv fn script_settle(mut st: LauncherState, host: HostHandle, mut broker: JsBroker, auth: PluginAuthority, mut out: plugin.host.TurnOutcome) -> PluginSaved
+    needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    let slug = auth.pack.slug
+    let waits = false
+    provide { ScriptPersistence(st.home, plugin_manifest(st, slug), slug, ext_raycast(auth.pack.wasm_path)) } {
+        for secret in [false, true] {
+            // Raycast owns a session KV. A broker acknowledgement is not a disk checkpoint.
+            if ext_raycast(auth.pack.wasm_path) { break }
+            if (if secret { out.secret_base } else { out.store_base }) is .None { continue }
+            let saved = if secret { plugin_save_turn(st.home, slug, true, mut broker.host.secrets) } else { plugin_save_turn(st.home, slug, false, mut broker.host.kv) }
+            if saved is .Busy || (waits && !(saved is .Saved)) {
+                let changed = if secret { broker.host.secrets.clone() } else { broker.host.kv.clone() }
+                if !plugin_hand_save(mut st, slug, auth.instance_id, secret, move changed, plugin_pack_package(auth.pack), saved) { return .Failed }
+                waits = true
+            } else if !(saved is .Saved) { return saved }
+            if secret { out.secret_base = .None } else { out.store_base = .None }
+        }
+    }
+    if waits { return .Busy }
+    script_carry_out(mut st, host, mut out)
+    .Saved
+}
+
+priv fn script_carry_out(mut st: LauncherState, host: HostHandle, mut out: plugin.host.TurnOutcome) needs { AppServices, std.sys.Clock } {
+    out.effects.retain(|effect: plugin.host.Effect| -> bool { !(effect is .StoreDirty | .SecretsDirty) })
+    app_plugin_apply_outcome(mut st, host, out, std.sys.Clock.now(), 0)
+    out = script_empty_outcome()
+}
+
+/// What became of changes that waited for a lock. .Saved: on disk, and what the script asked for is carried out. .Busy: they
+/// may still be saved; past the limit (plugin_save_waits says no) the app goes on trying without the script.
+priv fn script_landed(mut st: LauncherState, host: HostHandle, mut broker: JsBroker, auth: PluginAuthority, mut out: plugin.host.TurnOutcome) -> PluginSaved
+    needs { AppServices, std.sys.Clock } {
+    let slug = auth.pack.slug
+    if plugin_save_waits(st, slug) { return .Busy }
+    plugin_finish_saves(mut st, host, auth.instance_id)
+    if st.live.plugin.gave_up { return .Failed }
+    if plugin_save_held(st, slug) { return .Busy }
+    // It goes on with what the file holds now, as every copy does.
+    if auth.pack.wasm_grants.store { broker.host.kv = plugin_load_kv(plugin_kv_path(st.home, slug)) }
+    if auth.pack.wasm_grants.secrets { broker.host.secrets = plugin_load_kv(plugin_secrets_path(st.home, slug)) }
+    script_carry_out(mut st, host, mut out)
+    .Saved
+}
+
+/// Why a script ends whose change is not on disk. .Busy: the app goes on trying.
+priv fn script_lost_words(saved: PluginSaved) -> str { if saved is .Busy { PLUGIN_NOT_YET_SAVED } else { PLUGIN_NOT_SAVED } }
+
+priv fn script_call_pending(run: JsRun) -> bool {
+    std.sync.Shared.with_mutex<JsPhase, bool>(run.phase, |mut phase: JsPhase| -> bool { phase is .Call(_) })
+}
+
+priv fn script_error(mut st: LauncherState, host: HostHandle, reason: str) needs { Http, Store, Notify, std.sys.Clock } {
+    let message = if st.live.plugin.grants.sensitive { "Script failed. Review its permissions or reload it." } else { reason.clone() }
+    app_plugin_record_trap(mut st, host, plugin.TrapInfo { reason: message }, std.sys.Clock.now())
+}
+
+priv fn app_run_script_turn(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    script_run_at(host, mut st, mut vs, mut events, mut clip, Extensions.script_worker_path())
+}
+
+priv fn script_run_at(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], binary: str)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let .Queued(event) = st.live.plugin.script.clone() else { return () }
+    script_step(mut st.live.plugin, .Begin)
+    st.live.plugin.later_turn = 0
+    let id = st.live.plugin.instance_id
+    if !script_current(st, id) { app_plugin_close(mut st, host); return () }
+    // A recipe waits 120 ms after a key, as search rows do. The old rows stay; a newer key queues again and ends this turn.
+    if event is .Query { .. } && ext_recipe(st.live.plugin.wasm_path) {
+        let typed_at = std.sys.Clock.now()
+        while std.sys.Clock.now() - typed_at < SCRIPT_RECIPE_WAIT_NS {
+            app_pump_frame(host, mut st, mut vs, std.num.min<u64>(app_next_wait_ms(st, vs), 4), mut events, mut clip)
+            if !script_current(st, id) { return () }
+        }
+    }
+    let .Some(auth) = plugin_current_authority(st, id) else {
+        let slug = st.live.plugin.slug.clone()
+        plugin_used_refused(mut st, slug, plugin.host.USE_START)
+        return script_error(mut st, host, "Approval revoked")
+    }
+    let bytes = Extensions.read_wasm(auth.pack.wasm_path)
+    if ext_digest(bytes.view_of()) != auth.review.module_digest || !script_approved(st, auth) {
+        plugin_used_refused(mut st, auth.pack.slug, plugin.host.USE_START)
+        return script_error(mut st, host, "Script changed or approval revoked. Review the current version.")
+    }
+    let source = ext_script_source(bytes.view_of()) ?? return script_error(mut st, host, "Invalid script")
+    if binary.is_empty() { return script_error(mut st, host, "Script worker unavailable") }
+    let raycast = ext_raycast(auth.pack.wasm_path)
+    if raycast && (!std.os.macos() || !binary.ends_with("/keystack-js")) {
+        return script_error(mut st, host, "The optional Raycast worker requires macOS")
+    }
+    let worker = if raycast { "${binary[0..binary.len() - 2]}raycast" } else { binary.clone() }
+    let name = ext_script_file(auth.pack.wasm_path)
+    let query = match event { .Query { text, .. } => text.clone(), .Launch { .. } => st.live.plugin.last_arg.clone(), _ => st.query.clone() }
+    let grants = auth.pack.wasm_grants
+    let slug = auth.pack.slug
+    let kv = if grants.store && raycast { ray_values_load(st.home, slug) } else if grants.store { plugin_initial_store(mut st, slug, false) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_initial_store(mut st, slug, true) } else { plugin.host.PluginKv.new() }
+    source = plugin_fill_source(st, slug, auth.command, grants, auth.pack.wasm_path, source)
+    // Beside a place there can be several commands. A package without places has one, and its script is started as before.
+    let itself = if grants.places.is_empty() { "" } else { auth.command.clone() }
+    let run = JsRun.new(JsScript { binary: worker, file: name, source, query, command: itself }, event)
+    if grants.allows(.Talk) && !raycast { run.talk_ns = JS_TALK_NS }
+    if plugin_needs_confirmation(auth.pack.wasm_grants) && !(event is .Action | .Answer | .Submit) { run.gesture = false }
+    // The next page is asked for by the launcher, not by a key: it is no gesture.
+    let page = recipe_page_asked(plugin_own_view(st.live.plugin), event)
+    // open, copy and paste act on the row as shown: the list, its pages and the chosen row stay.
+    let effect = match event { .Action { id, .. } => ext_recipe(auth.pack.wasm_path) && (id.starts_with("open:") || id.starts_with("copy:") || id.starts_with("paste:")), _ => false }
+    if page is .Some { run.gesture = false }
+    let broker = JsBroker.new(grants, grants, kv, secrets, plugin.RunFrom { command: auth.command.clone() })
+    broker.host.keep_typed(st.live.plugin.typed)
+    broker.host.keep_sent(plugin_typed_sent(st.live.plugin_root, st.live.plugin.slug))
+    if raycast {
+        ray_session(host, mut st, mut vs, mut events, mut clip, move run, mut broker, auth)
+        return ()
+    }
+    let out = script_empty_outcome()
+    let failure = ""
+    let spent = PluginMessages {}
+    // A save of this script waits for a lock. Until it is on disk no call is answered and no view shown.
+    let waits = false
+    let joined = scope {
+        let task = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+        while !js_finished(run) || waits {
+            if !script_current(st, id) {
+                if waits { plugin_finish_saves(mut st, host, id) }
+                js_abort(run, mut broker, mut out)
+                break
+            }
+            if waits {
+                if script_refused(mut st, auth) { failure = "Approval changed"; js_abort(run, mut broker, mut out); break }
+                let saved = script_landed(mut st, host, mut broker, auth, mut out)
+                if saved is .Saved { waits = false }
+                else if !(saved is .Busy) || !plugin_save_waits(st, slug) {
+                    failure = script_lost_words(saved)
+                    js_abort(run, mut broker, mut out)
+                    break
+                }
+            } else if script_call_pending(run) || st.live.plugin.script is .Reply(_) {
+                if script_refused(mut st, auth) { failure = "Approval changed"; js_abort(run, mut broker, mut out); break }
+                if st.live.plugin.script is .Reply(.HttpDone { id: request, result }) {
+                    let _ = js_http_done(run, mut broker, request, result)
+                    script_step(mut st.live.plugin, .Resume)
+                } else if st.live.plugin.script is .Reply(.Answered { id: request, reply }) {
+                    let _ = js_answered(run, mut broker, request, reply)
+                    script_step(mut st.live.plugin, .Resume)
+                } else {
+                    let saved = script_dispatch(mut st, host, run, mut broker, auth, mut out, run.gesture, mut spent)
+                    if saved is .Busy { waits = true }
+                    else if !(saved is .Saved) {
+                        failure = PLUGIN_NOT_SAVED
+                        js_abort(run, mut broker, mut out)
+                        break
+                    }
+                }
+            }
+            if script_current(st, id) { app_pump_frame(host, mut st, mut vs, std.num.min<u64>(app_next_wait_ms(st, vs), 4), mut events, mut clip) }
+        }
+        // A Windows pipe write wakes on scope cancellation, not a mailbox change.
+        // This scope owns only the script task and waits for cleanup on exit.
+        if !script_current(st, id) || !failure.is_empty() {
+            std.tasks.Task.cancel(move task)
+            true
+        } else { std.tasks.Task.join(move task) is .Ok }
+    }
+    let result = js_finish(move run, mut broker, mut out)
+    if st.live.plugin.instance_id != id { return () }
+    app_plugin_cancel_all_http(mut st, host)
+    if !script_current(st, id) { return () }
+    script_step(mut st.live.plugin, .Finish)
+    if !joined { return script_error(mut st, host, "Script worker failed") }
+    if !failure.is_empty() { return script_error(mut st, host, failure) }
+    if script_refused(mut st, auth) { return script_error(mut st, host, "Approval changed") }
+    if page is .Some(asked) { return plugin_page_lands(mut st, asked, match result { .Ok(view) => .Some(view.clone()), .Err(_) => .None }) }
+    match result {
+        .Ok(_) if effect => ()
+        .Ok(view) => {
+            let selected = plugin_selected_id(st.live.plugin, st.selected)
+            plugin_pages_forget(mut st.live.plugin)
+            plugin_present_view(mut st, view.clone(), selected)
+        }
+        .Err(reason) => script_error(mut st, host, reason)
+    }
+}
+
+priv fn plugin_present_view(mut st: LauncherState, move next_view: plugin.View, prev_id: str) {
+    if st.live.plugin.asking is .Some(ask) {
+        // A question covers the list: the new one waits under it.
+        let kept = ask.clone()
+        kept.below = move next_view
+        st.live.plugin.asking = .Some(move kept)
+        return ()
+    }
+    if next_view == st.live.plugin.view {
+        return ()
+    }
+    plugin_question_drop(mut st.live.plugin)
+    let was_detail = st.live.plugin.view is .Detail(_)
+    let prev_cols: u64 = match st.live.plugin.view { .Grid(gv) => plugin_grid_cols(gv.columns), _ => 0 }
+    st.live.plugin.view = move next_view
+    let next_cols: u64 = match st.live.plugin.view { .Grid(gv) => plugin_grid_cols(gv.columns), _ => 0 }
+    let explicit_sel = plugin_explicit_selected(st.live.plugin)
+    plugin_rebuild_flat(mut st.live.plugin, st.query)
+    plugin_sync_detail(mut st.live.plugin, was_detail)
+    plugin_sync_form(mut st.live.plugin)
+    plugin_form_load_apps(mut st)
+    let has_explicit = explicit_sel.len() > 0
+    let want = if has_explicit { explicit_sel } else { prev_id.clone() }
+    let cnt = plugin_row_count(st.live.plugin)
+    let prev_sel = st.selected
+    let matched_explicit = false
+    if cnt == 0 {
+        st.selected = 0
+        st.scroll_y = 0.0
+    } else {
+        if plugin_find_item_index(st.live.plugin, want) is .Some(idx) {
+            st.selected = idx
+            matched_explicit = has_explicit
+        } else if st.selected >= cnt {
+            st.selected = cnt - 1
+        }
+        st.scroll_y = if matched_explicit || st.selected != prev_sel || prev_cols != next_cols {
+            plugin_reveal_scroll(st.live.plugin, st.scroll_y, st.selected)
+        } else {
+            plugin_list_viewport(st.live.plugin).clamp(st.scroll_y)
+        }
+    }
+    st.dirty = true
+}

@@ -1,0 +1,317 @@
+/// A plain clipboard.tsv that cannot be read stays as it is. New copies are saved in a file beside it and join the
+/// history when clipboard.tsv can be read again: at a start, at a save, or when the Clipboard view opens.
+///
+/// Where a running copy saves (`ClipboardHistory.beside`), and who may write or delete which file:
+///
+/// | State | When | Writes | Deletes |
+/// |---|---|---|---|
+/// | Home: `beside` is "" | clipboard.tsv can be read, or is missing | clipboard.tsv | the taken files it joined, after that save |
+/// | Beside: `beside` names a file | clipboard.tsv is there and cannot be read, and nothing says it is encrypted | that file | nothing; with Keep After Quitting: Nothing that file at quit, while it holds what this copy wrote |
+/// | Held: `unlock` is .Failed | it cannot be read and may be encrypted (also sealed meanwhile, with no key here), or no name beside it is free | nothing, copies stay in memory | nothing |
+///
+/// | File | Written by | Deleted by |
+/// |---|---|---|
+/// | clipboard.tsv | Home | Nothing at quit, as ever |
+/// | clipboard-new.tsv, -2 to -5 | every copy in Beside | nobody: it is renamed to a taken name first |
+/// | clipboard-join-<n>.tsv (taken) | nobody: a rename makes it and it never changes | a copy that read and joined it, after a save that worked |
+///
+/// A crash leaves a taken file where it is; the next start, or the next save of any copy, joins it. Joining one twice
+/// adds nothing. An empty taken file is a name that a copy made and did not fill: it holds nothing and nobody deletes it.
+/// A clip missing in clipboard.tsv counts as deleted only with a mark, or when this copy's own file beside is gone:
+/// another copy then saved clipboard.tsv since (clip_beside_union). Pictures of a file moved away: clip_pictures_kept.blood.
+/// Steps between Home and Beside go through [[clip_beside_step]]. Marks and the join: clip_gone.blood.
+namespace switchblade
+
+/// A file beside that cannot be read either is left alone too, and the next name is taken.
+priv const CLIP_BESIDE_FILES: [str; 5] = ["clipboard-new.tsv", "clipboard-new-2.tsv", "clipboard-new-3.tsv", "clipboard-new-4.tsv", "clipboard-new-5.tsv"]
+priv const CLIP_BESIDE_PREFIX: str = "clipboard-new"
+priv const CLIP_TAKEN_PREFIX: str = "clipboard-join-"
+
+priv const CLIP_BESIDE_TOLD: str = "Couldn’t read older clips · The file is untouched, new copies are saved beside it"
+priv const CLIP_HELD_TOLD: str = "Couldn’t read older clips · New copies are kept in memory and are lost when you quit"
+priv const CLIP_BESIDE_HELP: str = "clipboard.tsv is left as it was. New copies are saved beside it and join when it can be read."
+
+/// The file this history is saved in.
+priv fn clip_file_name(h: ClipboardHistory) -> str {
+    if h.beside.len() > 0 { h.beside.clone() } else { "clipboard.tsv" }
+}
+
+/// The one step between Home ("") and Beside. `disk` still holds what this copy met so far.
+priv fn clip_beside_step(mut h: ClipboardHistory, to: str) {
+    h.beside = to.clone()
+    h.beside_told = false
+    h.beside_fresh = !to.is_empty()
+    h.disk_joined = false
+    if to.is_empty() { h.known = [] }
+}
+
+/// The step to Held: copies stay in memory, no save goes anywhere, and the person is told.
+priv fn clip_beside_hold(mut h: ClipboardHistory) {
+    if !clip_unlock_step(mut h.unlock, .Unread { reason: CLIP_UNLOCK_READ_FAILED }) { return () }
+    h.locked_reason = CLIP_UNLOCK_READ_FAILED
+    h.beside_told = false
+}
+
+priv enum ClipBeside { Missing, Unreadable, Text { text: str } }
+
+priv fn clip_beside_read(home: str, name: str) -> ClipBeside needs { Store } {
+    match Store.read_history_bytes(host_data_path(home, name)) {
+        .Missing => .Missing
+        .Failed => .Unreadable
+        .Data { bytes } => {
+            if clip_has_encrypted_magic(bytes.view_of()) { return .Unreadable }
+            match try std.text.from_utf8(bytes) {
+                .Ok(text) => .Text { text }
+                .Err(_) => .Unreadable
+            }
+        }
+    }
+}
+
+/// Nothing says that the history of `home` is encrypted, so copies may stand in the clear beside it. Asked before
+/// every save there: the settings can be read and say so, no counter of an encrypted history and no sealed or
+/// unreadable picture is there. Without settings the bytes of clipboard.tsv itself must show that it is plain.
+priv fn clip_history_plain(home: str) -> bool needs { std.sys.Fs } {
+    let set = match host_read_config(home, OVERRIDES_FILE) {
+        .Failed => return false
+        .Missing => false
+        .Text { text } => {
+            for line in std.text.split(text, "\n") { if std.text.trim(strip_cr(line)) == "CE\t1" { return false } }
+            true
+        }
+    }
+    if !(store_read_private_checked(clip_gen_path(home)) is .Missing) { return false }
+    if !(clip_migrate_marker_read(home) is ClipMigrateIntent.None) { return false }
+    match store_read_history_checked(host_data_path(home, "clipboard.tsv")) {
+        .Data { bytes } => if bytes.len() >= 4 && bytes[0] == 'S' && bytes[1] == 'B' && bytes[2] == 'C' && bytes[3] == 'E' { return false }
+        _ => if !set { return false }
+    }
+    let pictures = match clip_list_pngs_checked(host_data_path(home, "clip-images")) { .Ok(p) => p, .Err(_) => return false }
+    for p in pictures { if clip_file_is_encrypted(p) is .Ok(.Some(true)) | .Err(_) { return false } }
+    true
+}
+
+/// The first name beside clipboard.tsv that is free or can be read.
+priv fn clip_beside_pick(home: str) -> Option<(str, ClipBeside)> needs { Store } {
+    for name in CLIP_BESIDE_FILES {
+        let found = clip_beside_read(home, name)
+        if !(found is .Unreadable) { return .Some((name.clone(), found)) }
+    }
+    .None
+}
+
+/// Whether a file beside clipboard.tsv still waits to be joined: it may name pictures this list does not.
+priv fn clip_beside_waits(home: str) -> bool needs { Store } {
+    let dir = host_data_path(home, "")
+    // First the names a copy fills a taken file from, so a file between both names is seen once at least.
+    if !Store.list_private(dir, CLIP_BESIDE_PREFIX).is_empty() { return true }
+    for name in Store.list_private(dir, CLIP_TAKEN_PREFIX) { if !(clip_beside_read(home, name) is .Text { text: "" }) { return true } }
+    false
+}
+
+/// The files beside clipboard.tsv, each renamed to a name of its own before it was read. `whole` is false when one
+/// could not be renamed: its clips are in `held`, and it must not be deleted.
+priv struct ClipTaken {
+    names: Vec<str> = []
+    held: Vec<ClipboardHistory> = []
+    whole: bool = true
+}
+
+priv fn clip_beside_take(home: str) -> ClipTaken needs { Store } {
+    let got = ClipTaken {}
+    for name in CLIP_BESIDE_FILES {
+        if !(clip_beside_read(home, name) is .Text { .. }) { continue }
+        if !Store.take_private(host_data_path(home, name), host_data_path(home, CLIP_TAKEN_PREFIX)).is_empty() { continue }
+        // Gone by now: another copy took it.
+        let .Text { text } = clip_beside_read(home, name) else { continue }
+        got.whole = false
+        got.held.push(clip_file_decode(name, text))
+    }
+    for name in Store.list_private(host_data_path(home, ""), CLIP_TAKEN_PREFIX) {
+        let .Text { text } = clip_beside_read(home, name) else { continue }
+        // Empty: a name another copy is about to fill.
+        if text.is_empty() { continue }
+        got.names.push(name.clone())
+        got.held.push(clip_file_decode(name, text))
+    }
+    got
+}
+
+/// After clipboard.tsv was read for a start or a switch of the part. Readable or missing: the clips saved beside it
+/// come in. Unreadable: `h` becomes the clips saved beside it so far, or is held in memory.
+priv fn clip_beside_start(home: str, encrypt: bool, mut h: ClipboardHistory) needs { Store } {
+    if home.is_empty() || !clip_unlock_allows_write(h.unlock) || h.locked_reason.len() > 0 { return () }
+    if h.read_failed {
+        if !encrypt && Store.history_plain(home) && clip_beside_pick(home) is .Some((name, found)) {
+            h = ClipboardHistory.new()
+            clip_beside_step(mut h, name)
+            if found is .Text { text } {
+                let held = clip_file_decode(name, text)
+                clip_beside_step(mut held, name)
+                held.beside_fresh = false
+                clip_mark_persisted(mut held, text)
+                h = held
+            }
+            return ()
+        }
+        h.read_failed = false
+        clip_beside_hold(mut h)
+        return ()
+    }
+    let got = clip_beside_take(home)
+    if got.held.is_empty() { return () }
+    for e in h.items { h.known.push(clip_known_hash(e)) }
+    clip_beside_union(mut h, got.held)
+    h.beside_joined = if got.whole { got.names } else { [] }
+    clip_disk_met(mut h, .Some(ClipboardHistory.encode_tsv(h)))
+    h.disk_joined = true
+}
+
+/// Undo can still take back a delete that also reaches the unread history: stay beside it until then.
+priv fn clip_beside_stays(st: LauncherState) -> bool {
+    st.overlay.undo.offer is .Some(o) && o.kept is .Clips { gone } && clip_gone_spans(gone.spans)
+}
+
+/// Whether a file this copy joined and did not save yet is still there. At a start that could not rename them all
+/// none is named, and any file counts.
+priv fn clip_beside_unsaved(st: LauncherState) -> bool needs { Store } {
+    if st.clipboard.beside_joined.is_empty() { return clip_beside_waits(st.home) }
+    let left = Store.list_private(host_data_path(st.home, ""), CLIP_TAKEN_PREFIX)
+    st.clipboard.beside_joined.any(|name: str| -> bool { left.contains(name) })
+}
+
+/// clipboard.tsv cannot be read: this copy saves beside it, with what another copy saved there. False when nothing
+/// may be written.
+priv fn clip_beside_go(mut st: LauncherState) -> bool needs { Store, std.sys.Clock } {
+    if !Store.history_plain(st.home) { return false }
+    let found = if st.clipboard.beside.is_empty() { ClipBeside.Unreadable } else { clip_beside_read(st.home, st.clipboard.beside) }
+    if found is .Unreadable {
+        let (name, there) = clip_beside_pick(st.home) ?? return false
+        // A joined list that was not saved yet is no proof of what clipboard.tsv holds: `known` says it then. Unless
+        // the files it joined are gone: another copy deletes them only once clipboard.tsv holds their clips.
+        if !st.clipboard.beside.is_empty() { clip_disk_met(mut st.clipboard, .None) }
+        else if !(st.clipboard.disk_joined && clip_beside_unsaved(st)) {
+            for e in ClipboardHistory.decode_tsv(st.clipboard.disk.clone() ?? "").items { st.clipboard.known.push(clip_known_hash(e)) }
+        }
+        clip_beside_step(mut st.clipboard, name)
+        found = there
+    }
+    let fresh = st.clipboard.beside_fresh
+    let was = st.clipboard.disk.clone() ?? ""
+    let .Text { text: now } = found else {
+        // Another copy took this copy's file and joined it: its clips were in clipboard.tsv since.
+        if !fresh || !clip_beside_waits(st.home) { for e in clip_file_decode(st.clipboard.beside, was).items { st.clipboard.known.push(clip_known_hash(e)) } }
+        return true
+    }
+    if now == was && !fresh { return true }
+    let keep_sel = app_selected_clip_id(st)
+    let base = clip_file_decode(st.clipboard.beside, was)
+    let theirs = clip_file_decode(st.clipboard.beside, now)
+    // What this copy met, for the join with clipboard.tsv when this save is refused.
+    let met = base.clone()
+    if fresh {
+        // This file never held this copy's list: a clip missing there was not deleted there.
+        let there = clip_join_index(theirs.items)
+        base.items.retain(|e: ClipEntry| -> bool { clip_join_at(there, clip_join_key(e)) is .Some })
+    }
+    // A clip this copy knew from clipboard.tsv and deleted is not new to it. Asked before `theirs` adds what other
+    // copies knew.
+    let known = clip_rows_set(st.clipboard.known)
+    if !known.is_empty() { for e in theirs.items { if known.contains_str(clip_known_hash(e)) { base.items.push(e.clone()) } } }
+    clip_gone_join(mut st.clipboard, base, theirs)
+    clip_join_rows(mut st.clipboard, base, theirs)
+    clip_beside_same(mut st.clipboard)
+    if fresh {
+        for e in theirs.items { met.items.push(e.clone()) }
+        met.gone = theirs.gone.clone()
+        met.beside = st.clipboard.beside.clone()
+        now = clip_file_tsv(met, .Everything)
+    }
+    clip_disk_met(mut st.clipboard, .Some(now))
+    clip_join_settle(mut st, keep_sel)
+    true
+}
+
+/// clipboard.tsv can be read (`main`) or is missing: this copy saves there, with the clips of the files beside it.
+priv fn clip_beside_home(mut st: LauncherState, main: Option<str>, got: ClipTaken) needs { Store, std.sys.Clock } {
+    let keep_sel = app_selected_clip_id(st)
+    let base = clip_file_decode(st.clipboard.beside, st.clipboard.disk.clone() ?? "")
+    // Another copy saved clipboard.tsv since this copy's list was written beside it: it took that file. Joined just now
+    // instead, the file's clips are all in `theirs`.
+    let proof = !st.clipboard.beside.is_empty() && !st.clipboard.beside_fresh && clip_beside_read(st.home, st.clipboard.beside) is .Missing
+    let theirs = ClipboardHistory.decode_tsv(main ?? "")
+    let met = clip_rows_set(theirs.cleared)
+    clip_beside_union(mut theirs, got.held)
+    // This copy's own deletes that no file holds yet. Those in the file came with it, or were taken back there.
+    let told = clip_rows_set(base.gone)
+    let gone: Vec<str> = []
+    for row in st.clipboard.gone { if !told.contains_str(row) { gone.push(row.clone()) } }
+    let spans: Vec<str> = []
+    for row in st.clipboard.cleared_made { if !met.contains_str(row) { spans.push(row.clone()) } }
+    clip_gone_apply(mut theirs, gone, spans, st.clipboard.items)
+    if main is .None || !proof {
+        // A missing or replaced file tells nothing about what was deleted, unpinned or renamed in it.
+        let there = clip_join_index(theirs.items)
+        let kept: Vec<ClipEntry> = []
+        for e in base.items {
+            let .Some(t) = clip_join_at(there, clip_join_key(e)) else { continue }
+            let row = e.clone()
+            if theirs.items[t].name.is_empty() { row.name = "" }
+            if !theirs.items[t].pinned { row.pinned = false }
+            kept.push(row)
+        }
+        base.items = kept
+    }
+    // And the deletes other copies noted beside it, for clips that only this copy still holds.
+    let mine = clip_rows_set(st.clipboard.gone)
+    let news: Vec<str> = []
+    for p in got.held { for row in p.gone { if !mine.contains_str(row) { news.push(row.clone()) } } }
+    clip_gone_apply(mut st.clipboard, news, [], theirs.items)
+    clip_join_rows(mut st.clipboard, base, theirs)
+    let their_ix = clip_join_index(theirs.items)
+    for i: u64 in 0..st.clipboard.items.len() {
+        if clip_join_at(their_ix, clip_join_key(st.clipboard.items[i])) is .Some(t) { clip_beside_fill(mut st.clipboard.items[i], theirs.items[t]) }
+    }
+    clip_beside_same(mut st.clipboard)
+    for row in theirs.gone { st.clipboard.gone.push(row.clone()) }
+    clip_beside_step(mut st.clipboard, "")
+    for e in ClipboardHistory.decode_tsv(main ?? "").items { st.clipboard.known.push(clip_known_hash(e)) }
+    clip_disk_met(mut st.clipboard, .Some(ClipboardHistory.encode_tsv(theirs)))
+    st.clipboard.disk_joined = true
+    st.clipboard.beside_joined = got.names.clone()
+    clip_join_settle(mut st, keep_sel)
+}
+
+/// After a save that worked. Only clipboard.tsv lets the taken files go whose clips it holds, and what a file beside
+/// needs to know: beside it they stay until the next join.
+priv fn clip_beside_saved(mut st: LauncherState) needs { Store } {
+    let taken = std.mem.replace(mut st.clipboard.beside_joined, [])
+    st.clipboard.disk_joined = false
+    st.clipboard.beside_fresh = false
+    if st.clipboard.beside.len() > 0 { return () }
+    for name in taken { host_unlink_file(host_data_path(st.home, name)) }
+    st.clipboard.gone = []
+    st.clipboard.known = []
+}
+
+/// Tells the person once, when the launcher is first seen, and looks at clipboard.tsv again each time the
+/// Clipboard view opens.
+priv fn clip_beside_frame(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if !st.visible { return () }
+    let held = st.clipboard.unlock is .Failed { .. } && st.clipboard.locked_reason == CLIP_UNLOCK_READ_FAILED
+    if st.clipboard.beside.is_empty() && !held {
+        if !st.clipboard.pictures_kept || st.clipboard.beside_told { return () }
+        st.clipboard.beside_told = true
+        return app_fail_toast(mut st, CLIP_PICTURES_KEPT_TOLD, std.sys.Clock.now())
+    }
+    if !held && st.mode is .Clipboard && !st.clipboard.unlock_view_open && !(clip_disk_read(st.home, "clipboard.tsv", false, [], 0) is .Unreadable | .Sealed | .Foreign) {
+        let saved = app_clip_save_or_tell(mut st)
+        if st.clipboard.beside.is_empty() {
+            if saved { app_set_toast(mut st, "Older clips can be read again · New copies joined them", std.sys.Clock.now()) }
+            return ()
+        }
+    }
+    if st.clipboard.beside_told { return () }
+    st.clipboard.beside_told = true
+    app_fail_toast(mut st, if held { CLIP_HELD_TOLD } else { CLIP_BESIDE_TOLD }, std.sys.Clock.now())
+}

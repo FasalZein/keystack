@@ -1,0 +1,440 @@
+/// Fault and round-trip properties for saved snippets, quicklinks and settings (`Store.Live`).
+/// `Store.Refusing` wraps the store below it and fails every write without touching the disk, as
+/// the C private writer does on ENOSPC or EIO (tests/store_write_test.c).
+namespace switchblade
+
+pub layer Store.Refusing: Store needs { Store } {
+    fn commit_overrides(_home: str, _base: str, _text: str) -> bool { false }
+    fn write_config(home: str, name: str, text: str) -> bool {
+        let _ = home
+        let _ = name
+        let _ = text
+        false
+    }
+
+    fn installed(manifest: str) -> str { Store.installed(manifest) }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+
+    fn read_private_checked(path: str) -> ConfigRead { Store.read_private_checked(path) }
+
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn create_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        false
+    }
+
+    fn write_cache(path: str, text: str) -> bool {
+        let _ = path
+        let _ = text
+        false
+    }
+
+    fn unlink(path: str) { Store.unlink(path) }
+}
+
+priv fn store_fault_home(tag: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let tmp = "${std.sys.temp_dir()}/sb-store-fault-$tag-${std.sys.Process.pid()}"
+    let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+    let _ = std.sys.Fs.make_dir_all("$tmp/config") ?? ()
+    (tmp.clone(), resolve_store_home("/Users/demo", tmp))
+}
+
+/// Write `text` the way an editor without private modes would: a fresh `0644` file.
+priv fn store_fault_write_0644(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.remove(path) ?? ()
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    let bytes = std.bytes.of_str(text)
+    let wrote = try std.sys.Fs.write_all(fd, bytes.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    wrote?
+}
+
+priv fn store_fault_mode(path: str) -> u16 needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(path) ?? return 0u16
+    meta.mode & 511u16
+}
+
+test "a failed write keeps the old snippets, quicklinks and settings files and reports the failure" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Store.Refusing } {
+            let (tmp, home) = store_fault_home("refused")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let cfg = "$tmp/config"
+            let snip_old = "SWITCHBLADE_SNIPPETS_V1\n;a\tA\t\tone\n"
+            let ql_old = "x\tX\thttps://x.test/{query}\n"
+            let ov_old = "# switchblade-overrides v2\nW\t1\n"
+            std.sys.Fs.write("$cfg/snippets.tsv", std.bytes.of_str(snip_old))?
+            std.sys.Fs.write("$cfg/quicklinks.tsv", std.bytes.of_str(ql_old))?
+            std.sys.Fs.write("$cfg/overrides.tsv", std.bytes.of_str(ov_old))?
+
+            // Snippets: the save fails, the file and the store's source stay as loaded, and the
+            // edited store still holds the new record so the editor can retry.
+            let store = load_snippet_store(home)
+            let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";b", name: "B", symbol: "", content: "two\tlines\nhere" })
+            assert !save_snippet_change(home, mut store, SnippetChange.Append)
+            assert store.source == .Some(snip_old.clone())
+            assert store.items.len() == 2 && store.items[1].content == "two\tlines\nhere"
+            assert std.sys.Fs.read_text("$cfg/snippets.tsv")? == snip_old
+
+            // Quicklinks.
+            let before = merge_quicklinks_tsv(ql_old)
+            let next = merge_quicklinks_tsv("${ql_old}y\tY\thttps://y.test/\n")
+            assert next.len() == before.len() + 1
+            assert !save_quicklink_change(home, before, next)
+            assert std.sys.Fs.read_text("$cfg/quicklinks.tsv")? == ql_old
+
+            // Settings.
+            assert !host_write_config_text(home, "overrides.tsv", "# switchblade-overrides v2\nW\t0\n")
+            assert !save_config_if_unchanged(home, "overrides.tsv", .Some(ov_old.clone()), "")
+            assert std.sys.Fs.read_text("$cfg/overrides.tsv")? == ov_old
+        }
+    }
+}
+
+test "saving snippets, quicklinks and settings leaves the file 0600 even when it was 0644" {
+    if std.os.windows() { return () }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let (tmp, home) = store_fault_home("mode")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let cfg = "$tmp/config"
+            let snip_old = "SWITCHBLADE_SNIPPETS_V1\n;a\tA\t\tone\n"
+            let ql_old = "x\tX\thttps://x.test/{query}\n"
+            let ov_old = "# switchblade-overrides v2\nW\t1\n"
+            store_fault_write_0644("$cfg/snippets.tsv", snip_old)?
+            store_fault_write_0644("$cfg/quicklinks.tsv", ql_old)?
+            store_fault_write_0644("$cfg/overrides.tsv", ov_old)?
+            store_fault_write_0644("$cfg/glass.tsv", "")?
+            assert store_fault_mode("$cfg/snippets.tsv") == 420u16
+
+            let store = load_snippet_store(home)
+            let _ = SnippetStore.add(mut store, SnippetInput { keyword: ";b", name: "B", symbol: "", content: "two" })
+            assert save_snippet_change(home, mut store, SnippetChange.Append)
+            assert store_fault_mode("$cfg/snippets.tsv") == 384u16
+
+            let before = merge_quicklinks_tsv(ql_old)
+            let next = merge_quicklinks_tsv("${ql_old}y\tY\thttps://y.test/\n")
+            assert save_quicklink_change(home, before, next)
+            assert store_fault_mode("$cfg/quicklinks.tsv") == 384u16
+
+            assert host_write_config_text(home, "overrides.tsv", "# switchblade-overrides v2\nW\t0\n")
+            assert store_fault_mode("$cfg/overrides.tsv") == 384u16
+            assert save_config_if_unchanged(home, "glass.tsv", .Some(""), "x\n")
+            assert store_fault_mode("$cfg/glass.tsv") == 384u16
+        }
+    }
+}
+
+test "a snippet save built from a stale read is refused and both sides survive" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let (tmp, home) = store_fault_home("stale")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let path = "$tmp/config/snippets.tsv"
+            let first = "SWITCHBLADE_SNIPPETS_V1\n;a\tA\t\tone\n"
+            std.sys.Fs.write(path, std.bytes.of_str(first))?
+            // Two readers load the same file: the editor and another writer (ctl, an agent, a sync).
+            let editor = load_snippet_store(home)
+            let other = load_snippet_store(home)
+            let _ = SnippetStore.add(mut other, SnippetInput { keyword: ";o", name: "Other", symbol: "", content: "theirs" })
+            assert save_snippet_change(home, mut other, SnippetChange.Append)
+            let theirs = std.sys.Fs.read_text(path)?
+            let _ = SnippetStore.add(mut editor, SnippetInput { keyword: ";e", name: "Editor", symbol: "", content: "mine" })
+            assert !save_snippet_change(home, mut editor, SnippetChange.Append)
+            assert std.sys.Fs.read_text(path)? == theirs
+            assert editor.items[editor.items.len() - 1].content == "mine"
+            // Reload and retry: both records end up on disk.
+            let fresh = load_snippet_store(home)
+            let _ = SnippetStore.add(mut fresh, SnippetInput { keyword: ";e", name: "Editor", symbol: "", content: "mine" })
+            assert save_snippet_change(home, mut fresh, SnippetChange.Append)
+            let both = load_snippet_store(home)
+            assert both.items.len() == 3 && both.items[1].content == "theirs" && both.items[2].content == "mine"
+        }
+    }
+}
+
+// A full volume stops accepting *all* writes at a publication boundary. Inspect the
+// durable prefix a restart would read; a successful rollback must not mask a bad prefix.
+pub layer Store.PairFull: Store needs { Store, std.sys.Fs } {
+    fn write_config(home: str, name: str, text: str) -> bool { Store.write_config(home, name, text) }
+    fn commit_overrides(home: str, base: str, text: str) -> bool { Store.commit_overrides(home, base, text) }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+    fn read_private_checked(path: str) -> ConfigRead { Store.read_private_checked(path) }
+    fn unlink(path: str) { Store.unlink(path) }
+    fn write_cache(path: str, text: str) -> bool { Store.write_cache(path, text) }
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn create_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool {
+        if path.ends_with("snippets.tsv") { return path.contains("after-body") && Store.write_private(path, text) }
+        let disk = std.sys.Fs.read_text(path) ?? ""
+        if path.contains("delete-after-body") || disk.contains("New") || !disk.contains("Old") { return false }
+        Store.write_private(path, text)
+    }
+}
+
+test "paired snippet rename keeps tags across every interrupted publication" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for phase in ["after-tags", "after-body", "delete-before-body", "delete-after-body"] {
+                let (tmp, home) = store_fault_home(phase)
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let body = "SWITCHBLADE_SNIPPETS_V1\n;a\tOld\t\tone\n"
+                let side = "{\"version\":1,\"tags\":{${jstr(";a${std.text.from_scalar(31)}Old")}:[\"dev\"]}}"
+                assert save_snippets_tsv_raw(home, body, .None)
+                assert save_config_if_unchanged(home, SNIP_TAG_FILE, .None, side)
+                let st = test_launcher(ViewMode.Snippets, false)
+                st.home = home.clone()
+                st.catalog.snippets = load_snippet_store(home)
+                let next = st.catalog.snippets.clone()
+                if phase.starts_with("delete") {
+                    let id = next.items[0].id
+                    assert SnippetStore.delete(mut next, id)
+                    let deleted = phase == "delete-after-body"
+                    provide { Store.PairFull } {
+                        assert app_commit_snippets(mut st, HostHandle { raw: 0 }, move next, .Remove { index: 0 }) == deleted
+                    }
+                    let reload = load_snippet_store(home)
+                    assert reload.items.len() == st.catalog.snippets.items.len()
+                    assert host_read_config_text(home, SNIP_TAG_FILE) == side
+                    if deleted { assert reload.items.len() == 0 } else { assert reload.items[0].tags == ["dev"] }
+                    continue
+                }
+                next.items[0].name = "New"
+                let committed = phase == "after-body"
+                provide { Store.PairFull } {
+                    assert app_commit_snippets(mut st, HostHandle { raw: 0 }, move next, .Replace { index: 0 }) == committed
+                }
+                let fresh = load_snippet_store(home)
+                assert fresh.items[0].tags == ["dev"]
+                assert fresh.items[0].name == st.catalog.snippets.items[0].name
+                let disk = host_read_config_text(home, SNIP_TAG_FILE)
+                assert disk.contains("New") && disk.contains("Old")
+                assert st.catalog.snippets.tags_source == .Some(disk.clone())
+                if !committed {
+                    let retry = st.catalog.snippets.clone()
+                    retry.items[0].name = "New"
+                    assert app_commit_snippets(mut st, HostHandle { raw: 0 }, move retry, .Replace { index: 0 })
+                    assert !host_read_config_text(home, SNIP_TAG_FILE).contains("Old")
+                    assert load_snippet_store(home).items[0].tags == ["dev"]
+                }
+            }
+        }
+    }
+}
+
+// Inject an independent writer precisely after the compare, before the first writer publishes.
+// The lower Store is Live, not this adapter: no recursion, and no timing dependency.
+pub layer Store.Racing: Store needs { Store, std.sys.Fs } {
+    fn write_config(home: str, name: str, text: str) -> bool { Store.write_config(home, name, text) }
+    fn commit_overrides(home: str, base: str, text: str) -> bool { Store.commit_overrides(home, base, text) }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+    fn read_private_checked(path: str) -> ConfigRead {
+        let prior = Store.read_private_checked(path)
+        if path.ends_with(".md") && prior is .Text { text } && text == "Original" {
+            assert Store.write_private(path, "Their change")
+        }
+        prior
+    }
+    fn unlink(path: str) { Store.unlink(path) }
+    fn write_cache(path: str, text: str) -> bool { Store.write_cache(path, text) }
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool {
+        assert Store.write_private(path, "# theirs")
+        Store.replace_private_if_equal(path, text, expected)
+    }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool { Store.rewrite_private_if_equal(path, text, expected) }
+    fn create_private(path: str, text: str) -> bool {
+        if path.ends_with("/settings.toml") { assert Store.write_private(path, "# theirs") }
+        Store.create_private(path, text)
+    }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool {
+        if path.ends_with(".md") { return Store.write_private(path, text) }
+        if path.ends_with("/settings.toml") {
+            assert Store.write_private(path, "# theirs")
+            return Store.write_private(path, text)
+        }
+        let suffix = "/config/glass.tsv"
+        assert path.ends_with(suffix)
+        let home = resolve_store_home("", path[0..(path.len() - suffix.len())])
+        assert !save_config_if_unchanged(home, "glass.tsv", .Some("old"), "intruder")
+        assert !host_write_config_text(home, "glass.tsv", "intruder")
+        assert !host_write_private_config(home, "glass.tsv", "intruder")
+        assert host_read_config_text(home, "glass.tsv") == "old"
+        Store.write_private(path, text)
+    }
+}
+
+test "a second writer cannot enter the compare-to-rename gap, even inside an offline mutation" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let (tmp, home) = store_fault_home("race")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            assert host_write_config_text(home, "glass.tsv", "old")
+            let outer = ctl_lock_offline_config(home, "glass.tsv")?
+            defer std.sys.Fs.close_quiet(move outer)
+            provide { Store.Racing } {
+                assert save_config_if_unchanged(home, "glass.tsv", .Some("old"), "winner")
+            }
+            assert host_read_config_text(home, "glass.tsv") == "winner"
+            assert !save_config_if_unchanged(home, "glass.tsv", .Some("old"), "stale")
+            assert save_config_if_unchanged(home, "glass.tsv", .Some("winner"), "retry")
+            assert host_read_config_text(home, "glass.tsv") == "retry"
+        }
+    }
+}
+
+// Observe dispatch at the store seam, not just eventual on-disk usage after the action.
+pub layer Store.AfterPaste: Store needs { Store, ClipboardSimControl } {
+    fn write_config(home: str, name: str, text: str) -> bool { Store.write_config(home, name, text) }
+    fn commit_overrides(home: str, base: str, text: str) -> bool { Store.commit_overrides(home, base, text) }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+    fn read_private_checked(path: str) -> ConfigRead { Store.read_private_checked(path) }
+    fn unlink(path: str) { Store.unlink(path) }
+    fn write_cache(path: str, text: str) -> bool { Store.write_cache(path, text) }
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool { let _ = path; let _ = text; let _ = expected; false }
+    fn create_private(path: str, text: str) -> bool { let _ = path; let _ = text; false }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool {
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == 1 && writes[0].tag == "paste" && writes[0].value == "Hello"
+        Store.write_private(path, text)
+    }
+}
+
+test "pasting dispatches before syncing usage and returns with ranking already on disk" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, ClipboardSimStore, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, Clipboard.Sim, Store.AfterPaste } {
+            let (tmp, home) = store_fault_home("paste")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.visible = true
+            st.home = home.clone()
+            let id = SnippetStore.add(mut st.catalog.snippets, SnippetInput { keyword: ";hi", name: "Greeting", symbol: "", content: "Hello" })
+            app_paste_snippet(mut st, HostHandle { raw: 0 }, id, 100)
+            assert !st.visible && UsageStore.has_item(load_usage_store(home), "snip:;hi")
+        }
+    }
+}
+
+test "ctl, MCP and import explain why comment keywords cannot be saved" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let (tmp, home) = store_fault_home("comments")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let original = "SWITCHBLADE_SNIPPETS_V1\n"
+            assert save_snippets_tsv_raw(home, original, .None)
+            let add = ctl_req_json("snippets.add", CtlSnippetAddArgs { keyword: " #x", name: "Draft", content: "Keep" })
+            let reply = ctl_dispatch_offline(home, add)
+            assert !ctl_response_is_ok(reply) && reply.contains("cannot start with #")
+            let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"switchblade_snippets_add\",\"arguments\":{\"keyword\":\"#x\",\"name\":\"Draft\",\"content\":\"Keep\"}}}"
+            let mcp = mcp_handle_line(home, "", req) ?? ""
+            assert mcp.contains("\"isError\":true") && mcp.contains("cannot start with #")
+            assert host_read_config_text(home, "snippets.tsv") == original
+            let items = import_items("[{\"name\":\"Draft\",\"text\":\"Keep\",\"keyword\":\"#x\"},{\"name\":\"Good\",\"text\":\"Ok\",\"keyword\":\";ok\"}]")
+            let plan = import_plan(items.items, true, original)
+            assert plan.skipped == 1 && plan.ready == 1 && plan.review.contains("Skip   Draft") && plan.review.contains("starts with #")
+            assert !plan.after.contains("Draft") && SnippetStore.decode_tsv(plan.after).items[0].keyword == ";ok"
+        }
+    }
+}
+
+priv const STORE_FAULT_PIECES: [str; 16] = ["a", "Z", " ", "\t", "\n", "\r", "\\", "\\t", "é", "日本", "🙂", "#", ";", "x y", "\r\n", "0"]
+
+priv fn store_fault_next(mut s: u64) -> u64 {
+    s = s.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = s
+    let z1 = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let z2 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z2 ^ (z2 >> 31)
+}
+
+priv fn store_fault_text(mut s: u64, max: u64) -> str {
+    let n = store_fault_next(mut s) % (max + 1)
+    let out = ""
+    for _ in 0..n { out.push(STORE_FAULT_PIECES[store_fault_next(mut s) % 16]) }
+    out
+}
+
+test "property: saving and loading any snippet list gives the same list" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let (tmp, home) = store_fault_home("roundtrip")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let path = "$tmp/config/snippets.tsv"
+            let rejected: u64 = 0
+            let first_bad: u64 = 0
+            for case: u64 in 1..201 {
+                let s = case
+                let _ = std.sys.Fs.remove(path) ?? ()
+                let want = SnippetStore.new()
+                let count = store_fault_next(mut s) % 6
+                for _ in 0..count {
+                    let name = "N${store_fault_text(mut s, 4)}"
+                    let keyword = store_fault_text(mut s, 3)
+                    let _ = SnippetStore.add(mut want, SnippetInput {
+                        keyword,
+                        name: if store_fault_next(mut s) % 2 == 0 { name } else { "${store_fault_text(mut s, 2)}$name" },
+                        symbol: store_fault_text(mut s, 2),
+                        content: store_fault_text(mut s, 6),
+                    })
+                }
+                let comment = for row in std.text.split(SnippetStore.encode_tsv(want), "\n") {
+                    if std.text.trim(row).starts_with("#") { break true }
+                } else { false }
+                if comment {
+                    assert !save_snippet_change(home, mut want, SnippetChange.Append)
+                    assert host_read_config(home, "snippets.tsv") is ConfigRead.Missing
+                    rejected += 1
+                    continue
+                }
+                assert save_snippet_change(home, mut want, SnippetChange.Append)
+                let got = load_snippet_store(home)
+                let same = got.items.len() == want.items.len()
+                if same {
+                    for i in 0..want.items.len() {
+                        let a = want.items[i]
+                        let b = got.items[i]
+                        if a.keyword != b.keyword || a.name != b.name || a.symbol != b.symbol || a.content != b.content {
+                            same = false
+                        }
+                    }
+                }
+                // On failure the first bad case is in `first_bad` and its file stays at `path`.
+                if !same && first_bad == 0 { first_bad = case }
+                if first_bad == case { break }
+            }
+            assert rejected > 0
+            assert first_bad == 0
+        }
+    }
+}
+
+test "a concurrent editor wins even when saving settings after the last preflight read" {
+    provide { std.sys.Host, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let (tmp, home) = store_fault_home("settings-race")
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        for existing in [false, true] {
+            let before = if existing { Option<str>.Some("# original") } else { Option<str>.None }
+            if existing { assert host_write_config_text(home, SETTINGS_FILE, "# original") }
+            provide { Store.Racing } {
+                assert !save_config_if_unchanged(home, SETTINGS_FILE, before, "# mine")
+            }
+            assert host_read_config_text(home, SETTINGS_FILE) == "# theirs"
+        }
+    } }
+}

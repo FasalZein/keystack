@@ -1,0 +1,74 @@
+/// Exact HTTPS authority with no userinfo, port, redirect, query or fragment.
+/// Model IDs are JSON values only. No model discovery, cookies or API key file.
+namespace switchblade
+
+priv fn remote_site_valid(site: str) -> bool {
+    if site.len() < 4 || site.len() > 150 || !site.contains(".") { return false }
+    let labels = std.text.split(site, ".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) && b != '-' { return false }
+        }
+    }
+    let tld = labels[labels.len() - 1]
+    tld.len() > 1 && std.text.is_ascii_lower(tld.byte(0))
+}
+
+priv fn remote_model(raw: str) -> Option<(str, str)> {
+    if !raw.starts_with("https://") || raw.len() > AI_MODEL_MAX { return .None }
+    let slash = find_byte_at(raw, '/', 8) ?? return .None
+    let site = raw[8..slash].clone()
+    if !remote_site_valid(site) || slash + 1 >= raw.len() { return .None }
+    let model = raw[slash + 1..raw.len()].clone()
+    if model.starts_with("/") || model.contains("..") || model.ends_with("/") { return .None }
+    for i in 0..model.len() {
+        let b = model.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' && b != ':' && b != '/' { return .None }
+    }
+    .Some((site, model))
+}
+
+priv fn ai_vault_step(mut st: LauncherState, host: HostHandle, mut current: u64, now: u64, wait: u64) -> u64 needs { AiVault, Http } {
+    let id = st.chat.agent.direct_id
+    let pending = st.is_live() && !st.should_quit && !screen_off(st.overrides.parts, .Chat)
+        && st.chat.assistant_choice == "remote" && ChatState.is_live(st.chat) && id != 0 && HttpRouter.find(st.live.http, id) is .None
+    if current != 0 && (!pending || current != id) {
+        let _ = AiVault.lookup(0, "")
+        current = 0
+    }
+    if !pending { return wait }
+    let pair = remote_model(ChatState.active_model(st.chat)) ?? return wait
+    current = id
+    let expired = now > st.chat.ask_started_ns && now - st.chat.ask_started_ns >= 60_000_000_000
+    let key = if expired { AiVault.lookup(0, "") } else { AiVault.lookup(id, pair.0) }
+    let error = "Unlock your system keychain or run keystack ai-key ${pair.0} in a terminal."
+    match key {
+        .Pending => return std.num.min(wait, 80)
+        .Unavailable => ()
+        .Ready(token) => {
+            let spec = HttpSpec { method: "POST", url: "https://${pair.0}/v1/chat/completions", flags: HTTP_PUBLIC_ONLY | HTTP_NO_REDIRECT,
+                timeout_ms: 90_000, headers: [HttpHeader { name: "Content-Type", value: "application/json" },
+                    HttpHeader { name: "Authorization", value: "Bearer $token" }] }
+            let prompt = st.chat.turns[st.chat.turns.len() - 1].sent_prompt
+            let body = direct_body(st.chat, prompt, pair.1)
+            if body.len() > 1_048_576 { error = "This conversation is too large. Start a new thread." }
+            else {
+                let bytes = std.bytes.of_str(body)
+                if host_http_send(host, id, spec, bytes.view_of()) {
+                    HttpRouter.register(mut st.live.http, id, .DirectChat)
+                    current = 0
+                    return wait
+                }
+                error = "Could not send. Check the HTTPS model address and network."
+            }
+        }
+    }
+    current = 0
+    st.chat.agent.direct_id = 0
+    st.chat.phase = ChatPhase.Failed
+    st.chat.error_msg = error
+    st.dirty = true
+    0
+}

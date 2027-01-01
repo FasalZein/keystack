@@ -1,0 +1,602 @@
+/// Native document shells beside the panel. One main loop owns all shells, their
+/// events, and the launcher's NotePanel and ChatState. No copies of launcher state.
+namespace switchblade
+
+priv struct OwnDesk {
+    windows: Vec<OwnWindow> = []
+    reopen: bool = false
+    /// Tests only: windows open without a screen.
+    offscreen: bool = false
+}
+
+priv struct OwnWindow {
+    sh: ui.WindowShell
+    target: OwnTarget
+    vs: LauncherViewState
+    composer: Option<ControlEditor> = .None
+    w: f32
+    h: f32
+    top: bool = false
+    menu: Option<u64> = .None
+    notice: str = ""
+    limit: f32 = 0.0
+    scroll: f32 = 0.0
+    follow: bool = true
+    drag: bool = false
+    first_line: Option<u64> = .None
+    /// Lines the field of the chat window shows.
+    rows: u64 = 1
+    /// What Tab chose in the transcript, and the word its footer shows.
+    stop: Option<u64> = .None
+    hint: str = ""
+    /// The chat laid out for this window, with its own selection, and every stop of Tab in it.
+    page: ChatLayout = ChatLayout {}
+    laid: OwnLaid = OwnLaid {}
+    stops: Vec<OwnStop> = []
+    /// The notice a screen reader heard last, and the stop it hears next.
+    said: str = ""
+    say: str = ""
+    revision: u64 = 0
+    redraw: bool = true
+    headless: bool = false
+    stamp: OwnPaint = OwnPaint {}
+}
+
+priv fn own_open(mut desk: OwnDesk, mut st: LauncherState, target: OwnTarget, headless: bool) -> bool needs { ui.WindowHost } {
+    own_open_at(mut desk, mut st, target, headless, OwnPlace {})
+}
+
+priv fn own_open_at(mut desk: OwnDesk, mut st: LauncherState, target: OwnTarget, headless: bool, place: OwnPlace) -> bool needs { ui.WindowHost } {
+    if !own_allowed(st, if target is .Chat { .Chat } else { .Notes }) { return false }
+    if target is .Note(file) && own_index(st.catalog.notes.book, file) is .None { return false }
+    for window in mut desk.windows {
+        if window.target == target {
+            if !headless { window.sh.set_visible(true) }
+            window.redraw = true
+            return true
+        }
+    }
+    let min_w = if target is .Chat { PANEL_W } else { OWN_MIN_W }
+    if desk.windows.len() >= 32 { return false }
+    let width = std.num.max(min_w, place.width.to_f32())
+    let height = place.height.to_f32()
+    let mode: ui.SurfaceMode = if headless { ui.SurfaceMode.Headless { scale: .Retina2x } } else { .Standard { min_w_pt: min_w, min_h_pt: OWN_MIN_H } }
+    let th = app_palette(st, false, glass_theme(st.panel.glass))
+    let sh = ui.WindowShell.open(width.to_u64(), height.to_u64(), "Keystack", ks_ui_theme(th), mode)
+    if !sh.is_open() { return false }
+    let w = OwnWindow { sh: move sh, target: target.clone(), vs: LauncherViewState.new(), w: width, h: height, headless }
+    if target is .Chat {
+        w.composer = .Some(ControlEditor.new(""))
+        st.catalog.notes.own.chat_open = true
+    }
+    // Both AppKit and Win32 reject an origin that no longer intersects a screen.
+    if place.positioned { let _ = w.sh.set_panel_origin(place.x.to_f32(), place.y.to_f32()) }
+    if place.top && !st.platform.is_linux() { w.top = w.sh.set_window_level(.Floating) }
+    desk.windows.push(move w)
+    true
+}
+
+/// The byte of the draft under the pointer. The lines stay where they are while a press or drag lasts.
+priv fn own_field_hit(mut w: OwnWindow, seen: ControlEditor, r: ui.Rect, x: f32, y: f32) -> u64 needs { TextMeasure } {
+    let lines = ((r.h - 2.0 * EDITOR_PAD_Y) / EDITOR_LINE_H).to_u64()
+    if w.first_line is .None { w.first_line = .Some(editor_top(seen.doc.text(), editor_start(seen.doc.text(), seen.selection.caret), lines)) }
+    editor_prose_hit_from(r, seen, x, y, w.first_line)
+}
+
+priv fn own_editor_input(mut ed: ControlEditor, mut w: OwnWindow, ev: ui.HostEvent) needs { ui.WindowHost, TextMeasure } {
+    if ev.kind == ui.EV_KEY || ev.kind == ui.EV_TEXT || ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT { w.first_line = .None }
+    if ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT {
+        let input = w.sh.event_input(ev, 0.0, 0.0) ?? return ()
+        match input {
+            .Preedit { text, cursor_start, cursor_end } => ed.preedit(text, cursor_start.to_u64(), cursor_end.to_u64())
+            .Commit { text, .. } => { let _ = ed.commit(text) }
+            _ => ()
+        }
+        return
+    }
+    if ev.kind == ui.EV_UP || ev.kind == ui.EV_BLUR { w.drag = false; return }
+    if ev.kind == ui.EV_DOWN || (ev.kind == ui.EV_MOVE && w.drag) {
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        let r = own_field(w)
+        if r.contains(x, y) && ed.ime.marked_line.is_empty() {
+            let at = if w.target is .Chat { let seen = own_seen(w, ed); own_field_hit(mut w, seen, r, x, y) } else { own_field_hit(mut w, ed, r, x, y) }
+            ed.select(if w.drag || (ev.mods & MOD_SHIFT) != 0 { ed.selection.anchor } else { at }, at)
+            w.drag = true
+        }
+        return
+    }
+    if ev.kind == ui.EV_SCROLL {
+        if w.target is .Chat {
+            let limit = w.limit
+            w.scroll = std.num.clamp(w.scroll - ev.b.to_f32() / 16.0, 0.0, limit)
+            w.follow = w.scroll >= limit
+        } else if ev.b != 0 && ed.ime.marked_line.is_empty() {
+            let lines = ((own_field(w).h - 2.0 * EDITOR_PAD_Y) / EDITOR_LINE_H).to_u64()
+            let s = ed.doc.text()
+            let top = w.first_line ?? editor_top(s, editor_start(s, ed.selection.caret), lines)
+            let last = editor_top(s, editor_start(s, s.len()), lines)
+            let distance = if ev.b < 0 { -ev.b.to_f32() } else { ev.b.to_f32() }
+            for _ in 0..std.num.clamp((distance / (16.0 * EDITOR_LINE_H)).to_u64(), 1, 32) {
+                if ev.b > 0 && top > 0 { top = editor_start(s, top - 1) }
+                if ev.b < 0 && top < last { top = (find_byte_at(s, '\n', top) ?? break) + 1 }
+            }
+            w.first_line = .Some(top)
+        }
+        return
+    }
+    if w.target is .Chat && ev.kind == ui.EV_KEY && ed.ime.marked_line.is_empty() && (ev.a == KEY_UP.to_i32() || ev.a == KEY_DOWN.to_i32()) && (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0 {
+        // By the lines a person sees, also where a long one is broken.
+        let seen = own_seen(w, ed)
+        let to = editor_vertical(seen.doc.text(), ed.selection.caret, ev.a == KEY_DOWN.to_i32())
+        ed.select(if (ev.mods & MOD_SHIFT) != 0 { ed.selection.anchor } else { to }, to)
+        return
+    }
+    match ed.key(ev, .Focus) {
+        .Copy => { let _ = w.sh.clipboard_write(ed.selected()) }
+        .Cut => if w.sh.clipboard_write(ed.selected()) { let _ = ed.cut() }
+        .Paste => if w.sh.clipboard_read() is .Some(text) { let _ = ed.commit(text) }
+        _ => ()
+    }
+}
+
+/// Submitting in the window must not clear a search or selection in the panel.
+priv fn own_send(mut st: LauncherState, mut ed: ControlEditor, host: HostHandle, now: u64) needs { AppServices } {
+    if ChatState.is_live(st.chat) || ChatState.needs_permission(st.chat) || ai_command_staged(st.chat) { return }
+    let prompt = note_editor_body(ed)
+    if std.text.trim(prompt).is_empty() {
+        // As the failed answer says: Return tries it again.
+        if st.chat.phase is .Failed && st.chat.turns.len() > 0 { app_chat_retry(mut st, host, now) }
+        return
+    }
+    let query = std.mem.replace(mut st.query, "")
+    let input = std.mem.replace(mut st.input, SearchInputState {})
+    let before = st.chat.turns.len()
+    app_chat_submit(mut st, host, prompt, now)
+    st.input = move input
+    st.query = move query
+    if st.chat.turns.len() != before { ed = ControlEditor.new("") }
+}
+
+/// The window says itself what became of a link or a copy: the launcher that shows other messages is hidden.
+priv fn own_open_link(mut w: OwnWindow, url: str) needs { AppServices } {
+    if !chat_link_url_allowed(url) || !open_url_opened(url) { w.notice = "Couldn’t open link" }
+}
+
+priv fn own_copy(mut w: OwnWindow, host: HostHandle, text: str) -> bool needs { AppServices } {
+    let done = text.len() > 0 && host_write_clipboard_as(host, text, .Standard)
+    w.notice = if done { OWN_COPIED } else { "Couldn’t copy" }
+    done
+}
+
+priv fn own_copy_code(mut st: LauncherState, mut w: OwnWindow, host: HostHandle, idx: u32) needs { AppServices } {
+    let code = ChatState.fence_code(st.chat, idx)
+    st.chat.copied_fence_idx = if own_copy(mut w, host, code) { .Some(idx) } else { .None }
+}
+
+/// Open the link or copy the code block at stop `i`.
+priv fn own_stop_press(mut st: LauncherState, mut w: OwnWindow, host: HostHandle, i: u64) needs { AppServices } {
+    if i >= w.stops.len() { return }
+    if w.stops[i].fence is .Some(idx) { own_copy_code(mut st, mut w, host, idx) }
+    else { let url = w.stops[i].url.clone(); own_open_link(mut w, url) }
+}
+
+/// Tab and Shift+Tab go through the links and code blocks of the whole transcript and bring each in sight; after
+/// the last, and before the first, comes the field.
+priv fn own_stop_step(mut w: OwnWindow, back: bool) {
+    let n = w.stops.len()
+    let at = match w.stop {
+        .Some(i) => if back { if i == 0 { n } else { i - 1 } } else { i + 1 }
+        .None => if back && n > 0 { n - 1 } else { 0 }
+    }
+    if at >= n { w.say = if w.stop is .Some { "Message" } else { "" }; w.stop = .None; return }
+    let (y, h) = (w.stops[at].y, w.stops[at].h)
+    let room = own_chat_area(w).h
+    if y < w.scroll || y + h > w.scroll + room { w.scroll = std.num.clamp(y - (room - h) * 0.5, 0.0, w.limit) }
+    // A growing answer doesn't carry it away.
+    w.follow = false
+    w.stop = .Some(at)
+    w.say = w.stops[at].name.clone()
+}
+
+/// The transcript by keyboard: its links and code blocks, its selection, Page Up and Page Down, the arrows while
+/// the field is empty, and the keys of Copy.
+priv fn own_chat_key(mut st: LauncherState, mut w: OwnWindow, ed: ControlEditor, host: HostHandle, key: u32, m: KeyMods) -> bool needs { AppServices } {
+    let area = own_chat_area(w)
+    let empty = ed.doc.text().is_empty()
+    let bare = !m.cmd && !m.ctrl && !m.alt
+    if !ed.ime.marked_line.is_empty() { return false }
+    if bare && key == KEY_TAB { own_stop_step(mut w, m.shift); return true }
+    if w.stop is .Some(i) {
+        // One press opens a link once, however long it is held.
+        if bare && !m.shift && key == KEY_RETURN { if !m.repeat { own_stop_press(mut st, mut w, host, i) }; return true }
+        w.stop = .None
+        if key == KEY_ESCAPE { return true }
+    }
+    if bare && key == KEY_ESCAPE && chat_sel_clear(mut st.chat) { return true }
+    if m.only_cmd() && key == 'a' && empty { let _ = chat_sel_answer(mut st.chat); return true }
+    if m.only_cmd() && key == 'c' && ed.selection.empty() && chat_sel_non_empty(st.chat.sel) {
+        let text = chat_sel_extract(st.chat.lines, st.chat.sel)
+        let _ = own_copy(mut w, host, text)
+        return true
+    }
+    if m.cmd && m.alt && !m.ctrl && !m.shift && key == 'c' {
+        for fence in st.chat.fences {
+            let r = own_copy_rect(fence, area, w.scroll)
+            if r.bottom() > area.y && r.y < area.bottom() { own_copy_code(mut st, mut w, host, fence.idx); break () }
+        }
+        return true
+    }
+    let step = NavStep.for_key_on(key, m, st.platform) ?? return false
+    if !empty && !(step is .PageUp | .PageDown) { return false }
+    let limit = w.limit
+    let to = match step {
+        .Up => w.scroll - 2.0 * CHAT_LINE_H, .Down => w.scroll + 2.0 * CHAT_LINE_H,
+        .PageUp => w.scroll - 0.85 * area.h, .PageDown => w.scroll + 0.85 * area.h,
+        .Top => 0.0, .Bottom => limit,
+    }
+    w.scroll = std.num.clamp(to, 0.0, limit)
+    w.follow = w.scroll >= limit
+    true
+}
+
+priv const OWN_COPIED: str = "Copied"
+
+priv fn own_page(w: OwnWindow) -> ChatPage {
+    let area = own_chat_area(w)
+    ChatPage { top: area.y, bottom: area.bottom(), scroll: w.scroll }
+}
+
+/// A press in the transcript selects text, holds a link or copies a code block, as it does in the panel; a press
+/// anywhere else ends the selection.
+priv fn own_chat_press(mut st: LauncherState, mut w: OwnWindow, mut ed: ControlEditor, host: HostHandle, x: f32, y: f32, mods: u32) -> bool needs { AppServices, std.sys.Clock } {
+    let area = own_chat_area(w)
+    w.stop = .None
+    if !area.contains(x, y) { let _ = chat_sel_clear(mut st.chat); return false }
+    for fence in st.chat.fences {
+        if own_copy_rect(fence, area, w.scroll).contains(x, y) {
+            own_copy_code(mut st, mut w, host, fence.idx)
+            return true
+        }
+    }
+    // A growing answer doesn't scroll the words away from under the pointer.
+    w.follow = false
+    let page = own_page(w)
+    chat_sel_press(mut st, mut w.vs, x, y, mods, std.sys.Clock.now(), page)
+    // One selection in the window: Cmd+C copies the newest.
+    ed.select(ed.selection.caret, ed.selection.caret)
+    true
+}
+
+/// A drag past the edge of the transcript scrolls it, as in the panel (chat_edge_step).
+priv fn own_chat_drag(mut st: LauncherState, mut w: OwnWindow, x: f32, y: f32, now: u64) needs { AppServices } {
+    if !chat_drag_began(mut w.vs, x, y) { return }
+    let area = own_chat_area(w)
+    let step = chat_edge_step(mut w.vs, x, y, area.y, area.bottom(), now)
+    w.scroll = std.num.clamp(w.scroll + step, 0.0, w.limit)
+    let page = own_page(w)
+    chat_drag_extend(mut st, mut w.vs, x, y, page)
+}
+
+/// True while a drag held past the edge of this window has more to scroll to.
+priv fn own_edge_held_in(w: OwnWindow) -> bool {
+    if w.vs.chat_drag is .None { return false }
+    let area = own_chat_area(w)
+    chat_edge_held(w.vs, area.y, area.bottom(), w.scroll, w.limit)
+}
+
+/// The main loop asks for the next frame then, and only then.
+priv fn own_edge_held(desk: OwnDesk) -> bool { desk.windows.any(|w: OwnWindow| -> bool { own_edge_held_in(w) }) }
+
+/// A frame with a drag held past the edge: scroll on under the resting pointer.
+priv fn own_edge_tick(mut st: LauncherState, mut w: OwnWindow, now: u64) needs { AppServices } {
+    if !own_edge_held_in(w) { return }
+    let (x, y) = match w.vs.chat_drag {
+        .Some(d) => (d.at_x, d.at_y)
+        .None => return
+    }
+    own_chat_drag(mut st, mut w, x, y, now)
+    w.redraw = true
+}
+
+/// The word of the footer does what its key does.
+priv fn own_hint_event(w: OwnWindow, chat: ChatState, ed: ControlEditor) -> ui.HostEvent {
+    let hint = own_hint_now(w, chat, std.text.trim(ed.doc.text()).is_empty())
+    ui.HostEvent { kind: ui.EV_KEY, a: hint.key.to_i32(), mods: hint.mods, ..host_event_zero() }
+}
+
+/// Put the window's own layout in the chat while the window works with it, and the panel's back after.
+priv fn own_chat_enter(mut st: LauncherState, mut w: OwnWindow) -> OwnLaid {
+    chat_layout_swap(mut st.chat, mut w.page)
+    let found = own_laid(st.chat, PANEL_W)
+    own_chat_lay(mut st.chat, mut w)
+    found
+}
+
+priv fn own_chat_leave(mut st: LauncherState, mut w: OwnWindow, found: OwnLaid) {
+    chat_layout_swap(mut st.chat, mut w.page)
+    // A question sent here was laid out for the window only.
+    if own_laid(st.chat, PANEL_W) != found { chat_relayout(mut st.chat) }
+}
+
+priv fn own_handle(mut st: LauncherState, mut w: OwnWindow, mut ed: ControlEditor, mut reopen: bool, host: HostHandle, ev: ui.HostEvent) -> bool needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    if ev.kind == ui.EV_QUIT { return ev.mods != QUIT_USER }
+    if ev.kind == ui.EV_DOWN { w.vs.pressed_last = true } else if ev.kind == ui.EV_KEY { w.vs.pressed_last = false }
+    if ev.kind == ui.EV_RESIZE {
+        w.w = std.num.max(OWN_MIN_W, ev.a.to_f32() / 16.0)
+        w.h = std.num.max(OWN_MIN_H, ev.b.to_f32() / 16.0)
+        w.first_line = .None
+        return false
+    }
+    let key = if ev.kind == ui.EV_KEY { ev.a.to_u32() } else { 0 }
+    let cmd = KeyMods.from_bits(ev.mods).only_cmd()
+    if ev.kind == ui.EV_A11Y_ACTION {
+        let id = ui.a11y_event_id(ev).bits
+        if id == OWN_AX + 1 && ev.mods == ui.A11Y_ACT_PRESS { w.menu = .Some(0) }
+        if w.target is .Chat && w.menu is .None && ev.mods == ui.A11Y_ACT_PRESS {
+            if id == OWN_AX + 6 { return own_handle(mut st, mut w, mut ed, mut reopen, host, own_hint_event(w, st.chat, ed)) }
+            if id >= OWN_AX_STOP { own_stop_press(mut st, mut w, host, id - OWN_AX_STOP) }
+        }
+        if id >= OWN_AX + 3 && id <= OWN_AX + 5 && w.menu is .Some {
+            w.menu = .Some(id - OWN_AX - 3)
+            if ev.mods == ui.A11Y_ACT_PRESS {
+                return own_handle(mut st, mut w, mut ed, mut reopen, host, ui.HostEvent { kind: ui.EV_KEY, a: KEY_RETURN.to_i32(), ..host_event_zero() })
+            }
+        }
+        return false
+    }
+    if w.target is .Chat && (ev.kind == ui.EV_KEY || ev.kind == ui.EV_DOWN) { w.notice = ""; w.said = "" }
+    if w.vs.chat_drag is .Some {
+        let (x, y) = (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        if ev.kind == ui.EV_MOVE { own_chat_drag(mut st, mut w, x, y, std.sys.Clock.now()); return false }
+        if ev.kind == ui.EV_UP {
+            let url = chat_drag_release(mut w.vs, x, y)
+            if url.len() > 0 { own_open_link(mut w, url) }
+            if !chat_sel_non_empty(st.chat.sel) { w.follow = w.scroll >= w.limit }
+            return false
+        }
+        if ev.kind == ui.EV_BLUR || ev.kind == ui.EV_KEY { w.vs.chat_drag = .None }
+        // As in the panel: Esc ends the drag and keeps what it took.
+        if ev.kind == ui.EV_KEY && key == KEY_ESCAPE { return false }
+    }
+    if ev.kind == ui.EV_TEXT || ev.kind == ui.EV_COMMIT || ev.kind == ui.EV_PREEDIT { w.stop = .None }
+    if cmd && key == 'w' { return true }
+    if cmd && key == 'k' {
+        w.menu = if w.menu is .Some { .None } else { .Some(0) }
+        return false
+    }
+    if w.menu is .Some(selected) {
+        let picked = selected
+        if ev.kind == ui.EV_DOWN {
+            w.menu = .None
+            let box = own_menu_box(w)
+            picked = for i: u64 in 0..3 {
+                if own_menu_item(box, i).contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) { break i }
+            } else { return false }
+        } else if key != KEY_RETURN || (ev.mods & MOD_REPEAT) != 0 {
+            if key == KEY_ESCAPE { w.menu = .None }
+            if key == KEY_DOWN || key == KEY_UP { w.menu = .Some((selected + (if key == KEY_DOWN { 1 } else { 2 })) % 3) }
+            return false
+        }
+        w.menu = .None
+        if picked == 2 { return true }
+        if picked == 1 {
+            reopen = !reopen
+            w.notice = if reopen && st.platform.is_linux() { "Your desktop places reopened windows" } else if reopen { "Windows will reopen at startup" } else { "Reopening turned off" }
+            return false
+        }
+        if !st.platform.is_linux() && w.sh.set_window_level(if w.top { .Normal } else { .Floating }) { w.top = !w.top; w.notice = "" }
+        else { w.notice = "Use your system window menu" }
+        return false
+    }
+    // After the menu: an open menu takes its keys first.
+    if w.target is .Chat && cmd && key == '.' {
+        if ChatState.is_live(st.chat) { w.notice = ""; app_chat_stop(mut st, host, std.sys.Clock.now()) }
+        return false
+    }
+    if w.target is .Chat && ev.kind == ui.EV_KEY && own_chat_key(mut st, mut w, ed, host, key, KeyMods.from_bits(ev.mods)) { return false }
+    if ev.kind == ui.EV_DOWN && w.target is .Chat && own_hint_rect(w).contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) {
+        return own_handle(mut st, mut w, mut ed, mut reopen, host, own_hint_event(w, st.chat, ed))
+    }
+    if ev.kind == ui.EV_DOWN && w.target is .Chat && own_chat_press(mut st, mut w, mut ed, host, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0, ev.mods) { return false }
+    if ev.kind == ui.EV_DOWN && own_actions_rect(w).contains(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) {
+        w.menu = .Some(0)
+        return false
+    }
+    if ed.ime.marked_line.is_empty() {
+        if key == KEY_ESCAPE {
+            if w.target is .Chat { return ed.doc.text().is_empty() && !ChatState.is_live(st.chat) && !ChatState.needs_permission(st.chat) }
+            if w.target is .Note(file) {
+                let i = own_index(st.catalog.notes.book, file) ?? return true
+                return ed.doc.text() == st.catalog.notes.book.items[i].text
+            }
+        }
+        if w.target is .Chat && key == KEY_RETURN && ev.mods == MOD_REPEAT { return false }
+        if w.target is .Chat && key == KEY_RETURN && ev.mods == 0 {
+            if st.chat.ctx.attached || ChatState.needs_permission(st.chat) || ai_command_staged(st.chat) { w.notice = "Review in the launcher before sending"; return false }
+            if ChatState.is_live(st.chat) { w.notice = "Wait for the current answer"; return false }
+            w.notice = ""
+            own_send(mut st, mut ed, host, std.sys.Clock.now())
+            w.follow = true
+            return false
+        }
+    }
+    own_editor_input(mut ed, mut w, ev)
+    false
+}
+
+priv fn own_present(mut w: OwnWindow, ed: ControlEditor) needs { AppServices, ui.WindowHost } {
+    let host = HostHandle { raw: w.sh.host_handle() }
+    let field = own_field(w)
+    if w.vs.lit_nodes != w.vs.lit_sent { lit_sync_access(mut w.vs, host) }
+    let sel = ed.selection
+    let low = tr_utf16_len(ed.doc.text()[0..sel.start()])
+    let high = low + tr_utf16_len(ed.doc.text()[sel.start()..sel.end()])
+    let r = field.inset_xy(EDITOR_PAD_X, EDITOR_PAD_Y)
+    let start = editor_start(ed.doc.text(), sel.caret)
+    let (a, b) = editor_window(ed.doc.text(), start, editor_end(ed.doc.text(), start), sel.caret)
+    let cx = editor_x(.Prose, ed.doc.text()[a..b], sel.caret - a)
+    let y = r.y
+    let line = start
+    while line > 0 && y + 2.0 * EDITOR_LINE_H <= r.bottom() { y += EDITOR_LINE_H; line = editor_start(ed.doc.text(), line - 1) }
+    let caret = ui.Rect.new(r.x + cx - editor_scroll(cx, r.w), y, 1.5, EDITOR_LINE_H)
+    host_tr_ime_cursor(host, if w.menu is .Some { ui.ImeCursor.inactive() } else { ui.ImeCursor.at(caret, low, high) })
+    let flags = if w.headless { PRESENT_KIND_REBUILD | ui.PRESENT_OFFSCREEN } else { PRESENT_KIND_REBUILD }
+    host_present_icons(host, mut w.vs.buffers, mut w.vs.icons, mut w.vs.text, flags)
+}
+
+@derive(Eq)
+priv struct OwnPaint {
+    revision: u64 = 0
+    document: u64 = 0
+    anchor: u64 = 0
+    caret: u64 = 0
+    marked: u64 = 0
+    gen: u64 = 0
+    turns: u64 = 0
+    bytes: u64 = 0
+    activity: u64 = 0
+    phase: ChatPhase = .Staged
+    approval: bool = false
+}
+
+priv fn own_stamp(st: LauncherState, w: OwnWindow, ed: ControlEditor) -> OwnPaint {
+    if w.target is .Chat {
+        let count = st.chat.turns.len()
+        let bytes = if count > 0 { st.chat.turns[count - 1].raw_md.len() } else { 0 }
+        return OwnPaint { gen: st.chat.gen, turns: count, bytes, activity: st.chat.last_activity_ns,
+            phase: st.chat.phase, approval: ChatState.needs_permission(st.chat) }
+    }
+    OwnPaint { revision: st.catalog.notes.own.revision, document: ed.doc.rev(), anchor: ed.selection.anchor,
+        caret: ed.selection.caret, marked: std.hash.fnv1a(ed.ime.marked_line) }
+}
+
+priv fn own_step(mut st: LauncherState, mut w: OwnWindow, mut reopen: bool, host: HostHandle, mut events: [ui.HostEvent]) -> bool needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    let ready = match w.target {
+        .Note(file) => own_note_take(mut st.catalog.notes, file)
+        .Chat => std.mem.replace(mut w.composer, .None)
+    }
+    let .Some(ed) = move ready else { return true }
+    if w.revision != ed.doc.rev() || w.stamp.revision != st.catalog.notes.own.revision { w.first_line = .None }
+    if w.first_line is .Some(pos) && (pos > ed.doc.text().len() || (pos > 0 && w.target is .Note && ed.doc.text().byte(pos - 1) != '\n')) { w.first_line = .None }
+    let n = w.sh.poll(0, mut events)
+    let close = !own_allowed(st, if w.target is .Chat { .Chat } else { .Notes })
+    let save = st.should_quit
+    let before = ed.doc.rev()
+    let explicit_save = false
+    let found = if w.target is .Chat { own_chat_enter(mut st, mut w) } else { OwnLaid {} }
+    for i: u64 in 0..n {
+        let ev = events[i]
+        if close { break }
+        if ev.kind == ui.EV_TICK { continue }
+        if ev.kind == ui.EV_BLUR { save = true }
+        if w.target is .Note && w.menu is .None && ev.kind == ui.EV_KEY && ev.a == 's' && KeyMods.from_bits(ev.mods).only_cmd() { explicit_save = true; save = true; continue }
+        if ev.kind != ui.EV_MOVE || w.drag || w.vs.chat_drag is .Some { w.redraw = true }
+        if w.target is .Note(file) && own_shared(st.catalog.notes, file) && !(st.catalog.notes.page is .Edit) {
+            close = ev.kind == ui.EV_QUIT || (ev.kind == ui.EV_KEY && ev.a == 'w' && KeyMods.from_bits(ev.mods).only_cmd())
+            w.notice = "Review this draft in Quick Notes"
+        } else { close = own_handle(mut st, mut w, mut ed, mut reopen, host, ev) }
+    }
+    if before != ed.doc.rev() { w.notice = "" }
+    let stamp = own_stamp(st, w, ed)
+    if w.target is .Chat { own_chat_lay(mut st.chat, mut w); own_edge_tick(mut st, mut w, std.sys.Clock.now()) }
+    if w.redraw || w.stamp != stamp || w.vs.th.mode != glass_theme(st.panel.glass) {
+        own_draw(mut w, st, ed, reopen, std.sys.Clock.now())
+        own_access(mut w, st, reopen)
+        own_present(mut w, ed)
+        w.revision = ed.doc.rev()
+        w.redraw = false
+        w.stamp = stamp
+    }
+    if w.target is .Chat {
+        own_chat_leave(mut st, mut w, found)
+        // Fixed words only: what happened, and which stop Tab chose.
+        if w.notice != w.said { w.said = w.notice.clone(); if w.said.len() > 0 { host_announce(host, w.said) } }
+        if w.say.len() > 0 { host_announce(host, w.say); w.say = "" }
+    }
+    match w.target {
+        .Note(file) => {
+            let shared = own_shared(st.catalog.notes, file)
+            if shared && (n > 0 || before != ed.doc.rev()) { st.dirty = true }
+            own_note_put(mut st.catalog.notes, file, move ed)
+            if shared && explicit_save && st.catalog.notes.page is .Edit {
+                let _ = note_leave(mut st, host, .Save, std.sys.Clock.now())
+            }
+            if (close || save) && !shared && !own_note_flush(mut st, file) {
+                w.notice = "Not saved. Check title or open Quick Notes."
+                w.redraw = true
+                if st.rt.quit_forced { if !own_note_rescue(st, file) { host_announce(host, "Couldn’t save the note before shutdown") } }
+                else { st.should_quit = false; close = false }
+            }
+            else if explicit_save { w.notice = if own_note_dirty(st.catalog.notes, file) { "Check the draft in Quick Notes" } else { "Saved" }; w.redraw = true }
+            if close { own_forget(mut st.catalog.notes, file) }
+        }
+        .Chat => {
+            w.composer = .Some(move ed)
+            if close { st.catalog.notes.own.chat_open = false }
+        }
+    }
+    close
+}
+
+priv fn own_pump(mut st: LauncherState, mut desk: OwnDesk, host: HostHandle, mut events: [ui.HostEvent]) needs { AppServices, ui.WindowHost, std.sys.Clock } {
+    if desk.windows.is_empty() { return }
+    let closed = false
+    let reopen = desk.reopen
+    for w in mut desk.windows {
+        if own_step(mut st, mut w, mut reopen, host, mut events) { w.sh.close(); closed = true }
+    }
+    desk.reopen = reopen
+    if closed { desk.windows.retain(|w: OwnWindow| -> bool { w.sh.is_open() }) }
+}
+
+priv fn own_frame(mut st: LauncherState, mut desk: OwnDesk, host: HostHandle, mut events: [ui.HostEvent]) needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let count = desk.windows.len()
+    let reopen = desk.reopen
+    let req = std.mem.replace(mut st.catalog.notes.own.request, .None)
+    if !st.headless && !st.should_quit && req is .Some(target) {
+        let raising = desk.windows.any(|w: OwnWindow| -> bool { w.target == target })
+        let shown = st.visible
+        if shown && app_hides_before_own_window(st.platform, raising) { app_hide(mut st, host) }
+        if !own_open(mut desk, mut st, target, desk.offscreen) {
+            // Hidden for a window that never came: show it again, or nobody reads the message.
+            if shown && !st.visible { st.visible = true; st.panel.pending_show = true; st.dirty = true }
+            app_fail_toast(mut st, "Couldn’t open a separate window", std.sys.Clock.now())
+        } else if st.visible { app_hide(mut st, host) }
+    }
+    own_pump(mut st, mut desk, host, mut events)
+    chat_speak(mut st, host)
+    if st.is_live() && (reopen != desk.reopen || (desk.reopen && (count != desk.windows.len() || st.should_quit))) {
+        if save_preferences(st.home, OWN_PREFS, own_snapshot(desk)) is .Some(msg) {
+            desk.reopen = reopen
+            app_set_toast(mut st, msg, std.sys.Clock.now())
+            for w in mut desk.windows { w.notice = msg.clone(); w.redraw = true }
+        }
+    }
+}
+
+priv fn own_snapshot(desk: OwnDesk) -> str needs { ui.WindowHost } {
+    let places: Vec<OwnPlace> = []
+    if desk.reopen {
+        for w in desk.windows {
+            let p = OwnPlace { width: w.w.to_u64(), height: w.h.to_u64(), top: w.top }
+            if w.target is .Note(file) { p.note = .Some(std.hash.fnv1a(file)) }
+            if w.sh.panel_origin() is .Some((x, y)) { p.positioned = true; p.x = x.to_i64(); p.y = y.to_i64() }
+            places.push(p)
+        }
+    }
+    own_encode_places(desk.reopen, places)
+}
+
+priv fn own_reopen(mut desk: OwnDesk, mut st: LauncherState, raw: str, headless: bool) needs { AppServices, ui.WindowHost, std.sys.Fs, std.sys.Clock } {
+    let (enabled, places) = own_decode_places(raw)
+    desk.reopen = enabled
+    if !enabled || part_off(st.overrides.parts, PART_OWN_WINDOWS) { return }
+    if st.is_live() && own_allowed(st, .Notes) && places.any(|p: OwnPlace| -> bool { p.note is .Some }) {
+        own_reload(mut st.catalog.notes, load_notes(st.home))
+    }
+    for p in places {
+        let target = own_target(p, st.catalog.notes.book) ?? continue
+        let _ = own_open_at(mut desk, mut st, target, headless, p)
+    }
+}

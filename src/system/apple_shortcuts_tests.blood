@@ -1,0 +1,129 @@
+/// Apple Shortcuts in the search: parse of made-up list output, the words a run gets (no shell),
+/// the part switch, the five-minute refresh, the output cap, and one fake program over a real pipe.
+/// Nothing here lists or runs the real shortcuts of this Mac.
+namespace switchblade
+
+priv const AS_ID_A: str = "1B4E28BA-2FA1-11D2-883F-0016D3CCA427"
+priv const AS_ID_B: str = "6fa459ea-ee8a-3ca4-894e-db77e160355e"
+
+test "the list output parses into names and identifiers" {
+    let text = "Morning Routine (${AS_ID_A})\r\n\n  Resize (2x) (${AS_ID_B})\nNo identifier here\nMorning Routine (${AS_ID_A})\n(${AS_ID_B})\n"
+    let got = apple_shortcuts_parse(text)
+    assert got.len() == 3
+    assert got[0].name == "Morning Routine" && got[0].id == AS_ID_A
+    assert got[1].name == "Resize (2x)" && got[1].id == AS_ID_B
+    assert got[2].name == "No identifier here" && got[2].id == ""
+}
+
+test "a name that could pass for an option is not offered" {
+    let got = apple_shortcuts_parse("--help\n-x (${AS_ID_A})\n")
+    assert got.len() == 1
+    assert got[0].name == "-x" && got[0].id == AS_ID_A
+}
+
+test "listing and running use the tool's own words, never a shell" {
+    assert APPLE_SHORTCUTS_TOOL == "/usr/bin/shortcuts"
+    assert apple_shortcuts_list_args() == ["list", "--show-identifiers"]
+    assert apple_shortcut_run_args(AppleShortcut { name: "A; rm -rf ~", id: AS_ID_A }) == ["run", AS_ID_A]
+    assert apple_shortcut_run_args(AppleShortcut { name: "Say \"hi\" & more", id: "" }) == ["run", "Say \"hi\" & more"]
+}
+
+test "the part is offered on macOS only and can be switched off" {
+    let on = PartStates {}
+    let off = PartStates {}
+    part_set(mut off, PART_APPLE_SHORTCUTS, true)
+    assert apple_shortcuts_offered(Platform.MacOS, on)
+    assert !apple_shortcuts_offered(Platform.MacOS, off)
+    assert !apple_shortcuts_offered(Platform.Linux, on)
+    assert !apple_shortcuts_offered(Platform.Windows, on)
+    let s = AppleShortcuts {}
+    s.list = [AppleShortcut { name: "Morning Routine", id: AS_ID_A }]
+    assert apple_shortcuts_rows(s, "morn", Platform.MacOS, on).len() == 1
+    assert apple_shortcuts_rows(s, "morn", Platform.MacOS, off).len() == 0
+    assert apple_shortcuts_rows(s, "morn", Platform.Linux, on).len() == 0
+    assert apple_shortcuts_rows(s, "morn", Platform.Windows, on).len() == 0
+}
+
+test "rows match the name and carry the identifier" {
+    let s = AppleShortcuts {}
+    s.list = [AppleShortcut { name: "Morning Routine", id: AS_ID_A }, AppleShortcut { name: "Resize", id: AS_ID_B }]
+    let rows = apple_shortcuts_rows(s, "ROUT", Platform.MacOS, PartStates {})
+    assert rows.len() == 1
+    assert rows[0].title == "Morning Routine"
+    assert rows[0].uri_key == "${APPLE_SHORTCUT_KEY}${AS_ID_A}"
+    assert apple_shortcuts_rows(s, "", Platform.MacOS, PartStates {}).len() == 0
+    assert apple_shortcut_of_key(s, rows[0].uri_key) is .Some(_)
+    assert apple_shortcut_of_key(s, "apple-shortcut:nope") is .None
+}
+
+test "a summon lists at most every five minutes and never twice at once" {
+    let s = AppleShortcuts {}
+    let t0: u64 = 10_000_000_000
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: t0 }).len() == 1
+    assert s.listing == ShortcutsJob.Going
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: t0 + 1 }).len() == 0
+    let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child: .List, code: 0, text: "Resize (${AS_ID_B})\n", cut: false, now_ns: t0 + 5 })
+    assert s.listing == ShortcutsJob.Done && s.list.len() == 1
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: t0 + 5 + APPLE_SHORTCUTS_REFRESH_NS - 1 }).len() == 0
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: t0 + 5 + APPLE_SHORTCUTS_REFRESH_NS }).len() == 1
+    // A failed list keeps the old one and waits the same five minutes.
+    let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child: .List, code: 1, text: "", cut: false, now_ns: t0 + 10 + APPLE_SHORTCUTS_REFRESH_NS })
+    assert s.list.len() == 1 && s.list_failed.len() > 0 && s.listing == ShortcutsJob.Failed
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: t0 + 11 + APPLE_SHORTCUTS_REFRESH_NS }).len() == 0
+}
+
+test "one run at a time beside the list; its output is kept for Cmd+K" {
+    let s = AppleShortcuts {}
+    let pick = AppleShortcut { name: "Resize", id: AS_ID_B }
+    let fx = apple_shortcuts_step(mut s, ShortcutsInput.Run { pick: pick.clone() })
+    assert fx.len() == 1 && s.run == ShortcutsJob.Going && s.ran == pick
+    match fx[0] {
+        ShortcutsEffect.Start { child, args } => assert child == ShortcutsChild.Run && args == ["run", AS_ID_B]
+        ShortcutsEffect.Kill { .. } => assert false
+    }
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Run { pick: pick.clone() }).len() == 0
+    assert apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: 1 }).len() == 1
+    let _ = apple_shortcuts_step(mut s, ShortcutsInput.Finished { child: .Run, code: 0, text: "done\n", cut: true, now_ns: 2 })
+    assert s.run == ShortcutsJob.Done && s.output == "done\n" && s.output_cut && s.failed == ""
+    assert s.listing == ShortcutsJob.Going
+    assert s.listed_ns == 0
+}
+
+test "the output cap keeps whole characters" {
+    let out = ShortcutsOutput {}
+    let chunk = std.bytes.of_str("aé")
+    for _ in 0..(APPLE_SHORTCUT_OUTPUT_CAP) { shortcuts_output_take(mut out, chunk.view_of(), APPLE_SHORTCUT_OUTPUT_CAP) }
+    assert out.cut
+    let text = shortcuts_output_text(out)
+    assert text.len() <= APPLE_SHORTCUT_OUTPUT_CAP && text.len() + 3 > APPLE_SHORTCUT_OUTPUT_CAP
+    assert std.text.ends_with(text, "a") || std.text.ends_with(text, "é")
+}
+
+priv fn as_pump_until_idle(mut s: AppleShortcuts, mut r: ShortcutsRunner) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while !apple_shortcuts_at_rest(s) && std.sys.Clock.now() < deadline {
+        let _ = shortcuts_runner_pump(mut s, mut r, std.sys.Clock.now())
+    }
+}
+
+test "a fake program lists over a real pipe, off the loop, and its endless output stays capped" {
+    if std.os.target() is .Windows { return () }
+    provide { std.sys.Host } {
+        let s = AppleShortcuts {}
+        let r = ShortcutsRunner.new("/bin/sh")
+        let fx = apple_shortcuts_step(mut s, ShortcutsInput.Summon { now_ns: std.sys.Clock.now() })
+        // The fake gets its words in place of the tool's: it prints a made-up list.
+        let _ = fx
+        shortcuts_runner_start(mut s, mut r, .List, ["-c", "printf 'Fake One (${AS_ID_A})\\nFake Two (${AS_ID_B})\\n'"], std.sys.Clock.now())
+        as_pump_until_idle(mut s, mut r)
+        assert s.list.len() == 2 && s.list[1].name == "Fake Two"
+        let _ = apple_shortcuts_step(mut s, ShortcutsInput.Run { pick: s.list[0].clone() })
+        shortcuts_runner_start(mut s, mut r, .Run, ["-c", "while :; do printf 'xxxxxxxxxxxxxxxx'; done"], std.sys.Clock.now())
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while !r.run.out.cut && std.sys.Clock.now() < deadline { let _ = shortcuts_runner_pump(mut s, mut r, std.sys.Clock.now()) }
+        assert r.run.out.cut
+        as_pump_until_idle(mut s, mut r)
+        assert s.run == ShortcutsJob.Done && s.output_cut && s.output.len() == APPLE_SHORTCUT_OUTPUT_CAP
+        shortcuts_runner_close(move r)
+    }
+}

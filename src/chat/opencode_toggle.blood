@@ -1,0 +1,175 @@
+/// Shared OpenCode integration toggle helpers: gating, teardown, and re-enable recovery.
+namespace switchblade
+
+priv const OC_DISABLED_TOAST: str = "OpenCode is turned off"
+
+/// True when OpenCode is allowed to issue outbound HTTP/SSE requests or launch sessions.
+@budget(max_heap_allocs: 0)
+priv fn app_oc_can_send(st: LauncherState) -> bool {
+    st.overrides.opencode_enabled && st.live.http.oc_enabled
+}
+
+/// True when Ask AI can answer: OpenCode is on, or Settings names an assistant that is not OpenCode.
+@budget(max_heap_allocs: 0)
+priv fn ask_on(ov: OverrideStore) -> bool {
+    ov.opencode_enabled || ov.ai_assistant == "pi" || ov.ai_assistant == "claude" || ov.ai_assistant == "codex"
+}
+
+/// True when nothing in the launcher may offer Ask AI: its part is off, or nobody could answer.
+@budget(max_heap_allocs: 0)
+priv fn chat_off(ov: OverrideStore) -> bool {
+    screen_off(ov.parts, .Chat) || !ask_on(ov)
+}
+
+/// Say why Ask AI does not open. False when it may.
+priv fn chat_refused(mut st: LauncherState) -> bool needs { std.sys.Clock } {
+    if screen_refused(mut st, .Chat) { return true }
+    if ask_on(st.overrides) { return false }
+    app_set_toast(mut st, OC_DISABLED_TOAST, std.sys.Clock.now())
+    true
+}
+
+/// True when this thread is answered by OpenCode, over its server or over ACP.
+@budget(max_heap_allocs: 0)
+priv fn chat_needs_oc(chat: ChatState) -> bool {
+    chat_uses_oc(chat) || chat.agent.backend is .Some(AcpBackendId.OpenCode)
+}
+
+/// True when the current thread waits for OpenCode while OpenCode is off.
+@budget(max_heap_allocs: 0)
+priv fn chat_blocked(st: LauncherState) -> bool {
+    !st.overrides.opencode_enabled && chat_needs_oc(st.chat)
+}
+
+/// True for a built-in command that has nothing to do while OpenCode is off.
+@budget(max_heap_allocs: 0)
+priv fn oc_command_off(ov: OverrideStore, key: str) -> bool {
+    !ov.opencode_enabled && (key == "cmd:default_ai_model" || (key == "cmd:chat" && !ask_on(ov)))
+}
+
+/// True for an extension prompt that nobody could answer.
+@budget(max_heap_allocs: 0)
+priv fn ext_cmd_blocked(ov: OverrideStore, cmd: ExtCmd) -> bool {
+    cmd.exec is ExtExec.Prompt { .. } && !ask_on(ov)
+}
+
+/// Leave the OpenCode choices out of a picker while OpenCode is off.
+priv fn oc_filter_choices(on: bool, mut items: Vec<OcModelChoice>) {
+    if !on { items.retain(|c: OcModelChoice| -> bool { c.resume.len() > 0 || (c.assistant != "opencode" && c.assistant != "opencode-acp") }) }
+}
+
+/// Drop queued OpenCode launches, probes, auto-start, reconnect timer, and buffered wire events.
+priv fn app_oc_clear_pending(mut http: HttpRouter) {
+    let _ = oc_net_drain(mut http.oc)
+    http.oc_pending_launches.clear()
+    http.oc_pending_start = false
+    http.oc_pending_probe = false
+    http.oc_reprobe_at_ns = 0
+    http.oc_warm_synced = false
+    http.oc_was_chat = false
+}
+
+/// Idle tick while OpenCode is disabled: ensures teardown if toggled directly and refreshes only
+/// the local password-file indicator when viewing Settings (no discovery, no network, no spawn).
+priv fn app_oc_tick_disabled(mut st: LauncherState, host: HostHandle) needs { Http, std.sys.Fs } {
+    if st.live.http.oc_enabled {
+        st.live.http.oc_enabled = false
+        app_oc_shutdown(mut st, host)
+    } else {
+        app_oc_clear_pending(mut st.live.http)
+    }
+    if st.mode is ViewMode.Settings {
+        if !st.live.http.oc_was_settings || st.panel.oc_password_set != st.live.http.oc_pw_cached {
+            app_oc_sync_password(mut st)
+        }
+        st.live.http.oc_was_settings = true
+    } else {
+        st.live.http.oc_was_settings = false
+    }
+}
+
+/// Apply `st.overrides.opencode_enabled` immediately after a Settings toggle or live config change.
+/// Disabling cancels all in-flight OpenCode HTTP/SSE work and clears transient connection state
+/// while preserving the saved URL, default model, password, and extension prompt commands.
+priv fn app_oc_apply_enabled(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.overrides.opencode_enabled {
+        st.live.http.oc_enabled = false
+        let blocked = chat_blocked(st)
+        if !ask_on(st.overrides) { st.live.ai.awaiting = .None }
+        if chat_needs_oc(st.live.ai.paste_chat) {
+            st.live.ai.paste_live = false
+            st.live.ai.paste_chat = ChatState {}
+        }
+        if st.live.translator.ai_live || (st.live.translator.status == TrStatus.Translating && st.live.translator.engine is TrEngine.OpenCode) {
+            st.live.translator.ai_live = false
+            st.live.translator.ai_chat = ChatState {}
+            st.live.translator.status = TrStatus.Idle
+            st.live.translator.engine = TrEngine.None
+        }
+        if blocked && ChatState.is_live(st.chat) {
+            if st.chat.agent.backend is .Some { agent_detach(mut st.chat, now_ns) } else { ChatState.interrupt(mut st.chat, now_ns) }
+        }
+        if blocked && app_ai_result_open(st) {
+            app_ai_dismiss_result(mut st, host, AiRunEnd.Dismissed)
+        }
+        app_oc_shutdown(mut st, host)
+        st.live.http.oc_was_settings = false
+        st.live.http.oc.status.conn = OcConnState.Unknown
+        st.live.http.oc.status.version = ""
+        st.live.http.oc.status.models_loaded = false
+        st.live.http.oc.status.models = []
+        st.live.http.oc.status.default_model = ""
+        st.live.http.oc.status.default_model_name = ""
+        st.live.http.oc.status.default_model_free = false
+        st.chat.server = st.live.http.oc.status.clone()
+        st.chat.picker = OcModelPicker {}
+        st.live.oc_sessions.clear()
+        st.live.oc_sessions_fetched_ns = 0
+        // A thread of another assistant goes on. An OpenCode thread gives way to the assistant in
+        // Settings, or closes when that is OpenCode too.
+        if blocked && ask_on(st.overrides) {
+            st.chat.assistant_choice = ""
+            app_chat_clear_thread(mut st, host, now_ns)
+        } else if blocked && st.mode is ViewMode.Chat {
+            st.mode = ViewMode.Root
+            app_set_query_plain(mut st, "")
+            st.selected = 0
+            st.scroll_y = 0.0
+        }
+    } else {
+        st.live.http.oc_enabled = true
+        st.live.http.oc_was_settings = false
+        st.live.http.oc_was_chat = false
+        st.live.http.oc_warm_synced = false
+        st.live.http.oc_synced_url = ""
+        st.live.oc_sessions_fetched_ns = 0
+        st.chat.configured_model = st.overrides.ai_model.clone()
+        if st.is_live() {
+            let env = app_oc_env_for(st)
+            if !st.live.http.oc.auth.loaded {
+                oc_load_auth(mut st.live.http.oc.auth, env, true)
+                oc_net_seed_quick_sids(mut st.live.http.oc, load_quick_sids(st.home))
+            }
+            let url = st.overrides.opencode_url.clone()
+            let _ = app_oc_set_url(mut st, host, url, now_ns)
+            let ep = oc_resolve_endpoint_cached(st.live.http.oc.auth, env)
+            st.live.http.oc.status.endpoint = ep.base_url
+            st.live.http.oc.status.discovered = st.live.http.oc.auth.custom_url.len() == 0 && !oca_has_env_url(env)
+            st.chat.server = st.live.http.oc.status.clone()
+            if st.visible && host.raw != 0 {
+                st.live.http.oc_warm_synced = true
+                let weffs = oc_net_warm(mut st.live.http.oc, true, env, now_ns)
+                let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+                app_oc_probe(mut st, host, now_ns, true)
+                app_oc_refresh_sessions(mut st, host, now_ns)
+            }
+        } else if st.demo {
+            st.live.oc_sessions = oc_demo_sessions(now_epoch_s())
+        }
+    }
+    if st.mode is ViewMode.Root {
+        app_rebuild_rows(mut st, host)
+    }
+    app_sync_live_widgets(mut st, now_epoch_s())
+    st.dirty = true
+}

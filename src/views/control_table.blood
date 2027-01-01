@@ -1,0 +1,248 @@
+/// Prepare labels and sort keys when a snapshot arrives, never in the paint loop.
+/// Rows stay in source order. Use selected_source() for actions on the original model.
+namespace switchblade
+
+priv const TABLE_HEAD_H: f32 = 30.0
+priv const TABLE_ROW_H: f32 = 36.0
+priv const TABLE_PAD: f32 = 8.0
+
+pub struct TableColumn {
+    pub title: str
+    pub width: f32
+    pub numeric: bool = false
+}
+
+pub struct TableCell {
+    pub label: str
+    /// Raw units, e.g. bytes rather than a rounded MiB string.
+    pub number: i64 = 0
+}
+
+pub struct TableRow {
+    pub cells: Vec<TableCell>
+}
+
+@derive(Copy, Eq)
+pub enum TableSort { None, Ascending, Descending }
+
+pub struct ControlTable {
+    pub columns: Vec<TableColumn>
+    pub rows: Vec<TableRow>
+    pub order: Vec<u64>
+    pub selected: u64 = 0
+    pub column: u64 = 0
+    pub direction: TableSort = .None
+    /// Hit-test adapter for source-ordered lists with their own group and row heights.
+    source_list: Option<ListViewport> = .None
+    pub focus: Option<u64> = .None
+    pub scroll: f32 = 0.0
+    pub row_h: f32 = TABLE_ROW_H
+}
+
+pub fn ControlTable.new(move columns: Vec<TableColumn>, move rows: Vec<TableRow>) -> ControlTable {
+    let order: Vec<u64> = Vec.with_capacity(rows.len())
+    for i: u64 in 0..rows.len() { order.push(i) }
+    ControlTable { columns, rows, order }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlTable.selected_source(t: ControlTable) -> Option<u64> {
+    if t.source_list is .Some(lv) && t.selected < lv.count { return .Some(t.selected) }
+    if t.selected < t.order.len() { .Some(t.order[t.selected]) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlTable.sort_state(t: ControlTable, col: u64) -> TableSort {
+    if t.column == col { t.direction } else { .None }
+}
+
+/// Expose native button geometry and the ascending / descending / none
+/// sort value to a screen's accessibility and inspect tree.
+pub fn ControlTable.elements(t: ControlTable, bounds: ui.Rect, prefix: str, pc: bool, mut out: Vec<UiElement>) {
+    let left = bounds.x
+    for i: u64 in 0..t.columns.len() {
+        let r = table_cell_rect(bounds.with_h(TABLE_HEAD_H), left, t.columns[i].width)
+        let value = match t.sort_state(i) { .None => "none", .Ascending => "ascending", .Descending => "descending" }
+        let chord = if i >= 6 { "" } else if pc { "Ctrl+Alt+${i + 1}" } else { "Cmd+Option+${i + 1}" }
+        if r.w > 0.0 {
+            out.push(UiElement { ref_id: "$prefix:column:$i", role: .Button, label: t.columns[i].title.clone(), value, shortcut: chord, rect: r, selected: t.focus == Option<u64>.Some(i) })
+        }
+        left += r.w
+    }
+    let lv = t.viewport(bounds)
+    for i: u64 in lv.first_row(t.scroll)..lv.end_row(t.scroll) {
+        let source = t.order[i]
+        let cells = t.rows[source].cells
+        let label = ""
+        for c: u64 in 0..cells.len() {
+            let part = if c < t.columns.len() { "${t.columns[c].title} ${cells[c].label}" } else { cells[c].label.clone() }
+            label = if c == 0 { part.clone() } else { "$label, $part" }
+        }
+        let rect = ui.Rect.new(bounds.x, lv.row_y(t.scroll, i), bounds.w, lv.row_h)
+        out.push(UiElement { ref_id: "$prefix:row:$source", role: .Row, label, rect, selected: t.selected == i })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlTable.viewport(t: ControlTable, bounds: ui.Rect) -> ListViewport {
+    ListViewport { top: bounds.y + TABLE_HEAD_H, h: std.num.max(0.0, bounds.h - TABLE_HEAD_H), row_h: t.row_h, count: t.order.len() }
+}
+
+priv fn table_compare(a: TableRow, b: TableRow, col: u64, numeric: bool) -> std.Ordering {
+    if col >= a.cells.len() || col >= b.cells.len() {
+        return std.Ord.cmp(std.num.min(a.cells.len(), col + 1), std.num.min(b.cells.len(), col + 1))
+    }
+    if numeric { std.Ord.cmp(a.cells[col].number, b.cells[col].number) }
+    else { std.Ord.cmp(a.cells[col].label, b.cells[col].label) }
+}
+
+/// Compare prior positions on ties, including when reversing direction.
+priv fn table_permutation(rows: Vec<TableRow>, order: Vec<u64>, col: u64, numeric: bool, desc: bool) -> Vec<u64> {
+    let indices: Vec<u64> = Vec.with_capacity(order.len())
+    for i: u64 in 0..order.len() { indices.push(i) }
+    indices.sort_by(|x: u64, y: u64| -> std.Ordering {
+        let a = order[if desc { y } else { x }]
+        let b = order[if desc { x } else { y }]
+        let cmp = table_compare(rows[a], rows[b], col, numeric)
+        if cmp == std.Ordering.Equal { std.Ord.cmp(x, y) } else { cmp }
+    })
+    indices
+}
+
+pub fn ControlTable.sort(mut t: ControlTable, col: u64, bounds: ui.Rect) -> bool {
+    if col >= t.columns.len() { return false }
+    let desc = t.sort_state(col) == TableSort.Ascending
+    let permutation = table_permutation(t.rows, t.order, col, t.columns[col].numeric, desc)
+    let order: Vec<u64> = Vec.with_capacity(permutation.len())
+    let prior = t.selected
+    for i: u64 in 0..permutation.len() {
+        let index = permutation[i]
+        if index == prior { t.selected = i }
+        order.push(t.order[index])
+    }
+    t.order = order
+    t.column = col
+    t.direction = if desc { TableSort.Descending } else { TableSort.Ascending }
+    t.scroll = t.viewport(bounds).reveal(t.scroll, t.selected)
+    true
+}
+
+/// Physical Ctrl on Windows and Linux is normalized to cmd at the shell boundary.
+pub fn ControlTable.key(mut t: ControlTable, bounds: ui.Rect, key: u32, mods: KeyMods) -> bool {
+    if mods.cmd && mods.alt && !mods.shift && !mods.ctrl && key >= '1' && key <= '6' {
+        return ControlTable.sort(mut t, (key - '1').to_u64(), bounds)
+    }
+    if mods.cmd || mods.alt || mods.ctrl || mods.shift { return false }
+    if key == KEY_TAB && t.columns.len() > 0 {
+        t.focus = if t.focus is .None { .Some(t.column) } else { .None }
+        return true
+    }
+    if t.focus is .Some(i) {
+        if key == KEY_ESCAPE { t.focus = .None }
+        else if key == KEY_LEFT { t.focus = .Some(if i > 0 { i - 1 } else { i }) }
+        else if key == KEY_RIGHT { t.focus = .Some(std.num.min(i + 1, t.columns.len() - 1)) }
+        else if key == KEY_RETURN { return ControlTable.sort(mut t, i, bounds) }
+        else { return false }
+        return true
+    }
+    let step = NavStep.for_key(key, mods) ?? return false
+    let lv = t.viewport(bounds)
+    t.selected = step_list_by(t.selected, lv.count, lv.first_full_row(t.scroll), lv.page_rows(), .Some(step))
+    t.scroll = lv.reveal(t.scroll, t.selected)
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn table_cell_rect(row: ui.Rect, x: f32, width: f32) -> ui.Rect {
+    ui.Rect.new(x, row.y, std.num.max(0.0, std.num.min(width, row.right() - x)), row.h)
+}
+
+pub fn ControlTable.click(mut t: ControlTable, bounds: ui.Rect, x: f32, y: f32) -> bool {
+    if !bounds.contains(x, y) { return false }
+    let left = bounds.x
+    for i: u64 in 0..t.columns.len() {
+        let cell = table_cell_rect(bounds.with_h(TABLE_HEAD_H), left, t.columns[i].width)
+        if cell.contains(x, y) {
+            t.focus = .Some(i)
+            return ControlTable.sort(mut t, i, bounds)
+        }
+        left += cell.w
+    }
+    let index = t.viewport(bounds).hit(y, t.scroll) ?? return false
+    t.selected = index
+    t.focus = .None
+    true
+}
+
+/// UI hosts use a paragraph layout for tall text runs. Keep a centred
+/// single-line run even when its hit area is the full height of a row.
+@budget(max_heap_allocs: 0)
+priv fn control_line(r: ui.Rect) -> ui.Rect {
+    let h = std.num.min(r.h, 20.0)
+    r.offset(0.0, (r.h - h) * 0.5).with_h(h)
+}
+
+/// The outline of keyboard focus. A press moves focus too, and shows none.
+@budget(max_heap_allocs: 0)
+priv fn control_focus(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, layer: u32, radius: f32, more_contrast: bool) {
+    if vs.pressed_last { return }
+    if !more_contrast {
+        view_layer_box(mut vs, r, clip, layer, radius, ember_focus_w(vs.th.mode, false), ui.Color.clear(), form_choice_edge(vs))
+        return
+    }
+    let halo = vs.th.ember(.FocusHalo, more_contrast)
+    let ring = vs.th.ember(.FocusRing, more_contrast)
+    view_layer_box(mut vs, r.inset(-EMBER_FOCUS_HALO_W), clip, layer, radius + EMBER_FOCUS_HALO_W, EMBER_FOCUS_HALO_W, ui.Color.clear(), halo)
+    view_layer_box(mut vs, r, clip, layer, radius, ember_focus_w(vs.th.mode, more_contrast), ui.Color.clear(), ring)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn table_header(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, title: str, sort: TableSort, focus: bool, numeric: bool) {
+    if r.w <= TABLE_PAD * 2.0 { return }
+    if focus { control_focus(mut vs, r.inset(1.0), clip, LAYER_BASE, RADIUS_CONTROL, vs.more_contrast) }
+    let label = control_line(r.inset_xy(TABLE_PAD, 0.0))
+    let sorted = sort != TableSort.None && label.w > TYPE_BODY
+    let gap: f32 = if numeric && label.w > TYPE_BODY + 4.0 { 4.0 } else { 0.0 }
+    let w = if sorted { label.w - TYPE_BODY - gap } else { label.w }
+    view_text(mut vs, label.with_w(w), clip, title, size: TYPE_BODY, weight: 2, align: if numeric { 2 } else { 0 }, ink: if sorted { Ink.Title } else { Ink.Faint })
+    if sorted {
+        view_text(mut vs, label.offset(w + gap, 0.0).with_w(TYPE_BODY), clip, if sort == TableSort.Ascending { "↑" } else { "↓" }, size: TYPE_BODY, align: if numeric { 2 } else { 0 }, ink: Ink.Title)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn control_table_draw(mut vs: LauncherViewState, t: ControlTable, bounds: ui.Rect, glass: GlassConfig, more_contrast: bool) {
+    let prior = vs.more_contrast
+    vs.more_contrast = more_contrast
+    let lv = t.viewport(bounds)
+    let x = bounds.x
+    for i: u64 in 0..t.columns.len() {
+        let cell = table_cell_rect(bounds.with_h(TABLE_HEAD_H), x, t.columns[i].width)
+        table_header(mut vs, cell, bounds, t.columns[i].title, t.sort_state(i), t.focus == Option<u64>.Some(i), t.columns[i].numeric)
+        x += cell.w
+    }
+    view_rule(mut vs, bounds.offset(0.0, TABLE_HEAD_H - RULE_W).with_h(RULE_W), bounds, vs.th.ember(.Hairline, more_contrast))
+    let clip = ui.Rect.new(bounds.x, lv.top, bounds.w, lv.h)
+    for index: u64 in lv.first_row(t.scroll)..lv.end_row(t.scroll) {
+        let row = ui.Rect.new(bounds.x, lv.row_y(t.scroll, index), bounds.w, lv.row_h)
+        let selected = index == t.selected
+        if selected { view_emit_selection_surface(mut vs, glass, row, RADIUS_HEADER, clip) }
+        else if view_hovered(vs, row) { view_emit_hover_surface(mut vs, row, RADIUS_HEADER, clip) }
+        let source = t.order[index]
+        let left = bounds.x
+        for c: u64 in 0..t.columns.len() {
+            let r = table_cell_rect(row, left, t.columns[c].width)
+            left += r.w
+            if r.w <= TABLE_PAD * 2.0 { continue }
+            let numeric = t.columns[c].numeric
+            let cell = control_line(r.inset_xy(TABLE_PAD, 0.0))
+            if c < t.rows[source].cells.len() {
+                view_text(mut vs, cell, clip, t.rows[source].cells[c].label, size: TYPE_LABEL, weight: if numeric { WEIGHT_TABULAR } else { 0 }, align: if numeric { 2 } else { 0 }, state: if selected { State.Selected } else { State.Rest })
+            } else { view_text(mut vs, cell, clip, "—", ink: Ink.Faint) }
+        }
+    }
+    if lv.content_h() > lv.h {
+        view_emit_overlay_scrollbar(mut vs, bounds.right() - SCROLLBAR_W - 1.0, lv.top + 4.0, lv.h - 8.0, t.scroll, lv.max_scroll(), lv.h / lv.content_h(), 1.0, clip)
+    }
+    vs.more_contrast = prior
+}

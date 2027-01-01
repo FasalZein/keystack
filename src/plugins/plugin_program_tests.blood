@@ -1,0 +1,176 @@
+namespace switchblade
+
+test "a pinned native utility outside the old list is accepted, unlike an interpreter or a different digest" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, ScriptImage, Extensions.Live } {
+        if std.os.windows() {
+            for file in ["cmd.exe", "pwsh.exe", "PowerShell.exe", "node.exe", "python3.12.exe", "CSCRIPT.EXE"] {
+                assert !plugin_direct_program("C:/Tools/$file")
+            }
+            return ()
+        }
+        for file in ["bash", "zsh", "python3", "python3.12", "perl5.38", "ruby", "node", "env", "awk", "osascript", "sh", "busybox",
+            "time", "caffeinate", "script", "launchctl", "xcrun", "ssh"] {
+            assert !plugin_direct_program("/usr/bin/$file")
+            assert Extensions.program_digest("/usr/bin/$file").is_empty()
+        }
+        let path = "/usr/bin/wc"
+        let data = std.sys.Fs.read(path)?
+        let digest = Extensions.program_digest(path)
+        assert digest == ext_digest(data.view_of())
+        let grants = plugin.Grants { rights: [.Program], programs: [path.clone()] }
+        let review = ExtApproval { id: "demo", approved: true, manifest_digest: "manifest", module_digest: "code", permissions: [], programs: ["wrong"] }
+        let host = HostHandle { raw: 0 }
+        assert plugin_run_approved(host, review, grants, path, []) == plugin_refusal(.Denied)
+        let args: Vec<str> = []
+        for i in 0..65 {
+            args.push("arg")
+            if i >= 62 { assert plugin_run_approved(host, review, grants, path, args) == plugin_refusal(.InvalidInput) }
+        }
+        let dir = std.os.env("KS_PROGRAM_FIXTURES") ?? ""
+        if dir.is_empty() { test_left_out("changed, linked and unsafe programs: run src/exthost/programs.sh"); return }
+        for name in ["symlink", "parent-link/tool", "hardlink", "writable/tool", "writable-file", "script", "not-executable"] {
+            assert Extensions.program_digest("$dir/$name").is_empty()
+        }
+        let temp = provide { std.os.Libc } { std.os.temp_dir(dir, "digest-change")? }
+        defer { let _ = std.sys.Fs.remove_tree(temp) ?? () }
+        let local = "$temp/tool"
+        std.sys.Fs.write(local, data)?
+        assert shell_exec_ok("/bin/chmod", ["0755", local.clone()])
+        assert Extensions.program_digest(local) == digest
+        let approved = ExtApproval { id: "demo", approved: true, manifest_digest: "manifest", module_digest: "code", permissions: [], programs: [digest] }
+        let local_grants = plugin.Grants { rights: [.Program], programs: [local.clone()] }
+        std.sys.Fs.write(local, std.sys.Fs.read("/usr/bin/true")?)?
+        assert shell_exec_ok("/bin/chmod", ["0755", local.clone()])
+        let replacement = Extensions.program_digest(local)
+        assert !replacement.is_empty() && replacement != approved.programs[0]
+        assert plugin_run_approved(host, approved, local_grants, local, []) == plugin_refusal(.Denied)
+    }
+}
+
+test "program approvals warn of arbitrary arguments and reject known program starters" {
+    let prefix = if std.os.windows() { "C:/Tools" } else { "/usr/bin" }
+    for name in ["sandbox-exec", "screen", "tmux", "flock", "unshare", "nsenter", "prlimit", "chrt", "numactl", "firejail", "bwrap",
+        "gdb", "lldb", "strace", "ltrace", "forfiles", "schtasks", "wmic", "msiexec", "explorer", "pcalua", "runas", "cmstp"] {
+        assert !plugin_direct_program("$prefix/$name")
+        assert !plugin_direct_program("$prefix/$name.EXE")
+    }
+    let lines = ext_right_words(ext_rights(ExtManifest { wasm_grants: plugin.Grants { features: 1, rights: [.Program], programs: ["$prefix/tool"] } }))
+    assert lines == ["Runs a program as you, with any arguments: “$prefix/tool”"]
+}
+
+test "ranked calls skip unrelated programs but reject changed guest bytes after a cache hit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let dir = std.os.env("KS_PROGRAM_FIXTURES") ?? { test_left_out("ranked calls with a 100 MiB program: run src/exthost/programs.sh"); return }
+            let home = resolve_store_home("/Users/demo", dir)
+            std.sys.Fs.make_dir_all("$dir/share")?
+            let path = "$dir/large"
+            let pack = pt_approved_pack(dir, "search_ranked=true\nprograms=['$path']")?
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+            let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+            assert !review.programs[0].is_empty() && ext_approval_approve(home, pack, review)
+            let code = std.sys.Fs.read(pack.wasm_path)?
+            let .Some(saved) = ext_review_bytes(home, pack, code.view_of()) else { assert false; return }
+            assert saved.approved && saved.programs == review.programs
+            let auth = PluginAuthority { pack: pack.clone(), review: saved, command: "open", instance_id: 1, inline: true }
+            let messages = PluginMessages {}
+            let host = HostHandle { raw: 0 }
+            let start = std.perf.now_ns()
+            let reply = plugin_native_call(home, host, PartStates {}, auth, false, .Ranked { items: [] }, mut messages)
+            let elapsed = std.perf.now_ns() - start
+            std.sys.Fs.write("$dir/elapsed", std.bytes.of_str("$elapsed ns\n"))?
+            assert reply == .Ok
+            std.sys.Fs.write(path, std.sys.Fs.read("/usr/bin/wc")?)?
+            assert plugin_authorized(home, auth, .Ranked)
+            assert plugin_run_approved(host, auth.review, pack.wasm_grants, path, []) == plugin_refusal(.Denied)
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abd"))?
+            assert !plugin_authorized(home, auth, .Ranked)
+        }
+    }
+}
+
+test "Windows approves the System32 whoami executable through default drive ancestors" {
+    provide { std.sys.Host, std.os.Libc, switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        if !std.os.windows() { return () }
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-win-approval")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        std.sys.Fs.make_dir_all("$tmp/share")?
+        let path = "C:/Windows/System32/whoami.exe"
+        let pack = pt_approved_pack(tmp, "programs=['$path']")?
+        std.sys.Fs.write(pack.wasm_path, pt_reload_guest("Demo"))?
+        let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+        let bytes = std.sys.Fs.read(path)?
+        assert review.programs == [ext_digest(bytes.view_of())]
+        assert ext_approval_approve(home, pack, review)
+        assert ext_approval_review(home, pack) is .Some(saved) && saved.approved
+    }
+}
+
+test "the approval window and CLI show the same program warning" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-program-warning")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let pack = pt_approved_pack(tmp, "programs=['/usr/bin/wc']")?
+            std.sys.Fs.write(pack.wasm_path, pt_reload_guest("Demo"))?
+            st.catalog.exts.packs.push(pack.clone())
+            let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return }
+            let k = kt_open(st)
+            let vs = LauncherViewState.new()
+            ks_test_ext_open(mut k, "demo")
+            assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 1)
+            kt_step(mut k)
+            let text = ks_test_draw_bytes(k)
+            for line in shown.permissions { assert text.contains(line) && ext_approval_text(shown).contains(line) }
+            let dir = std.os.env("KS_CONFIRM_PROOF_DIR") ?? return ()
+            provide { ui.WindowHost } {
+                assert ks_window_render(mut st, KsProof { path: "$dir/approval.png", audit: true,
+                    route: KsRoute { page: "settings", sub: "extensions" }, keys: ["find", "=demo", "down", "enter"] })
+            }
+        }
+    }
+}
+
+test "a tool is a name that is not a shell or an interpreter, found once and run only as it was approved" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let text = "schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'plugin.wasm'\n[needs]\ntools = ['wc', 'no-such-tool-here']\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n"
+            for bad in ["bash", "python3.12", "env", "../wc", "/usr/bin/wc", "a b", "", "-x", "osascript", "xcrun"] {
+                assert !parse_ext_manifest(std.text.replace(text, "'wc', 'no-such-tool-here'", "'$bad'"), true).ok
+            }
+            assert !parse_ext_manifest(feature_manifest("features=1\n[capabilities]\ntools=['wc']"), true).ok
+            let parsed = parse_ext_manifest(text, true)
+            assert parsed.ok && parsed.manifest.wasm_grants.allows(.Program)
+            let whose = if std.os.macos() { "Mac" } else { "computer" }
+            assert ext_right_words(ext_rights(parsed.manifest)).contains("Tool “wc”: Runs as you. It can do everything you can do on this $whose, also change or delete files.")
+            if std.os.windows() { return () }
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-tool")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", version: "0.1.0", source: .UserExt, manifest_path: "$tmp/switchblade.toml",
+                app_bundle_id: "", app_path: "", cmd_count: 1, wasm_path: "$tmp/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+            std.sys.Fs.write(pack.manifest_path, std.bytes.of_str(text))?
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            let digest = ext_digest(std.sys.Fs.read("/usr/bin/wc")?.view_of())
+            assert shown.programs == ["$digest /usr/bin/wc", ""]
+            assert ext_approval_text(shown).contains("/usr/bin/wc")
+            assert ext_approval_approve(home, pack, shown)
+            let code = std.sys.Fs.read(pack.wasm_path)?
+            let .Some(saved) = ext_review_bytes(home, pack, code.view_of()) else { assert false; return }
+            assert saved.approved
+            assert plugin_approved_program(saved, pack.wasm_grants, "wc") == .Some(("/usr/bin/wc", digest.clone()))
+            let host = HostHandle { raw: 0 }
+            // Without a window the approved tool gets as far as the start itself; everything else stops before.
+            assert plugin_run_approved(host, saved, pack.wasm_grants, "wc", []) == plugin_refusal(.Io)
+            for name in ["no-such-tool-here", "/usr/bin/wc", "cat"] { assert plugin_run_approved(host, saved, pack.wasm_grants, name, []) == plugin_refusal(.Denied) }
+            let moved = saved.clone()
+            moved.programs = ["${ext_digest(code.view_of())} /usr/bin/wc", ""]
+            assert plugin_run_approved(host, moved, pack.wasm_grants, "wc", []) == plugin_refusal(.Denied)
+        }
+    }
+}

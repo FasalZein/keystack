@@ -1,0 +1,148 @@
+namespace switchblade
+
+/// A live state in its own home with the sample packages installed and approved.
+priv fn choice_state(tmp: str, slugs: Vec<str>) -> LauncherState needs { std.sys.Fs, std.sys.Host, std.os.Libc, Extensions, Store } {
+    let st = test_launcher(.Settings, false)
+    st.home = resolve_store_home("/Users/demo", tmp)
+    st.settings_file.enabled = true
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    for slug in slugs {
+        let raw = std.sys.Fs.read_text("plugins/$slug/switchblade.toml") ?? ""
+        let parsed = parse_ext_manifest(raw, true)
+        assert parsed.ok
+        let path = "${host_extensions_dir(st.home)}/$slug/switchblade.toml"
+        std.sys.Fs.make_dir_all(path_parent_dir(path)) ?? ()
+        std.sys.Fs.write(path, std.bytes.of_str(raw)) ?? ()
+        assert reg.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+    }
+    st.catalog.exts = move reg
+    for p in st.catalog.exts.packs {
+        if ext_approval_review(st.home, p) is .Some(review) { assert ext_approval_approve(st.home, p, review) } else { assert false }
+    }
+    st
+}
+
+priv fn choice_press(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, id: str, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    ks_sync(mut k.app, st)
+    k.send(ks_ext_msg(.Switch { key: "part:$id" }))
+    assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, now)
+}
+
+priv fn choice_undo(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, redo: bool, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    k.send(ks_set_msg(.Undo { redo }))
+    assert ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, now)
+}
+
+/// What a person has chosen for a part, in the words of settings.toml.
+priv fn choice_now(st: LauncherState, id: str) -> str {
+    for part in parts_catalog() {
+        if part.id != id { continue }
+        if part_off(st.overrides.parts, part.slot) { return "off" }
+        let slug = screen_choice(st.settings_file.screens, id)
+        return if slug.is_empty() { "built-in" } else { slug }
+    }
+    ""
+}
+
+test "taking back Off gives the built-in look, never a design that was not in use" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_choice_off")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let vs = LauncherViewState.new()
+        for id in ["clipboard.screen", "clipboard.footer"] {
+            let st = choice_state("$tmp/$id", ["clip-cards"])
+            let k = kt_open(st)
+            choice_press(mut k, mut st, mut vs, id, 1)
+            assert choice_now(st, id) == "off"
+            choice_undo(mut k, mut st, mut vs, false, 2)
+            assert choice_now(st, id) == "built-in"
+        }
+    } }
+}
+
+test "picking a design says its name, not that nothing changed" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_choice_say")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let vs = LauncherViewState.new()
+        let st = choice_state(tmp, ["clip-cards"])
+        let k = kt_open(st)
+        choice_press(mut k, mut st, mut vs, "clipboard.footer", 1)
+        choice_press(mut k, mut st, mut vs, "clipboard.footer", 2)
+        assert choice_now(st, "clipboard.footer") == "clip-cards"
+        assert !st.overlay.toast.contains("unchanged") && st.overlay.toast.contains("Clip cards")
+    } }
+}
+
+test "every pick is a step: Cmd Z and redo walk through exactly the choices made, for the launcher too" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_choice_steps")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let vs = LauncherViewState.new()
+        let cases: Vec<(str, Vec<str>)> = [("clipboard.screen", ["off", "clip-cards", "one-button", "built-in"]), ("root.screen", ["quiet-root", "built-in"]),
+            ("root.row", ["quiet-root", "built-in"]), ("clipboard.footer", ["off", "clip-cards", "one-button", "built-in"])]
+        for (id, picks) in cases {
+            let st = choice_state("$tmp/$id", ["clip-cards", "one-button", "quiet-root"])
+            let k = kt_open(st)
+            let seen: Vec<str> = ["built-in"]
+            for choice in picks {
+                choice_press(mut k, mut st, mut vs, id, 1)
+                assert choice_now(st, id) == choice
+                seen.push(choice.clone())
+            }
+            for i in 0..picks.len() {
+                choice_undo(mut k, mut st, mut vs, false, 2)
+                assert choice_now(st, id) == seen[picks.len() - 1 - i]
+                assert std.sys.Fs.read_text(settings_file_path(st.home))?.contains(jstr(seen[picks.len() - 1 - i]))
+            }
+            for i in 0..picks.len() {
+                choice_undo(mut k, mut st, mut vs, true, 3)
+                assert choice_now(st, id) == seen[i + 1]
+            }
+        }
+    } }
+}
+
+test "a pick draws at once, and taking it back never brings in a package that lost its approval" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_choice_gone")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let vs = LauncherViewState.new()
+        let st = choice_state(tmp, ["quiet-root"])
+        let k = kt_open(st)
+        let host = HostHandle { raw: 0 }
+        ks_sync(mut k.app, st)
+        k.send(ks_ext_msg(.Pick { key: "part:root.screen", choice: "quiet-root" }))
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        assert choice_now(st, "root.screen") == "quiet-root" && st.catalog.exts.designs.len() == 2
+        k.send(ks_ext_msg(.Pick { key: "part:root.screen", choice: "built-in" }))
+        assert ks_apply(mut k, mut st, mut vs, host, 2)
+        assert choice_now(st, "root.screen") == "built-in" && st.catalog.exts.designs.is_empty()
+        assert ext_approval_revoke(st.home, "quiet-root")
+        choice_undo(mut k, mut st, mut vs, false, 3)
+        assert choice_now(st, "root.screen") == "built-in" && st.overlay.toast.contains("not approved")
+        k.send(ks_ext_msg(.Pick { key: "part:root.screen", choice: "quiet-root" }))
+        assert ks_apply(mut k, mut st, mut vs, host, 4)
+        assert choice_now(st, "root.screen") == "built-in" && st.overlay.toast.contains("Approve Quiet launcher")
+        // Permission questions and the other locked parts take no choice, whatever asks.
+        for part in parts_catalog() {
+            if part.slot != 0 || design_supported(part.id) { continue }
+            part_pick(mut st, mut vs, host, "part:${part.id}", "quiet-root", "", 5)
+            part_pick(mut st, mut vs, host, "part:${part.id}", "off", "", 5)
+            assert choice_now(st, part.id) == "built-in"
+        }
+    } }
+}
+
+test "ext create --part gives a valid design for every piece and screen that takes one" {
+    provide { std.sys.Host, std.os.Libc } {
+        for part in parts_catalog() {
+            if !design_supported(part.id) { continue }
+            match part_project(part.id, "my-look", ".") {
+                .Ok(t) => assert parse_ext_manifest(t.manifest, true).ok && t.manifest.contains("slug = \"my-look\"")
+                .Err(why) => { assert why.is_empty() }
+            }
+        }
+    }
+}

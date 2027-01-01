@@ -1,0 +1,612 @@
+/// Keystack: macOS 26 Liquid Glass launcher in Blood over libs/ui Metal.
+/// Entry point, application state, frame presentation and the native event loop. See `app/app_events.blood` for dispatch.
+/// Domain startup is `boot.blood`; key input `input_keys.blood`; pointer and menu `input_pointer.blood`.
+namespace switchblade
+
+/// How long ⌘ must stay down alone before Root swaps row badges for ⌘1..⌘9, so quick chords
+/// (⌘K, ⌘C, ⌘P, ⌘E) never flash the list. ⌘1..⌘9 themselves run immediately.
+priv const CMD_BADGE_DELAY_NS: u64 = 150_000_000
+
+/// Whether Root shows the ⌘1..⌘9 quick-slot badges at `now_ns`: ⌘ held alone for CMD_BADGE_DELAY_NS.
+@budget(max_heap_allocs: 0)
+priv fn app_show_cmd_badges(st: LauncherState, now_ns: u64) -> bool {
+    st.panel.cmd_held && st.panel.cmd_held_since_ns > 0 && now_ns >= st.panel.cmd_held_since_ns + CMD_BADGE_DELAY_NS
+}
+
+/// Release ⌘: hide the quick-slot badges and restart the hold delay for the next press.
+pub fn LauncherState.release_cmd(mut st: LauncherState) {
+    st.panel.cmd_held = false
+    st.panel.cmd_held_since_ns = 0
+}
+
+pub struct LauncherState {
+    // Host environment & frame loop
+    pub platform: Platform = Platform.MacOS
+    pub home: str = ""
+    pub settings_file: SettingsWatch = SettingsWatch {}
+    pub demo: bool = false
+    pub headless: bool = false
+    pub controls_gallery: Option<ControlsGallery> = .None
+    pub logs: LogRing = LogRing.new()
+    pub visible: bool = true
+    pub dirty: bool = true
+    pub should_quit: bool = false
+
+    // Core file index, user overrides & primary views
+    pub idx: SearchIndex
+    pub overrides: OverrideStore = OverrideStore.new()
+    /// `> command`: history (memory only, never saved), a start to perform and a pending stop.
+    pub shell: ShellState = ShellState {}
+    pub clipboard: ClipboardHistory = ClipboardHistory.new()
+    pub files: FilePage = FilePage {}
+    pub storage: StorageState = StorageState {}
+    pub clean_panel: CleanPanel = .Unavailable
+    pub clean_links: Vec<str> = []
+    pub screenshots: ScreenshotsState = ScreenshotsState {}
+    pub weather: WeatherState = WeatherState.new()
+    pub scenery: WeatherScene = WeatherScene {}
+    pub suggest: WeatherSuggestState = WeatherSuggestState {}
+    pub chat: ChatState = ChatState.new(1)
+    pub dict: DictState = DictState.new()
+    pub calc_history: CalcHistory = CalcHistory.new()
+    /// The first-run walkthrough's page, try-it field and answer.
+    pub onboarding: OnboardingState = OnboardingState {}
+
+    // Active navigation & Root result spine
+    pub mode: ViewMode = ViewMode.Root
+    pub scope: SearchScope = SearchScope.Root
+    /// The kind Root is narrowed to (Cmd+Shift+F); every kind again on Esc and on hide.
+    pub root_kind: RootKind = .All
+    pub query: str = ""
+    pub selected: u64 = 0
+    /// Continuous list scroll in points (Root, Clipboard, Processes, Schedule, Emoji rows).
+    pub scroll_y: f32 = 0.0
+    pub rows: Vec<DisplayRow> = []
+    /// The Use In list (⌘U) over Root, and the Root list it returns to.
+    pub use_in: UseInState = UseInState {}
+
+    // Cohesive domain sub-states
+    pub rt: HostRuntimeState = HostRuntimeState {}
+    pub panel: PanelSessionState = PanelSessionState {}
+    pub overlay: OverlayState = OverlayState {}
+    pub input: SearchInputState = SearchInputState {}
+    pub catalog: CatalogRuntimeState = CatalogRuntimeState {}
+    pub live: LiveWidgetsState = LiveWidgetsState {}
+}
+
+/// Encode `st` into `vs` (`buffers`, `icons`, `text`) using the live CoreText font atlas.
+priv fn app_encode_frame(mut st: LauncherState, mut vs: LauncherViewState, t_ns: u64) needs { TextMeasure, std.sys.Clock } {
+    let (ql_name, ql_sym, arg_ph) = match st.input.active_arg {
+        .Some(StagedRootArg.Quicklink { ql }) => (ql.name.clone(), ql.symbol.clone(), "")
+        .Some(StagedRootArg.Script { sc }) => (sc.title.clone(), sc.symbol.clone(), if sc.arg_placeholder.len() > 0 { sc.arg_placeholder.clone() } else { "Enter argument…" })
+        .Some(StagedRootArg.Ext { cmd }) => (cmd.title.clone(), cmd.symbol.clone(), if cmd.arg_placeholder.len() > 0 { cmd.arg_placeholder.clone() } else { "Enter argument…" })
+        .Some(StagedRootArg.CreateEvent { .. }) => ("Create Event", "calendar.badge.plus", "Describe your event")
+        .None => ("", "", "")
+    }
+    if screenshots_is_active(st) {
+        ql_name = SCREENSHOTS_PILL_TITLE
+        ql_sym = SCREENSHOTS_PILL_SYMBOL
+        arg_ph = "Search screenshots…"
+    }
+    let wall_ns = std.sys.Clock.wall().ns
+    let now_s = dt_floor_div(wall_ns, 1_000_000_000)
+    let opts = FrameOptions {
+        mode: st.mode,
+        platform: st.platform,
+        scope: st.scope,
+        clip_filter: st.input.clip_filter,
+        clip_actions_off: part_off(st.overrides.parts, PART_CLIP_ACTIONS),
+        active_ql_name: ql_name,
+        active_ql_symbol: ql_sym,
+        active_arg_placeholder: arg_ph,
+        query_sel_all: st.input.query_sel_all,
+        cursor_at_end: st.input.query_cursor == st.query.len(),
+        knobs_open: st.panel.knobs_open,
+        cmd_held: app_show_cmd_badges(st, t_ns),
+        headless: st.headless,
+        reduced_motion: st.panel.reduced_motion,
+        expand_spring: st.overrides.labs_expand_spring,
+        hide_row_types: st.overrides.labs_hide_row_types,
+        inline_ghost: st.overrides.labs_inline_ghost,
+        now_subsec_ms: wall_subsec_ms(wall_ns),
+    }
+    if st.mode is ViewMode.Root && st.overlay.dev_inspect.open { let _ = app_dev_inspect_ensure(mut st, now_s) }
+    vs.more_contrast = launcher_more_contrast(st)
+    if st.controls_gallery is .Some(g) { controls_gallery_draw(mut vs, g, st.panel.glass, st.platform) }
+    else { render_launcher(mut vs, st, opts, now_s, t_ns) }
+}
+
+/// Announce the focused app once, not on every animation frame or background launch.
+priv fn app_running_announcement(mut st: LauncherState) -> str {
+    if st.mode is ViewMode.Root && st.selected < root_visible_count(st) && st.live.strip_sel is .None
+        && !st.overlay.actions.open && !st.overlay.dev_inspect.open && st.overlay.card is PanelCard.None {
+        let row = st.rows[st.selected]
+        if row.is_running_app() {
+            if row.uri_key == st.panel.announced_running_uri { return "" }
+            st.panel.announced_running_uri = row.uri_key.clone()
+            return "${row.title}, running"
+        }
+        if row.kind is DisplayRowKind.App && row.uri_key.len() > 0 && row.uri_key == st.panel.announced_running_uri {
+            st.panel.announced_running_uri = ""
+            return "${row.title}, no longer running"
+        }
+    }
+    st.panel.announced_running_uri = ""
+    ""
+}
+
+priv fn app_present(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, t_ns: u64) needs { AppServices, std.sys.Clock } {
+    let r0 = std.sys.Clock.now()
+    if st.mode is ViewMode.Root && vs.ptr_in && !vs.ptr_rest && !st.overlay.actions.open {
+        vs.hover_widget = app_hit_root_widget(st, vs.ptr_x, vs.ptr_y)
+    }
+    if !st.headless { app_sync_ime_cursor(mut st, host) }
+    host_weather_sync(host, mut st, t_ns)
+    host_sync_glyphs(host, st, mut vs)
+    let native = sheet_enabled(st)
+    if native || !vs.control_rects.is_empty() {
+        if native { lit_read_icon(host, st, mut vs) }
+        // An empty submission probes support before the first cutout, or hides all
+        // panes when the user forces higher contrast. Keep the warm path to one call.
+        let had_panes = !vs.control_rects.is_empty()
+        if !native || launcher_more_contrast(st) {
+            if had_panes {
+                vs.control_rects.clear()
+                let _ = Panel.control_glass(host, vs.control_rects.view_of())
+            }
+        } else if had_panes || Panel.control_glass(host, vs.control_rects.view_of()) {
+            view_begin_controls(mut vs)
+            vs.glass_veil = launcher_veil(st)
+        }
+    }
+    app_encode_frame(mut st, mut vs, t_ns)
+    let want_h = vs.panel_h.round().to_u64()
+    if want_h != vs.host_panel_h && (!(st.mode is ViewMode.Camera) || !st.platform.is_macos() || st.headless) {
+        host_set_panel_height(host, want_h, true)
+        vs.host_panel_h = want_h
+    }
+    if vs.native_controls {
+        // Keep the sheet even on screens with no footer or action menu. An
+        // empty submission restores the user-selected backdrop instead.
+        if vs.control_rects.is_empty() { view_push_control(mut vs, ui.Rect.zero(), 0.0, 0.0) }
+        vs.native_controls = false
+        if !Panel.control_glass(host, vs.control_rects.view_of()) {
+            // The system can withdraw glass between frames. Never present empty holes.
+            vs.control_rects.clear()
+            app_encode_frame(mut st, mut vs, t_ns)
+        }
+    }
+    if !host_sync_large_tiles(host, mut vs) { app_encode_frame(mut st, mut vs, t_ns) }
+    if !st.headless && (st.platform.is_macos() || st.platform.is_windows()) { app_sync_text_fields(st, mut vs, host) }
+    // The floating menu also exists without glass. Send removals after either closes.
+    if !st.headless && (!vs.lit_nodes.is_empty() || st.overlay.actions.open || !vs.lit_sent.is_empty() || !(st.overlay.card is .None) || proc_panel_active(st) || vs.footer_menu_visible || !vs.footer_hits.is_empty()) {
+        lit_sync_panel(mut vs, st, host)
+    }
+    if !st.headless && (st.mode is .Onboarding || vs.setup_nodes.len() > 0) { onb_sync_access(mut vs, st, host) }
+    let p0 = std.sys.Clock.now()
+    let r_us = if p0 > r0 { (p0 - r0) / 1000 } else { 0 }
+    let active = vs.any_active && st.visible
+    let pflags = pack_present_flags(active, r_us)
+    // A hidden launch warms the same tiles the first summon will draw, without
+    // asking WindowServer for a drawable before there is a window to show.
+    if !st.visible && !st.headless && st.platform.is_macos() { pflags = pflags | ui.PRESENT_PREWARM }
+    host_present_icons(host, mut vs.buffers, mut vs.icons, mut vs.text, pflags)
+    if st.overlay.confirm_script is .Some { app_script_confirm_drawn(mut st) }
+    let p1 = std.sys.Clock.now()
+    plugin_talk_drawn(mut st, p1)
+    if st.visible && !st.headless && !st.demo && st.controls_gallery is .None && vs.panel_h == PANEL_H {
+        clean_drawn(mut st.clean_panel, p1)
+    }
+    if p1 > p0 { app_log_slow_present(mut st, host, r_us, (p1 - p0) / 1000, active, p1) }
+    st.dirty = false
+    if st.panel.pending_show && st.visible {
+        st.panel.pending_show = false
+        st.panel.announced_running_uri = ""
+        app_show_panel(mut st, host)
+    }
+    if !st.headless || st.rt.headless_daemon { ai_sight_step(mut vs, .Shown { frame: t_ns, now: std.sys.Clock.now() }) }
+    if st.visible {
+        let announcement = app_footer_announcement(mut st)
+        if announcement.len() > 0 { host_announce(host, announcement) }
+    }
+}
+
+// Only a private daemon with an explicit home can publish settings or read
+// approved screen packages. Its nested input pump retains demo services.
+priv layer SettingsFileDisk = { Store.Live }
+priv layer ScreenDisk = { Extensions.Live }
+
+priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState) needs { SlowReads, LoopWake, DarwinIoPolicy, ScriptImage, std.sys.Threads, UsageDisk, ClipSecretDisk, InventoryDisk, CleanIo, ProcFactsIo, KsExpansionDefaults, AiVault, AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if st.is_live() && !st.headless && st.platform.is_macos() { st.clean_panel = .Idle }
+    settings_file_start(mut st, mut vs, host, std.sys.Clock.now())
+    if st.is_live() {
+        st.live.ai.pi_installed = acp_resolve(.Pi) is .Found { .. }
+        app_agent_select(mut st, host, std.sys.Clock.now())
+    }
+    // Drain any OS URL event queued during launch before frame 0 shows the panel.
+    app_drain_control_requests(mut st, mut vs, host, std.sys.Clock.now(), true)
+    // A chosen design is known before the first frame, so no built-in page flashes first.
+    if st.settings_file.enabled { if st.is_live() { screen_watch(mut st) } else { provide { ScreenDisk } { screen_watch(mut st) } } }
+    if !screen_selected(st) { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    trash_start_prune(st)
+    if st.rt.headless_daemon {
+        let ready = ctl_readiness_json(st.rt.ctl_sock, std.sys.Process.pid(), st.mode, SessionFlags { demo: st.demo, headless: st.headless })
+        let _ = std.os.print("$ready\n") ?? ()
+    }
+    let reads = read_mailboxes_new()
+    // Extension turns without rights run beside the loop (src/plugins/plugin_turn.blood).
+    let turns = plugin_turn_desk(st.is_live(), host.raw)
+    // Folders of extensions, also without the loop waiting for a disk (src/plugins/plugin_later.blood).
+    let later = plugin_later_desk(st.is_live(), host.raw)
+    provide { Arena, PluginTurnsOn(turns), PluginLaterOn(later) } {
+        let ev_buf: [ui.HostEvent] = std.slice.new<ui.HostEvent>(170, host_event_zero())
+        let clip_buf: [u8] = std.slice.new<u8>(CLIP_POLL_CAP, 0)
+        let full = KsSlot {}
+        let desk = OwnDesk {}
+        if st.is_live() {
+            let raw = host_read_config_text(st.home, OWN_PREFS)
+            own_reopen(mut desk, mut st, raw, false)
+            own_pump(mut st, mut desk, host, mut ev_buf)
+        }
+        let agent = Vec.new_linear<AcpSession>()
+        let files = Vec.new_linear<FileJob>()
+        let inside = Vec.new_linear<InsideJob>()
+        let shell = Vec.new_linear<ShellSession>()
+        let shortcuts = ShortcutsRunner.new(APPLE_SHORTCUTS_TOOL)
+        if st.is_live() && st.platform.is_linux() { inside_files_words_sweep(st.home, "${std.sys.Process.pid()}") }
+        app_usage_drain(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        let vault_id: u64 = 0
+        st.rt.reads_polled = true
+        while !st.should_quit {
+            let wait = app_next_wait_ms(st, vs)
+            wait = std.num.min<u64>(wait, read_mailboxes_wait_ms(reads, std.sys.Clock.now()))
+            if st.rt.apps_retry.tries_left > 0 { wait = std.num.min<u64>(wait, APPS_RESCAN_GAP_NS / 1_000_000) }
+            if vault_id != 0 || (st.chat.assistant_choice == "remote" && st.chat.agent.direct_id != 0) {
+                wait = ai_vault_step(mut st, host, mut vault_id, std.sys.Clock.now(), wait)
+            }
+            if own_edge_held(desk) { wait = std.num.min<u64>(wait, 8) }
+            app_loop_frame(host, mut st, mut vs, wait, mut ev_buf, mut clip_buf, mut agent, mut files, mut full, true)
+            let asked = st.should_quit
+            inside_files_linux_frame(mut st, mut inside, std.sys.Clock.now())
+            shell_frame(host, mut st, mut vs, mut shell, std.sys.Clock.now())
+            apple_shortcuts_frame(mut st, mut shortcuts, std.sys.Clock.now())
+            if !st.should_quit && (st.clean_panel is .Checking(_) | .Approved(_)) {
+                clean_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+            }
+            folder_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+            if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+            proc_mail_frame(host, mut st, mut reads, std.sys.Clock.now())
+            if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+            app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+            app_scripts_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+            app_plugin_pw_mail_frame(host, mut st, mut reads, std.sys.Clock.now())
+            icon_mail_frame(mut st, mut reads, std.sys.Clock.now())
+            if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+            app_apps_rescan_retry_frame(mut st, host, std.sys.Clock.now())
+            linux_job_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+            own_frame(mut st, mut desk, host, mut ev_buf)
+            if !desk.windows.is_empty() && st.visible && st.dirty && !st.should_quit { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+            app_usage_drain(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+            plugin_used_drain(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+            if !asked && st.should_quit { app_quit_late(host, mut st, mut vs, mut full) }
+        }
+        plugin_talk_quit(host)
+        for w in mut desk.windows { w.sh.close() }
+        for job in move files { Tools.close(move job.session) }
+        shortcuts_runner_close(move shortcuts)
+        for s in move shell { shell_session_close(move s) }
+        for job in move inside {
+            Store.unlink(job.words_file)
+            Tools.close(move job.session)
+        }
+        for child in move agent { let _ = acp_session_close(move child) }
+        // Past the loop nobody is asked any more: the window closes with the app.
+        st.rt.quit_forced = true
+        ks_window_quit(host, mut st, mut full)
+    }
+    plugin_turn_desk_close(move turns)
+    plugin_later_desk_close(move later, st, mut reads.left)
+    st.rt.reads_polled = false
+    app_shutdown(host, mut st, vs, true)
+    // After the saves: a read that still hangs is left to the end of the process, never joined.
+    let _ = quit_close_readers(mut st, move reads)
+}
+
+priv fn app_next_wait_ms(st: LauncherState, vs: LauncherViewState) -> u64 needs { std.sys.Clock } {
+    if st.overlay.develop is .Some(box) && box.view_of()[0].page == .Logs && !vs.any_active { return 100 }
+    if st.shell.running.len() > 0 || st.shell.ask.len() > 0 { return 16 }
+    let has_toast = st.overlay.toast_until_ns > 0 && st.overlay.toast.len() > 0
+    let wall_ns = std.sys.Clock.wall().ns
+    let now = std.sys.Clock.now()
+    let activity = WaitActivity { any_active: vs.any_active, has_toast, wall_subsec_ms: wall_subsec_ms(wall_ns) }
+    let wait = app_wait_ms_for(st, activity, wall_ns / 1_000_000_000, now)
+    if undo_wait_ms(st, now) is .Some(ms) { std.num.min(wait, ms) } else { wait }
+}
+
+/// Scoped workers can pass the loop's slots and schedule=false to service the
+/// same frame without recursively scheduling themselves.
+priv fn app_loop_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, limit: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8], mut agent: Vec<AcpSession>, mut files: Vec<FileJob>, mut full: KsSlot, schedule: bool) needs { ScriptImage, DarwinIoPolicy, ClipSecretDisk, switchblade_host.DesktopHost, std.sys.Threads, InventoryDisk, KsExpansionDefaults, std.tasks.Tasks, AppServices, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let wait_ms = settings_file_wait(st, st.visible || full.shell is .Some, limit, std.sys.Clock.now())
+    wait_ms = agent_frame(mut st, mut agent, wait_ms)
+    // Only the full window's own motion shortens the wait; idle, it costs the panel nothing.
+    if full.shell is .Some(k) { wait_ms = if k.win.win.wants_frame() { std.num.min(wait_ms, 8) } else { ks_moving_wait(k.win, wait_ms) } }
+    app_pump_frame(host, mut st, mut vs, file_wait(st, wait_ms), mut ev_buf, mut clip_buf)
+    file_frame(mut st, mut files)
+    if schedule && st.visible && !st.should_quit && st.mode is .Root {
+        if st.is_live() { place_run(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+        else if st.demo && st.rt.headless_daemon { provide { ScreenDisk } {
+            place_demo(mut st)
+            place_run(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        } }
+    }
+    if schedule && screen_selected(st) && (st.overlay.screen is .BuiltIn | .Off) {
+        if st.is_live() { screen_run(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+        else { provide { ScreenDisk } {
+            screen_watch(mut st)
+            screen_run(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        } }
+        if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    }
+    // Don't start a scoped index scan (with its own event loop) over a live search.
+    if schedule && !(st.is_live() && file_current(st, st.files.generation)) {
+        app_frame_jobs(host, mut st, mut vs, mut ev_buf, mut clip_buf)
+        if !screen_off(st.overrides.parts, .Clipboard) && st.is_live() { app_clip_unlock_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf) }
+    }
+    app_quit_request(host, mut st, mut vs)
+    ks_window_quit(host, mut st, mut full)
+    ks_window_live_step(host, mut st, mut vs, mut full); ks_account_watch(host, mut st, mut full)
+    if schedule { ks_inventory_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf, mut full); develop_settings_frame(host, mut st, mut vs, mut ev_buf, mut clip_buf, mut full) }
+    let now = std.sys.Clock.now()
+    if st.settings_file.enabled && (st.should_quit || now >= st.settings_file.next_ns) {
+        let saved = if st.is_live() {
+            settings_file_flush(mut st, st.should_quit)
+        } else {
+            provide { SettingsFileDisk } { settings_file_flush(mut st, st.should_quit) }
+        }
+        if saved is .Err(e) { settings_file_report(mut st, e) }
+        parts_poll(mut st, mut vs, host, now)
+        if st.is_live() { screen_watch(mut st); place_watch(mut st, host); ks_place_watch(mut full, st) }
+        else { provide { ScreenDisk } { screen_watch(mut st); place_watch(mut st, host) } }
+    }
+}
+
+priv fn app_pump_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, wait_ms: u64, mut ev_buf: [ui.HostEvent], mut clip_buf: [u8]) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let has_toast = st.overlay.toast_until_ns > 0 && st.overlay.toast.len() > 0
+    let now = std.sys.Clock.now()
+    let fade = scrollbar_delay_ms(st, vs, now) ?? wait_ms
+    let tip = footer_tip_delay(vs, now) ?? wait_ms
+    let n = host_poll(host, std.num.min(wait_ms, std.num.min(fade, tip)), mut ev_buf)
+    app_begin_event_batch(mut st)
+    let latest_t = std.sys.Clock.now()
+    let clip_woke = false
+    for i: u64 in 0..n {
+        if host_event_kind(ev_buf[i]) is HostEventKind.Tick && ev_buf[i].a == TICK_CLIPBOARD {
+            clip_woke = true
+        }
+    }
+    let clip_poll_ns = if st.visible { CLIP_POLL_VISIBLE_NS } else { CLIP_POLL_HIDDEN_NS }
+    if st.clipboard.recording && (clip_woke || st.live.last_clip_poll_ns == 0 || latest_t >= st.live.last_clip_poll_ns + clip_poll_ns) {
+        st.live.last_clip_poll_ns = latest_t
+        let clip_id = st.clipboard.next_id
+        app_poll_clipboard(mut st, host, mut clip_buf)
+        if st.clipboard.next_id != clip_id { app_plugin_signal(mut st, host, .ClipboardChanged, "", latest_t) }
+    }
+    if has_toast && latest_t >= st.overlay.toast_until_ns && !st.headless {
+        app_clear_toast(mut st)
+        st.dirty = true
+    }
+    app_words_wait(mut st, latest_t)
+    if st.mode is ViewMode.Windows && !st.live.win_layout.saved.loaded { app_win_layouts_ensure_loaded(mut st) }
+    for i: u64 in 0..n {
+        let ev = ev_buf[i]
+        // Only scripted renders use synthetic event time. Daemon requests and timer
+        // wakes must share the loop clock, or a quiet frame can skip a pending phase.
+        if st.headless && !st.rt.headless_daemon && ev.t_ns > 0 { latest_t = ev.t_ns }
+        app_dispatch_event(mut st, mut vs, host, ev, latest_t)
+    }
+    undo_run_due(mut st, host, latest_t)
+    app_chat_edge_tick(mut st, mut vs, latest_t)
+    if st.mode is ViewMode.Onboarding {
+        if st.visible { app_onboarding_tick(mut st, host, latest_t) }
+    } else if app_wants_ax_watch(st) && app_sync_ax_trust(mut st, host, latest_t) && st.panel.ax_trusted {
+        app_menu_items_on_focus(mut st, host, now_epoch_s())
+    }
+    if scrollbar_delay_ms(st, vs, latest_t) == .Some(0) || footer_tip_delay(vs, latest_t) == .Some(0) { st.dirty = true }
+    app_poll_snippet_candidate(mut st, host)
+    app_sync_cmd_badges(mut st, latest_t)
+    if !st.should_quit && st.visible && !st.panel.pending_show {
+        app_recheck_focus(mut st, host, suppressed: host_should_suppress_blur(host), has_key_focus: host_panel_has_key_focus(host))
+    }
+    // Drain the whole batch first: a commit or hide at the deadline wins over the wake.
+    if st.live.translator.due_ns > 0 { app_tr_tick(mut st, host, latest_t) }
+    if st.screenshots.in_flight || st.screenshots.due_ns > 0 { app_screenshots_tick(mut st, host, now_epoch_s(), latest_t) }
+    app_inside_files_tick(mut st, host, latest_t)
+    app_clip_prune_tick(mut st, host, now_epoch_s())
+    app_maybe_fetch_selected_link(mut st, host, latest_t, now_epoch_s())
+    app_sync_selected_clip_image_path(mut st)
+    app_prefetch_menu_items(mut st, vs.hover_row, host)
+    app_chat_check_idle_reset(mut st, host, latest_t)
+    app_oc_tick(mut st, host, latest_t)
+    app_tick_clocks(mut st, host, now_epoch_s(), latest_t)
+    app_hyperkey_tick(mut st, host, latest_t)
+    app_gif_tick(mut st)
+    app_gif_online_tick(mut st, host, latest_t)
+    app_gif_anim_tick(mut st, host, latest_t)
+    app_quit_tick(mut st, mut vs, host, latest_t)
+    app_speedtest_tick(mut st, latest_t)
+    plugin_background_tick(mut st, host, latest_t)
+    app_plugin_tick(mut st, host, latest_t)
+    app_plugin_requested_action(mut st, mut vs, host, latest_t)
+    app_plugin_images_tick(mut st, host, latest_t)
+    weather_suggest_tick(mut st, host, latest_t)
+    weather_tick(mut st, latest_t)
+    app_sysmon_tick(mut st, host, latest_t)
+    proc_panel_tick(mut st, host, latest_t)
+    app_update_tick(mut st, host, now_epoch_s(), latest_t)
+    app_dev_session_tick(mut st, vs, host, latest_t)
+    // Let AppKit commit the first frame before running live refreshes.
+    if st.mode is ViewMode.FileTools && st.dirty && st.visible { file_preview_sync(mut st) }
+    let showing = st.panel.pending_show
+    if !st.should_quit && st.visible && (st.dirty || showing) && !screen_defer(mut st) {
+        app_present(host, mut st, mut vs, latest_t)
+        if showing && st.panel.pending_summon_refresh && st.is_live() {
+            let us = (std.sys.Clock.now() - latest_t) / 1000
+            host_log(mut st.logs, "$LOG_NAME: summon event batch through show request ${us}us, rescan pending=${st.rt.idx_stale}")
+        }
+    }
+    if !showing && !st.should_quit && st.visible && st.panel.pending_summon_refresh {
+        st.panel.pending_summon_refresh = false
+        let refresh = std.sys.Clock.now()
+        app_post_summon_refresh(mut st, mut vs, host, mut clip_buf, latest_t)
+        app_oc_tick(mut st, host, latest_t)
+        app_refresh_hotkey_apps(mut st, host)
+        if st.is_live() { host_log(mut st.logs, "$LOG_NAME: summon live refresh ${(std.sys.Clock.now() - refresh) / 1000}us") }
+        if st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
+    }
+}
+
+/// Release application resources; a schema reset retains the native panel and control socket.
+pub fn app_shutdown(host: HostHandle, mut st: LauncherState, vs: LauncherViewState, close_host: bool) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Clock } {
+    let _ = app_keyboard_layout_restore(mut st)
+    app_release(host, mut st, vs, close_host)
+    if close_host { host_close(host) }
+}
+
+/// The quit steps of `app_loop_frame` for a Quit asked later in the same turn (inside a reader's or writer's pump).
+priv fn app_quit_late(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut full: KsSlot) needs { AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.sys.Fs, std.sys.Clock } {
+    app_quit_request(host, mut st, mut vs)
+    ks_window_quit(host, mut st, mut full)
+    if !st.should_quit || !st.settings_file.enabled { return () }
+    let saved = if st.is_live() { settings_file_flush(mut st, true) } else { provide { SettingsFileDisk } { settings_file_flush(mut st, true) } }
+    if saved is .Err(e) { settings_file_report(mut st, e) }
+}
+
+priv fn app_boot_and_run(host: HostHandle, args: Vec<str>, options: CliOptions) -> u8 needs { LoopWake, SlowReads, ScriptImage, DarwinIoPolicy, std.sys.Threads, UsageDisk, ClipSecretDisk, InventoryDisk, CleanIo, ProcFactsIo, KsExpansionDefaults, AiVault, AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let (st, vs) = app_boot(host, args, options, false)
+    if st.should_quit {
+        let code: u8 = if options.headless_daemon { 1 } else { 0 }
+        app_shutdown(host, mut st, vs, true)
+        return code
+    }
+    if st.is_live() { host_load_panel_places(host, st.home) }
+    let _ = app_keyboard_layout_recover(st)
+    vs.ember_ready = ember_install_catalog(host.raw, PANEL_W, st.catalog.exts, mut vs.ember_manifest, false, app_palette(st, false, glass_theme(st.panel.glass)).mode == Theme.Light)
+    lit_grain_ready(host.raw, st, mut vs)
+    app_run(host, mut st, mut vs)
+    0
+}
+
+priv fn app_main(args: Vec<str>) -> u8 needs { LoopWake, SlowReads, ScriptImage, DarwinIoPolicy, std.sys.Threads, UsageDisk, ClipSecretDisk, InventoryDisk, CleanIo, ProcFactsIo, KsExpansionDefaults, AiVault, AppServices, ui.WindowHost, switchblade_host.DesktopHost, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Signals } {
+    if args.len() > 0 && args[0] == "ai-key" {
+        return ai_key_setup(args)
+    }
+    let sub_home = get_store_home_dir()
+    if args.len() > 0 && args[0] == "storage" {
+        return provide { CleanDiskLive } { clean_cli(args, sub_home, get_home_dir()) }
+    }
+    if cli_try_opencode_url_subcommand(args, sub_home) is .Some(code) {
+        return code
+    }
+    if cli_try_run_subcommand(args, sub_home) is .Some(code) {
+        return code
+    }
+    if cli_try_gif_subcommand(args, sub_home) is .Some(code) {
+        return code
+    }
+    if ks_window_cli(args) is .Some(proof) {
+        if proof.path.len() == 0 || !args.any(|a: str| -> bool { a == "--demo" }) {
+            let _ = std.os.eprint(KS_WINDOW_USAGE) ?? ()
+            return 2
+        }
+        let opts = CliOptions { demo: true, headless: true, proof_appearance: if proof.light { .Light } else { .Dark } }
+        return provide { AppDemo } {
+            provide { Devices.Headless } {
+                let (st, _) = app_boot(HostHandle { raw: 0 }, args, opts, true)
+                // Packages only from a data folder of its own, never from the person's.
+                if store_custom_root(st.home) is .Some {
+                    return provide { ScreenDisk } {
+                        place_demo(mut st)
+                        if ks_window_cli_render(mut st, proof) { 0 } else { 1 }
+                    }
+                }
+                if ks_window_cli_render(mut st, proof) { 0 } else { 1 }
+            }
+        }
+    }
+    let opts = parse_cli(args)
+    if opts.show_help {
+        let _ = std.os.print(CLI_USAGE) ?? ()
+        return 0
+    }
+    if opts.show_version {
+        let _ = std.os.print("keystack $SWITCHBLADE_VERSION ($SWITCHBLADE_BUILD_CHANNEL)\n") ?? ()
+        return 0
+    }
+    if opts.problem is .Some(p) {
+        let _ = std.os.eprint("${cli_problem_text(p)}\n") ?? ()
+        return 2
+    }
+    if opts.startup_url.len() > 0 {
+        let is_dev_bin = args.len() > 0 && (args[0].ends_with("switchblade-dev") || args[0].ends_with("switchblade-dev.exe"))
+        let allow_dev = opts.dev || is_dev_bin || std.text.trim(std.os.env("SWITCHBLADE_HOME") ?? "").len() > 0
+        let link = match deep_link_parse(opts.startup_url, DeepLinkParseOptions { allow_dev_scheme: allow_dev }) {
+            .Ok(l) => l
+            .Err(err) => {
+                let _ = std.os.eprint("keystack: ${deep_link_error_text(err)}\n") ?? ()
+                return 2
+            }
+        }
+        if !opts.demo && !opts.headless {
+            if cli_try_forward_startup_url(sub_home, opts.socket_path, opts.startup_url) is .Some(code) {
+                return code
+            }
+        }
+        if !link.needs_panel() { opts.start_hidden = true }
+    }
+    let user_home = get_home_dir()
+    if opts.has_motion_trace {
+        provide { AppDemo } { run_motion_trace(opts.motion_trace_target) }
+    } else if opts.has_explain {
+        run_explain(user_home, host_resolve_custom_roots(opts.custom_roots), opts.explain_query)
+    } else if opts.bench_screens || opts.bench_json || (opts.bench_summon && !opts.bench) {
+        provide { AppDemo } { run_benchmarks_cli(opts, user_home) }
+    } else if opts.bench {
+        run_benchmarks_cli(opts, user_home)
+    } else {
+        let platform = Platform.detect()
+        // Startup URLs already attempted `open_url` forwarding above; skip the `show`/`status`
+        // handoff here so a cold launch never drops a URL on a concurrent startup race.
+        if platform.is_windows() && !opts.demo && !opts.headless && opts.startup_url.len() == 0 {
+            let sock = ctl_resolve_daemon_socket(sub_home, opts.socket_path, SessionFlags { demo: false, headless: false }, std.sys.Process.pid())
+            if sock.len() > 0 {
+                let op = if opts.start_hidden { "status" } else { "show" }
+                if ControlSocket.call(sock, ctl_op_req_json(op)) is .Some {
+                    return 0
+                }
+            }
+        }
+        match host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), panel_launch(opts, platform)) {
+            .None => 1
+            .Some(host) => if opts.demo || opts.headless {
+                provide { AppDemo } { app_boot_and_run(host, args, opts) }
+            } else {
+                app_boot_and_run(host, args, opts)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc } {
+        provide { std.sys.Host, std.sys.Threads.Live } {
+            // `std.os.args` reads `std.sys.Env.arg`, so the argument table has to be opened
+            // inside the host layer that provides `Env`.
+            provide { std.os.Argv } {
+                let args: Vec<str> = std.os.args()
+                provide { LoopWake, ui.WindowHost, switchblade_host.DesktopHost, ScriptImage, DarwinIoPolicy, UsageDisk, ClipSecretDisk, InventoryDisk, OpenWithIo, SlowReads.Live, CleanIo, ProcFactsIo, KsExpansionDefaults, NativeAiVault, AiSystemVault, AppLive, std.tasks.PoolTasks } {
+                    app_main(args)
+                }
+            }
+        }
+    }
+}

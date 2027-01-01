@@ -1,0 +1,170 @@
+/// The private Trash: a deleted snippet or quicklink is kept in trash.tsv first, Undo takes it back
+/// out, two copies keep each other's rows, and a newer file stops the delete. Demo text only.
+namespace switchblade
+
+priv fn lt_home(tag: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let tmp = "${std.sys.temp_dir()}/sb-trash-$tag-${std.sys.Process.pid()}"
+    let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+    resolve_store_home("/Users/demo", tmp)
+}
+
+test "the Trash keeps rows for 30 days, takes one back, and never writes over a newer file" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = lt_home("rows")
+            let day: i64 = 86400
+            assert trash_put(home, .Snippet, ";sig\tSig\t\tBest, Demo", 100 * day)
+            assert trash_put(home, .Quicklink, "dq\tDemo\thttps://example.com/?q={query}\tglobe", 101 * day)
+            assert trash_put(home, .Snippet, ";sig\tSig\t\tBest, Demo", 102 * day)
+            let rows = trash_rows(home)
+            assert rows.len() == 3 && rows[1].kind == TrashKind.Quicklink && rows[1].row.contains("{query}")
+            // Undo takes the newest equal row only.
+            assert trash_take(home, .Snippet, ";sig\tSig\t\tBest, Demo", 102 * day)
+            let left = trash_rows(home)
+            assert left.len() == 2 && left[0].at_s == 100 * day
+            // A row older than 30 days goes at the next write.
+            assert trash_put(home, .Snippet, ";new\tNew\t\tx", 131 * day)
+            let pruned = trash_rows(home)
+            assert pruned.len() == 2 && pruned[0].kind == TrashKind.Quicklink && pruned[1].row.starts_with(";new")
+            // A line break would split a row: refused, nothing written.
+            assert !trash_put(home, .Snippet, "a\nb", 131 * day)
+            assert trash_rows(home).len() == 2
+            // Lines this version cannot read stay; a file of another version is never written over.
+            let path = host_data_path(home, TRASH_FILE)
+            assert host_write_private_data(home, TRASH_FILE, "KEYSTACK_TRASH_V1\nodd line\n")
+            assert trash_put(home, .Snippet, ";k\tK\t\tv", 131 * day)
+            assert std.sys.Fs.read_text(path)?.contains("\nodd line\n")
+            let newer = "KEYSTACK_TRASH_V9\nwhatever\n"
+            assert host_write_private_data(home, TRASH_FILE, newer)
+            assert !trash_put(home, .Snippet, ";k\tK\t\tv", 131 * day)
+            assert std.sys.Fs.read_text(path)? == newer
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "deleting a snippet keeps it in the Trash and Undo takes it back out" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let home = lt_home("snip")
+            assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n;sig\tSignature\t\tBest, Demo\n;keep\tKeep\t\tStill here\n", .None)
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Snippets, false)
+            st.visible = true
+            st.home = home.clone()
+            app_reload_user_config(mut st, host)
+            app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
+            for i: u64 in 0..st.catalog.snippet_indices.len() {
+                if st.catalog.snippets.items[st.catalog.snippet_indices[i]].keyword == ";sig" { st.selected = i }
+            }
+            app_exec_snippet_action(mut st, host, RowActionKind.DeleteSnippet, 100)
+            let body = host_read_config_text(home, "snippets.tsv")
+            assert !body.contains(";sig") && body.contains(";keep")
+            let rows = trash_rows(home)
+            assert rows.len() == 1 && rows[0].kind == TrashKind.Snippet && rows[0].row.starts_with(";sig\tSignature\t") && rows[0].row.ends_with("\tBest, Demo")
+            snip_restore(mut st, host, 120)
+            assert host_read_config_text(home, "snippets.tsv").contains(";sig\tSignature\t\tBest, Demo")
+            assert trash_rows(home).len() == 0
+            // No Trash, no delete: a newer Trash file keeps the snippet where it is.
+            assert host_write_private_data(home, TRASH_FILE, "KEYSTACK_TRASH_V9\n")
+            app_exec_snippet_action(mut st, host, RowActionKind.DeleteSnippet, 200)
+            assert host_read_config_text(home, "snippets.tsv").contains(";sig")
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "deleting a quicklink keeps its row in the Trash" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let home = lt_home("link")
+            assert host_write_config_text(home, "quicklinks.tsv", "dq\tDemo Query\thttps://example.com/?q={query}\tglobe\nkeep\tKeep\thttps://example.org/\tglobe\n")
+            let st = test_launcher(ViewMode.Quicklinks, false)
+            st.visible = true
+            st.home = home.clone()
+            app_reload_user_config(mut st, host)
+            let n = st.catalog.quicklinks.len()
+            assert app_quicklink_delete_kept(mut st, "dq", 100)
+            assert st.catalog.quicklinks.len() == n - 1
+            let body = host_read_config_text(home, "quicklinks.tsv")
+            assert !body.contains("Demo Query") && body.contains("keep\tKeep")
+            let rows = trash_rows(home)
+            assert rows.len() == 1 && rows[0].kind == TrashKind.Quicklink && rows[0].row == "dq\tDemo Query\thttps://example.com/?q={query}\tglobe"
+            // Cmd+Z while the toast shows puts it back into quicklinks.tsv and takes it out of the Trash.
+            let vs = LauncherViewState.new()
+            link_deleted_toast(mut st, "dq", 100)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 200)
+            assert host_read_config_text(home, "quicklinks.tsv").contains("Demo Query") && trash_rows(home).len() == 0
+            assert st.catalog.quicklinks.len() == n
+            // A second Cmd+Z does nothing more.
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 300)
+            assert st.catalog.quicklinks.len() == n
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "ctl remove keeps the row in the Trash too and its reply holds no snippet text" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let home = lt_home("ctl")
+            assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n;pin\tPin\t\tsecret-demo-text\n", .None)
+            assert host_write_config_text(home, "quicklinks.tsv", "dq\tDemo Query\thttps://example.com/?q={query}\tglobe\n")
+            let rm = ctl_dispatch_offline(home, "{\"op\":\"snippets.remove\",\"keyword\":\";pin\"}")
+            assert ctl_response_is_ok(rm) && !rm.contains("secret-demo-text")
+            let ql = ctl_dispatch_offline(home, "{\"op\":\"quicklinks.remove\",\"keyword\":\"dq\"}")
+            assert ctl_response_is_ok(ql)
+            let rows = trash_rows(home)
+            assert rows.len() == 2 && rows[0].row.contains("secret-demo-text") && rows[1].row.starts_with("dq\tDemo Query")
+            assert !host_read_config_text(home, "snippets.tsv").contains("secret-demo-text")
+            // A newer Trash file: ctl refuses and the snippet stays.
+            assert save_snippets_tsv_raw(home, "SWITCHBLADE_SNIPPETS_V1\n;pin\tPin\t\tsecret-demo-text\n", .Some(host_read_config_text(home, "snippets.tsv")))
+            assert host_write_private_data(home, TRASH_FILE, "KEYSTACK_TRASH_V9\n")
+            let refused = ctl_dispatch_offline(home, "{\"op\":\"snippets.remove\",\"keyword\":\";pin\"}")
+            assert !ctl_response_is_ok(refused) && host_read_config_text(home, "snippets.tsv").contains("secret-demo-text")
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}
+
+test "a quicklink brought back by Undo is the same row: place, alias, hotkey, tags" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let home = lt_home("place")
+            assert host_write_config_text(home, "quicklinks.tsv", "aa\tA\thttps://a.example\tglobe\t\t\twork demo\nbb\tB\thttps://b.example\tglobe\ncc\tC\thttps://c.example\tglobe\n")
+            let st = test_launcher(ViewMode.Quicklinks, false)
+            st.visible = true
+            st.home = home.clone()
+            app_reload_user_config(mut st, host)
+            let place = quicklink_find_idx(st.catalog.quicklinks, "aa") ?? 9999
+            assert quicklink_find_idx(st.catalog.quicklinks, "bb") == .Some(place + 1)
+            OverrideStore.add_alias(mut st.overrides, "alfa", "ql:aa")
+            OverrideStore.set_hotkey(mut st.overrides, "ql:aa", 0, MOD_CMD | MOD_SHIFT, "⌘⇧A")
+            assert app_quicklink_delete_kept(mut st, "aa", 100)
+            app_remove_quicklink_bindings(mut st, host, "aa")
+            assert OverrideStore.get_hotkey(st.overrides, "ql:aa") is .None
+            let vs = LauncherViewState.new()
+            link_deleted_toast(mut st, "aa", 100)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 200)
+            assert st.catalog.quicklinks[place].keyword == "aa" && st.catalog.quicklinks[place].tags == "work demo"
+            assert quicklink_find_idx(st.catalog.quicklinks, "bb") == .Some(place + 1)
+            let body = host_read_config_text(home, "quicklinks.tsv")
+            assert (body.find("aa\tA") ?? 9999) < (body.find("bb\tB") ?? 0)
+            assert st.overrides.aliases.any(|a: UserAlias| -> bool { a.alias == "alfa" && a.key == "ql:aa" })
+            assert OverrideStore.get_hotkey(st.overrides, "ql:aa") is .Some
+            // An alias taken meanwhile stays with its new owner, and the toast says so.
+            assert app_quicklink_delete_kept(mut st, "aa", 300)
+            app_remove_quicklink_bindings(mut st, host, "aa")
+            OverrideStore.add_alias(mut st.overrides, "alfa", "ql:bb")
+            link_deleted_toast(mut st, "aa", 300)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 400)
+            assert st.catalog.quicklinks[place].keyword == "aa"
+            assert st.overrides.aliases.any(|a: UserAlias| -> bool { a.alias == "alfa" && a.key == "ql:bb" })
+            assert st.overlay.toast.contains("alias") && st.overlay.toast.contains("another")
+            let _ = std.sys.Fs.remove_tree(home) ?? ()
+        }
+    }
+}

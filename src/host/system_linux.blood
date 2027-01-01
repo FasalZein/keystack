@@ -1,0 +1,192 @@
+/// Linux system actions (Sleep Displays, Toggle Dark Mode, Empty Trash, Show Desktop) as fixed argv for the
+/// running desktop. Each step names its tool, so a missing tool is said in plain words and nothing runs a shell.
+namespace switchblade
+
+/// The desktop Keystack runs on, read once at start: its names, Wayland or X11, and which action tools are on PATH.
+pub struct LinuxDesk {
+    pub desktops: Vec<str> = []
+    pub wayland: bool = false
+    pub tools: Vec<str> = []
+    /// The step an event asked for, waiting for `linux_job_frame` to run it off the drawing thread.
+    pub queued: Option<LinuxJob> = .None
+}
+
+/// The tools a Linux system action may run; only these are looked up on PATH.
+priv const LINUX_ACTION_TOOLS: [str; 14] = ["xset", "kscreen-doctor", "gsettings", "plasma-apply-colorscheme", "gio", "ktrash6", "ktrash5", "qdbus6", "qdbus-qt6", "wmctrl", "nmcli", "bluetoothctl", "udisksctl", "tesseract"]
+
+/// What a Linux system action does here: run one argv, or say why it cannot.
+pub enum LinuxStep {
+    Run { argv: Vec<str> }
+    Missing { why: str }
+}
+
+priv fn LinuxDesk.has(d: LinuxDesk, tool: str) -> bool {
+    for t in d.tools { if t == tool { return true } }
+    false
+}
+
+priv fn LinuxDesk.is(d: LinuxDesk, name: str) -> bool {
+    for n in d.desktops { if n == name { return true } }
+    false
+}
+
+priv fn LinuxDesk.is_kde(d: LinuxDesk) -> bool { d.is("kde") }
+
+/// GNOME and the desktops built on its settings (Ubuntu, Budgie, Pantheon, Unity).
+priv fn LinuxDesk.is_gnome_like(d: LinuxDesk) -> bool {
+    d.is("gnome") || d.is("ubuntu") || d.is("budgie") || d.is("pantheon") || d.is("unity")
+}
+
+/// The actions this file covers on Linux.
+priv fn linux_desk_action(action: SystemAction) -> bool {
+    action is SystemAction.SleepDisplays | SystemAction.ToggleDarkMode | SystemAction.EmptyTrash | SystemAction.ShowDesktop
+}
+
+/// The step for `action` on `d`. `dark_now` is the current appearance, for Toggle Dark Mode.
+priv fn linux_action_step(action: SystemAction, d: LinuxDesk, dark_now: bool) -> LinuxStep {
+    match action {
+        SystemAction.SleepDisplays => {
+            if d.is_kde() && d.has("kscreen-doctor") { return .Run { argv: ["kscreen-doctor", "--dpms", "off"] } }
+            if !d.wayland && d.has("xset") { return .Run { argv: ["xset", "dpms", "force", "off"] } }
+            // Plasma can do it on Wayland too: name the tool, not Wayland.
+            if d.is_kde() && d.wayland { return .Missing { why: "Needs kscreen-doctor (Plasma)" } }
+            if d.wayland { .Missing { why: "This desktop lets no app turn the screens off on Wayland" } } else { .Missing { why: "Needs xset (x11-xserver-utils)" } }
+        }
+        SystemAction.ToggleDarkMode => linux_dark_set_step(d, !dark_now),
+        SystemAction.EmptyTrash => {
+            if d.is_kde() {
+                if d.has("ktrash6") { return .Run { argv: ["ktrash6", "--empty"] } }
+                if d.has("ktrash5") { return .Run { argv: ["ktrash5", "--empty"] } }
+            }
+            if d.has("gio") { .Run { argv: ["gio", "trash", "--empty"] } } else { .Missing { why: "Needs gio (GLib)" } }
+        }
+        SystemAction.ShowDesktop => {
+            if d.is_kde() {
+                // Fedora names Qt 6's qdbus qdbus-qt6.
+                for q in ["qdbus6", "qdbus-qt6"] {
+                    if d.has(q) { return .Run { argv: [q.clone(), "org.kde.kglobalaccel", "/component/kwin", "invokeShortcut", "Show Desktop"] } }
+                }
+            }
+            if !d.wayland && d.has("wmctrl") { return .Run { argv: ["wmctrl", "-k", "on"] } }
+            if d.is_kde() && d.wayland { return .Missing { why: "Needs qdbus6 (Qt tools)" } }
+            if d.wayland { .Missing { why: "This desktop lets no app show the desktop on Wayland" } } else { .Missing { why: "Needs wmctrl" } }
+        }
+        _ => .Missing { why: "" }
+    }
+}
+
+/// The step that sets the appearance dark (`on`) or light, in the place `linux_dark_read_step` reads.
+priv fn linux_dark_set_step(d: LinuxDesk, on: bool) -> LinuxStep {
+    if d.is_kde() {
+        if !d.has("plasma-apply-colorscheme") { return .Missing { why: "Needs plasma-apply-colorscheme (Plasma)" } }
+        return .Run { argv: ["plasma-apply-colorscheme", if on { "BreezeDark" } else { "BreezeLight" }] }
+    }
+    if !d.is_gnome_like() { return .Missing { why: "This desktop has no dark mode switch Keystack can use" } }
+    if !d.has("gsettings") { return .Missing { why: "Needs gsettings (GLib)" } }
+    // GNOME draws 'default' light: it is what GNOME Settings writes for Light.
+    .Run { argv: ["gsettings", "set", "org.gnome.desktop.interface", "color-scheme", if on { "prefer-dark" } else { "default" }] }
+}
+
+/// The read of the appearance from the place `linux_dark_set_step` writes.
+priv fn linux_dark_read_step(d: LinuxDesk) -> LinuxStep {
+    match linux_dark_set_step(d, true) {
+        LinuxStep.Missing { why } => .Missing { why: why.clone() },
+        LinuxStep.Run { argv } => if argv[0] == "gsettings" { .Run { argv: ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"] } } else { .Run { argv: ["plasma-apply-colorscheme", "--list-schemes"] } },
+    }
+}
+
+/// Dark (true) or light from the read's output; .None when it says neither.
+priv fn linux_dark_from(d: LinuxDesk, out: str) -> Option<bool> {
+    if d.is_kde() {
+        for line in out.split("\n") {
+            if line.contains("(current color scheme)") { return .Some(line.contains("Dark")) }
+        }
+        return .None
+    }
+    let v = std.text.trim(out)
+    if v == "'prefer-dark'" { .Some(true) } else if v == "'default'" || v == "'prefer-light'" { .Some(false) } else { .None }
+}
+
+/// What Dark Mode does after its read: set it, say it is so already, or say why it cannot.
+pub enum LinuxDarkNext {
+    Set { argv: Vec<str>, on: bool }
+    Already { on: bool }
+    Unknown { why: str }
+}
+
+/// The next Dark Mode step from the read's output (.None: the read failed). `want` .None flips.
+priv fn linux_dark_next(d: LinuxDesk, read_out: Option<str>, want: Option<bool>) -> LinuxDarkNext {
+    let out = read_out ?? return .Unknown { why: "Couldn't read Dark Mode" }
+    let now = linux_dark_from(d, out) ?? return .Unknown { why: "Couldn't read Dark Mode" }
+    let on = want ?? !now
+    if now == on { return .Already { on } }
+    match linux_dark_set_step(d, on) {
+        LinuxStep.Run { argv } => .Set { argv: argv.clone(), on },
+        LinuxStep.Missing { why } => .Unknown { why: why.clone() },
+    }
+}
+
+/// The step that sets Wi-Fi (`wifi: true`) or Bluetooth power to `on`. Sets, never flips.
+priv fn linux_radio_step(wifi: bool, on: bool, d: LinuxDesk) -> LinuxStep {
+    let word = if on { "on" } else { "off" }
+    if wifi {
+        if d.has("nmcli") { .Run { argv: ["nmcli", "radio", "wifi", word] } } else { .Missing { why: "Needs NetworkManager (nmcli)" } }
+    } else if d.has("bluetoothctl") { .Run { argv: ["bluetoothctl", "power", word] } } else { .Missing { why: "Needs BlueZ (bluetoothctl)" } }
+}
+
+/// Bluetooth on or off on Linux, with plain words when it cannot. The worker sets it and tells the end.
+priv fn app_linux_bluetooth_power(mut st: LauncherState, on: bool, now_ns: u64) {
+    let word = if on { "on" } else { "off" }
+    if !st.is_live() { return app_set_toast(mut st, "Bluetooth is $word", now_ns) }
+    match linux_radio_job(st.live.linux_desk, false, on) {
+        .Err(why) => app_set_toast(mut st, why, now_ns),
+        .Ok(job) => linux_job_ask(mut st, job),
+    }
+}
+
+/// The desktop now: `$XDG_CURRENT_DESKTOP`, `$WAYLAND_DISPLAY` and the action tools found in absolute `$PATH` folders.
+priv fn linux_desk_now() -> LinuxDesk needs { std.sys.Fs, std.sys.Env } {
+    let tools: Vec<str> = []
+    let folders = (std.sys.Env.var("PATH") ?? "").split(":")
+    for t in LINUX_ACTION_TOOLS {
+        for f in folders {
+            if f.starts_with("/") && (std.sys.Fs.exists("${f}/${t}") ?? false) { tools.push(t.clone()); break }
+        }
+    }
+    LinuxDesk {
+        desktops: linux_desktops_from(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""),
+        wayland: (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").len() > 0,
+        tools,
+    }
+}
+
+/// At start of a live Linux run: read the desktop, its settings pages and which action rows cannot run here.
+priv fn linux_boot_system(mut st: LauncherState) needs { std.sys.Fs, std.sys.Env } {
+    st.live.linux_desk = linux_desk_now()
+    st.live.sys_cmds.wifi_direct = st.live.linux_desk.has("nmcli")
+    st.live.sys_cmds.bluetooth_direct = st.live.linux_desk.has("bluetoothctl")
+    st.catalog.panes = linux_settings_panes_live()
+    linux_cmds_note_missing(mut st.catalog.cmds, st.live.linux_desk)
+}
+
+/// Put the reason on the rows of Linux actions that cannot run here, so the person reads it before choosing one.
+priv fn linux_cmds_note_missing(mut cmds: Vec<SystemCmd>, d: LinuxDesk) {
+    for i: u64 in 0..cmds.len() {
+        if !linux_desk_action(cmds[i].action) { continue }
+        if linux_action_step(cmds[i].action, d, false) is .Missing { why } { cmds[i].subtitle = why.clone(); cmds[i].line_said = "" }
+    }
+}
+
+/// Run a Linux system action, or tell why it cannot run here. Called before the generic session action.
+priv fn app_run_linux_action(mut st: LauncherState, host: HostHandle, act: SystemAction, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if interactive_demo(st) { return demo_system_command(mut st, act, now_ns) }
+    // Which way Dark Mode goes is read by the worker, from where it writes.
+    match linux_action_step(act, st.live.linux_desk, false) {
+        LinuxStep.Missing { why } => app_set_toast(mut st, why, now_ns),
+        LinuxStep.Run { argv } => {
+            st.panel.reset_to_root_on_show = true
+            app_hide(mut st, host)
+            linux_job_ask(mut st, if act is SystemAction.ToggleDarkMode { LinuxJob.Dark { want: .None } } else { linux_action_job(act, argv) })
+        }
+    }
+}

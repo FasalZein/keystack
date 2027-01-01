@@ -1,0 +1,129 @@
+/// The orders of events that once broke a promise of the model check install-review-verify, on the real code, one step
+/// per model action. Each is a break-* config of the same name there.
+namespace switchblade
+
+/// Let `ns` pass for the open review of the launcher, without sleeping through it.
+priv fn irf_wait(mut st: LauncherState, ns: u64) {
+    let box = develop_take(mut st, .Launcher) ?? { assert false; return }
+    let d = box.take()
+    d.asked_ns -= ns
+    develop_put(mut st, move box, move d)
+}
+
+test "unseen and stood: the launcher draws a review at once, and its 700 ms run from there" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            // true: the key comes when the review stood long enough. false: right after it was drawn.
+            for late in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-unseen")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                st.home = resolve_store_home("/Users/demo", "$tmp/home")
+                std.sys.Fs.make_dir_all("$tmp/home/share")?
+                st.visible = true
+                // As in the app with clipboard history on.
+                st.clipboard.recording = true
+                let vs = LauncherViewState.new()
+                let host = HostHandle { raw: 0 }
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                let path = "${host_extensions_dir(st.home)}/local/switchblade.toml"
+                ia_folder("$tmp/local", "1.0.0", "clipboard = 'read_write'\nhttp = ['evil.example.org']")?
+                develop_home_find(mut st, .Launcher)
+                dev_type(mut st, mut vs, "$tmp/local")
+                dev_key(mut st, mut vs, KEY_RETURN, 0)
+                assert ses_phase(st, .Launcher) is .Busy
+                // app_pump_frame ends with the frame that says "Checking the package…".
+                app_present(host, mut st, mut vs, std.sys.Clock.now())
+                assert !st.dirty
+                develop_pump(host, mut st, mut vs, mut events, mut clip)
+                assert ses_phase(st, .Launcher) is .Asked
+                // The next poll may sleep longer than the review has to stand, so it is on the screen before that.
+                assert !st.dirty && app_next_wait_ms(st, vs) * 1_000_000 > DELIVERY_SETTLE_NS
+                // However long that frame took: the time before its end does not count.
+                irf_wait(mut st, 60_000_000_000)
+                develop_present(host, mut st, mut vs, true)
+                if late { irf_wait(mut st, DELIVERY_SETTLE_NS) }
+                dev_key(mut st, mut vs, KEY_RETURN, MOD_CMD)
+                develop_pump(host, mut st, mut vs, mut events, mut clip)
+                let written = !(Store.read_private_checked(path) is .Missing)
+                // The same answer installs and allows, so neither happens before the review stood there.
+                assert written == late && (ia_allowed(st) is .Some((_, granted)) && granted) == late
+                assert if late { ses_notice(st, .Launcher) == "Installed Local" } else { ses_phase(st, .Launcher) is .Asked }
+            }
+        }
+    }
+}
+
+test "hidden: a removal's question closes the Actions menu that is open as it arrives, and waits before it is answered" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-hidden")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.rt.synthetic_catalog = true
+            st.visible = false
+            let host = HostHandle { raw: 0 }
+            let dest = "${host_extensions_dir(st.home)}/first"
+            std.sys.Fs.make_dir_all(dest)?
+            assert ext_publish_install(dest, ext_manifest_starter("first"), [], tmp)
+            st.catalog.exts = ExtRegistry.load(st.home, CatalogIndex.new())
+            let vs = LauncherViewState.new()
+            let k = kt_work(mut st, mut vs, "installed")
+            k.send(ks_ext_msg(.Remove { key: "ext:first" }))
+            kt_apply(mut k, mut st, mut vs, 2)
+            assert ses_phase(st, .Settings) is .Busy && k.app.overlay is .None
+            // The person opens the Actions menu while the page still says "Checking…".
+            k.send(.Run { cmd: .Actions })
+            kt_step(mut k)
+            assert k.app.overlay is .Actions { .. }
+            let _ = develop_begin(host, mut st, .Settings)
+            assert ks_ext_work_pull(mut k.app, st, 4)
+            k.win.invalidate(); kt_step(mut k)
+            assert k.app.overlay is .Ask { .. }
+            // An answer right away counts for nothing; the question stays.
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            kt_apply(mut k, mut st, mut vs, std.sys.Clock.now())
+            let _ = develop_begin(host, mut st, .Settings)
+            assert ses_phase(st, .Settings) is .Asked && !(Store.read_private_checked("$dest/switchblade.toml") is .Missing)
+            // Escape leaves it, and nothing of the menu is left.
+            kt_key(mut k, .Escape, ui.slab.Mods {})
+            kt_apply(mut k, mut st, mut vs, ses_later())
+            assert k.app.overlay is .None && ses_phase(st, .Settings) is .Browse
+        }
+    }
+}
+
+test "quit held: a Quit that was called off leaves no download standing without a worker" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-quit-held")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.rt.synthetic_catalog = true
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            develop_home_find(mut st, .Launcher)
+            develop_home_search(mut st, .Launcher, "github:owner/repo@v1")
+            develop_home_act(mut st, .Launcher, DELIVERY_REVIEW, "")
+            assert develop_begin(host, mut st, .Launcher) is .None
+            let job = develop_begin(host, mut st, .Launcher) ?? { assert false; return }
+            defer { let _ = std.sys.Fs.remove_tree(job.tmp) ?? () }
+            assert develop_active(st, .Launcher)
+            // Quit inside the loop around the download: develop_pump stops the worker, joins it and finishes.
+            st.should_quit = true
+            assert !develop_active(st, .Launcher)
+            develop_finish(mut st, .Launcher, job.req, .Some(DevelopReport { download: .Some(.Err("Cancelled")) }))
+            // The same turn: the calendar still saves an event, so the app stays.
+            rf_quit_called_off(host, mut st, mut vs)
+            assert st.visible && develop_begin(host, mut st, .Launcher) is .None
+            // Nobody works on it, so nothing says "Checking the package…".
+            assert ses_phase(st, .Launcher) is .Browse
+            let says: Option<(str, str)> = if st.overlay.develop is .Some(box) { delivery_say_state(box.view_of()[0]) } else { .None }
+            assert !(says is .Some(said) && said.0.contains("Checking"))
+        }
+    }
+}

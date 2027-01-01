@@ -1,0 +1,155 @@
+/// Which folders and files the index leaves out.
+namespace switchblade
+
+/// One immutable snapshot drives both the initial walk and later watcher updates.
+@derive(Eq)
+pub struct IndexRules {
+    pub roots: Vec<str> = []
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub issue: str = ""
+    pub fold: bool = false
+}
+
+priv fn idx_bad_rule(line: u64, reason: str) -> IndexRules {
+    IndexRules { issue: "file-search.txt line $line: $reason" }
+}
+
+/// NFC: decompose, order combining marks stably, then compose. Keep the
+/// original filesystem spelling for I/O and only normalize match operands.
+priv fn idx_decompose(mut chars: Vec<std.text.Char>, c: std.text.Char) {
+    if std.text.decompose(c) is .Some(parts) {
+        match parts {
+            .Single(a) => idx_decompose(mut chars, a)
+            .Pair(a, b) => { idx_decompose(mut chars, a); idx_decompose(mut chars, b) }
+        }
+        return ()
+    }
+    chars.push(c)
+    let rank = std.text.combining_class(c)
+    if rank == 0 { return () }
+    let i = chars.len() - 1
+    while i > 0 && std.text.combining_class(chars[i - 1]) > rank {
+        chars.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+priv fn idx_match_form(move value: str, fold: bool) -> str {
+    if !std.text.is_ascii(value) {
+        let chars: Vec<std.text.Char> = []
+        let i: u64 = 0
+        while i < value.len() {
+            let d = std.text.decode_char(value, i)
+            idx_decompose(mut chars, d.c)
+            i += d.len
+        }
+        let starter: u64 = 0
+        let previous: u8 = 0
+        let count: u64 = 0
+        for j in 0..chars.len() {
+            let c = chars[j]
+            let rank = std.text.combining_class(c)
+            if count > 0 && (previous == 0 || previous < rank) && std.text.compose(chars[starter], c) is .Some(pair) {
+                chars[starter] = pair
+                continue
+            }
+            if rank == 0 { starter = count }
+            previous = rank
+            chars[count] = c
+            count += 1
+        }
+        value = ""
+        for j in 0..count { std.text.push_char(mut value, chars[j]) }
+    }
+    if fold { std.text.lower(value) } else { value }
+}
+
+/// Relative multi-component patterns match on component boundaries under any root.
+/// Resolve ~ against the user's home, never the redirected configuration folder.
+priv fn idx_rules(raw: str, home: str, platform: Platform) -> IndexRules {
+    let rules = IndexRules { fold: !platform.is_linux() }
+    let line_no: u64 = 0
+    for line in std.text.split(raw, "\n") {
+        line_no += 1
+        let rule = std.text.trim(line)
+        if rule.is_empty() || rule.starts_with("#") { continue }
+        let root = rule.starts_with("root ")
+        let include = rule.starts_with("+")
+        if !root && !include && !rule.starts_with("-") { return idx_bad_rule(line_no, "Use root, + or - before a path") }
+        let start: u64 = if root { 5 } else { 1 }
+        let pat = std.text.trim(rule[start..rule.len()]).replace("\\", "/")
+        if pat.is_empty() || mig_has_ctrl(pat) { return idx_bad_rule(line_no, "Enter a folder or pattern") }
+        if pat == "~" || pat.starts_with("~/") {
+            if home.is_empty() { return idx_bad_rule(line_no, "Home folder unavailable") }
+            pat = "${trim_trailing_slash(home).replace("\\", "/")}${pat[1..pat.len()]}"
+        } else if pat.starts_with("~") { return idx_bad_rule(line_no, "Use ~/ for your home folder") }
+        pat = trim_trailing_slash(pat)
+        if pat.contains("//") || pat.is_empty() { return idx_bad_rule(line_no, "Use a single slash between folders") }
+        for part in std.text.split(pat, "/") {
+            if part == "." || part == ".." { return idx_bad_rule(line_no, "Remove . or .. path segments") }
+        }
+        if root {
+            let absolute = if platform.is_windows() { file_preview_path_safe(pat) } else { pat.starts_with("/") }
+            if !absolute || pat.contains("*") || pat.contains("?") { return idx_bad_rule(line_no, "Use an absolute root without wildcards") }
+            if pat.len() > 4095 || rules.roots.len() >= 32 { return idx_bad_rule(line_no, "Root too long or over 32 roots") }
+            rules.roots.push(pat)
+            continue
+        }
+        if pat.len() > 1024 || rules.include.len() + rules.exclude.len() >= 128 { return idx_bad_rule(line_no, "Pattern too long or over 128 rules") }
+        if platform.is_windows() && (pat.starts_with("/") || (is_win_drive_prefix(pat) && (pat.len() < 3 || pat.byte(2) != '/'))) {
+            return idx_bad_rule(line_no, "Use a drive and slash for an absolute path")
+        }
+        if is_win_drive_root(pat) { pat = "$pat*" }
+        if !platform.is_windows() && is_win_drive_prefix(pat) { return idx_bad_rule(line_no, "Use a local path without a drive letter") }
+        if pat.contains("/") && !pat.starts_with("/") && !is_win_drive_prefix(pat) { pat = "*/$pat" }
+        pat = idx_match_form(move pat, rules.fold)
+        if include { rules.include.push(pat) } else { rules.exclude.push(pat) }
+    }
+    rules.roots = idx_normalize_roots_impl(rules.roots, std.os.windows(), false)
+    rules
+}
+
+/// Explicit command-line scopes take precedence. Keep the walk and delta roots identical: both lists come
+/// from disk through idx_normalize_roots_fs, and a folder reached through a link below another one stays.
+priv fn idx_active_roots(rules: IndexRules, custom: Vec<str>) -> Vec<str> {
+    if custom.is_empty() { rules.roots.clone() } else { custom.clone() }
+}
+
+priv fn idx_rules_read(store: str, home: str) -> IndexRules needs { std.sys.Fs } {
+    match host_read_config(store, "file-search.txt") {
+        .Missing => IndexRules {}
+        .Failed => IndexRules { issue: "Cannot read file-search.txt" }
+        .Text { text } => {
+            let rules = idx_rules(text, home, Platform.detect())
+            rules.roots = idx_normalize_roots_fs(rules.roots)
+            rules
+        }
+    }
+}
+
+/// Patterns with a slash match absolute paths. Otherwise match the leaf. Exclusions
+/// also match each ancestor, so a watcher event cannot restore a pruned subtree.
+priv fn idx_rule_matches(pat: str, path: str, end: u64, start: u64, fold: bool) -> bool {
+    let value = if pat.contains("/") { path[0..end] } else { path[start..end] }
+    clip_glob_range(pat, 0, pat.len(), value, value.len(), false, false, fold)
+}
+
+priv fn idx_rules_allow(rules: IndexRules, path: str, dir: bool) -> bool {
+    if !rules.issue.is_empty() { return false }
+    if rules.include.len() == 0 && rules.exclude.len() == 0 { return true }
+    let normalized = idx_match_form(path.replace("\\", "/"), rules.fold)
+    if rules.exclude.contains("/") { return false }
+    let start: u64 = 0
+    for i in 0..normalized.len() {
+        if normalized.byte(i) != '/' { continue }
+        if i > start {
+            for pat in rules.exclude { if idx_rule_matches(pat, normalized, i, start, rules.fold) { return false } }
+        }
+        start = i + 1
+    }
+    for pat in rules.exclude { if idx_rule_matches(pat, normalized, normalized.len(), start, rules.fold) { return false } }
+    if dir || rules.include.len() == 0 { return true }
+    for pat in rules.include { if idx_rule_matches(pat, normalized, normalized.len(), start, rules.fold) { return true } }
+    false
+}

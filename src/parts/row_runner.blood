@@ -1,0 +1,131 @@
+/// One isolated turn, no live plugin session. Effects are data until the same
+/// approved module, still-visible target and user gesture are checked again.
+namespace switchblade
+
+/// `notes` gets what the turn used and was refused, also when it failed. `place` is where the command runs from;
+/// without it every place of the command bars what it bars.
+priv fn row_wasm(pack: ExtPackSummary, command: str, bytes: [u8], input: str, mut notes: Vec<plugin.UseNote>, place: str = "") -> Result<plugin.host.TurnOutcome, str> needs { plugin.host.Entropy } {
+    let ctx = plugin.InitContext { trigger: .Command { name: command.clone(), arg: input.clone() },
+        plugin: plugin.Info { slug: pack.slug.clone(), version: pack.version.clone() } }
+    let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0, command_scope: command.clone(), place: place.clone() }
+    let result = plugin.host.PluginInstance.spawn(bytes, pack.wasm_grants, plugin.host.Config {},
+        plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, turn)
+    notes = match result { .Ok((_, out)) => out.used.clone(), .Err(trap) => trap.used.clone() }
+    let .Ok((inst, out)) = move result else { return .Err("Invalid module, trap or fuel limit") }
+    inst.close()
+    .Ok(move out)
+}
+
+priv fn row_script(pack: ExtPackSummary, command: str, bytes: [u8], input: str, binary: str, mut notes: Vec<plugin.UseNote>, place: str = "") -> Result<plugin.host.TurnOutcome, str>
+    needs { std.sys.Process, std.sys.Clock } {
+    let broker = JsBroker.new(pack.wasm_grants, pack.wasm_grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), plugin.RunFrom { command: command.clone(), place: place.clone() })
+    let out = script_empty_outcome()
+    let _ = part_script_turn(pack, command, bytes, input, binary, move broker, mut out, mut notes)?
+    .Ok(move out)
+}
+
+/// One turn of a part's script with the rights in `broker`, for a row action and a replaced screen.
+priv fn part_script_turn(pack: ExtPackSummary, command: str, bytes: [u8], input: str, binary: str, move broker: JsBroker, mut out: plugin.host.TurnOutcome, mut notes: Vec<plugin.UseNote>) -> Result<plugin.View, str>
+    needs { std.sys.Process, std.sys.Clock } {
+    let source = ext_script_source(bytes) ?? return .Err("Invalid script")
+    if binary.is_empty() { return .Err("Script worker unavailable") }
+    let file = ext_script_file(pack.wasm_path)
+    let run = JsRun.new(JsScript { source, binary: binary.clone(), file, query: input.clone() }, .Action { id: command.clone(), item_id: "" })
+    let offline: Option<JsBroker> = .Some(move broker)
+    js_execute_turn(run, mut offline, mut out)
+    notes = out.used.clone()
+    let after = offline ?? JsBroker.new(plugin.Grants {}, plugin.Grants {}, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+    let .Ok(view) = js_finish(move run, mut after, mut out) else { return .Err("Script failed or timed out") }
+    .Ok(move view)
+}
+
+priv fn row_effects(out: plugin.host.TurnOutcome) -> bool {
+    let wrote = false
+    let notified = false
+    for effect in out.effects {
+        match effect {
+            .ClipWrite { clip, ttl_ms } if !wrote && ttl_ms == 0 && clip.html.is_empty() && !clip.concealed => wrote = true
+            .Toast { .. } if !notified => notified = true
+            _ => return false
+        }
+    }
+    wrote || notified
+}
+
+/// A row action whose version is not approved does not start; that is counted.
+priv fn row_note_refused(mut st: LauncherState, pack: ExtPackSummary, bytes: [u8]) needs { Extensions, std.sys.Clock } {
+    if ext_review_bytes(st.home, pack, bytes) is .Some(review) && review.approved { return () }
+    plugin_used_refused(mut st, pack.slug, plugin.host.USE_START)
+}
+
+priv fn row_cancel(mut st: LauncherState, host: HostHandle) needs { Input } {
+    let _ = row_step(mut st.overlay.actions, .Cancel)
+    app_close_stale_actions(mut st, host)
+}
+
+priv fn row_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let pick = row_step(mut st.overlay.actions, .Begin) ?? return
+    if pick.fill is .Some(fill) {
+        fill_run(host, mut st, mut vs, mut events, mut clip, fill)
+        if st.overlay.actions.row_run is .Filling { let _ = row_step(mut st.overlay.actions, .Finish) }
+        return
+    }
+    let pack = row_approved(st, pick) ?? return row_cancel(mut st, host)
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    row_note_refused(mut st, pack, bytes.view_of())
+    let input = row_input(st, pick, pack, bytes.view_of()) ?? return row_cancel(mut st, host)
+    if pick.add.part == SOURCE_TRANSFORM {
+        let answer = screen_worker(host, mut st, mut vs, mut events, mut clip, pack, place_offer(pick.add), bytes.view_of(), input, 0)
+        if st.settings_file.enabled { parts_poll(mut st, mut vs, host, std.sys.Clock.now()) }
+        return source_transform_finish(mut st, host, pick, answer)
+    }
+    let worker = if ext_script_path(pack.wasm_path) { Extensions.script_worker_path() } else { "" }
+    let command = if place_root(pick.add.part) { pick.target.clone() } else { pick.add.command.clone() }
+    let done = std.sync.WaitFlag.new()
+    let start = std.sys.Clock.now()
+    let joined = scope {
+        let task = fork {
+            let notes: Vec<plugin.UseNote> = []
+            let result = provide { PluginStorageWorker, std.sys.SystemProcess } {
+                if ext_script_path(pack.wasm_path) { row_script(pack, command, bytes.view_of(), input, worker, mut notes, pick.add.part) }
+                else { row_wasm(pack, command, bytes.view_of(), input, mut notes, pick.add.part) }
+            }
+            done.notify_all()
+            (result, notes)
+        }
+        let _ = done.wait_timeout(st.rt.turn_grace_ns)
+        join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    if joined is .Ok((_, notes)) { plugin_used_turn(mut st, pack.slug, notes) }
+    if place_root(pick.add.part) && st.settings_file.enabled { parts_poll(mut st, mut vs, host, std.sys.Clock.now()) }
+    if !(st.overlay.actions.row_run is .Running) { return }
+    let _ = row_step(mut st.overlay.actions, .Finish)
+    let fresh = row_approved(st, pick) ?? return app_close_stale_actions(mut st, host)
+    let current_bytes = Extensions.read_wasm(fresh.wasm_path)
+    row_note_refused(mut st, fresh, current_bytes.view_of())
+    if row_input(st, pick, fresh, current_bytes.view_of()) is .None { return app_close_stale_actions(mut st, host) }
+    let now = std.sys.Clock.now()
+    let result: Result<plugin.host.TurnOutcome, str> = match joined {
+        .Ok((completed, _)) => completed
+        .Err => .Err("Worker failed")
+    }
+    if now - start > PART_TURN_LIMIT_NS { result = .Err("Timed out") }
+    if result is .Ok(out) && row_effects(out) {
+        ActionsMenuState.close(mut st.overlay.actions)
+        for effect in out.effects {
+            if effect is .ClipWrite { clip: item, .. } { app_copy_to_clipboard(mut st, host, item.text, "Copied", now) }
+            if effect is .Toast { message } { app_show_from(mut st, pick.slug, plugin.sanitize_text(message, false), now) }
+        }
+    } else {
+        let reason = match result { .Err(why) => why.clone(), _ => "Invalid result" }
+        if place_root(pick.add.part) {
+            place_fail(mut st, pick.slug, pick.add.part, reason)
+            return place_refresh(mut st, host)
+        }
+        app_open_actions(mut st, host)
+        row_error(mut st.overlay.actions, pick, reason)
+    }
+    st.dirty = true
+}

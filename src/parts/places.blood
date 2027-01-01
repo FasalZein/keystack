@@ -1,0 +1,177 @@
+/// Each addition uses the same one-shot state and isolated worker as a screen.
+/// The registry owns both the declaration and its checked copy. Dropping the
+/// registry drops every pending or completed turn with it.
+namespace switchblade
+
+priv struct Place {
+    slug: str
+    add: RowAdd
+    phase: ScreenPhase = .BuiltIn
+}
+
+priv fn place_root(part: str) -> bool { part == "root.groups" || part == "root.footer" }
+
+priv fn place_register(mut places: Vec<Place>, slug: str, adds: Vec<RowAdd>) {
+    for a in adds {
+        if !place_root(a.part) && a.part != FILL_PART { continue }
+        places.push(Place { slug: slug.clone(), add: a.clone() })
+        places.sort_by(|a: Place, b: Place| -> std.Ordering {
+            if a.add.order != b.add.order { std.Ord.cmp(a.add.order, b.add.order) } else { std.Ord.cmp(a.slug, b.slug) }
+        })
+    }
+}
+
+priv fn place_enabled(st: LauncherState, p: Place) -> bool {
+    if p.add.part == FILL_PART { return false }
+    let parts = st.overrides.parts
+    let slot = if p.add.part == "root.footer" { PART_FOOTER } else { PART_GROUPS }
+    if part_off(parts, slot) || part_off(parts, PART_EXTENSIONS) || screen_off(st.overrides.parts, .Plugin) { return false }
+    st.overrides.ext_off.is_empty() || st.overrides.ext_allows("ext:${p.slug}/${p.add.command}")
+}
+
+priv fn place_offer(a: RowAdd) -> ScreenReplace {
+    ScreenReplace { part: a.part.clone(), command: a.command.clone(), mode: if a.part == "root.footer" { "wrap" } else { "add" } }
+}
+
+priv fn place_body(a: RowAdd, body: ScreenBody) -> bool {
+    if a.part == "root.footer" { return body is .Footer(_) }
+    if body is .Rows(items) {
+        let seen: Map<str, bool> = Map.new()
+        for item in items {
+            if seen.contains(item.id) || !a.actions.any(|name: str| -> bool { item.id == name }) { return false }
+            seen.insert(item.id.clone(), true)
+        }
+        return true
+    }
+    false
+}
+
+priv fn place_pack(st: LauncherState, slug: str, a: RowAdd) -> Option<ExtPackSummary> {
+    for pack in st.catalog.exts.packs {
+        if pack.slug == slug && pack.adds.any(|offer: RowAdd| -> bool { offer == a }) { return .Some(pack.clone()) }
+    }
+    .None
+}
+
+priv fn place_error(reg: ExtRegistry, slug: str) -> str {
+    for pack in reg.packs { if pack.slug == slug && !pack.source_error.is_empty() { return pack.source_error.clone() } }
+    for p in reg.places {
+        if p.slug == slug && p.phase is .Failed { reason, .. } { return reason.clone() }
+    }
+    ""
+}
+
+priv fn place_fail(mut st: LauncherState, slug: str, part: str, why: str) needs { Store, std.sys.Clock } {
+    for i in 0..st.catalog.exts.places.len() {
+        if st.catalog.exts.places[i].slug != slug || st.catalog.exts.places[i].add.part != part { continue }
+        screen_step(mut st.catalog.exts.places[i].phase, .Fail { id: part.clone(), slug: slug.clone(), reason: why.clone() })
+        host_log(mut st.logs, "$slug · $part: $why")
+        if st.is_live() { let _ = plugin_write_log(st, slug, "${now_epoch_s() * 1000} [ERROR] $part: $why\n") }
+        st.dirty = true
+        return
+    }
+}
+
+priv fn place_refresh(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    st.dirty = true
+    if !(st.mode is .Root) { return }
+    if !root_is_empty(st) { app_close_stale_actions(mut st, host); return }
+    let uri = if st.selected < st.rows.len() { st.rows[st.selected].uri_key.clone() } else { "" }
+    app_refresh_root_selection(mut st, host, uri)
+}
+
+priv fn place_allowed(st: LauncherState, p: Place, approval: str, input: str) -> bool needs { Extensions, Store } {
+    if !place_enabled(st, p) { return false }
+    let pack = place_pack(st, p.slug, p.add) ?? return false
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    screen_review(st.home, pack, bytes.view_of()) is .Ok(now) && (approval.is_empty() || (now == approval && place_record(st, pack) is .Ok(data) && data == input))
+}
+
+/// A rescan of the same approved version keeps its checked copy: the answer depends only on the
+/// module and its preferences, both compared here. Anything else starts again from the built-in.
+priv fn place_keep(mut st: LauncherState, shown: Vec<Place>) needs { Extensions, Store } {
+    for old in shown {
+        let .Shown { approval, input, .. } = old.phase else { continue }
+        for i in 0..st.catalog.exts.places.len() {
+            let now = st.catalog.exts.places[i]
+            if now.slug != old.slug || now.add != old.add || !place_allowed(st, now, approval, input) { continue }
+            st.catalog.exts.places[i].phase = old.phase.clone()
+        }
+    }
+}
+
+/// An open menu acts on the rows as they are. A turn waits for it to close.
+@budget(max_heap_allocs: 0)
+priv fn place_waits(st: LauncherState) -> bool { st.overlay.actions.open || !(st.overlay.actions.row_run is .Idle) }
+
+/// Only the settings clock rechecks files. Unapproved offers sleep until then.
+priv fn place_watch(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    let redraw = false
+    for i in 0..st.catalog.exts.places.len() {
+        let p = st.catalog.exts.places[i]
+        if p.phase is .Shown { approval, input, .. } && !place_allowed(st, p, approval, input) {
+            screen_step(mut st.catalog.exts.places[i].phase, .Disable)
+            redraw = true
+        } else if p.phase is .Off && place_allowed(st, p, "", "") {
+            screen_step(mut st.catalog.exts.places[i].phase, .Reset)
+            st.dirty = true
+        }
+    }
+    if redraw { place_refresh(mut st, host) }
+}
+
+/// Only an offscreen demo with a data folder of its own may discover these real modules.
+priv fn place_demo(mut st: LauncherState) needs { Extensions, std.sys.Fs } {
+    if st.catalog.exts.safe_start || !st.demo || !(st.rt.headless_daemon || st.headless) || st.catalog.exts.demo_places_loaded { return }
+    st.catalog.exts.demo_places_loaded = true
+    if store_custom_root(st.home) is .None { return }
+    let dir = host_extensions_dir(st.home)
+    let seen: Map<str, bool> = Map.new()
+    for p in st.catalog.exts.packs { seen.insert(p.slug.clone(), true) }
+    for slug in ext_sorted_dir_entries(dir, true) {
+        let path = "$dir/$slug/switchblade.toml"
+        let parsed = parse_ext_manifest(Extensions.read_manifest(path), true)
+        if !parsed.ok || parsed.manifest.slug != slug || (parsed.manifest.designs.is_empty() && parsed.manifest.texts.drawings.is_empty() && parsed.manifest.units.is_empty() && !parsed.manifest.adds.any(|a: RowAdd| -> bool { place_root(a.part) })) { continue }
+        let _ = st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+    }
+}
+
+priv fn place_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if st.catalog.exts.places.is_empty() || !st.visible || st.should_quit || !(st.mode is .Root) || place_waits(st) { return }
+    for i in 0..st.catalog.exts.places.len() {
+        if i >= st.catalog.exts.places.len() || !st.visible || st.should_quit || !(st.mode is .Root) { return }
+        let p = st.catalog.exts.places[i]
+        if !(p.phase is .BuiltIn) || (p.add.part == "root.groups" && !root_is_empty(st)) || !place_enabled(st, p) { continue }
+        let slug = p.slug.clone()
+        let add = p.add.clone()
+        let pack = place_pack(st, slug, add) ?? continue
+        let bytes = Extensions.read_wasm(pack.wasm_path)
+        let .Ok(approval) = screen_review(st.home, pack, bytes.view_of()) else {
+            screen_step(mut st.catalog.exts.places[i].phase, .Disable)
+            continue
+        }
+        let input = match place_record(st, pack) {
+            .Ok(data) => data
+            .Err(reason) => { place_fail(mut st, slug, add.part, reason); continue }
+        }
+        screen_step(mut st.catalog.exts.places[i].phase, .Begin)
+        let answer = screen_worker(host, mut st, mut vs, mut events, mut clip, pack, place_offer(add), bytes.view_of(), input, 0)
+        if st.settings_file.enabled { parts_poll(mut st, mut vs, host, std.sys.Clock.now()) }
+        if i >= st.catalog.exts.places.len() { return }
+        let current = st.catalog.exts.places[i]
+        if !(current.phase is .Starting) || current.slug != slug || current.add != add { return }
+        if !place_allowed(st, current, approval, input) || !(st.mode is .Root) || (add.part == "root.groups" && !root_is_empty(st)) || st.should_quit || !st.visible || place_waits(st) {
+            screen_step(mut st.catalog.exts.places[i].phase, .Reset)
+            return
+        }
+        match answer {
+            .Ok(body) if place_body(add, body) => {
+                screen_step(mut st.catalog.exts.places[i].phase, .Finish { id: add.part.clone(), slug, approval, input, body: move body })
+                place_refresh(mut st, host)
+            }
+            .Err(reason) => place_fail(mut st, slug, add.part, reason)
+            _ => place_fail(mut st, slug, add.part, "Invalid command in launcher group")
+        }
+    }
+}

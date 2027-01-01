@@ -1,0 +1,337 @@
+/// Folders an extension may use (libs/plugin/folders.blood). The launcher opens, checks and acts; the
+/// extension only names an entry of its [needs] and a path inside it. What was opened is judged by
+/// its real name, after opening, so a link or a swap in between leads nowhere. No launcher state is
+/// touched: plugin_folder_call needs nothing but ScriptImage and runs on the worker of plugin_later.blood.
+namespace switchblade
+
+/// Whose folders, and which: fixed when the approval was checked, never by the extension.
+pub struct FolderPlace {
+    pub user_home: str = ""
+    /// The launcher's own folders: never readable, wherever they were moved to.
+    pub own: Vec<str> = []
+    /// What the person typed in the setting a `{name}` path refers to; empty when nothing was chosen.
+    pub chosen: str = ""
+}
+
+/// First folders of a home that hold keys, other apps' data or programs that start.
+priv const FOLDER_HOME_BANNED: [str; 11] = ["library", "applications", "appdata", "application data", "local settings", "start menu", "bin", "sbin", "snap", "keychains", "ntuser.dat"]
+/// Files with keys in them.
+priv const FOLDER_KEY_ENDS: [str; 18] = ["keychain", "keychain-db", "kdbx", "kdb", "pem", "p12", "pfx", "ppk", "key", "p8", "jks", "keystore", "asc", "gpg", "pgp", "ovpn", "mobileprovision", "provisionprofile"]
+/// Folders with other apps' data or with what starts by itself, wherever they lie.
+priv const FOLDER_NEVER: [str; 8] = ["keychains", "appdata", "application data", "local settings", "start menu", "launchagents", "launchdaemons", "startupitems"]
+/// Folders that are programs.
+priv const FOLDER_PROGRAM_ENDS: [str; 12] = ["app", "appex", "bundle", "plugin", "prefpane", "workflow", "action", "framework", "kext", "service", "saver", "qlgenerator"]
+/// Files that start something when opened: never written.
+priv const FOLDER_START_ENDS: [str; 92] = ["exe", "com", "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "msi", "msp", "scr", "pif", "cpl", "reg", "lnk", "url",
+    "scf", "inf", "ini", "jar", "dll", "sys", "command", "tool", "terminal", "sh", "bash", "zsh", "fish", "scpt", "scptd", "applescript", "webloc", "inetloc", "fileloc", "desktop", "pkg", "dmg", "mobileconfig",
+    "mpkg", "xip", "iso", "img", "cdr", "toast", "smi", "sparseimage", "sparsebundle", "osax", "csh", "ksh", "tcsh", "shortcut", "msc", "wsc", "ws", "vb", "chm", "mst", "cab", "gadget",
+    "msix", "msixbundle", "appx", "appxbundle", "appinstaller", "appref-ms", "application", "settingcontent-ms", "library-ms", "search-ms", "ahk", "appimage", "run", "deb", "rpm", "flatpak", "flatpakref", "snap",
+    "apk", "py", "pyw", "pyz", "docm", "xlsm", "pptm", "dotm"]
+
+priv fn shared_ending(name: str) -> str {
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' { return std.text.lower(name[i + 1..name.len()]) }
+    }
+    ""
+}
+
+/// A file that holds a private key, by its name.
+priv fn shared_key_file(name: str) -> bool { std.text.lower(name).starts_with("id_") || shared_listed(FOLDER_KEY_ENDS, shared_ending(name)) }
+
+priv fn shared_listed(list: [str], what: str) -> bool {
+    for item in list { if item == what { return true } }
+    false
+}
+
+/// `path` is `base` or below it. Both are real names, so only Windows needs to ignore letter case.
+priv fn shared_within(path: str, base: str) -> bool {
+    if base.is_empty() { return false }
+    let p = if std.os.windows() { std.text.lower(path) } else { path.clone() }
+    let b = if std.os.windows() { std.text.lower(base) } else { base.clone() }
+    p == b || p.starts_with("$b/")
+}
+
+priv fn shared_slashed(path: str) -> str {
+    let p = if std.os.windows() { std.text.replace(path, "\\", "/") } else { path.clone() }
+    while p.len() > 1 && p.byte(p.len() - 1) == '/' { p = p[0..p.len() - 1].clone() }
+    p
+}
+
+/// Outside the home only a folder on another disk: below /Volumes, /media, /mnt, /run/media, or on another drive.
+priv fn shared_other_disk(path: str, home: str) -> bool {
+    if std.os.windows() {
+        return path.len() > 3 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && path.byte(2) == '/'
+            && !home.is_empty() && std.text.lower(path[0..1]) != std.text.lower(home[0..1])
+    }
+    for (start, least) in [("/Volumes/", 2u64), ("/media/", 2u64), ("/mnt/", 2u64), ("/run/media/", 3u64)] {
+        if !path.starts_with(start) { continue }
+        let n: u64 = 0
+        for part in std.text.split(path[start.len()..path.len()].clone(), "/") { if !part.is_empty() { n += 1 } }
+        return n >= least
+    }
+    false
+}
+
+/// Never, whatever the description says: the whole home or a folder above it, hidden folders, our own data,
+/// keys, other apps' data and places that start programs. `real` and `home` are real names with forward slashes.
+priv fn shared_banned(real: str, home: str, own: Vec<str>) -> bool {
+    if real.is_empty() || home.len() < 2 || shared_within(home, real) { return true }
+    if own.any(|dir: str| -> bool { shared_within(real, dir) }) { return true }
+    let inside = shared_within(real, home)
+    if !inside && !shared_other_disk(real, home) { return true }
+    let from = if inside { home.len() + 1 } else if std.os.windows() { 3u64 } else { 1u64 }
+    let first = true
+    let parts = std.text.split(real[from..real.len()].clone(), "/")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let low = std.text.lower(part)
+        if part.is_empty() || part.byte(0) == '.' || shared_listed(FOLDER_NEVER, low) { return true }
+        // On another disk nothing says whose home it was: the names count at every depth.
+        if (first || !inside) && shared_listed(FOLDER_HOME_BANNED, low) { return true }
+        // .../Users holds homes and .../Users/name is one.
+        if !inside && i + 2 >= parts.len() && shared_listed(["users", "home", "documents and settings"], low) { return true }
+        if !inside && (low.ends_with("recycle.bin") || shared_listed(["system volume information", "windows", "program files", "program files (x86)", "programdata"], low)) { return true }
+        let end = shared_ending(part)
+        if shared_listed(FOLDER_KEY_ENDS, end) || shared_listed(FOLDER_PROGRAM_ENDS, end) { return true }
+        first = false
+    }
+    false
+}
+
+/// The names say no, or what lies in the folder does: a home, app data or a system under another name or in
+/// another place. Every folder between the person's home (or the disk) and `real` is asked, so a folder
+/// above them can be shared without them. `folder`: real is one, not a file in one.
+priv fn shared_never(real: str, home: str, own: Vec<str>, folder: bool) -> bool needs { ScriptImage } {
+    if shared_banned(real, home, own) { return true }
+    let from = if shared_within(real, home) { home.len() + 1 } else if std.os.windows() { 3u64 } else { 1u64 }
+    let parts = std.text.split(real[from..real.len()].clone(), "/")
+    let end = from
+    let last = if folder { parts.len() } else { parts.len() - 1 }
+    for i in 0..last {
+        end += parts[i].len() + if i == 0 { 0u64 } else { 1u64 }
+        let at = std.bytes.of_str(real[0..end])
+        let kind = ScriptImage.folder_kind(at.view_of())
+        // What cannot be looked at, and app data, is refused with everything below it.
+        if kind < 0 || (kind & FOLDER_IS_APP_DATA) != 0 { return true }
+        // In a home or a system the plain folders stay open: not the whole, and not its Library or programs.
+        if kind != 0 && (i + 1 >= last || shared_listed(FOLDER_HOME_BANNED, std.text.lower(parts[i + 1]))) { return true }
+    }
+    false
+}
+priv const FOLDER_IS_APP_DATA: i64 = 2
+
+/// The path to open and how much of it is the person's home, which is opened as it is.
+priv fn shared_root(place: FolderPlace, folder: str) -> Option<(str, u64)> {
+    let home = shared_slashed(place.user_home)
+    if home.len() < 2 { return .None }
+    let fixed = !folder.starts_with("{")
+    let raw = if fixed { folder.clone() } else { shared_slashed(std.text.trim(place.chosen).clone()) }
+    if raw.starts_with("~/") { return shared_below(home, raw[2..raw.len()].clone()) }
+    if fixed { return .None }
+    if shared_within(raw, home) && raw.len() > home.len() { return shared_below(home, raw[home.len() + 1..raw.len()].clone()) }
+    if !shared_other_disk(raw, home) { return .None }
+    .Some((raw, 0))
+}
+
+priv fn shared_below(home: str, rest: str) -> Option<(str, u64)> {
+    if rest.is_empty() || !plugin.folder_inside_valid(rest) { return .None }
+    .Some(("$home/$rest", home.len()))
+}
+
+/// Why a fixed path in a description is refused, before any disk is asked; empty when it is fine.
+priv fn shared_path_problem(path: str) -> str {
+    if !path.starts_with("~/") { return "a folder starts with ~/ or names a folder setting, as {notes}" }
+    let rest = path[2..path.len()].clone()
+    if rest.is_empty() { return "the whole home folder is never shared: name one folder in it" }
+    if !plugin.folder_inside_valid(rest) { return "expected ~/Folder without hidden folders, links upward, colons or backslashes" }
+    if shared_unclear(rest) { return "expected a name a person can read letter by letter: no invisible characters, unusual spaces or two spaces in a row" }
+    // A made-up home: the words alone already say no.
+    if shared_banned("/Volumes/a/b/$rest", "/Volumes/a/b", []) { return "that folder holds keys, app data or programs and is never shared" }
+    ""
+}
+
+/// The question shows the name as it is, so a name that only looks like another folder is refused.
+priv fn shared_unclear(name: str) -> bool {
+    for hidden in ["  ", "\u{00a0}", "\u{00ad}", "\u{034f}", "\u{115f}", "\u{1160}", "\u{1680}", "\u{180e}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}",
+        "\u{2060}", "\u{2061}", "\u{2062}", "\u{2063}", "\u{2064}", "\u{3000}", "\u{3164}", "\u{ffa0}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}",
+        "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}"] { if name.contains(hidden) { return true } }
+    false
+}
+
+priv fn shared_error(kind: plugin.ErrorKind, detail: str) -> plugin.HostReply { .Err(plugin.Error { kind, detail: detail.clone() }) }
+
+priv fn shared_code(code: i64) -> plugin.HostReply {
+    match code {
+        -1 => shared_error(.Denied, "not allowed: a link, a program or a protected place"),
+        -2 => shared_error(.NotFound, "no such file or folder"),
+        -4 => shared_error(.Quota, "too large"),
+        -5 => shared_error(.Conflict, "a file with this name is already there"),
+        -6 => shared_error(.Quota, "the disk is full"),
+        -7 => shared_error(.NotFound, "the file is not on this computer yet"),
+        -8 => shared_error(.Io, "this disk cannot save that safely, so nothing was changed"),
+        _ => shared_error(.Io, "the disk did not answer as expected"),
+    }
+}
+
+/// Opens and tells the real name; the caller closes a handle that is not negative.
+priv fn shared_open(path: str, trusted: u64, folder: bool) -> (i64, str) needs { ScriptImage } {
+    let raw = std.bytes.of_str(path)
+    let buf = Vec.zeroed_u8(8192)
+    let handle = ScriptImage.folder_open(raw.view_of(), trusted, if folder { 1 } else { 0 }, mut buf)
+    if handle < 0 { return (handle, "") }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    buf.truncate(n)
+    // A name that is no text cannot be judged: the empty name is always refused.
+    (handle, std.text.from_utf8(buf) ?? "")
+}
+
+priv fn shared_real(path: str) -> str needs { ScriptImage } {
+    let at = shared_slashed(path)
+    if at.is_empty() { return "" }
+    let (handle, real) = shared_open(at, at.len(), true)
+    if handle >= 0 { ScriptImage.folder_close(handle) }
+    real
+}
+
+/// The folder lies on a disk of another computer that is shown inside the home. Asks the list of disks, not that disk.
+priv fn plugin_folder_far(place: FolderPlace, request: plugin.Request) -> bool needs { ScriptImage } {
+    let (folder, _, _) = request.folder_need() ?? return false
+    let (root, trusted) = shared_root(place, folder) ?? return false
+    let real = if trusted == 0 { "" } else { shared_real(place.user_home) }
+    let at = std.bytes.of_str("$real${root[trusted..root.len()]}")
+    ScriptImage.folder_far(at.view_of()) == 1
+}
+
+/// One request that plugin.folder_refusal let through. Runs on any thread.
+priv fn plugin_folder_call(place: FolderPlace, request: plugin.Request) -> plugin.HostReply needs { ScriptImage } {
+    let (folder, inside, _) = request.folder_need() ?? return plugin_refusal(.Denied)
+    if folder.starts_with("{") && std.text.trim(place.chosen).is_empty() { return shared_error(.NotFound, "no folder is chosen in the settings yet") }
+    let (root, trusted) = shared_root(place, folder) ?? return shared_error(.Denied, "this folder is never shared")
+    let home = shared_real(place.user_home)
+    let own: Vec<str> = []
+    for dir in place.own { own.push(shared_slashed(dir)); own.push(shared_real(dir)) }
+    // Held until the end: on Windows nobody can rename it, elsewhere its real name is compared below.
+    let (base, real_root) = shared_open(root, trusted, true)
+    if base < 0 { return shared_code(base) }
+    defer ScriptImage.folder_close(base)
+    if shared_never(real_root, home, own, true) { return shared_error(.Denied, "this folder is never shared") }
+    let writes = request is .FolderSave { .. } | .FolderChange { .. }
+    let up = inside.len()
+    if writes { while up > 0 && inside.byte(up - 1) != '/' { up -= 1 } }
+    let name = inside[up..inside.len()].clone()
+    let dir = if writes { inside[0..(if up == 0 { 0u64 } else { up - 1 })].clone() } else { inside.clone() }
+    let path = if dir.is_empty() { root.clone() } else { "$root/$dir" }
+    let (handle, real) = shared_open(path, trusted, !(request is .FolderRead { .. }))
+    if handle < 0 { return shared_code(handle) }
+    defer ScriptImage.folder_close(handle)
+    let file = request is .FolderRead { .. }
+    if !shared_within(real, real_root) || shared_never(real, home, own, !file) { return shared_code(-1) }
+    // By the real name: another letter case or a short name does not hide a key.
+    if file {
+        let cut = real.len()
+        while cut > 0 && real.byte(cut - 1) != '/' { cut -= 1 }
+        if shared_key_file(real[cut..real.len()]) { return shared_error(.Denied, "a file with a private key is never read") }
+    }
+    match request {
+        .FolderList { .. } => shared_list(handle),
+        .FolderRead { .. } => shared_read(handle),
+        .FolderSave { data, .. } => shared_put(handle, real, home, own, name, data, false),
+        .FolderChange { data, .. } => shared_put(handle, real, home, own, name, data, true),
+        _ => plugin_refusal(.Denied),
+    }
+}
+
+priv fn shared_put(handle: i64, real: str, home: str, own: Vec<str>, name: str, data: Vec<u8>, replace: bool) -> plugin.HostReply needs { ScriptImage } {
+    if shared_banned("$real/$name", home, own) || shared_key_file(name) || shared_listed(FOLDER_START_ENDS, shared_ending(name)) || ext_is_win_reserved_segment(name) {
+        return shared_error(.Denied, "a file of this kind is never written")
+    }
+    let raw = std.bytes.of_str(name)
+    let code = ScriptImage.folder_put(handle, raw.view_of(), data.view_of(), if replace { 1 } else { 0 })
+    if code == 0 { .Ok } else { shared_code(code) }
+}
+
+priv fn shared_read(handle: i64) -> plugin.HostReply needs { ScriptImage } {
+    // Most files are small: ask for the full room only when the first is not enough.
+    for cap in [65_536u64, plugin.MAX_PAYLOAD_BYTES - 4096] {
+        let data = Vec.zeroed_u8(cap)
+        let n = ScriptImage.folder_read(handle, mut data)
+        if n >= 0 { data.truncate(n.to_u64()); return .Bytes(move data) }
+        if n != -4 { return shared_code(n) }
+    }
+    shared_code(-4)
+}
+
+priv fn shared_list(handle: i64) -> plugin.HostReply needs { ScriptImage } {
+    let rows = Vec.zeroed_u8(524_288)
+    let n = ScriptImage.folder_list(handle, plugin.MAX_FOLDER_ENTRIES, mut rows)
+    if n < 0 { return shared_code(n) }
+    let entries: Vec<plugin.StoreEntry> = []
+    let at: u64 = 0
+    while at + 9 < n.to_u64() {
+        let kind = rows[at]
+        let size: u64 = 0
+        for i: u64 in 0..8 { size = size * 256 + rows[at + 8 - i].to_u64() }
+        let end = at + 9
+        while end < n.to_u64() && rows[end] != 0 { end += 1 }
+        let name = host_try_utf8(rows.view_of()[at + 9..end]) ?? ""
+        at = end + 1
+        // Only names the extension can ask for again.
+        if !plugin.folder_name_valid(name) || shared_listed(FOLDER_KEY_ENDS, shared_ending(name)) || (kind == 'f' && shared_key_file(name)) || shared_listed(FOLDER_PROGRAM_ENDS, shared_ending(name)) { continue }
+        entries.push(plugin.StoreEntry { key: name, value: std.bytes.of_str(if kind == 'd' { "folder" } else { "$size" }) })
+    }
+    entries.sort_by(|a: plugin.StoreEntry, b: plugin.StoreEntry| -> std.Ordering { a.key.cmp(b.key) })
+    .Entries(move entries)
+}
+
+/// What the approval fixes for this request: the person's home, our own folders and the folder he chose.
+/// Only a value he saved in Settings counts: never a default, never a value of the extension.
+priv fn plugin_folder_place(home: str, authority: PluginAuthority, request: plugin.Request) -> FolderPlace needs { Store } {
+    let place = FolderPlace { user_home: authority.user_home.clone(), own: [host_data_dir(home), host_config_dir(home)] }
+    let (folder, _, _) = request.folder_need() ?? return place
+    let name = plugin.FolderGrant { path: folder }.setting()
+    if name.is_empty() { return place }
+    for spec in authority.pack.wasm_grants.settings {
+        if spec.name != name || !(spec.kind is .Folder) || (!spec.command.is_empty() && spec.command != authority.command) { continue }
+        let saved = plugin_load_kv(plugin_preferences_path(home, authority.pack.slug)).get(plugin.host.setting_key(spec))
+        if saved is .Some(bytes) { place.chosen = host_try_utf8(bytes.view_of()) ?? "" }
+        break
+    }
+    place
+}
+
+priv const FOLDER_NOT_SHARED: str = "This folder cannot be shared. Choose one folder in your home or on another disk, not a link, a hidden folder, Library, programs or a whole home."
+
+/// Says at once, in the settings, that a chosen folder cannot be shared; empty when it can or is no such setting.
+priv fn plugin_folder_choice_problem(st: LauncherState, grants: plugin.Grants, command: str, entry: plugin.SettingEntry) -> str needs { Extensions } {
+    let folder = "{${entry.id}}"
+    if entry.value.is_empty() || st.demo || !grants.folders.any(|g: plugin.FolderGrant| -> bool { g.path == folder }) { return "" }
+    if !grants.settings.any(|s: plugin.InputSpec| -> bool { s.name == entry.id && s.command == command && s.kind is .Folder }) { return "" }
+    let place = FolderPlace { user_home: st_user_home(st), own: [host_data_dir(st.home), host_config_dir(st.home)], chosen: entry.value.clone() }
+    // A folder on another disk is judged by its name here and by what it is at each use: asking that disk could hold the
+    // keys. One of another computer inside the home answers Timeout below, unasked, and is saved the same way.
+    if shared_root(place, folder) is .Some((root, 0)) {
+        return if shared_banned(root, shared_slashed(place.user_home), place.own) { FOLDER_NOT_SHARED } else { "" }
+    }
+    match Extensions.folder(place, .FolderList { folder, path: "" }) {
+        .Err(e) if e.kind is .NotFound => "There is no such folder. Give its full path, such as ~/Notes.",
+        .Err(e) if e.kind is .Denied => FOLDER_NOT_SHARED,
+        _ => "",
+    }
+}
+
+/// One turn may ask 64 times, move 16 MiB (LATER_TURN_BYTES) and list one folder. A whole run of a script is one turn.
+priv const FOLDER_TURN_CALLS: u64 = 64
+priv const FOLDER_TOO_MUCH: str = "too much folder work at once: go on in the next turn"
+
+priv fn plugin_folder_counted(request: plugin.Request, mut messages: PluginMessages) -> plugin.HostReply {
+    if messages.folder_calls >= FOLDER_TURN_CALLS { return shared_error(.RateLimited, FOLDER_TOO_MUCH) }
+    if request is .FolderList { .. } {
+        if messages.folder_listed { return shared_error(.RateLimited, "one list a turn: ask for the next folder in the next turn") }
+        messages.folder_listed = true
+    }
+    messages.folder_calls += 1
+    plugin.host.later_reply()
+}

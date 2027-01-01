@@ -1,0 +1,335 @@
+/// First run lives inside the launcher. Only a completed or explicitly skipped tour writes W=1.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum OnbStep { Keys, Permissions, Done }
+
+pub struct OnboardingState {
+    pub step: OnbStep = .Keys
+    pub notice: str = ""
+    pub selected: u64 = 0
+    /// The row of the last page that the arrows reached; none until then, so Return opens Keystack.
+    pub tip: Option<u64> = .None
+    pub haptic_pending: bool = false
+    pub raise_pending: bool = false
+    pub requested: Option<PermissionKind> = .None
+    pub refresh_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn onb_step_count(linux: bool) -> u64 {
+    if linux { 2 } else { 3 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn onb_step_at(ix: u64, linux: bool) -> OnbStep {
+    if ix == 0 { OnbStep.Keys } else if ix == 1 && !linux { OnbStep.Permissions } else { OnbStep.Done }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn LauncherState.onb_step(st: LauncherState) -> OnbStep {
+    st.onboarding.step
+}
+
+@budget(max_heap_allocs: 0)
+priv fn onb_index(st: LauncherState) -> u64 {
+    match st.onb_step() {
+        .Keys => 0
+        .Permissions => 1
+        .Done => onb_step_count(st.platform.is_linux()) - 1
+    }
+}
+
+@derive(Copy)
+pub struct FirstRunCheck {
+    pub offscreen: bool = false
+    pub dev_mode: bool = false
+    pub explicit_mode: bool = false
+    pub overrides_raw_len: u64 = 0
+    pub usage_raw_len: u64 = 0
+    pub pending: bool = false
+    pub done: bool = false
+}
+
+/// W=0 marks an interrupted first run even after a shortcut save. Old profiles with no W row
+/// remain exempt, as do all completed profiles, demos, dev runs and explicit launches.
+@budget(max_heap_allocs: 0)
+priv fn onboarding_first_run(chk: FirstRunCheck) -> bool {
+    !chk.offscreen && !chk.dev_mode && !chk.explicit_mode && !chk.done &&
+        (chk.pending || (chk.overrides_raw_len == 0 && chk.usage_raw_len == 0))
+}
+
+/// Defer initial home-folder indexing and the filesystem watcher while a live launch opens into
+/// onboarding, so macOS does not raise Desktop, Documents, or Downloads prompts before the walkthrough.
+@budget(max_heap_allocs: 0)
+priv fn onboarding_defers_file_index(offscreen: bool, start_mode: ViewMode) -> bool {
+    !offscreen && start_mode is ViewMode.Onboarding
+}
+
+/// Keep Option+Space on a first start, unless Raycast or Alfred runs and holds it (bit 2 of `held`): `.Auto` then
+/// finds free keys.
+/// Enable the menu bar icon on brand-new macOS installs, and the tray icon on Windows whenever
+/// the user has not explicitly opted out (Windows has no taskbar icon and Alt+F4 hides the panel).
+@budget(max_heap_allocs: 0)
+priv fn apply_first_run_defaults(mut overrides: OverrideStore, platform: Platform, first_run: bool, held: u64) {
+    if first_run {
+        // Any unrelated save during setup also carries the existing W=0 marker.
+        overrides.onboarding_done_set = true
+        if platform.is_macos() && overrides.summon_hotkey is .Auto && (held & 2) == 0 { overrides.summon_hotkey = .OptSpace }
+    }
+    if !overrides.show_menu_bar_icon_set && (platform.is_windows() || (first_run && platform.is_macos())) {
+        overrides.show_menu_bar_icon = true
+        overrides.show_menu_bar_icon_set = true
+    }
+}
+
+/// `ctl mode onboarding-3`: the walkthrough opened on step 3 (zero-based 2), or `.None` for any other name.
+priv fn onb_parse_mode_step(raw: str) -> Option<u64> {
+    let low = std.text.lower(std.text.trim(raw))
+    let prefix: u64 = if low.starts_with("onboarding-") { 11 } else if low.starts_with("welcome-") { 8 } else { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(low[prefix..low.len()])
+    let n = parsed ?? return .None
+    if n >= 1 && n <= 4 { .Some(n - 1) } else { .None }
+}
+
+priv fn app_onboarding_enter(mut st: LauncherState) {
+    st.onboarding = OnboardingState {}
+}
+
+/// The only page transition. Explicit opens (including legacy page 4) clamp to the last page.
+priv fn app_onboarding_go(mut st: LauncherState, ix: u64) needs { AppServices } {
+    let step = onb_step_at(ix, st.platform.is_linux())
+    app_clear_toast(mut st)
+    st.onboarding.step = step
+    st.onboarding.tip = .None
+    st.onboarding.raise_pending = false
+    st.onboarding.haptic_pending = false
+    st.onboarding.notice = ""
+    st.onboarding.requested = .None
+    if step is .Permissions { onb_read_permissions(mut st) }
+    if step is .Done && st.is_live() && !st.platform.is_linux() {
+        st.panel.login_item_enabled = host_system_login_item_status() is LoginItemStatus.On
+    }
+    st.dirty = true
+}
+
+/// Return to Root and start the deferred index once. Failed writes do not strand the user in setup.
+priv fn app_onboarding_finish(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, completed: bool, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let skipped = !completed && st.onb_step() is .Keys
+    st.overrides.onboarding_done = true
+    st.overrides.onboarding_done_set = true
+    let saved = !st.is_live() || try_save_override_store(st.home, mut st.overrides)
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    if st.is_live() { app_watch_start(mut st, host) }
+    if !saved {
+        app_fail_toast(mut st, "Couldn’t save setup. Check your settings folder.", now_ns)
+    } else if skipped {
+        let label = if !st.panel.active_hotkey_registered { "Setup skipped" }
+            else { "${onb_key_label(st)} opens Keystack" }
+        app_notify_hud(mut st, host, "$label. Search “Set up Keystack” to return.", TOAST_TTL_NS / 1_000_000, now_ns)
+    } else if completed {
+        let msg = if st.platform.is_linux() && !st.panel.active_hotkey_registered { "All set — bind keystack --toggle to open" }
+            else if !st.panel.active_hotkey_registered { "All set" }
+            else { "All set — ${onb_key_label(st)} opens Keystack" }
+        app_set_toast(mut st, msg, now_ns)
+    }
+}
+
+/// A bare Return can continue with current keys, never commit the proposed shortcut.
+priv fn app_onboarding_next(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.onb_step() is .Done { app_onboarding_finish(mut st, mut vs, host, true, now_ns) }
+    else if onb_can_leave_keys(mut st) { app_onboarding_go(mut st, onb_index(st) + 1) }
+}
+
+/// Windows has a camera privacy switch, but no other permission gates. Linux delegates
+/// the global shortcut to the compositor and has no native permission request in this host.
+@budget(max_heap_allocs: 0)
+priv fn onb_perm_count(platform: Platform) -> u64 {
+    if platform.is_macos() { 4 } else if platform.is_windows() { 1 } else { 0 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn onb_permission(platform: Platform, i: u64) -> PermissionKind {
+    if platform.is_windows() { return .Camera }
+    match i { 0 => .Accessibility, 1 => .Camera, 2 => .Calendar, _ => .Contacts }
+}
+
+priv fn onb_status(st: LauncherState, kind: PermissionKind) -> PermState {
+    match kind {
+        .Accessibility => if st.panel.ax_trusted { PermState.Granted } else { PermState.Denied }
+        .Camera => perm_state_from_bits(st.panel.perm_bits, 2)
+        .Calendar => perm_state_from_bits(st.panel.perm_bits, 4)
+        .Contacts => settings_contacts_perm(st)
+        .NowPlaying => settings_now_playing_perm(st)
+    }
+}
+
+priv fn onb_read_permissions(mut st: LauncherState) needs { Input } {
+    if !st.is_live() || st.platform.is_linux() { return () }
+    let bits = host_permissions_status()
+    if st.panel.perm_bits != bits { st.dirty = true }
+    st.panel.perm_bits = bits
+    if st.onboarding.requested is .Some(kind) && !(onb_status(st, kind) is .NotAsked) {
+        st.onboarding.requested = .None
+        st.dirty = true
+    }
+}
+
+priv fn onb_can_request(st: LauncherState, kind: PermissionKind) -> bool {
+    st.onboarding.requested is .None && !(onb_status(st, kind) is .Granted | .Restricted | .Unavailable)
+}
+
+priv fn onb_request(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    let kind = onb_permission(st.platform, st.onboarding.selected)
+    if !(st.onb_step() is .Permissions) || st.platform.is_linux() || !onb_can_request(st, kind) { return () }
+    if !st.is_live() {
+        app_set_toast(mut st, "Off in the demo", now_ns)
+        return ()
+    }
+    if onb_status(st, kind) is .NotAsked {
+        st.onboarding.requested = .Some(kind)
+        st.onboarding.refresh_ns = now_ns
+    }
+    host_request_permission(host, kind)
+    onb_read_permissions(mut st)
+    st.dirty = true
+}
+
+/// Do not move on automatically: granting one permission leaves the others optional.
+priv fn onb_on_ax_granted(mut st: LauncherState, now_ns: u64) {
+    if st.mode is .Onboarding && st.onb_step() is .Permissions {
+        st.onboarding.haptic_pending = true
+        st.onboarding.raise_pending = st.visible && !st.headless
+        app_set_toast(mut st, "Accessibility allowed", now_ns)
+    }
+}
+
+priv fn app_onboarding_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !(st.mode is .Onboarding) || !(st.onb_step() is .Permissions) || !st.is_live() { return () }
+    if st.platform.is_macos() { app_check_ax_primer(mut st, host, now_ns) }
+    if st.onboarding.requested is .Some && now_ns >= st.onboarding.refresh_ns + 500_000_000 {
+        st.onboarding.refresh_ns = now_ns
+        onb_read_permissions(mut st)
+    }
+    if st.onboarding.haptic_pending {
+        st.onboarding.haptic_pending = false
+        host_haptic(host, HapticKind.LevelChange)
+        st.dirty = true
+    }
+    if st.onboarding.raise_pending {
+        st.onboarding.raise_pending = false
+        if st.visible && !st.headless && !host_panel_has_key_focus(host) {
+            app_show_panel(mut st, host)
+            st.dirty = true
+        }
+    }
+}
+
+priv fn onb_done_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, i: u64, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    app_onboarding_finish(mut st, mut vs, host, false, now_ns)
+    match i {
+        0 | 1 => {
+            let example = if i == 1 { "12*7" } else { onb_app_example(st.platform) }
+            if example.len() > 0 { app_commit_query_edit(mut st, mut vs, host, (example.clone(), example.len(), example.len())) }
+        }
+        2 => app_enter_mode(mut st, mut vs, host, .Clipboard)
+        3 => app_open_actions(mut st, host)
+        _ => app_enter_mode(mut st, mut vs, host, .Chat)
+    }
+}
+
+/// Whether Ask AI could answer: its part is on, and the chosen assistant was found on this computer.
+priv fn onb_assistant(st: LauncherState) -> bool {
+    if chat_off(st.overrides) || screen_off(st.overrides.parts, .Chat) { return false }
+    if !chat_uses_oc(st.chat) { return true }
+    st.chat.server.conn is .Connected | .NoModels | .AuthRequired | .OfflineInstalled
+}
+
+/// The rows of the last page: four that work for everybody, and Ask AI where an assistant is there.
+priv fn onb_tip_count(st: LauncherState) -> u64 { if onb_assistant(st) { 5 } else { 4 } }
+
+/// Keep shortcuts and mouse hits on the same action path.
+priv fn app_onboarding_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    let bits = mods & SUMMON_MOD_MASK
+    if bits == MOD_CMD && key == 'q' { return false }
+    if bits == MOD_CMD && key == 'k' && !(st.onb_step() is .Done) { return false }
+    if (mods & MOD_REPEAT) != 0 { return true }
+    let step = st.onb_step()
+    if key == KEY_ESCAPE && step is .Keys {
+        app_onboarding_finish(mut st, mut vs, host, false, now_ns)
+    } else if key == KEY_ESCAPE || (key == KEY_LEFT && bits == 0) || (bits == MOD_CMD && key == '[') || (key == KEY_TAB && bits == MOD_SHIFT) {
+        if onb_index(st) > 0 { app_onboarding_go(mut st, onb_index(st) - 1) }
+    } else if key == 'r' && bits == MOD_CMD && step is .Permissions && st.platform.is_macos() && !st.panel.ax_trusted {
+        app_onboarding_tick(mut st, host, now_ns)
+        if !st.panel.ax_trusted { app_set_toast(mut st, "Checking…", now_ns) }
+    } else if key == KEY_RETURN && bits == MOD_CMD {
+        if step is .Keys { app_open_summon_recorder(mut st, host) }
+        else if step is .Permissions { onb_request(mut st, host, now_ns) }
+    } else if step is .Done && ((key == KEY_TAB && bits == 0 && onb_assistant(st)) || (bits == MOD_CMD && key == 'k')) {
+        onb_done_action(mut st, mut vs, host, if key == KEY_TAB { 4 } else { 3 }, now_ns)
+    } else if step is .Done && bits == 0 && (key == KEY_DOWN || key == KEY_UP) {
+        let n = onb_tip_count(st)
+        st.onboarding.tip = match st.onboarding.tip {
+            .Some(i) => .Some((i + (if key == KEY_UP { n - 1 } else { 1 })) % n)
+            .None => .Some(if key == KEY_UP { n - 1 } else { 0 })
+        }
+        st.dirty = true
+    } else if step is .Done && bits == 0 && key == KEY_RETURN && st.onboarding.tip is .Some(i) {
+        onb_done_action(mut st, mut vs, host, i, now_ns)
+    } else if bits == 0 && (key == KEY_RETURN || key == KEY_RIGHT || key == KEY_TAB) {
+        app_onboarding_next(mut st, mut vs, host, now_ns)
+    } else if bits == 0 && key == KEY_BACKSPACE && step is .Keys {
+        st.onboarding.notice = ""
+        st.dirty = true
+    } else if step is .Permissions && (key == KEY_DOWN || key == KEY_UP) {
+        let n = onb_perm_count(st.platform)
+        st.onboarding.selected = (st.onboarding.selected + (if key == KEY_UP { n - 1 } else { 1 })) % n
+        st.dirty = true
+    }
+    true
+}
+
+priv fn app_onboarding_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ch: i32, now_ns: u64) needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if st.onb_step() is .Done && ch > ' ' {
+        app_onboarding_finish(mut st, mut vs, host, false, now_ns)
+        let q = std.text.from_scalar(ch.to_u32())
+        let len = q.len()
+        app_commit_query_edit(mut st, mut vs, host, (q, len, len))
+    }
+}
+
+priv fn app_onboarding_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock, std.sys.Random } {
+    if hit_test_footer_hint(vs, px, py) is .Some(label) {
+        let (key, mods) = onb_hint_key(label)
+        return app_onboarding_key(mut st, mut vs, host, key, mods, now_ns)
+    }
+    let n = onb_step_count(st.platform.is_linux())
+    for i: u64 in 0..n {
+        if hit_test_rect(onb_step_rect(i, n), 0.0, px, py) {
+            if onb_can_leave_keys(mut st) { app_onboarding_go(mut st, i) }
+            return true
+        }
+    }
+    match st.onb_step() {
+        .Keys => {
+            if !hit_test_rect(onb_keys_rect(st.platform.is_linux()), 0.0, px, py) { return false }
+            app_open_summon_recorder(mut st, host)
+            return true
+        }
+        .Permissions => for i: u64 in 0..onb_perm_count(st.platform) {
+            if hit_test_rect(onb_permission_rect(i), 0.0, px, py) {
+                st.onboarding.selected = i
+                st.dirty = true
+                onb_request(mut st, host, now_ns)
+                return true
+            }
+        }
+        .Done => for i: u64 in 0..onb_tip_count(st) {
+            if hit_test_rect(onb_tip_rect(i), 0.0, px, py) {
+                onb_done_action(mut st, mut vs, host, i, now_ns)
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,409 @@
+/// Script Commands: executables in `~/.config/switchblade/scripts`, described by `@switchblade.*` or Raycast-style
+/// `@raycast.*` comment headers, searched from Root, run in the background, and reported by mode.
+namespace switchblade
+
+priv const SCRIPT_HEAD_LINES: u64 = 30
+/// Bytes of each script read to find its header.
+priv const SCRIPT_HEAD_BYTES: u64 = 2048
+priv const SCRIPT_DEFAULT_SYMBOL: str = "terminal.fill"
+/// Per-run wire bit requesting paste-back on exit 0 regardless of the script's static `ScriptMode`.
+priv const SCRIPT_PASTE_BACK_BIT: u64 = 256
+/// Per-run wire bit requesting detached `fork+execvp` launch for `$PATH` executables (no 15s watchdog).
+priv const SCRIPT_DETACHED_BIT: u64 = 512
+/// Per-run wire bit requesting copy-to-clipboard on exit 0 (Run on Clipboard & Copy, legacy ext full_output).
+priv const SCRIPT_COPY_BACK_BIT: u64 = 1024
+/// Per-run wire bit marking `arg` as NUL-terminated positional argv entries (up to 3: `$1`..`$3`).
+priv const SCRIPT_ARGV_NUL_BIT: u64 = 2048
+/// Result wire bit set when the native runner dropped output past `SCRIPT_OUTPUT_MAX_BYTES`.
+priv const SCRIPT_TRUNCATED_BIT: u64 = 4096
+/// Maximum positional arguments parsed from `@raycast.argument1`..`argument3`.
+priv const SCRIPT_MAX_ARGS: u64 = 3
+/// Native captured stdout/stderr cap in bytes (matches macOS, Linux, and Windows runners).
+priv const SCRIPT_OUTPUT_MAX_BYTES: u64 = 32768
+/// Maximum number of `$PATH` executables indexed into `ScriptCatalog` so a full `/usr/bin` fits cleanly.
+priv const SCRIPT_PATH_MAX_COMMANDS: u64 = 8192
+priv const SCRIPT_SCAN_PATH_BUF_CAP: u64 = 524288
+priv const SCRIPT_MAX_TEXT_FILE_BYTES: u64 = 262144
+
+@derive(Eq, Copy)
+pub struct ScriptId {
+    pub raw: u32
+}
+
+/// How a finished script reports back: Compact toasts its first output line, Silent says nothing
+/// unless it fails, FullOutput opens a scrollable output view, Paste pastes trimmed stdout back, and
+/// Inline runs when the launcher opens and shows its last line in its row (scripts_inline.blood).
+@derive(Eq, Copy)
+pub enum ScriptMode { Compact, Silent, FullOutput, Paste, Inline }
+
+/// Where a script reads automatic stdin from when run directly (`selection` falls back to clipboard).
+@derive(Eq, Copy)
+pub enum ScriptInput {
+    None,
+    Selection,
+    Clipboard,
+}
+
+/// One entry of a Raycast dropdown argument: shown `title`, passed `value`.
+@derive(Eq)
+pub struct ScriptChoice {
+    pub title: str
+    pub value: str
+}
+
+/// One positional argument declared by `@switchblade.arg` or `@raycast.argument1`..`argument3`.
+@derive(Eq)
+pub struct ScriptArg {
+    /// 0-based positional slot (0 = `$1`, 1 = `$2`, 2 = `$3`).
+    pub slot: u8 = 0
+    pub placeholder: str
+    pub optional: bool = false
+    pub password: bool = false
+    pub percent_encoded: bool = false
+    pub choices: Vec<ScriptChoice> = []
+}
+
+pub struct ScriptCmd {
+    pub id: ScriptId
+    /// The lowercased file name, unique within the catalog.
+    pub slug: str
+    pub uri_key: str
+    pub path: str
+    pub title: str
+    pub title_lower: str
+    pub ws_mask: u64
+    pub subtitle: str
+    pub symbol: str
+    /// Resolved local image path from `@switchblade.icon` / `@raycast.icon`, or `""`.
+    pub icon_path: str = ""
+    /// Optional dark-mode local image path from `@switchblade.iconDark` / `@raycast.iconDark`, or `""`.
+    pub icon_dark_path: str = ""
+    pub mode: ScriptMode
+    pub input: ScriptInput = ScriptInput.None
+    pub needs_confirmation: bool = false
+    pub takes_arg: bool = false
+    pub arg_placeholder: str = ""
+    pub args: Vec<ScriptArg> = []
+    pub cwd: str = ""
+    pub is_path_cmd: bool = false
+    /// Inline mode: refresh interval, the last line of the last run, when it started, and whether it runs.
+    pub inline_every_s: u64 = 0
+    pub inline_line: str = ""
+    pub inline_ns: u64 = 0
+    pub inline_run: InlineRun = .Idle
+    pub keywords_lower: str
+    pub kws_lower: Vec<str>
+    pub kws_ws: Vec<u64>
+}
+
+pub struct ScriptCatalog {
+    pub items: Vec<ScriptCmd> = []
+    /// A live rescan asked and not landed yet (src/snippets/scripts_rescan.blood).
+    pub rescan: ScriptsRescan = ScriptsRescan {}
+}
+
+/// One finished run as `switchblade_mac_script_read` reports it.
+pub struct ScriptRunResult {
+    pub exit_code: u32
+    pub mode: ScriptMode
+    pub paste_back: bool = false
+    pub copy_back: bool = false
+    pub truncated: bool = false
+    pub path: str
+    pub output: str
+}
+
+/// What Switchblade does with a finished run.
+@derive(Eq)
+pub enum ScriptOutcome {
+    StayHidden,
+    Toast { msg: str },
+    ShowOutput { title: str, text: str, exit_code: u32, truncated: bool },
+    CopyOutput { text: str, msg: str },
+    PasteOutput { text: str, label: str },
+    Failed { msg: str },
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_mode_code(m: ScriptMode) -> u64 {
+    match m {
+        ScriptMode.Compact => 0
+        ScriptMode.Silent => 1
+        ScriptMode.FullOutput => 2
+        ScriptMode.Paste => 3
+        ScriptMode.Inline => 4
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn script_mode_from_code(code: u64) -> ScriptMode {
+    let base = code & 255
+    if base == 1 { .Silent } else if base == 2 { .FullOutput } else if base == 3 { .Paste } else if base == 4 { .Inline } else { .Compact }
+}
+
+priv fn script_can_parse_header(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        let sz: u64 = std.sys.Fs.size(fd) ?? 0
+        let probe = std.bytes.Bytes.with_capacity(256)
+        if sz > 0 && sz <= SCRIPT_MAX_TEXT_FILE_BYTES {
+            let _: u64 = std.sys.Fs.read_at(fd, 0, 256, mut probe) ?? 0
+        }
+        let _ = std.sys.Fs.close(move fd) ?? ()
+        if probe.len() == 0 { return false }
+        for i in 0..probe.len() {
+            if probe.byte(i) == 0 { return false }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn script_scan_path_dir(dir: str) -> Vec<str> needs { Extensions } {
+    let raw = Extensions.scan_scripts_raw(dir, SCRIPT_SCAN_PATH_BUF_CAP)
+    let out: Vec<str> = []
+    for line in std.text.split(raw, "\n") {
+        if line.len() > 0 { out.push(line.clone()) }
+    }
+    out
+}
+
+pub fn ScriptCatalog.new() -> ScriptCatalog {
+    ScriptCatalog {}
+}
+
+/// Illustrative commands for demo and headless runs; nothing on disk backs them.
+pub fn ScriptCatalog.demo() -> ScriptCatalog {
+    ScriptCatalog {
+        items: [
+            parse_script_metadata(ScriptId { raw: 0 }, "/demo/scripts/flush-dns.sh", "#!/bin/bash\n# @switchblade.title Flush DNS Cache\n# @switchblade.mode silent\n# @switchblade.icon network\n# @switchblade.description Reset the macOS resolver cache\n# @switchblade.keywords dns cache network\n"),
+            parse_script_metadata(ScriptId { raw: 1 }, "/demo/scripts/git-status.sh", "#!/bin/bash\n# @raycast.schemaVersion 1\n# @raycast.title Git Status Summary\n# @raycast.mode fullOutput\n# @raycast.icon arrow.triangle.branch\n# @raycast.packageName Developer\n"),
+            parse_script_metadata(ScriptId { raw: 2 }, "/demo/scripts/local-ip.js", "#!/usr/bin/env node\n// @switchblade.title Copy Local IP\n// @switchblade.mode compact\n// @switchblade.icon wifi\n// @switchblade.alias ip address\n"),
+            parse_script_metadata(ScriptId { raw: 3 }, "/demo/scripts/jq-filter.sh", "#!/bin/bash\n# @switchblade.title Filter JSON with jq\n# @switchblade.mode paste\n# @switchblade.input selection\n# @switchblade.arg jq expression\n# @switchblade.icon curlybraces\n# @switchblade.description Pipe selection or clipboard JSON through jq\n# @switchblade.keywords jq json filter transform\n"),
+        ],
+    }
+}
+
+/// Load user script commands from `scripts_dir` first (parsing `@switchblade.*` / `@raycast.*` headers on text scripts),
+/// followed when `scan_path` is true by up to `SCRIPT_PATH_MAX_COMMANDS` executables across `$PATH` in precedence order.
+pub fn ScriptCatalog.load_with_path(scripts_dir: str, path_env: str, user_home: str, scan_path: bool) -> ScriptCatalog needs { Extensions, std.sys.Fs } {
+    let cat = ScriptCatalog.new()
+    let seen_slugs: Map<str, bool> = Map.new()
+    let seen_dirs: Map<str, bool> = Map.new()
+    if scripts_dir.len() > 0 {
+        let clean_sd = trim_trailing_slash(scripts_dir)
+        if clean_sd.len() > 0 {
+            seen_dirs.insert(clean_sd.clone(), true)
+            let real_sd = std.sys.Fs.resolve(clean_sd) ?? ""
+            if real_sd.len() > 0 { seen_dirs.insert(real_sd, true) }
+        }
+        let platform = Platform.detect()
+        for p in host_scan_scripts(scripts_dir) {
+            let head = if script_can_parse_header(p) { host_read_text_head(p, SCRIPT_HEAD_BYTES) } else { "" }
+            let sc = parse_script_metadata_for(ScriptId { raw: cat.items.len().to_u32() }, p, head, user_home, platform)
+            sc.icon_path = script_existing_icon_path(sc.icon_path)
+            sc.icon_dark_path = script_existing_icon_path(sc.icon_dark_path)
+            if !seen_slugs.contains(sc.slug) {
+                seen_slugs.insert(sc.slug.clone(), true)
+                cat.items.push(sc)
+            }
+        }
+    }
+    if scan_path && path_env.len() > 0 {
+        let clean_home = trim_trailing_slash(user_home)
+        let path_count: u64 = 0
+        for dir in script_path_dirs(path_env, clean_home) {
+            if path_count >= SCRIPT_PATH_MAX_COMMANDS { break () }
+            if seen_dirs.contains(dir) { continue }
+            seen_dirs.insert(dir.clone(), true)
+            let real_dir = std.sys.Fs.resolve(dir) ?? ""
+            if real_dir.len() > 0 {
+                if real_dir != dir && seen_dirs.contains(real_dir) { continue }
+                seen_dirs.insert(real_dir, true)
+            }
+            let sub = format_dir_display(dir, clean_home)
+            for p in script_scan_path_dir(dir) {
+                if path_count >= SCRIPT_PATH_MAX_COMMANDS { break () }
+                let file = script_file_name(p)
+                if file.len() == 0 || file.byte(0) == '.' { continue }
+                let slug = std.text.lower(file)
+                if seen_slugs.contains(slug) { continue }
+                seen_slugs.insert(slug, true)
+                cat.items.push(new_path_script_cmd(ScriptId { raw: cat.items.len().to_u32() }, p, sub))
+                path_count = path_count + 1
+            }
+        }
+    }
+    cat
+}
+
+/// Every executable in `~/.config/switchblade/scripts`, plus `$PATH` executables on Linux when `scan_path` is true.
+pub fn ScriptCatalog.load_from_dir(home: str, scan_path: bool) -> ScriptCatalog needs { Extensions, std.sys.Fs } {
+    if home.len() == 0 { return ScriptCatalog.new() }
+    let on_linux = host_is_linux()
+    let do_scan = scan_path && on_linux
+    let user_home = if !(store_custom_root(home) is .Some) {
+        home.clone()
+    } else if on_linux {
+        host_linux_env_var("HOME")
+    } else {
+        ""
+    }
+    let raw_path = if do_scan { host_linux_env_var("PATH") } else { "" }
+    let path_env = if do_scan && raw_path.len() == 0 { "/usr/local/bin:/usr/bin:/bin" } else { raw_path }
+    ScriptCatalog.load_with_path(host_scripts_dir(home), path_env, user_home, do_scan)
+}
+
+priv fn script_at(cat: ScriptCatalog, id: ScriptId) -> ScriptCmd {
+    cat.items[id.raw.to_u64()].clone()
+}
+
+/// The catalog's command at `path`, if it still lists one.
+pub fn ScriptCatalog.find_path(cat: ScriptCatalog, path: str) -> Option<ScriptCmd> {
+    for sc in cat.items {
+        if sc.path == path { break Option<ScriptCmd>.Some(sc.clone()) }
+    } else {
+        Option<ScriptCmd>.None
+    }
+}
+
+/// Parse one `<exit_code>\t<mode_code>\t<path>\t<output>` record; None when it is malformed.
+pub fn ScriptCatalog.parse_result_wire(raw: str) -> Option<ScriptRunResult> {
+    let f: Vec<str> = std.text.split(raw, "\t")
+    if f.len() < 4 {
+        Option<ScriptRunResult>.None
+    } else {
+        let code = std.num.parse_u64(f[0]) ?? 4294967296
+        let mode_raw = std.num.parse_u64(f[1]) ?? 0
+        let path = tsv_unescape(f[2])
+        if code > 4294967295 || path.len() == 0 {
+            Option<ScriptRunResult>.None
+        } else {
+            let m = script_mode_from_code(mode_raw)
+            let paste_back = (mode_raw & SCRIPT_PASTE_BACK_BIT) != 0 || (m is ScriptMode.Paste)
+            let copy_back = (mode_raw & SCRIPT_COPY_BACK_BIT) != 0
+            let truncated = (mode_raw & SCRIPT_TRUNCATED_BIT) != 0
+            Option<ScriptRunResult>.Some(ScriptRunResult { exit_code: code.to_u32(), mode: m, paste_back, copy_back, truncated, path, output: tsv_unescape(f[3]) })
+        }
+    }
+}
+
+/// What a run of the script titled `title` reports: FullOutput (without `paste_back`/`copy_back`)
+/// opens the scrollable output view (including non-zero exit status) without changing the clipboard;
+/// other failures name their first output line (or exit code); Silent stays quiet, Compact toasts
+/// its first line, `copy_back` copies trimmed stdout, and Paste pastes it into the frontmost app.
+priv fn script_outcome(res: ScriptRunResult, title: str) -> ScriptOutcome {
+    if (res.mode is ScriptMode.FullOutput) && !res.paste_back && !res.copy_back {
+        let truncated = res.truncated || res.output.len() >= SCRIPT_OUTPUT_MAX_BYTES
+        let text = std.text.trim_end(res.output)
+        return ScriptOutcome.ShowOutput { title: title.clone(), text, exit_code: res.exit_code, truncated }
+    }
+    let first = script_first_line(res.output)
+    if res.exit_code != 0 {
+        ScriptOutcome.Failed { msg: if first.len() > 0 { "Script error: $first" } else { "Script error: $title exited ${res.exit_code}" } }
+    } else if res.paste_back || (res.mode is ScriptMode.Paste) {
+        let text = std.text.trim(res.output)
+        if text.len() == 0 { ScriptOutcome.Toast { msg: "Ran $title" } } else { ScriptOutcome.PasteOutput { text, label: title.clone() } }
+    } else if res.copy_back {
+        let text = std.text.trim_end(res.output)
+        if text.len() == 0 {
+            ScriptOutcome.Toast { msg: "Ran $title" }
+        } else {
+            let n = std.text.char_count(text)
+            let msg = if n == 1 { "Copied output (1 char)" } else { "Copied output ($n chars)" }
+            ScriptOutcome.CopyOutput { msg, text }
+        }
+    } else {
+        match res.mode {
+            ScriptMode.Silent | ScriptMode.Inline => ScriptOutcome.StayHidden
+            ScriptMode.Compact => ScriptOutcome.Toast { msg: if first.len() > 0 { first } else { "Ran $title" } }
+            ScriptMode.FullOutput | ScriptMode.Paste => ScriptOutcome.Toast { msg: "Ran $title" }
+        }
+    }
+}
+
+priv fn script_key(sc: ScriptCmd) -> str {
+    sc.uri_key.clone()
+}
+
+priv fn script_has_key(cat: ScriptCatalog, key: str) -> bool {
+    for sc in cat.items { if sc.uri_key == key { return true } }
+    false
+}
+
+priv fn row_from_script(sc: ScriptCmd, flags: RowBuildFlags, rc: RankReceipt) -> DisplayRow {
+    DisplayRow {
+        kind: DisplayRowKind.Script,
+        title: sc.title.clone(),
+        subtitle: if sc.inline_line.len() > 0 { sc.inline_line.clone() } else { sc.subtitle.clone() },
+        kind_label: if sc.is_path_cmd { "Command" } else { "Script" },
+        copy_text: sc.path.clone(),
+        uri_key: sc.uri_key.clone(),
+        hl_mask64: rc.hl_mask64,
+        rank_key: rc.rank_key,
+        receipt: rc.clone(),
+        is_pinned: flags.pinned,
+        script_id: sc.id,
+        script_takes_arg: sc.takes_arg,
+        script_has_sel: flags.has_sel,
+        sf_symbol: sc.symbol.clone(),
+    }
+}
+
+/// The single focused Root row while entering an argument for `sc` after pressing `⇥`.
+priv fn script_staged_row(sc: ScriptCmd, query: str, has_sel: bool) -> DisplayRow {
+    let arg = std.text.trim(query)
+    let ph = if sc.arg_placeholder.len() > 0 { sc.arg_placeholder.clone() } else { "Argument" }
+    let title = if arg.len() > 0 { "${sc.title} \"$arg\"" } else { "${sc.title} — $ph" }
+    DisplayRow {
+        kind: DisplayRowKind.Script,
+        title,
+        subtitle: sc.subtitle.clone(),
+        kind_label: if sc.is_path_cmd { "Command" } else { "Script" },
+        copy_text: sc.path.clone(),
+        uri_key: sc.uri_key.clone(),
+        script_id: sc.id,
+        script_takes_arg: arg.len() == 0,
+        script_has_sel: has_sel,
+        sf_symbol: sc.symbol.clone(),
+    }
+}
+
+/// Command-tier prior (1150) for explicit `~/.config/switchblade/scripts/` items; for `$PATH` binaries,
+/// unused commands sit at 350 (above Files `-25`, below multi-word Apps even on an exact basename match)
+/// and promote to 850 (+ frecency & query affinity) once run.
+@budget(max_heap_allocs: 0)
+priv fn script_prior_cb(sc: ScriptCmd, used: bool) -> i64 {
+    if !sc.is_path_cmd { 1150 } else if used { 850 } else { 350 }
+}
+
+/// Rank script commands for a Root query into `ranked` beside the built-in commands; returns how many matched.
+priv fn rank_root_scripts(mut ranked: Vec<DisplayRow>, scripts: Vec<ScriptCmd>, usage: UsageStore, overrides: OverrideStore, q_low: str, terms: Vec<str>, min_lex: i64, ctx: RootQueryContext) -> u64 {
+    let hits: u64 = 0
+    for sc in scripts {
+        if OverrideStore.is_hidden(overrides, sc.uri_key) { continue }
+        let alias_tier = OverrideStore.alias_match_tier(overrides, sc.uri_key, q_low)
+        let mr = res_score_titled_keywords(sc.title, sc.title_lower, sc.ws_mask, sc.kws_lower, sc.kws_ws, terms)
+        if alias_tier > 0 || mr.lexical_cb >= min_lex {
+            let used = usage.stat_keys.contains(sc.uri_key) || usage.aff_keys.contains(sc.uri_key)
+            let lpen: i64 = if sc.is_path_cmd { std.num.min(sc.title.len(), 40).to_i64() } else { 0 }
+            let tie = 45000 - std.num.min(sc.id.raw.to_u64(), 45000)
+            let cand = RankCandidate { mr, prior_cb: script_prior_cb(sc, used), len_pen: lpen, tie, alias_tier }
+            if res_rank_candidate(ranked, usage, sc.uri_key, q_low, cand, ctx) is .Some(rc) {
+                res_insert_ranked(mut ranked, row_from_script(sc, RowBuildFlags { pinned: OverrideStore.is_pinned(overrides, sc.uri_key), has_sel: ctx.context_sel.len() > 0 }, rc), ctx.limit)
+            }
+            hits = hits + 1
+        }
+    }
+    hits
+}
+
+/// Pinned and recently run scripts for the blank Root list.
+priv fn suggest_root_scripts(mut out: Vec<DisplayRow>, scripts: Vec<ScriptCmd>, usage: UsageStore, overrides: OverrideStore, ctx: RootQueryContext) {
+    for sc in scripts {
+        if res_suggestion_receipt(out, usage, overrides, sc.uri_key, ctx) is .Some(rc) {
+            res_insert_ranked(mut out, row_from_script(sc, RowBuildFlags { pinned: rc.stratum == 6, has_sel: ctx.context_sel.len() > 0 }, rc), ctx.limit)
+        }
+    }
+}

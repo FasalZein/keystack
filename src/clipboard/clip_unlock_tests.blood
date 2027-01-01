@@ -1,0 +1,185 @@
+/// Starting never waits for the keychain: one lifecycle, stale answers dropped.
+namespace switchblade
+
+test "an unlock answer for an older request is dropped" {
+    let u: ClipUnlock = .Locked
+    assert !clip_unlock_allows_write(u)
+    assert clip_unlock_step(mut u, .Begin { ticket: 1 })
+    assert clip_unlock_waiting(u) && !clip_unlock_allows_write(u)
+    // Switched off meanwhile, then started again: the first answer must not open the second request.
+    assert clip_unlock_step(mut u, .Cancel)
+    assert clip_unlock_step(mut u, .Begin { ticket: 2 })
+    assert !clip_unlock_step(mut u, .Answer { ticket: 1, reason: "" })
+    assert clip_unlock_waiting(u)
+    assert clip_unlock_step(mut u, .Answer { ticket: 2, reason: "" })
+    assert clip_unlock_allows_write(u)
+    // A second answer for the same request changes nothing.
+    assert !clip_unlock_step(mut u, .Answer { ticket: 2, reason: "denied" })
+    assert clip_unlock_allows_write(u)
+}
+
+test "a failed unlock keeps the file closed for writes" {
+    let u: ClipUnlock = .Locked
+    assert clip_unlock_step(mut u, .Begin { ticket: 7 })
+    assert clip_unlock_step(mut u, .Answer { ticket: 7, reason: "Keychain denied" })
+    assert u is .Failed { .. } && !clip_unlock_allows_write(u)
+}
+
+test "copies kept while unlocking join the history and nothing is saved over the file" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, "SWITCHBLADE_CLIP_V2\n")
+            let before = std.sys.Fs.read_text(tsv_path)?
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.unlock = .Unlocking { ticket: 1 }
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "copied while unlocking", 20)
+            assert !app_save_clipboard(mut st)
+            assert std.sys.Fs.read_text(tsv_path)? == before
+            assert st.clipboard.items.len() == 1
+
+            let loaded = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut loaded, true)
+            assert ClipboardHistory.record(mut loaded, "older saved copy", 10)
+            clip_unlock_join(mut loaded, st.clipboard)
+            assert loaded.items.len() == 2
+            assert loaded.items[0].text == "copied while unlocking"
+            assert loaded.items[1].text == "older saved copy"
+        }
+    }
+}
+
+test "sweep, prune, switching and the view ask the unlock state" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock-gates")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.unlock = .Unlocking { ticket: 3 }
+            assert !clip_sweep_allowed(st.clipboard)
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "old copy", 1)
+            assert !app_clip_prune_expired(mut st, 1_000_000_000)
+            assert st.clipboard.items.len() == 1
+            assert app_set_clip_encrypt(mut st, true) is .Err(msg) && msg == CLIP_UNLOCKING_TEXT
+            assert !st.overrides.clip_encrypt
+        }
+    }
+}
+
+test "starting with an encrypted history asks no key and waits for the worker" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock-boot")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let ov = OverrideStore.new()
+            ov.clip_encrypt = true
+            let (h, key, _) = clip_boot_start(home, mut ov)
+            assert h.unlock is .Unlocking { ticket: 1 }
+            assert key.len() == 0 && h.items.len() == 0 && !h.read_failed
+            // A plain history needs no key and opens at once.
+            let plain = OverrideStore.new()
+            let (p, _, _) = clip_boot_start(home, mut plain)
+            assert p.unlock is .Open
+        }
+    }
+}
+
+test "the worker's answer joins the copies kept meanwhile; an older answer is dropped" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock-apply")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.unlock = .Locked
+            assert clip_unlock_begin(mut st.clipboard)
+            assert clip_unlock_begin(mut st.clipboard) == false || st.clipboard.unlock_ticket == 2
+            let ticket = st.clipboard.unlock_ticket
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "copied while unlocking", 20)
+
+            let old = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut old, true)
+            assert ClipboardHistory.record(mut old, "stale answer", 5)
+            assert !clip_unlock_apply(mut st, ClipUnlockAnswer { ticket: ticket - 1, history: old, key: [1, 2, 3], note: "", encrypt: false })
+            assert clip_unlock_waiting(st.clipboard.unlock) && st.clipboard.items.len() == 1
+
+            let loaded = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut loaded, true)
+            assert ClipboardHistory.record(mut loaded, "older saved copy", 10)
+            assert clip_unlock_apply(mut st, ClipUnlockAnswer { ticket, history: loaded, key: [], note: "", encrypt: false })
+            assert clip_unlock_allows_write(st.clipboard.unlock)
+            assert st.clipboard.items.len() == 2
+            assert st.clipboard.items[0].text == "copied while unlocking"
+            assert st.clipboard.recording
+        }
+    }
+}
+
+test "a denied key leaves the file as it is and opening the view again retries" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock-denied")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let tsv_path = host_data_path(home, "clipboard.tsv")
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert save_clipboard_tsv_raw(home, "SWITCHBLADE_CLIP_V2\n")
+            let before = std.sys.Fs.read_text(tsv_path)?
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.unlock = .Locked
+            assert clip_unlock_begin(mut st.clipboard)
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "kept in memory", 20)
+            let ticket = st.clipboard.unlock_ticket
+            assert clip_unlock_apply(mut st, ClipUnlockAnswer { ticket, history: clip_locked_history("Keychain access was denied."), key: [], note: "", encrypt: true })
+            assert st.clipboard.unlock is .Failed { .. }
+            assert st.clipboard.locked_reason == "Keychain access was denied."
+            assert st.clipboard.items.len() == 1
+            assert !app_save_clipboard(mut st)
+            assert std.sys.Fs.read_text(tsv_path)? == before
+            st.visible = true
+            st.mode = ViewMode.Clipboard
+            clip_unlock_view_step(mut st)
+            assert st.clipboard.unlock is .Unlocking { ticket: t } && t == ticket + 1
+        }
+    }
+}
+
+test "a finished migration's setting is saved by the loop and keeps settings changed while unlocking" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-unlock-settings")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert clip_migrate_marker_write(home, true)
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            st.clipboard.unlock = .Locked
+            assert clip_unlock_begin(mut st.clipboard)
+            // Changed while the worker ran.
+            st.overrides.clip_retention = ClipRetention.Week
+            let loaded = ClipboardHistory.new()
+            assert clip_unlock_apply(mut st, ClipUnlockAnswer { ticket: st.clipboard.unlock_ticket, history: loaded, key: [], note: "", encrypt: true })
+            let on_disk = load_override_store(home)
+            assert on_disk.clip_encrypt
+            assert on_disk.clip_retention == ClipRetention.Week
+            assert clip_migrate_marker_read(home) is ClipMigrateIntent.None
+        }
+    }
+}

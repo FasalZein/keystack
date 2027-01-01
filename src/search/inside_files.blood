@@ -1,0 +1,370 @@
+/// Find files by the words inside them. Pure parts: the words of a query, the Spotlight predicate
+/// (`kMDItemTextContent`, one clause per word), the hit filter (included folders, ignore patterns,
+/// never hidden, never inside a Library folder), the wire parser, the file rows, and the steps that
+/// keep at most one query in flight, 150 ms after the last key. The host runs the query off the frame loop.
+namespace switchblade
+
+/// Part switch "root.inside_files" (src/parts/catalog.blood).
+priv const PART_INSIDE_FILES: u64 = 98
+priv const INSIDE_FILES_DEBOUNCE_NS: u64 = 150_000_000
+priv const INSIDE_FILES_MAX_WORDS: u64 = 6
+priv const INSIDE_FILES_MAX_WORD_BYTES: u64 = 64
+priv const INSIDE_FILES_MIN_QUERY: u64 = 3
+priv const INSIDE_FILES_MAX_ROWS: u64 = 8
+priv const INSIDE_FILES_TITLE: str = "Inside Files"
+priv const INSIDE_FILES_FILTER: str = "type:inside"
+/// One time limit for a Spotlight query: past it the query is given up and the rows say so once.
+priv const INSIDE_FILES_GIVE_UP_NS: u64 = 10_000_000_000
+priv const INSIDE_FILES_GAVE_UP: str = "Spotlight did not answer in time"
+priv const INSIDE_FILES_GAVE_UP_LINUX: str = "bgrep did not answer in time"
+/// Linux: bgrep has no host event, so the loop wakes this often to read its output while it runs.
+priv const INSIDE_FILES_LINUX_PUMP_MS: u64 = 50
+
+/// One file whose text holds every word of the query.
+pub struct InsideFileHit {
+    pub path: str
+    pub name: str
+    pub mtime_s: u64 = 0
+}
+
+/// Ephemeral state of the content search; cleared when the query changes.
+pub struct InsideFilesState {
+    /// The Root query the last tick saw; a difference is a key press.
+    pub typed: str = ""
+    pub req_seq: u64 = 0
+    pub in_flight: bool = false
+    /// When the query in flight started; it is given up `INSIDE_FILES_GIVE_UP_NS` later.
+    pub started_ns: u64 = 0
+    /// The shown query was given up: one row says so until the next key.
+    pub gave_up: bool = false
+    pub due_ns: u64 = 0
+    pub pending: str = ""
+    pub shown_query: str = ""
+    pub hits: Vec<InsideFileHit> = []
+    pub unavailable: bool = false
+    /// Linux: bgrep could not be found; the rows say how to get it.
+    pub missing_tool: bool = false
+    /// Linux: the main loop's bgrep frame may start a run.
+    pub linux_on: bool = false
+}
+
+/// What the host must do after a key press or a tick.
+pub enum InsideFilesStep {
+    Wait,
+    Cancel,
+    Start { seq: u64, predicate: str },
+}
+
+/// The host side: start (seq 0 cancels) a content query over the given scopes (one folder per line),
+/// and read the latest finished answer ("" when none is ready).
+pub service InsideFilesHost {
+    fn start(host: HostHandle, seq: u64, predicate: str, scopes: str) -> bool
+    fn read(host: HostHandle) -> str
+}
+
+/// Demo and headless runs: no content search; the caller shows no Inside Files rows.
+pub layer InsideFilesHost.Demo: InsideFilesHost {
+    fn start(host: HostHandle, seq: u64, predicate: str, scopes: str) -> bool { let _ = host; let _ = seq; let _ = predicate; let _ = scopes; false }
+    fn read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+priv fn inside_files_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// The words of a query: split on blanks, control bytes dropped, at most six, each at most 64 bytes.
+priv fn inside_files_words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for i: u64 in 0..(q.len() + 1) {
+        let b: u8 = if i < q.len() { q.byte(i) } else { ' ' }
+        if inside_files_is_space(b) {
+            if cur.len() > 0 && cur.len() <= INSIDE_FILES_MAX_WORD_BYTES && out.len() < INSIDE_FILES_MAX_WORDS { out.push(cur.clone()) }
+            cur = ""
+        } else if b >= 0x20 && b != 0x7f {
+            cur = "$cur${q[i..(i + 1)]}"
+        }
+    }
+    out
+}
+
+/// Escape a word for a Spotlight query string: `\`, quotes and wildcards get a backslash.
+priv fn inside_files_escape(w: str) -> str {
+    let out = ""
+    for i: u64 in 0..w.len() {
+        let b = w.byte(i)
+        if b == '\\' || b == '"' || b == '\'' || b == '*' || b == '?' { out = "$out\\" }
+        out = "$out${w[i..(i + 1)]}"
+    }
+    out
+}
+
+/// The Spotlight predicate: every word must start a word of the file's text (case and accents ignored).
+/// "" when the query has no usable words.
+priv fn inside_files_mac_predicate(q: str) -> str {
+    let parts: Vec<str> = []
+    for w in inside_files_words(q) {
+        parts.push("kMDItemTextContent == \"${inside_files_escape(w)}*\"cdw")
+    }
+    std.text.join(parts, " && ")
+}
+
+/// A query worth a content search: at least three bytes and one usable word.
+priv fn inside_files_query_ok(q: str) -> bool {
+    std.text.trim(q).len() >= INSIDE_FILES_MIN_QUERY && inside_files_words(q).len() > 0
+}
+
+/// True when `path` lies under the folder `root` (or is it).
+priv fn inside_files_under(path: str, root: str) -> bool {
+    let r = trim_trailing_slash(root)
+    if r.len() == 0 { return false }
+    path == r || (path.len() > r.len() && std.text.starts_with(path, r) && path.byte(r.len()) == '/')
+}
+
+/// A hit may show: absolute, no `..`, no hidden part, no `Library` part, under an included folder,
+/// and not hidden or matched by the user's file ignore patterns.
+/// A path with a control byte is dropped whole, never changed: the checks and the row use the true path.
+/// Below its root the path must pass the index walk's own rule (idx_path_allowed: no excluded or
+/// package folders, not deeper than the index goes).
+priv fn inside_files_path_allowed(path: str, roots: Vec<str>, filter: FileIgnoreFilter) -> bool {
+    if path.len() < 2 || path.byte(0) != '/' { return false }
+    for i: u64 in 0..path.len() {
+        let b = path.byte(i)
+        if b < 0x20 || b == 0x7f { return false }
+    }
+    let rest = path[1..path.len()].clone()
+    for seg in std.text.split(rest, "/") {
+        if seg.len() == 0 || seg == ".." || seg.byte(0) == '.' || seg == "Library" { return false }
+    }
+    let walked = false
+    for r in roots {
+        let base = trim_trailing_slash(r)
+        if !walked && inside_files_under(path, base) && path.len() > base.len() {
+            let rel = path[(base.len() + 1)..path.len()].clone()
+            let comps: Vec<str> = [c.clone() for c in std.text.split(rel, "/")]
+            walked = idx_path_allowed(base, base, comps, false, comps.len().to_u32(), INDEX_MAX_DEPTH)
+        }
+    }
+    walked && !filter.excludes(path, false)
+}
+
+/// A hit may show only where the normal file search shows files: the hit filter above and the
+/// file-search.txt rules through idx_rules_allow, the index's own check.
+priv fn inside_files_hit_allowed(path: str, roots: Vec<str>, filter: FileIgnoreFilter, rules: IndexRules) -> bool {
+    inside_files_path_allowed(path, roots, filter) && idx_rules_allow(rules, path, false)
+}
+
+/// Parse the host answer: `OK\tseq\tcount`, then `R\tmtime\tname\tpath` lines, or `ERR\tseq\t...`.
+/// Returns the sequence, whether the host could search, and the hits in host order.
+priv fn inside_files_parse(raw: str) -> Option<(u64, bool, Vec<InsideFileHit>)> {
+    let lines = std.text.split(std.text.trim(raw), "\n")
+    if lines.len() == 0 { return .None }
+    let hdr = std.text.split(lines[0], "\t")
+    if hdr.len() < 2 { return .None }
+    let seq = std.num.parse_u64(hdr[1]) ?? return .None
+    if hdr[0] == "ERR" { return .Some((seq, false, [])) }
+    if hdr[0] != "OK" { return .None }
+    let hits: Vec<InsideFileHit> = []
+    for i: u64 in 1..lines.len() {
+        let cols = std.text.split(lines[i], "\t")
+        if cols.len() < 4 || cols[0] != "R" { continue }
+        hits.push(InsideFileHit { path: cols[3].clone(), name: cols[2].clone(), mtime_s: std.num.parse_u64(cols[1]) ?? 0 })
+    }
+    .Some((seq, true, hits))
+}
+
+/// A key press: a query in flight is cancelled at once (its answer will be dropped), shown hits
+/// are cleared, and a new query waits 150 ms for the next key.
+pub fn InsideFilesState.on_query(mut s: InsideFilesState, q: str, now_ns: u64) -> InsideFilesStep {
+    let was = s.in_flight
+    s.in_flight = false
+    s.gave_up = false
+    s.hits = []
+    s.shown_query = ""
+    s.pending = if inside_files_query_ok(q) { q.clone() } else { "" }
+    s.due_ns = if s.pending.len() > 0 { now_ns + INSIDE_FILES_DEBOUNCE_NS } else { 0 }
+    if was {
+        s.req_seq = s.req_seq + 1
+        return InsideFilesStep.Cancel
+    }
+    InsideFilesStep.Wait
+}
+
+/// A tick: start the waiting query once its 150 ms have passed and nothing is in flight.
+pub fn InsideFilesState.on_tick(mut s: InsideFilesState, now_ns: u64) -> InsideFilesStep {
+    if s.in_flight || s.pending.len() == 0 || now_ns < s.due_ns { return InsideFilesStep.Wait }
+    let predicate = inside_files_mac_predicate(s.pending)
+    s.req_seq = s.req_seq + 1
+    s.in_flight = true
+    s.started_ns = now_ns
+    s.gave_up = false
+    s.shown_query = s.pending.clone()
+    s.pending = ""
+    s.due_ns = 0
+    InsideFilesStep.Start { seq: s.req_seq, predicate }
+}
+
+/// Take a host answer: only the one for the query in flight counts. Hits outside the included
+/// folders, hidden, in a Library folder or ignored are dropped. True when the state changed.
+pub fn InsideFilesState.apply(mut s: InsideFilesState, raw: str, roots: Vec<str>, filter: FileIgnoreFilter, rules: IndexRules) -> bool {
+    let (seq, ok, hits) = inside_files_parse(raw) ?? return false
+    if !s.in_flight || seq != s.req_seq { return false }
+    s.in_flight = false
+    s.unavailable = !ok
+    s.hits = []
+    for h in hits {
+        if s.hits.len() >= INSIDE_FILES_MAX_ROWS { break }
+        if inside_files_hit_allowed(h.path, roots, filter, rules) { s.hits.push(h.clone()) }
+    }
+    true
+}
+
+/// Apply a key press to the host: a Cancel step cancels the query in flight there.
+priv fn inside_files_type(mut s: InsideFilesState, host: HostHandle, q: str, now_ns: u64) needs { InsideFilesHost } {
+    if s.on_query(q, now_ns) is InsideFilesStep.Cancel { let _ = InsideFilesHost.start(host, 0, "", "") }
+}
+
+/// One tick: start a due query, or take a finished answer. True when the rows may change.
+priv fn inside_files_poll(mut s: InsideFilesState, host: HostHandle, now_ns: u64, roots: Vec<str>, filter: FileIgnoreFilter, rules: IndexRules) -> bool needs { InsideFilesHost } {
+    match s.on_tick(now_ns) {
+        InsideFilesStep.Start { seq, predicate } => {
+            if predicate.len() == 0 || roots.len() == 0 || !InsideFilesHost.start(host, seq, predicate, std.text.join(roots, "\n")) {
+                s.in_flight = false
+                s.unavailable = true
+                return true
+            }
+            false
+        }
+        _ => {
+            if !s.in_flight { return false }
+            let raw = InsideFilesHost.read(host)
+            if raw.len() > 0 { return s.apply(raw, roots, filter, rules) }
+            if now_ns < s.started_ns + INSIDE_FILES_GIVE_UP_NS { return false }
+            // A hung Spotlight: give the query up once and stop its gathering in the host.
+            s.in_flight = false
+            s.gave_up = true
+            s.hits = []
+            let _ = InsideFilesHost.start(host, 0, "", "")
+            true
+        }
+    }
+}
+
+/// The note under a hit: the typed words, never text from the file. The person sees his own words;
+/// the row is sensitive, so other programs (ctl, pictures, logs) get it masked.
+priv fn inside_files_note(q: str) -> str {
+    "Contains “${std.text.trim(q)}”"
+}
+
+/// File rows for the hits of the shown query (empty when the query moved on).
+priv fn inside_files_rows(s: InsideFilesState, q: str, ov: OverrideStore) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    if s.shown_query.len() == 0 || s.shown_query != q { return rows }
+    if s.missing_tool {
+        rows.push(inside_files_missing_row())
+        return rows
+    }
+    if s.gave_up {
+        rows.push(DisplayRow {
+            kind: .Command, title: if s.linux_on { INSIDE_FILES_GAVE_UP_LINUX } else { INSIDE_FILES_GAVE_UP }, subtitle: "Type again to search inside files once more", kind_label: INSIDE_FILES_TITLE,
+            copy_text: "", find: .Status, command_words: .ScopedHit, sf_symbol: "doc.text.magnifyingglass",
+        })
+        return rows
+    }
+    for h in s.hits {
+        if OverrideStore.is_hidden(ov, "file:${h.path}") { continue }
+        rows.push(DisplayRow {
+            kind: .Entry, title: h.name.clone(), subtitle: inside_files_note(q), kind_label: INSIDE_FILES_TITLE,
+            copy_text: h.path.clone(), entry_id: EntryId { raw: BROWSE_ENTRY }, find: .File, command_words: .ScopedHit, sensitive: true,
+        })
+    }
+    rows
+}
+
+/// Per frame, macOS Root only: a changed query cancels and restarts the 150 ms wait, a due query
+/// starts off the frame loop, and a finished answer lands in the Root rows. Idle frames do no heap work.
+priv fn app_inside_files_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { InsideFilesHost } {
+    let in_files = (st.scope is SearchScope.Files) && inside_files_filter_on(st.query)
+    let on = st.visible && (st.platform.is_macos() || st.platform.is_linux()) && st.is_live() && ((st.scope is SearchScope.Root) || in_files) && (st.mode is ViewMode.Root)
+        && inside_files_switched_on(st.overrides, in_files)
+    let changed = if on { st.query != st.live.inside_files.typed } else { st.live.inside_files.typed.len() > 0 }
+    if changed {
+        st.live.inside_files.typed = if on { st.query.clone() } else { "" }
+        st.live.inside_files.missing_tool = false
+        inside_files_type(mut st.live.inside_files, host, if on { inside_files_words_of(st.query, in_files) } else { "" }, now_ns)
+    }
+    st.live.inside_files.linux_on = on && st.platform.is_linux()
+    if !on || st.platform.is_linux() || (!st.live.inside_files.in_flight && st.live.inside_files.pending.len() == 0) { return () }
+    let roots = inside_files_roots(st)
+    let filter = FileIgnoreFilter.from_overrides(st.overrides, st.platform)
+    if inside_files_poll(mut st.live.inside_files, host, now_ns, roots, filter, st.idx.rules) { inside_files_publish(mut st) }
+}
+
+/// Off with its own part, with the Files part, and in Root with "Files in search" off.
+@budget(max_heap_allocs: 0)
+priv fn inside_files_switched_on(ov: OverrideStore, in_files: bool) -> bool {
+    !part_off(ov.parts, PART_INSIDE_FILES) && !part_off(ov.parts, PART_FILES) && (in_files || ov.files_in_search)
+}
+
+/// Put the hits of a finished query into the rows: the Files filter shows only them, Root adds them below names.
+priv fn inside_files_publish(mut st: LauncherState) {
+    if inside_files_keep_filter_rows(mut st) {
+        st.selected = 0
+    } else if st.scope is SearchScope.Root {
+        inject_root_inside_files_rows(mut st.rows, st.live.inside_files, st.query, st.overrides, MAX_RESULTS)
+    }
+    st.dirty = true
+}
+
+/// The Files view's Inside Files filter owns its rows: when the Files results are worked out again
+/// (a key, a watcher refresh) its rows are put back, never replaced by name matches. True when it applies.
+priv fn inside_files_keep_filter_rows(mut st: LauncherState) -> bool {
+    if !(st.scope is SearchScope.Files) || !inside_files_filter_on(st.query) { return false }
+    if st.platform.is_windows() || !inside_files_switched_on(st.overrides, true) { return false }
+    st.rows = inside_files_rows(st.live.inside_files, inside_files_words_of(st.query, true), st.overrides)
+    true
+}
+
+/// The Files view's "Inside Files" filter: the query starts with `type:inside` (the kind cycle puts it there).
+@budget(max_heap_allocs: 0)
+priv fn inside_files_filter_on(q: str) -> bool {
+    let n = INSIDE_FILES_FILTER.len()
+    q.starts_with(INSIDE_FILES_FILTER) && (q.len() == n || q.byte(n) == ' ')
+}
+
+/// The words to look for: the whole Root query, or the Files query after the filter.
+priv fn inside_files_words_of(q: str, in_files: bool) -> str {
+    if !in_files { return q.clone() }
+    let n = INSIDE_FILES_FILTER.len()
+    std.text.trim(q[n..q.len()]).clone()
+}
+
+/// The folders the file index covers: the custom roots, else home plus the included folders.
+/// None when file-search.txt has a bad line: the index then shows no files, so neither does this.
+priv fn inside_files_roots(st: LauncherState) -> Vec<str> {
+    if !st.idx.rules.issue.is_empty() { return [] }
+    let active = idx_active_roots(st.idx.rules, st.rt.custom_roots)
+    if active.len() > 0 { return active }
+    let home = st_user_home(st)
+    let out: Vec<str> = []
+    if home.len() > 0 { out.push(home.clone()) }
+    for ex in resolve_include_folders(st.overrides.file_include_folders, home, st.platform) { out.push(ex.clone()) }
+    out
+}
+
+/// How long the main loop may sleep while a query waits or runs.
+@budget(max_heap_allocs: 0)
+priv fn inside_files_wait_ms(st: LauncherState, base_ms: u64, now_ns: u64) -> u64 {
+    let due = st.live.inside_files.due_ns
+    let w = if st.live.inside_files.pending.len() > 0 && due > 0 {
+        if now_ns >= due { 1 } else { std.num.min(base_ms, (due - now_ns + 999_999) / 1_000_000) }
+    } else {
+        base_ms
+    }
+    if !st.live.inside_files.in_flight { return w }
+    // Linux: bgrep's pipe is read each frame, and the frame ends the run at the time limit.
+    if st.live.inside_files.linux_on { return std.num.min(w, INSIDE_FILES_LINUX_PUMP_MS) }
+    // macOS: the host wakes the loop with its answer; only the time limit needs a timer.
+    let limit = st.live.inside_files.started_ns + INSIDE_FILES_GIVE_UP_NS
+    if now_ns >= limit { 1 } else { std.num.min(w, (limit - now_ns + 999_999) / 1_000_000) }
+}

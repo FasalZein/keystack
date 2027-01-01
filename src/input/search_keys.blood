@@ -1,0 +1,198 @@
+/// Local to launcher search; never register these chords with the OS.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum SearchAction {
+    Down, Up, PageDown, PageUp, HalfDown, HalfUp, First, Last,
+    Open, Actions, Back, DeleteWord, Clear,
+    Insert, Close, Prefix, Consume, Pass,
+}
+
+@derive(Eq, Copy)
+pub enum SearchKeyMode { Search, Normal, AfterG }
+
+@derive(Eq, Copy)
+priv struct SearchStroke { key: u32, bits: u32 }
+
+@derive(Eq)
+priv struct SearchOverride { action: SearchAction, chords: Vec<SearchStroke> }
+
+pub struct SearchKeys {
+    choices: LauncherChoices = LauncherChoices {}
+    neovim: bool = false
+    own: Vec<SearchOverride> = []
+    package_id: str = ""
+    // Derived at load, not written back as personal shortcuts.
+    preset_ids: Vec<str> = []
+    provided: Vec<SearchOverride> = []
+}
+
+@derive(Copy)
+priv enum SearchPlatform { All, Mac, Pc, Windows, NotWindows }
+
+@derive(Copy)
+priv enum SearchLayer { Base, Neovim, Normal }
+
+@derive(Copy)
+priv struct SearchBinding {
+    action: SearchAction
+    key: u32
+    bits: u32 = 0
+    systems: SearchPlatform = .All
+    layer: SearchLayer = .Base
+}
+
+/// Primary bindings first. On PCs Ctrl+P pins, Ctrl+J opens an OpenCode session,
+/// Ctrl+K opens Actions. Linux Super+Ctrl still sends the old MOD_CTRL chords.
+priv const SEARCH_BINDINGS: [SearchBinding; 41] = [
+    SearchBinding { action: .Down, key: KEY_DOWN },
+    SearchBinding { action: .Up, key: KEY_UP },
+    SearchBinding { action: .First, key: KEY_HOME },
+    SearchBinding { action: .Last, key: KEY_END },
+    SearchBinding { action: .First, key: KEY_UP, bits: MOD_CMD },
+    SearchBinding { action: .Last, key: KEY_DOWN, bits: MOD_CMD },
+    SearchBinding { action: .PageUp, key: KEY_PAGEUP },
+    SearchBinding { action: .PageDown, key: KEY_PAGEDOWN },
+    SearchBinding { action: .PageUp, key: KEY_UP, bits: MOD_ALT },
+    SearchBinding { action: .PageDown, key: KEY_DOWN, bits: MOD_ALT },
+    SearchBinding { action: .Open, key: KEY_RETURN },
+    SearchBinding { action: .Back, key: KEY_ESCAPE },
+    SearchBinding { action: .Actions, key: 'k', bits: MOD_CMD },
+    SearchBinding { action: .Actions, key: KEY_F10, bits: MOD_SHIFT },
+    SearchBinding { action: .Actions, key: KEY_CONTEXT_MENU },
+    SearchBinding { action: .DeleteWord, key: KEY_BACKSPACE, bits: MOD_ALT },
+    SearchBinding { action: .DeleteWord, key: KEY_BACKSPACE, bits: MOD_CMD, systems: .Windows },
+    SearchBinding { action: .Down, key: 'n', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .Up, key: 'p', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .Down, key: 'j', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .Up, key: 'k', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .DeleteWord, key: 'w', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .Clear, key: 'c', bits: MOD_CTRL, systems: .NotWindows },
+    SearchBinding { action: .Down, key: 'n', bits: MOD_CMD, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .DeleteWord, key: 'w', bits: MOD_CMD, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .Down, key: 'j', bits: MOD_ALT, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .Up, key: 'k', bits: MOD_ALT, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .Up, key: 'p', bits: MOD_ALT, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .HalfDown, key: 'd', bits: MOD_CTRL, systems: .Mac, layer: .Neovim },
+    SearchBinding { action: .HalfUp, key: 'u', bits: MOD_CTRL, systems: .Mac, layer: .Neovim },
+    SearchBinding { action: .HalfDown, key: 'd', bits: MOD_CMD, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .HalfUp, key: 'u', bits: MOD_CMD, systems: .Pc, layer: .Neovim },
+    SearchBinding { action: .Down, key: 'j', layer: .Normal },
+    SearchBinding { action: .Up, key: 'k', layer: .Normal },
+    SearchBinding { action: .First, key: 'g', layer: .Normal },
+    SearchBinding { action: .Last, key: 'g', bits: MOD_SHIFT, layer: .Normal },
+    SearchBinding { action: .Open, key: 'l', layer: .Normal },
+    SearchBinding { action: .Insert, key: 'i', layer: .Normal },
+    SearchBinding { action: .Insert, key: 'a', layer: .Normal },
+    SearchBinding { action: .Insert, key: '/', layer: .Normal },
+    SearchBinding { action: .Close, key: 'q', layer: .Normal },
+]
+
+@budget(max_heap_allocs: 0)
+priv fn search_binding_active(b: SearchBinding, neo: bool, platform: Platform, mode: SearchKeyMode) -> bool {
+    if b.layer is .Normal && mode is .Search { return false }
+    if !(b.layer is .Base) && !neo { return false }
+    match b.systems {
+        .All => true
+        .Mac => platform.is_macos()
+        .Pc => !platform.is_macos()
+        .Windows => platform.is_windows()
+        .NotWindows => !platform.is_windows()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn search_backup(key: u32, bits: u32) -> bool {
+    bits == 0 && (key == KEY_UP || key == KEY_DOWN || key == KEY_RETURN || key == KEY_ESCAPE)
+}
+
+/// Keys removed by an override must not fall through to the old editor/list shortcuts.
+@budget(max_heap_allocs: 0)
+priv fn search_action(keys: SearchKeys, platform: Platform, mode: SearchKeyMode, key: u32, mods: u32) -> SearchAction {
+    let bits = mods & (MOD_CMD | MOD_CTRL | MOD_ALT | MOD_SHIFT)
+    let chord = SearchStroke { key, bits }
+    for own in keys.own {
+        for c in own.chords { if c == chord { return own.action } }
+    }
+    for row in keys.provided {
+        for c in row.chords { if c == chord { return row.action } }
+    }
+    if keys.choices.emacs && mode is .Search && bits == (if platform.is_macos() { MOD_CTRL } else { MOD_CMD }) {
+        if key == 'n' { return .Down }
+        if key == 'p' { return .Up }
+    }
+    for b in SEARCH_BINDINGS {
+        if b.key != key || b.bits != bits || !search_binding_active(b, keys.neovim, platform, mode) { continue }
+        if !search_backup(key, bits) {
+            for own in keys.own { if b.action == own.action { return .Consume } }
+            for row in keys.provided { if b.action == row.action { return .Consume } }
+        }
+        if b.layer is .Normal && b.action is .First && !(mode is .AfterG) { return .Prefix }
+        return b.action
+    }
+    // Preserve modified arrows, Windows Home/End editing, selection, alternate
+    // Return actions and other context-dependent variants in the original handlers.
+    .Pass
+}
+
+priv fn search_key_name(c: SearchStroke, platform: Platform) -> str {
+    let parts: Vec<str> = []
+    if (c.bits & MOD_CTRL) != 0 { parts.push(if platform.is_linux() { "super+ctrl" } else { "ctrl" }) }
+    if (c.bits & MOD_CMD) != 0 { parts.push(if platform.is_macos() { "cmd" } else { "ctrl" }) }
+    if (c.bits & MOD_ALT) != 0 { parts.push("alt") }
+    if (c.bits & MOD_SHIFT) != 0 { parts.push("shift") }
+    let name = if c.key == KEY_ESCAPE { "esc" } else if c.key == KEY_CONTEXT_MENU { "menu" }
+        else if c.key >= '!' && c.key <= '~' { std.text.from_scalar(c.key) }
+        else { summon_keycode_slug(hotkey_special_canon_keycode(c.key)) ?? "" }
+    parts.push(name)
+    std.text.join(parts, "+")
+}
+
+priv fn search_key_label(c: SearchStroke) -> str {
+    let label = if c.key == KEY_ESCAPE { "⎋" } else if c.key == KEY_CONTEXT_MENU { "Menu" }
+        else if hotkey_resolve_special(c.key, 0) is .Some(sp) { sp.label.clone() }
+        else { std.text.upper(std.text.from_scalar(c.key)) }
+    format_hotkey_key_label(c.bits, label)
+}
+
+priv fn search_own_names(keys: SearchKeys, action: SearchAction, platform: Platform) -> Vec<str> {
+    let names: Vec<str> = []
+    for own in keys.own {
+        if own.action == action {
+            for c in own.chords { names.push(search_key_name(c, platform)) }
+        }
+    }
+    names
+}
+
+priv fn search_current_keys(keys: SearchKeys, action: SearchAction, platform: Platform, mode: SearchKeyMode) -> Vec<str> {
+    let names = search_own_names(keys, action, platform)
+    if names.is_empty() {
+        for row in keys.provided {
+            if row.action == action { for c in row.chords { names.push(search_key_name(c, platform)) } }
+        }
+    }
+    let custom = names.len() > 0
+    for b in SEARCH_BINDINGS {
+        if b.action != action || !search_binding_active(b, keys.neovim, platform, mode) { continue }
+        if custom && !search_backup(b.key, b.bits) { continue }
+        let name = if b.layer is .Normal && action is .First { "g g" } else { search_key_name(SearchStroke { key: b.key, bits: b.bits }, platform) }
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+priv fn search_primary_label(keys: SearchKeys, action: SearchAction, platform: Platform) -> str {
+    for own in keys.own {
+        if own.action == action && own.chords.len() > 0 { return search_key_label(own.chords[0]) }
+    }
+    for row in keys.provided {
+        if row.action == action && !row.chords.is_empty() { return search_key_label(row.chords[0]) }
+    }
+    for b in SEARCH_BINDINGS {
+        if action == b.action && search_binding_active(b, keys.neovim, platform, .Search) {
+            return search_key_label(SearchStroke { key: b.key, bits: b.bits })
+        }
+    }
+    ""
+}

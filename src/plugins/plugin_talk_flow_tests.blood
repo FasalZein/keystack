@@ -1,0 +1,166 @@
+namespace switchblade
+
+/// A made-up extension in a made-up home, approved, with its screen open and its turn running.
+priv fn tkf_open(mut st: LauncherState, mut vs: LauncherViewState, tmp: str, talk: str) -> ExtPackSummary needs { AppServices, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$tmp/share")?
+    let raw = "schema = 3\nid = \"demo\"\ntitle = \"Demo\"\nversion = \"1.0.0\"\nrun = \"main.ts\"\n[needs]\ntalk = [\"$talk\"]\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n"
+    std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(raw))?
+    std.sys.Fs.write("$tmp/main.ts", std.bytes.of_str("function main() { return 'demo'; }"))?
+    let parsed = parse_ext_manifest(raw, true)
+    assert parsed.ok
+    let seen: Map<str, bool> = Map.new()
+    assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, "$tmp/switchblade.toml", "", "")
+    let pack = st.catalog.exts.packs[0].clone()
+    let review = ext_approval_review(st.home, pack) ?? { assert false; return pack }
+    assert ext_approval_approve(st.home, pack, review)
+    let cmd = st.catalog.exts.items[0].clone()
+    app_launch_ext_cmd(mut st, mut vs, TKF_HOST, cmd, "", 1)
+    assert st.live.plugin.script is .Queued(_)
+    script_step(mut st.live.plugin, .Begin)
+    pack
+}
+
+/// No window has this number: nothing is woken, and the answers are asked for here.
+priv const TKF_HOST: HostHandle = HostHandle { raw: 1 }
+
+priv fn tkf_state(tmp: str) -> LauncherState needs { AppServices } {
+    let st = test_launcher(.Root, false)
+    st.home = resolve_store_home("/Users/demo", tmp)
+    st.visible = true
+    st.rt.synthetic_catalog = true
+    st
+}
+
+priv fn tkf_talk(mut st: LauncherState, req: u64, address: str, steps: str) -> Option<plugin.Event> needs { Http, Store, Extensions, std.sys.Clock } {
+    script_step(mut st.live.plugin, .Finish)
+    script_step(mut st.live.plugin, .Continue)
+    plugin_send_talk(mut st, TKF_HOST, plugin.host.OutboundHttp { req_id: plugin.ReqId { raw: req }, method: plugin.TALK, url: address.clone(), headers: [],
+        body: std.bytes.of_str(steps), stream: false, timeout_ms: 9000 })
+}
+
+/// The answer, on its way through the launcher to the extension.
+priv fn tkf_answer(mut st: LauncherState, now: u64) -> Result<plugin.HttpResponse, plugin.Error> needs { AppServices, std.sys.Clock } {
+    for _ in 0..3000 {
+        for ev in host_http_drain(TKF_HOST) {
+            let .Some(.Plugin { instance_id, plugin_req_id }) = HttpRouter.take(mut st.live.http, ev.req_id) else { continue }
+            app_plugin_on_http(mut st, TKF_HOST, instance_id, plugin_req_id, HttpEvent { kind: ev.kind, rflags: ev.rflags, status: ev.status, req_id: ev.req_id,
+                meta: ev.meta.clone(), body: std.bytes.Bytes.from_vec(plugin_bytes_to_vec(ev.body)) }, now)
+            if st.live.plugin.script is .Reply(.HttpDone { result, .. }) { return result.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    .Err(plugin.Error { kind: .Timeout, detail: "no answer reached the extension" })
+}
+
+test "an approval taken back in between: no answer reaches the extension, the line closes and nothing new is said" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let p = tk_peer()
+            let to = "tcp://127.0.0.1:${p.port}"
+            let pack = tkf_open(mut st, mut vs, tmp, to)?
+            assert tkf_talk(mut st, 1, to, "[{\"hear\":\"\"}]") is .None
+            let c = tk_accept(p)
+            tk_say(c, "hello\r\n")
+            assert tkf_answer(mut st, 10) is .Ok(r) && r.status == 200 && std.text.from_utf8_lossy(r.body.view_of()) == "[\"hello\"]"
+            // Asked while it was allowed, answered after it was taken back.
+            assert tkf_talk(mut st, 2, to, "[{\"hear\":\"\"}]") is .None
+            assert ext_approval_revoke(st.home, pack.slug)
+            tk_say(c, "private\r\n")
+            assert tkf_answer(mut st, 20) is .Err(e) && e.kind is .Denied && !e.detail.contains("private")
+            assert tk_until(c, "never").is_empty()
+            assert tkf_talk(mut st, 3, to, "[{\"tell\":\"x\"}]") is .Some(.HttpDone { result: .Err(e), .. }) && e.kind is .Denied
+            assert st.live.plugin.req_map.is_empty()
+            // The screen closes: a talk under way is dropped.
+            app_plugin_close(mut st, TKF_HOST)
+            assert !talk_cancel(TALK_SCREEN | 1)
+            tk_end(c)
+            tk_end(p.fd)
+        }
+    }
+}
+
+/// A made-up device with a certificate it made itself: Apple's own openssl, which answers GET with a page.
+priv fn tkf_device(tmp: str, name: str, port: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let ok = shell_exec_ok("/bin/sh", ["-c", "cd '$tmp' && { [ ! -f pid ] || kill $(cat pid); } ; /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -keyout $name.key -out $name.pem -days 2 -subj /CN=$name >/dev/null 2>&1 && { /usr/bin/openssl s_server -accept $port -key $name.key -cert $name.pem -www </dev/null >/dev/null 2>&1 & echo $! > pid; }"])
+    for _ in 0..400 {
+        match try std.os.tcp_connect(0x7f00_0001, port.to_u16(), .Some(std.os.Timespec { sec: 1, nsec: 0 })) {
+            .Ok(fd) => { std.os.close_quiet(move fd); return ok },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+    }
+    false
+}
+
+test "an unknown certificate is asked about once with its fingerprint; a changed one is refused until the old one is forgotten" {
+    // The device of this test is OpenSSL under /bin/sh, which Windows has not.
+    if std.os.windows() { return }
+    if !std.os.macos() { return () }
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            defer { let _ = shell_exec_ok("/bin/sh", ["-c", "kill $(cat '$tmp/pid')"]) }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let p = tk_peer()
+            tk_end(p.fd)
+            let to = "tls://localhost:${p.port}"
+            let _pack = tkf_open(mut st, mut vs, tmp, to)?
+            let get = "[{\"tell\":\"GET / HTTP/1.0\"},{\"hear\":\"HTTP/1.0 200\"}]"
+            let s: u64 = 1_000_000_000
+            assert tkf_device(tmp, "first", p.port)
+            assert tkf_talk(mut st, 1, to, get) is .None
+            assert tkf_answer(mut st, s) is .Ok(r) && r.status == 495 && r.body.len() == 2
+            let .Some(asked) = st.live.plugin.pending_confirm.clone() else { assert false; return }
+            assert asked.title == "Is this device yours?" && asked.prompt.contains("localhost:${p.port}")
+            // The fingerprint is the one the device itself would show.
+            let .Some(ask) = st.live.plugin.talk.ask.clone() else { assert false; return }
+            assert shell_exec_ok("/bin/sh", ["-c", "cd '$tmp' && /usr/bin/openssl x509 -in first.pem -noout -fingerprint -sha256 | tr -d : | tr A-F a-f | grep -q ${ask.shown}"])
+            // Before a frame drew it nothing answers it, however long ago it was asked.
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 3 * s)
+            assert st.live.plugin.pending_confirm is .Some && talk_devices(st).rev() == 0
+            plugin_talk_drawn(mut st, 3 * s)
+            // Return alone and a chord that was already on its way answer nothing; Escape is a no for this screen.
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, 0, 5 * s)
+            assert st.live.plugin.pending_confirm is .Some
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 3 * s + 1)
+            assert st.live.plugin.pending_confirm is .Some && talk_devices(st).rev() == 0
+            assert app_plugin_on_escape(mut st, TKF_HOST, 3 * s)
+            assert tkf_talk(mut st, 2, to, get) is .None
+            assert tkf_answer(mut st, 4 * s) is .Ok(r) && r.status == 495 && st.live.plugin.pending_confirm is .None
+            // Asked again on a new screen, and allowed.
+            st.live.plugin.talk = TalkState {}
+            assert tkf_talk(mut st, 3, to, get) is .None
+            assert tkf_answer(mut st, 5 * s) is .Ok(r) && r.status == 495
+            plugin_talk_drawn(mut st, 6 * s)
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 7 * s)
+            assert st.live.plugin.pending_confirm is .None && st.live.plugin.script is .Queued(.Refresh { .. } )
+            assert talk_devices(st).get("localhost:${p.port}") == .Some(std.bytes.of_str(ask.shown))
+            script_step(mut st.live.plugin, .Begin)
+            assert tkf_talk(mut st, 4, to, get) is .None
+            assert tkf_answer(mut st, 8 * s) is .Ok(r) && r.status == 200 && std.text.from_utf8_lossy(r.body.view_of()).contains("HTTP/1.0 200")
+            // Another certificate at the same place.
+            assert tkf_device(tmp, "second", p.port)
+            for req in [5u64, 6] {
+                st.live.plugin.talk = TalkState {}
+                let _ = talk_cancel(TALK_SCREEN | st.live.plugin.instance_id)
+                assert tkf_talk(mut st, req, to, get) is .None
+                assert tkf_answer(mut st, 9 * s) is .Ok(r) && r.status == 495
+                assert st.live.plugin.pending_confirm is .Some(pc) && pc.title == "This device has changed"
+                if req == 5 { assert app_plugin_on_escape(mut st, TKF_HOST, 9 * s) }
+            }
+            plugin_talk_drawn(mut st, 10 * s)
+            app_handle_key(mut st, mut vs, TKF_HOST, KEY_RETURN, MOD_CMD, 11 * s)
+            assert talk_devices(st).get("localhost:${p.port}") is .None
+            script_step(mut st.live.plugin, .Begin)
+            assert tkf_talk(mut st, 7, to, get) is .None
+            assert tkf_answer(mut st, 12 * s) is .Ok(r) && r.status == 495
+            assert st.live.plugin.talk.ask is .Some(next) && next.shown.len() == 64 && next.shown != ask.shown
+            app_plugin_close(mut st, TKF_HOST)
+        }
+    }
+}

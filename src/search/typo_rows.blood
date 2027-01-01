@@ -1,0 +1,112 @@
+/// Did you mean: rows one letter away from what was typed.
+namespace switchblade
+
+/// At most this many typo guesses show under "Did you mean".
+priv const TYPO_ROWS_MAX: u64 = 3
+
+/// One wrong, extra, missing or swapped letter (match_typo_osa1) over apps, commands, panes,
+/// snippet names, scripts and quicklink names: rows shown under "Did you mean". Never a command
+/// that asks for confirmation or a sensitive row. Callers gate on a single term of 4+ bytes.
+priv fn collect_typo_rows(
+    cat: CatalogIndex, cmds: Vec<SystemCmd>, quicklinks: Vec<Quicklink>, snippets: Vec<Snippet>, scripts: Vec<ScriptCmd>,
+    panes: Vec<SettingsPane>, overrides: OverrideStore, q_low: str, ranked_limit: u64, ctx: RootQueryContext,
+) -> Vec<DisplayRow> {
+    let typo_rows: Vec<DisplayRow> = []
+    let hid = typo_may_hide(overrides)
+    for i: u64 in 0..cat.apps.len() {
+        let a = cat.apps[i]
+        if hid && OverrideStore.is_hidden(overrides, a.uri_key) { continue }
+        let already = for r in typo_rows { if r.uri_key == a.uri_key { break true } } else { false }
+        if already { continue }
+        let tm = match_typo_osa1(a.title_lower, q_low)
+        if tm.lexical_cb > 0 {
+            let health: i64 = (if a.is_running { 180 } else { 0 }) + (if a.has_icon { 120 } else { 0 }) + 150
+            let lpen = std.num.min(a.title.len(), 40).to_i64()
+            let post = 1200 + health + tm.lexical_cb - lpen
+            let rk = pack_rank_key(2, post, tm.lexical_cb, health, 0)
+            if res_would_enter(typo_rows, rk, ranked_limit) {
+                let rc = RankReceipt { rank_key: rk, stratum: 2, prior_cb: 1200, health_cb: health, lexical_cb: tm.lexical_cb, hl_mask64: tm.hl_mask64, class: tm.class }
+                res_insert_ranked(mut typo_rows, row_from_app(a, i, OverrideStore.is_pinned(overrides, a.uri_key), rc), ranked_limit)
+            }
+        }
+    }
+    for i: u64 in 0..cmds.len() {
+        let c = cmds[i]
+        if c.confirm || (hid && OverrideStore.is_hidden(overrides, c.slug)) || res_cmd_omitted(c.action, overrides, ctx) { continue }
+        let already = for r in typo_rows { if r.uri_key == c.slug { break true } } else { false }
+        if already { continue }
+        let tm = match_typo_osa1(c.title_lower, q_low)
+        if tm.lexical_cb > 0 {
+            let post = 1150 + tm.lexical_cb
+            let rk = pack_rank_key(2, post, tm.lexical_cb, 0, 0)
+            if res_would_enter(typo_rows, rk, ranked_limit) {
+                let rc = RankReceipt { rank_key: rk, stratum: 2, prior_cb: 1150, lexical_cb: tm.lexical_cb, hl_mask64: if c.said.is_empty() { tm.hl_mask64 } else { 0 }, class: tm.class }
+                res_insert_ranked(mut typo_rows, row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, OverrideStore.is_pinned(overrides, c.slug), rc), ranked_limit)
+            }
+        }
+    }
+    if !part_off(overrides.parts, PART_PANES) {
+        typo_panes(mut typo_rows, panes, overrides, q_low, ranked_limit, ctx.platform)
+    }
+    if !part_off(overrides.parts, PART_SNIPPETS) {
+        for s in snippets {
+            let tm = match_typo_osa1(s.name_lower, q_low)
+            if tm.lexical_cb == 0 { continue }
+            let uk = snippet_key(s)
+            if !(hid && OverrideStore.is_hidden(overrides, uk)) {
+                let rk = pack_rank_key(2, 1100 + tm.lexical_cb, tm.lexical_cb, 0, 0)
+                if res_would_enter(typo_rows, rk, ranked_limit) {
+                    let row = row_from_snippet(s, OverrideStore.is_pinned(overrides, uk), typo_receipt(rk, 1100, tm))
+                    if !row.sensitive { res_insert_ranked(mut typo_rows, move row, ranked_limit) }
+                }
+            }
+        }
+    }
+    for sc in scripts {
+        if hid && OverrideStore.is_hidden(overrides, sc.uri_key) { continue }
+        let tm = match_typo_osa1(sc.title_lower, q_low)
+        if tm.lexical_cb > 0 {
+            let rk = pack_rank_key(2, 1100 + tm.lexical_cb, tm.lexical_cb, 0, 0)
+            if res_would_enter(typo_rows, rk, ranked_limit) {
+                let flags = RowBuildFlags { pinned: OverrideStore.is_pinned(overrides, sc.uri_key), has_sel: ctx.context_sel.len() > 0 }
+                res_insert_ranked(mut typo_rows, row_from_script(sc, flags, typo_receipt(rk, 1100, tm)), ranked_limit)
+            }
+        }
+    }
+    for ql in quicklinks {
+        let tm = match_typo_osa1(ql.name_lower, q_low)
+        if tm.lexical_cb == 0 { continue }
+        let uk = "ql:${ql.keyword_lower}"
+        if !(hid && OverrideStore.is_hidden(overrides, uk)) {
+            let rk = pack_rank_key(2, 1050 + tm.lexical_cb, tm.lexical_cb, 0, 0)
+            if res_would_enter(typo_rows, rk, ranked_limit) {
+                res_insert_ranked(mut typo_rows, row_from_quicklink_rc(ql, OverrideStore.is_pinned(overrides, uk), typo_receipt(rk, 1050, tm)), ranked_limit)
+            }
+        }
+    }
+    typo_rows
+}
+
+/// Whether `OverrideStore.is_hidden` can say yes: a hidden key, a part turned off (its commands
+/// and result sources) or clipboard history off. A guess never brings back what search hides.
+@budget(max_heap_allocs: 0)
+priv fn typo_may_hide(o: OverrideStore) -> bool {
+    o.hidden.len() > 0 || parts_any(o.parts) || !o.clip_enabled
+}
+
+priv fn typo_receipt(rk: u64, prior: i64, tm: MatchReceipt) -> RankReceipt {
+    RankReceipt { rank_key: rk, stratum: 2, prior_cb: prior, lexical_cb: tm.lexical_cb, hl_mask64: tm.hl_mask64, class: tm.class }
+}
+
+priv fn typo_panes(mut typo_rows: Vec<DisplayRow>, panes: Vec<SettingsPane>, overrides: OverrideStore, q_low: str, ranked_limit: u64, platform: Platform) {
+    for p in panes {
+        if typo_may_hide(overrides) && OverrideStore.is_hidden(overrides, p.slug) { continue }
+        let tm = match_typo_osa1(p.title_lower, q_low)
+        if tm.lexical_cb > 0 {
+            let rk = pack_rank_key(2, 1120 + tm.lexical_cb, tm.lexical_cb, 0, 0)
+            if res_would_enter(typo_rows, rk, ranked_limit) {
+                res_insert_ranked(mut typo_rows, row_from_pane_rc(p, platform, OverrideStore.is_pinned(overrides, p.slug), typo_receipt(rk, 1120, tm)), ranked_limit)
+            }
+        }
+    }
+}

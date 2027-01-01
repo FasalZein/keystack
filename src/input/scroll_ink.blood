@@ -1,0 +1,333 @@
+/// A scroll view has two bounds. The inner one routes input and reveals the
+/// selection. Only ink can cross it, into the glass outside the viewport.
+namespace switchblade
+
+@derive(Copy)
+priv struct ScrollInk {
+    bounds: ui.Rect
+    above: f32
+    below: f32
+    overhang: f32
+    underhang: f32
+    strip: bool = false
+    /// Tall boxes on the page's own ground fade too. Not in Settings: its boxes lie on a picture that does not.
+    boxes: bool = false
+    /// A long fade behind something that stands over the list's top: nothing is
+    /// left at `gone`, all of it from `clear` down. Zero for the short ramp.
+    gone: f32 = 0.0
+    clear: f32 = 0.0
+    /// Text and pictures above this line are out of focus too.
+    blur: f32 = 0.0
+}
+
+/// How far a mark above `blur` is spread, in points; 0 keeps it sharp.
+@budget(max_heap_allocs: 0)
+priv fn ScrollInk.spread(e: ScrollInk, r: ui.Rect) -> f32 {
+    let mid = r.y + r.h * 0.5
+    if e.blur <= e.gone || mid >= e.blur { return 0.0 }
+    1.2 * clamp_unit((e.blur - mid) / (e.blur - e.gone))
+}
+
+/// A mark out of focus is itself eight times on two small circles, an eighth as
+/// strong each: no picture of the window is read back, and only the one or two
+/// rows above the field pay for it.
+priv const SCROLL_SPREAD: [(f32, f32); 8] = [(1.0, 0.3), (-0.3, 1.0), (-1.0, -0.3), (0.3, -1.0), (0.4, 0.4), (-0.4, 0.4), (-0.4, -0.4), (0.4, -0.4)]
+
+/// Ease in each edge as content arrives behind it. No timer or scroll target:
+/// the offset is the one used for the presented rows, including spring-back.
+@budget(max_heap_allocs: 0)
+priv fn scroll_ink(bounds: ui.Rect, y: f32, most: f32, head: f32, foot: f32) -> ScrollInk {
+    ScrollInk { bounds, above: clamp_unit(y / SCROLL_FRINGE), below: clamp_unit((most - y) / SCROLL_FRINGE), overhang: head, underhang: foot }
+}
+
+/// Only the list's own clips. Preserve narrower cell clips, stationary chrome
+/// and adjacent panes, even when they overlap the list on the screen.
+@budget(max_heap_allocs: 0)
+priv fn ScrollInk.owns(e: ScrollInk, c: ui.Rect) -> bool {
+    c.w > 0.0 && c.h > 0.0 && c.x >= e.bounds.x && c.right() <= e.bounds.right() &&
+        c.y >= e.bounds.y && c.bottom() <= e.bounds.bottom() &&
+        (e.above > 0.0 && c.y == e.bounds.y || e.below > 0.0 && c.bottom() == e.bounds.bottom())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ScrollInk.paint(e: ScrollInk, c: ui.Rect) -> simd<f32, 4> {
+    let up = if c.y == e.bounds.y { e.above * e.overhang } else { 0.0 }
+    let down = if c.bottom() == e.bounds.bottom() { e.below * e.underhang } else { 0.0 }
+    uh_rect4(ui.Rect.new(c.x, c.y - up, c.w, c.h + up + down))
+}
+
+/// A 20 pt transition, measured from the leading edge of the ink itself.
+/// A short mark needs a longer lead: even a hairline should reach zero
+/// before culling, rather than popping off the screen at half strength.
+@budget(max_heap_allocs: 0)
+priv fn scroll_ink_alpha(e: ScrollInk, r: ui.Rect) -> f32 {
+    if e.strip {
+        // Between a filter strip and the footer only six points are free.
+        // Finish the ramp inside that gap, including the icon's backing disc.
+        let head = e.above * clamp_unit((e.bounds.y + 10.0 - r.y) / 16.0)
+        let foot = e.below * clamp_unit((r.bottom() - e.bounds.bottom() + 10.0) / 16.0)
+        let t = 1.0 - std.num.max(head, foot)
+        return t * (1.0 + 0.15 * (1.0 - t))
+    }
+    let lead = std.num.max(4.0, 20.0 - r.h)
+    let foot = e.below * clamp_unit((r.bottom() - e.bounds.bottom() + lead) / 20.0)
+    if e.clear > e.gone {
+        let up = clamp_unit((r.y + r.h * 0.5 - e.gone) / (e.clear - e.gone))
+        return std.num.min(up * up, 1.0 - foot)
+    }
+    let head = e.above * clamp_unit((e.bounds.y + lead - r.y) / 20.0)
+    let t = 1.0 - std.num.max(head, foot)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Where the end of a tall box starts to go, before the edge, and in how many steps.
+priv const SCROLL_BOX_FADE: f32 = 17.0
+priv const SCROLL_BOX_STRIPS: u64 = 20
+
+/// Eight copies over each other come to `a` again: 1 - (1 - a)^(1/8).
+@budget(max_heap_allocs: 0)
+priv fn scroll_copy_alpha(a: f32) -> f32 { 1.0 - (1.0 - clamp_unit(a)).sqrt().sqrt().sqrt() }
+
+@budget(max_heap_allocs: 0)
+priv fn scroll_premul(v: simd<f16, 4>, k: f32) -> simd<f16, 4> {
+    let p = std.simd.f16x4.to_array(v)
+    uh_half4(p[0].to_f32() * k, p[1].to_f32() * k, p[2].to_f32() * k, p[3].to_f32() * k)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scroll_icon_ink(e: ScrollInk, mut icons: Vec<ui.IconRun>) {
+    for i: u64 in 0..icons.len() {
+        let ic = icons[i]
+        let c = uh_rect_from_simd(ic.clip)
+        if (ic.kind & ui.ICON_CLIP_INDEX) != 0 || !e.owns(c) { continue }
+        let a = scroll_ink_alpha(e, uh_rect_from_simd(ic.rect))
+        if a >= 1.0 { continue }
+        icons[i].clip = e.paint(c)
+        // Zero is the legacy native-icon sentinel for full opacity.
+        icons[i].rgba[3] = view_fade_a8(ic.rgba[3], a)
+    }
+}
+
+/// A box taller than a row (a table, a code block, a question, a card of Settings) keeps its far end: only the last points before the
+/// edge go, in strips of the same box that fade as a hairline there does. Returns how many quads it put in after `i`.
+@budget(max_heap_allocs: 0)
+priv fn scroll_box_ink(e: ScrollInk, i: u64, mut fb: ui.FrameBuffers) -> u64 {
+    let q = fb.quads[i]
+    let c = uh_rect_from_simd(q.clip)
+    let r = uh_rect_from_simd(q.rect)
+    let (top, end) = (std.num.max(c.y, r.y), std.num.min(c.bottom(), r.bottom()))
+    let head = if c.y == e.bounds.y && e.above > 0.0 && r.y < c.y { SCROLL_BOX_FADE } else { 0.0 }
+    let foot = if c.bottom() == e.bounds.bottom() && e.below > 0.0 && r.bottom() > c.bottom() { SCROLL_BOX_FADE } else { 0.0 }
+    if head + foot == 0.0 || head > 0.0 && foot > 0.0 && end - top <= head + foot { return 0 }
+    fb.quads[i].clip = uh_rect4(ui.Rect.new(c.x, top + head, c.w, std.num.max(end - top - head - foot, 0.0)))
+    let put: u64 = 0
+    for side: u64 in 0..2 {
+        if (if side == 0 { head } else { foot }) == 0.0 { continue }
+        // The ink outside the viewport goes as far as the words beside it do.
+        let out = std.num.min(if side == 0 { e.overhang } else { e.underhang }, 3.0)
+        for n: u64 in 0..SCROLL_BOX_STRIPS {
+            let h = (SCROLL_BOX_FADE + out) / SCROLL_BOX_STRIPS.to_f32()
+            let y = if side == 0 { top - out + n.to_f32() * h } else { end - SCROLL_BOX_FADE + n.to_f32() * h }
+            let strip = ui.Rect.new(c.x, y, c.w, h)
+            // It comes in with the part of the box that is past the edge.
+            let past = clamp_unit((if side == 0 { c.y - r.y } else { r.bottom() - c.bottom() }) / SCROLL_BOX_FADE)
+            let a = 1.0 - (1.0 - scroll_ink_alpha(e, strip)) * past
+            if a <= 0.0 { continue }
+            let s = std.simd.f16x4.to_array(q.shadow)
+            put += 1
+            let rim = if q.kind == ui.QUAD_GRADIENT { a } else { 1.0 }
+            quad_insert(mut fb, i + put, ui.QuadInst { clip: uh_rect4(strip), fill: scroll_premul(q.fill, a), second_ink: scroll_premul(q.second_ink, a), shadow: uh_half4(s[0].to_f32(), s[1].to_f32() * rim, s[2].to_f32(), s[3].to_f32() * a), ..q })
+        }
+    }
+    put
+}
+
+/// A picture of Settings (ks_moving_art.blood) ends in a clean edge inside its card: what is left of it under the
+/// header, or over the footer, has round corners of its own, its words fade like the rows beside it, and its last
+/// points go as a whole. Its ground is the one wide gradient that runs across instead of down.
+@budget(max_heap_allocs: 0)
+priv fn scroll_picture_ink(e: ScrollInk, radius: f32, mut fb: ui.FrameBuffers) {
+    if e.above > 0.0 { scroll_picture_edge(e, radius, true, mut fb) }
+    if e.below > 0.0 { scroll_picture_edge(e, radius, false, mut fb) }
+}
+
+/// One edge of the view: the upper one with `top`, else the lower one.
+@budget(max_heap_allocs: 0)
+priv fn scroll_picture_edge(e: ScrollInk, radius: f32, top: bool, mut fb: ui.FrameBuffers) {
+    let edge = if top { e.bounds.y } else { e.bounds.bottom() }
+    for i: u64 in 0..fb.quads.len() {
+        let q = fb.quads[i]
+        let c = uh_rect_from_simd(q.clip)
+        let r = uh_rect_from_simd(q.rect)
+        if q.kind != ui.QUAD_GRADIENT || (q.flags & (ui.QUAD_CLIP_INDEX | ui.QUAD_FROST)) != 0 || std.simd.f16x4.to_array(q.shadow)[0].to_f32() != 0.0
+            || (if top { c.y } else { c.bottom() }) != edge || r.x < c.x || r.right() > c.right() || r.y >= edge || r.bottom() <= edge { continue }
+        let left = if top { ui.Rect.new(r.x, edge, r.w, r.bottom() - edge) } else { r.with_h(edge - r.y) }
+        let past = r.h - left.h
+        // Nothing is left at one point, all of it from a corner's height on.
+        let k = clamp_unit((left.h - 1.0) / radius)
+        let round = std.num.min(std.num.min(radius, past), left.h * 0.5)
+        let own = std.simd.f16x4.to_array(q.radii)
+        let corner: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for n: u64 in 0..4 {
+            corner[n] = std.num.min(own[n].to_f32(), left.h * 0.5)
+            if (n < 2) == top { corner[n] = std.num.max(corner[n], round) }
+        }
+        fb.quads[i] = ui.QuadInst { rect: uh_rect4(left), fill: scroll_premul(q.fill, k), second_ink: scroll_premul(q.second_ink, k), ..q }.with_radii(corner[0], corner[1], corner[2], corner[3])
+        // The parts inside are cut by the picture's own clip: it takes the same corners.
+        for n: u64 in 0..fb.clips.len() {
+            let at = uh_rect_from_simd(fb.clips[n].rect)
+            let meets = if top { (at.y - edge).abs() < 0.6 && at.bottom() <= r.bottom() + 0.6 } else { (at.bottom() - edge).abs() < 0.6 && at.y >= r.y - 0.6 }
+            if (at.x - r.x).abs() < 0.6 && (at.w - r.w).abs() < 1.2 && meets { fb.clips[n].radii = std.simd.f32x4.from_array(corner) }
+        }
+        for n: u64 in (i + 1)..fb.quads.len() {
+            let p = fb.quads[n]
+            if (p.flags & ui.QUAD_OVERLAY) != 0 || !scroll_within(uh_rect_from_simd(p.rect), r) { continue }
+            if (p.flags & ui.QUAD_CLIP_INDEX) == 0 { fb.quads[n].clip = scroll_trim(p.clip, edge, top); continue }
+            let h = uh_rect_from_simd(p.rect).h
+            let a = if h > ROW_H { k } else { k * scroll_ink_alpha(e, uh_rect_from_simd(p.rect)) }
+            if a >= 1.0 { continue }
+            let s = std.simd.f16x4.to_array(p.shadow)
+            fb.quads[n].fill = scroll_premul(p.fill, a)
+            fb.quads[n].second_ink = scroll_premul(p.second_ink, a)
+            if p.kind == ui.QUAD_RECT { fb.quads[n].shadow = uh_half4(s[0].to_f32(), s[1].to_f32(), s[2].to_f32(), s[3].to_f32() * a) }
+        }
+        for n: u64 in 0..fb.runs.len() {
+            let t = uh_rect_from_simd(fb.runs[n].rect)
+            if (fb.runs[n].align & RUN_OV) != 0 || !scroll_within(t, r) { continue }
+            if (fb.runs[n].align & ui.RUN_CLIP_INDEX) == 0 {
+                // These faded with the rows already, but only the rows' words may stand past the edge.
+                fb.runs[n].clip = scroll_trim(fb.runs[n].clip, edge, top)
+                continue
+            }
+            fb.runs[n].rgba[3] = (fb.runs[n].rgba[3].to_f32() * k * scroll_ink_alpha(e, t) + 0.5).to_u8()
+        }
+        for n: u64 in 0..fb.images.len() {
+            let t = uh_rect_from_simd(fb.images[n].rect)
+            if (fb.images[n].flags & ui.QUAD_OVERLAY) != 0 || !scroll_within(t, r) { continue }
+            if (fb.images[n].flags & ui.IMAGE_CLIP_INDEX) == 0 { fb.images[n].clip = scroll_trim(fb.images[n].clip, edge, top); continue }
+            fb.images[n].tint = scroll_premul(fb.images[n].tint, k * scroll_ink_alpha(e, t))
+        }
+        for n: u64 in 0..fb.icons.len() {
+            let t = uh_rect_from_simd(fb.icons[n].rect)
+            if (fb.icons[n].kind & ICON_OVERLAY) != 0 || !scroll_within(t, r) { continue }
+            if (fb.icons[n].kind & ui.ICON_CLIP_INDEX) == 0 { fb.icons[n].clip = scroll_trim(fb.icons[n].clip, edge, top); continue }
+            fb.icons[n].rgba[3] = view_fade_a8(fb.icons[n].rgba[3], k * scroll_ink_alpha(e, t))
+        }
+    }
+}
+
+/// A clip that ends at `edge` and not past it: above it with `top`, else below it.
+@budget(max_heap_allocs: 0)
+priv fn scroll_trim(clip: simd<f32, 4>, edge: f32, top: bool) -> simd<f32, 4> {
+    let c = uh_rect_from_simd(clip)
+    if c.h <= 0.0 || (if top { c.y >= edge } else { c.bottom() <= edge }) { return clip }
+    uh_rect4(if top { ui.Rect.new(c.x, edge, c.w, std.num.max(c.bottom() - edge, 0.0)) } else { c.with_h(std.num.max(edge - c.y, 0.0)) })
+}
+
+/// The middle of `r` lies in `box`.
+@budget(max_heap_allocs: 0)
+priv fn scroll_within(r: ui.Rect, box: ui.Rect) -> bool { box.contains(r.x + r.w * 0.5, r.y + r.h * 0.5) }
+
+/// No edge geometry. The existing glyph feather removes the last few pixels
+/// of a line, while its alpha moves with nearby icons, plates and toggles.
+@budget(max_heap_allocs: 0)
+priv fn scroll_frame_ink(e: ScrollInk, mut fb: ui.FrameBuffers) {
+    let runs = fb.runs.len()
+    for i: u64 in 0..runs {
+        let run = fb.runs[i]
+        let c = uh_rect_from_simd(run.clip)
+        if (run.align & ui.RUN_CLIP_INDEX) != 0 || run.fade_y != 0.0 || !e.owns(c) { continue }
+        let r = uh_rect_from_simd(run.rect)
+        let a = scroll_ink_alpha(e, r)
+        if a >= 1.0 { continue }
+        fb.runs[i].rgba[3] = (run.rgba[3].to_f32() * a + 0.5).to_u8()
+        // A fully hidden line needs no underdraw or extra GPU clip.
+        if fb.runs[i].rgba[3] == 0 { continue }
+        let d = e.spread(r)
+        if d > 0.0 {
+            fb.runs[i].rgba[3] = (scroll_copy_alpha(fb.runs[i].rgba[3].to_f32() / 255.0) * 255.0 + 0.5).to_u8()
+            let base = fb.runs[i]
+            for n: u64 in 0..8 {
+                let copy = base
+                copy.rect = uh_rect4(r.offset(SCROLL_SPREAD[n].0 * d, SCROLL_SPREAD[n].1 * d))
+                if n == 0 { fb.runs[i] = copy } else { fb.runs.push(copy) }
+            }
+            continue
+        }
+        fb.runs[i].clip = e.paint(c)
+        let spill = if r.y < e.bounds.y + 4.0 { e.overhang } else { e.underhang }
+        fb.runs[i].fade_y = std.num.min(spill + 10.0, spill + 4.0 + (1.0 - a) * 20.0)
+    }
+    let images = fb.images.len()
+    for i: u64 in 0..images {
+        let im = fb.images[i]
+        let c = uh_rect_from_simd(im.clip)
+        if (im.flags & ui.IMAGE_CLIP_INDEX) != 0 || !e.owns(c) { continue }
+        let a = scroll_ink_alpha(e, uh_rect_from_simd(im.rect))
+        if a >= 1.0 { continue }
+        fb.images[i].clip = e.paint(c)
+        fb.images[i].tint = scroll_premul(im.tint, a)
+        let d = e.spread(uh_rect_from_simd(im.rect))
+        if d > 0.0 {
+            fb.images[i].tint = scroll_premul(im.tint, scroll_copy_alpha(a))
+            let base = fb.images[i]
+            for n: u64 in 0..8 {
+                let copy = base
+                copy.rect = uh_rect4(uh_rect_from_simd(im.rect).offset(SCROLL_SPREAD[n].0 * d, SCROLL_SPREAD[n].1 * d))
+                if n == 0 { fb.images[i] = copy } else { fb.images.push(copy) }
+            }
+        }
+    }
+    let next: u64 = 0
+    while next < fb.quads.len() {
+        let i = next
+        next += 1
+        let q = fb.quads[i]
+        let c = uh_rect_from_simd(q.clip)
+        if (q.flags & ui.QUAD_CLIP_INDEX) != 0 || !e.owns(c) { continue }
+        let r = uh_rect_from_simd(q.rect)
+        let a = scroll_ink_alpha(e, r)
+        if a >= 1.0 { continue }
+        if r.h > ROW_H + SCROLL_FRINGE {
+            // A card of Settings too: between its ends it keeps its fill, also when it is longer than the page.
+            let card = q.kind == ui.QUAD_GRADIENT && std.simd.f16x4.to_array(q.shadow)[0].to_f32() == 1.0
+            if card || q.kind == ui.QUAD_RECT && e.boxes { next += scroll_box_ink(e, i, mut fb) }
+            continue
+        }
+        // Glass discs carry a separate specular pass. Fading just their
+        // premultiplied colors leaves the sheen behind at zero opacity.
+        if q.kind == ui.QUAD_GLASS || q.kind == ui.QUAD_GLASS_PILL {
+            let b = std.simd.f16x4.to_array(q.border)
+            let s = std.simd.f16x4.to_array(q.shadow)
+            fb.quads[i].border = uh_half4(b[0].to_f32(), b[1].to_f32(), b[2].to_f32() * a, b[3].to_f32() * a)
+            fb.quads[i].shadow = uh_half4(s[0].to_f32() * a, s[1].to_f32() * a, s[2].to_f32() * a, s[3].to_f32())
+        }
+        // A plain quad's shadow goes with it: a capsule's would stay behind as a smudge.
+        if q.kind == ui.QUAD_RECT {
+            let s = std.simd.f16x4.to_array(q.shadow)
+            fb.quads[i].shadow = uh_half4(s[0].to_f32(), s[1].to_f32(), s[2].to_f32(), s[3].to_f32() * a)
+        }
+        fb.quads[i].clip = e.paint(c)
+        fb.quads[i].fill = scroll_premul(q.fill, a)
+        fb.quads[i].second_ink = scroll_premul(q.second_ink, a)
+    }
+}
+
+/// Apply to the list before its own scrollbar and stationary overlay controls.
+@budget(max_heap_allocs: 0)
+priv fn view_scroll_ink(mut vs: LauncherViewState, bounds: ui.Rect, y: f32, most: f32) {
+    view_edge_ink(mut vs, bounds, y, most, false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn view_edge_ink(mut vs: LauncherViewState, bounds: ui.Rect, y: f32, most: f32, strip: bool) {
+    if most <= 0.0 || vs.more_contrast { return () }
+    // At either edge a mark 16 pt past the hit bounds is fully transparent
+    // (20 pt ramp less the 4 pt lead). Don't crop its plate or glyph sooner.
+    let spill = if strip { 6.0f32 } else { 16.0f32 }
+    let ink = scroll_ink(bounds, y, most, spill, spill)
+    ink.strip = strip
+    ink.boxes = !strip
+    scroll_frame_ink(ink, mut vs.buffers)
+    scroll_icon_ink(ink, mut vs.icons)
+}

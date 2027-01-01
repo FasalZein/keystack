@@ -1,0 +1,318 @@
+/// The unlock lifecycle of an encrypted clipboard history.
+/// The key read runs off the drawing thread; its answer comes back with the ticket of the
+/// request, so an answer to an older request (switched off meanwhile, quit, second start) is dropped.
+/// Every write of the history asks `clip_unlock_allows_write`; every step goes through `clip_unlock_step`.
+namespace switchblade
+
+pub enum ClipUnlock {
+    /// Encrypted history on disk, no key asked for yet.
+    Locked
+    /// The key read for `ticket` runs; copies stay in memory, nothing is saved over the file.
+    Unlocking { ticket: u64 }
+    /// The history is readable and writable.
+    Open
+    /// The key read or the decryption failed; the file is left untouched.
+    Failed { reason: str }
+    /// The file in place is older than the last saved history (`older`) or plain under encryption;
+    /// nothing is read into the view or saved until the person chooses (clip_doubt.blood).
+    Doubt { older: bool, file_gen: u64 }
+}
+
+pub enum ClipUnlockEvent {
+    /// A key read was started with this ticket.
+    Begin { ticket: u64 }
+    /// The worker answered the request with `ticket`; `reason` is "" on success.
+    Answer { ticket: u64, reason: str }
+    /// Switched off or quitting: any answer still on its way is dropped.
+    Cancel
+    /// No key needed (plain file or no file).
+    Plain
+    /// The read found an older or a plain file in place: for `ticket`, or for a read without a worker (Locked).
+    Found { ticket: u64, older: bool, file_gen: u64 }
+    /// A start found a clipboard.tsv that cannot be read, and nothing may be saved beside it (clip_beside.blood).
+    Unread { reason: str }
+}
+
+/// Applies `event`; returns false when the event was dropped (stale or out of order).
+priv fn clip_unlock_step(mut u: ClipUnlock, event: ClipUnlockEvent) -> bool {
+    match event {
+        .Begin { ticket } => {
+            if u is .Open { return false }
+            if u is .Unlocking { ticket: t } && t >= ticket { return false }
+            u = .Unlocking { ticket }
+            true
+        }
+        .Answer { ticket, reason } => {
+            let .Unlocking { ticket: t } = u else { return false }
+            if t != ticket { return false }
+            u = if reason.len() == 0 { .Open } else { .Failed { reason: reason.clone() } }
+            true
+        }
+        .Cancel => {
+            u = .Locked
+            true
+        }
+        .Unread { reason } => {
+            if !(u is .Open) { return false }
+            u = .Failed { reason: reason.clone() }
+            true
+        }
+        .Plain => {
+            if u is .Unlocking { .. } { return false }
+            u = .Open
+            true
+        }
+        .Found { ticket, older, file_gen } => {
+            let fits = match u {
+                .Locked => true
+                .Unlocking { ticket: t } => t == ticket
+                _ => false
+            }
+            if !fits { return false }
+            u = .Doubt { older, file_gen }
+            true
+        }
+    }
+}
+
+priv const CLIP_DOUBT_OLDER_TEXT: str = "This clipboard history is older than the last saved one. Open Clipboard History to choose."
+priv const CLIP_DOUBT_PLAIN_TEXT: str = "An unencrypted clipboard history is in place of the encrypted one. Open Clipboard History to choose."
+
+/// A history read that found an older or a plain file in place: nothing shown, nothing written.
+priv fn clip_doubt_history(older: bool, file_gen: u64) -> ClipboardHistory {
+    let h = clip_locked_history(if older { CLIP_DOUBT_OLDER_TEXT } else { CLIP_DOUBT_PLAIN_TEXT })
+    h.encrypted_on_disk = older
+    h.unlock = .Locked
+    let _ = clip_unlock_step(mut h.unlock, .Found { ticket: 0, older, file_gen })
+    h
+}
+
+/// Only an open history may be written to disk, swept, pruned, edited, imported or switched.
+priv fn clip_unlock_allows_write(u: ClipUnlock) -> bool {
+    u is .Open
+}
+
+priv fn clip_unlock_waiting(u: ClipUnlock) -> bool {
+    u is .Unlocking { .. }
+}
+
+/// While the saved history is not open (unlocking, failed, or waiting for the choice), copies and
+/// pictures are held in memory and joined when it opens.
+priv fn clip_unlock_holds_copies(u: ClipUnlock) -> bool {
+    u is .Unlocking { .. } | .Failed { .. } | .Doubt { .. }
+}
+
+/// Try Again in the actions menu: asks for the key once more after a failed unlock.
+priv fn clip_unlock_retry(mut st: LauncherState) -> bool {
+    if !(st.clipboard.unlock is .Failed { .. }) { return false }
+    if !clip_unlock_begin(mut st.clipboard) { return false }
+    st.dirty = true
+    true
+}
+
+priv const CLIP_UNLOCKING_TEXT: str = "Unlocking clipboard history…"
+
+/// Joins the copies kept in memory while unlocking into the history that was read, oldest first.
+priv fn clip_unlock_join(mut loaded: ClipboardHistory, pending: ClipboardHistory) {
+    let n = pending.items.len()
+    for k in 0..n {
+        let e = pending.items[n - 1 - k]
+        if e.kind is .Image {
+            if !clip_record_image(mut loaded, e.image_path, e.img_w, e.img_h, e.image_bytes, e.copied_at_s) { continue }
+        } else {
+            if !clip_record_text(mut loaded, e.text, e.copied_at_s) { continue }
+        }
+        // Recorded while recording was on; keep the pin and the time limit it was copied with.
+        loaded.items[0].pinned = loaded.items[0].pinned || e.pinned
+        // A whole list may wait here, held since the file was sealed by another copy.
+        if loaded.items[0].name.is_empty() { loaded.items[0].name = e.name.clone() }
+        clip_beside_fill(mut loaded.items[0], e)
+        if e.temporary && e.expires_s > 0 {
+            loaded.items[0].temporary = true
+            loaded.items[0].expires_s = e.expires_s
+        }
+    }
+}
+
+priv const CLIP_UNLOCK_READ_FAILED: str = "Couldn’t read clipboard history. The file was left untouched."
+priv const CLIP_UNLOCK_RETRY_TEXT: str = "Open Clipboard History again to try again."
+
+/// The answer of one key read, carried from the worker back into the loop.
+pub struct ClipUnlockAnswer {
+    pub ticket: u64
+    pub history: ClipboardHistory
+    pub key: Vec<u8>
+    pub note: str
+    pub encrypt: bool
+}
+
+/// Asks for a new key read: the only place that hands out tickets.
+priv fn clip_unlock_begin(mut h: ClipboardHistory) -> bool {
+    let ticket = h.unlock_ticket + 1
+    if !clip_unlock_step(mut h.unlock, .Begin { ticket }) { return false }
+    h.unlock_ticket = ticket
+    true
+}
+
+/// True when opening the history may need the key; then the read waits for the worker.
+priv fn clip_boot_needs_key(home: str, overrides: OverrideStore) -> bool needs { std.sys.Fs } {
+    if home.len() == 0 { return false }
+    // An interrupted migration or files that do not match the setting are finished at start as
+    // before (they write files and settings); only a plain read of a settled store goes to the worker.
+    if !(clip_migrate_marker_read(home) is ClipMigrateIntent.None) { return false }
+    if !(clip_disk_matches(home, overrides.clip_encrypt) is .Ok(true)) { return false }
+    if overrides.clip_encrypt { return true }
+    clip_file_is_encrypted(host_data_path(home, "clipboard.tsv")) is .Ok(.Some(true))
+}
+
+/// Start: a history that needs the key starts unlocking and is read by the worker; a plain one is read here.
+priv fn clip_boot_start(home: str, mut overrides: OverrideStore) -> (ClipboardHistory, Vec<u8>, str) needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    clip_aside_recover(home)
+    if !clip_boot_needs_key(home, overrides) {
+        let (h, k, note) = clip_boot_load_and_recover(home, mut overrides)
+        clip_beside_start(home, overrides.clip_encrypt, mut h)
+        // A plain file in place: copies made before the choice are held in memory; the state keeps writes away.
+        if h.unlock is .Doubt { .. } { h.read_failed = false }
+        return (h, k, note)
+    }
+    let h = ClipboardHistory.new()
+    h.unlock = .Locked
+    let _ = clip_unlock_begin(mut h)
+    (h, [], "")
+}
+
+/// The worker's part: the key read and the decryption, off the drawing thread. It reads only.
+priv fn clip_unlock_read(home: str, overrides: OverrideStore, ticket: u64) -> ClipUnlockAnswer needs { KeyStore, crypto.Crypto, std.sys.Fs } {
+    let (history, key) = load_clipboard_history_with_key(home, overrides.clip_encrypt)
+    ClipUnlockAnswer { ticket, history, key, note: "", encrypt: overrides.clip_encrypt }
+}
+
+/// Applies the worker's answer in the loop. False when it answers an older request (its key is wiped).
+/// Failed: the file stays as it is, the copies made meanwhile stay in memory and the view says why.
+priv fn clip_unlock_apply(mut st: LauncherState, move answer: ClipUnlockAnswer) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Fs, std.sys.Clock } {
+    let a = answer
+    if a.history.unlock is .Doubt { older, file_gen } {
+        std.crypto.Wipe.wipe_in_place(mut a.key)
+        if !clip_unlock_step(mut st.clipboard.unlock, .Found { ticket: a.ticket, older, file_gen }) { return false }
+        // Copies made meanwhile stay recorded in memory; the state (not Open) keeps every write away.
+        st.clipboard.locked_reason = a.history.locked_reason.clone()
+        st.clipboard.doubt_hidden = false
+        return true
+    }
+    let reason = if a.history.locked_reason.len() > 0 { a.history.locked_reason.clone() } else if a.history.read_failed { CLIP_UNLOCK_READ_FAILED } else { "" }
+    if !clip_unlock_step(mut st.clipboard.unlock, .Answer { ticket: a.ticket, reason: reason.clone() }) {
+        std.crypto.Wipe.wipe_in_place(mut a.key)
+        return false
+    }
+    if reason.len() > 0 {
+        std.crypto.Wipe.wipe_in_place(mut a.key)
+        st.clipboard.locked_reason = reason
+        st.clipboard.read_failed = true
+        return true
+    }
+    // The worker never writes overrides.tsv: a setting changed meanwhile must survive.
+    let settled = st.overrides.clip_encrypt == a.encrypt
+    if !settled {
+        st.overrides.clip_encrypt = a.encrypt
+        settled = try_save_override_store(st.home, mut st.overrides)
+        // The worker emptied the icon folder when it finished the switch; a link copied meanwhile may have put one back.
+        if a.encrypt { clip_purge_site_icons(st.home) }
+    }
+    if settled && !(clip_migrate_marker_read(st.home) is ClipMigrateIntent.None) { clip_migrate_marker_clear(st.home) }
+    let loaded = a.history
+    clip_beside_start(st.home, a.encrypt, mut loaded)
+    loaded.recording = st.clipboard.recording
+    loaded.capture = st.clipboard.capture
+    loaded.retention = st.clipboard.retention
+    loaded.max_items = st.clipboard.max_items
+    loaded.max_bytes = st.clipboard.max_bytes
+    loaded.enter_action = st.clipboard.enter_action
+    loaded.unlock = .Open
+    loaded.unlock_ticket = st.clipboard.unlock_ticket
+    loaded.unlock_view_open = st.clipboard.unlock_view_open
+    let keep_sel = app_selected_clip_id(st)
+    let pending = std.mem.replace(mut st.clipboard, loaded)
+    clip_unlock_join(mut st.clipboard, pending)
+    // The copies made meanwhile keep their numbers: a menu or an Undo offer may name them.
+    clip_keep_ids(mut st.clipboard, pending)
+    if st.rt.clip_enc_key.len() > 0 { std.crypto.Wipe.wipe_in_place(mut st.rt.clip_enc_key) }
+    st.rt.clip_enc_key = a.key
+    // Pictures copied meanwhile were held in memory; only now can they be stored encrypted.
+    for e in pending.items {
+        if !(e.kind is .Image) { continue }
+        if clip_encrypt_active(st) { let _ = app_clip_persist_captured_image(st, e.image_path) } else { clip_unlock_store_plain(e.image_path) }
+    }
+    if pending.items.len() > 0 || st.clipboard.beside_joined.len() > 0 { let _ = app_save_clipboard(mut st) }
+    clip_rows_replaced(mut st, keep_sel)
+    true
+}
+
+/// A picture held in memory, written plain when the history that opened is not encrypted.
+priv fn clip_unlock_store_plain(path: str) needs { Store, KeyStore } {
+    if KeyStore.blob_get(path) is .Some(bytes) { let _ = Store.write_private_bytes(path, bytes.view_of()) }
+    KeyStore.blob_remove(path)
+}
+
+/// Switching the Clipboard part back on reads the history at once; a history in doubt keeps
+/// recording allowed as at a start: the state keeps every write away until the choice.
+/// Returns the recovery note and leaves the key in st.rt.
+priv fn clip_part_reload(mut st: LauncherState) -> str needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    clip_aside_recover(st.home)
+    let (history, key, note) = clip_boot_load_and_recover(st.home, mut st.overrides)
+    clip_beside_start(st.home, st.overrides.clip_encrypt, mut history)
+    if history.unlock is .Doubt { .. } { history.read_failed = false }
+    if st.rt.clip_enc_key.len() > 0 { std.crypto.Wipe.wipe_in_place(mut st.rt.clip_enc_key) }
+    st.rt.clip_enc_key = key
+    clip_keep_ids(mut history, st.clipboard)
+    st.clipboard = history
+    note
+}
+
+/// Opening the Clipboard view again after a failed unlock asks for the key once more.
+priv fn clip_unlock_view_step(mut st: LauncherState) {
+    let open = st.mode is ViewMode.Clipboard && st.visible
+    let opened = open && !st.clipboard.unlock_view_open
+    st.clipboard.unlock_view_open = open
+    // Opening the view again shows the question about an older or plain file once more.
+    if opened && st.clipboard.unlock is .Doubt { .. } && st.clipboard.doubt_hidden {
+        st.clipboard.doubt_hidden = false
+        st.dirty = true
+    }
+    if opened && st.clipboard.unlock is .Failed { .. } {
+        if clip_unlock_begin(mut st.clipboard) { st.dirty = true }
+    }
+}
+
+/// Frame job: runs the key read off the drawing thread; the loop keeps drawing until the answer is in.
+priv fn app_clip_unlock_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { ClipSecretDisk, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    clip_beside_frame(mut st)
+    clip_unlock_view_step(mut st)
+    clip_held_ask(mut st, host, std.sys.Clock.now())
+    clip_saved_refresh(mut st, std.sys.Clock.now())
+    let .Unlocking { ticket } = st.clipboard.unlock else { return () }
+    let home = st.home.clone()
+    let ov = st.overrides.clone()
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let job = fork {
+            let a = provide { std.sys.SystemFs, KeyStore.Worker } { clip_unlock_read(home, ov, ticket) }
+            done.notify_all()
+            a
+        }
+        join_pumping(move job, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    match result {
+        .Ok(a) => { let _ = clip_unlock_apply(mut st, move a) }
+        .Err(_) => { let _ = clip_unlock_step(mut st.clipboard.unlock, .Answer { ticket, reason: CLIP_UNLOCK_READ_FAILED }) }
+    }
+    st.dirty = true
+}
+
+/// The dev reload loop (dev/hot_abi.blood) runs the same unlock job; it provides ClipSecretDisk at its own root, as main.blood does.
+pub fn app_dev_clip_unlock_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { ClipSecretDisk, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if screen_off(st.overrides.parts, .Clipboard) || !st.is_live() { return () }
+    app_clip_unlock_frame(host, mut st, mut vs, mut events, mut clip)
+}

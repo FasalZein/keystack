@@ -1,0 +1,339 @@
+/// Turns of guests without rights on the worker beside the loop (plugin_turn.blood).
+namespace switchblade
+
+/// One approved package "srv" with `n` search commands in the catalog, and a visible Root.
+priv fn ptn_setup(mut st: LauncherState, tmp: str, wasm: Vec<u8>, n: u64)
+    needs { Extensions, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    let _ = pa_approve(mut st, tmp, "srv", plugin.Grants {}, wasm.view_of())?
+    let first = st.catalog.exts.items[0].clone()
+    let items: Vec<ExtCmd> = []
+    for i in 0..n {
+        let c = first.clone()
+        c.uri_key = "ext:srv/q$i"
+        c.exec = .Wasm { command: "q$i", inline: true, no_view: false }
+        items.push(move c)
+    }
+    st.catalog.exts.items = move items
+    st.visible = true
+}
+
+priv fn ptn_answered(st: LauncherState, q: str) -> u64 {
+    let n: u64 = 0
+    for p in st.live.plugin_root.inline_providers { if !p.trapped && p.last_query == q && p.items.len() > 0 { n += 1 } }
+    n
+}
+
+/// The query comes due now; the tick hands it out or runs it.
+priv fn ptn_ask(mut st: LauncherState, host: HostHandle, q: str) needs { AppServices, std.sys.Clock } {
+    st.query = q.clone()
+    st.live.plugin_root.inline_pending_query = q.clone()
+    st.live.plugin_root.inline_due_ns = 1
+    app_plugin_root_tick(mut st, host, std.sys.Clock.now())
+}
+
+/// Waits until every turn that is out has answered, without landing one.
+priv fn ptn_arrive(st: LauncherState) -> bool needs { PluginTurns, std.sys.Clock } {
+    for _ in 0..5000 {
+        if PluginTurns.arrived() == st.live.plugin_root.turns_out { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+priv fn ptn_land(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    assert ptn_arrive(st)
+    app_plugin_turns_land(mut st, host, std.sys.Clock.now())
+}
+
+priv fn ptn_one(title: str) -> Vec<u8> {
+    let it = plugin.item("r1", title)
+    it.actions = [plugin.Action { id: "go", title: "Go" }]
+    pur_seq_wasm([plugin.inline([it])])
+}
+
+/// A guest that asks to close the panel on every event.
+priv fn ptn_closing() -> Vec<u8> {
+    let data: Vec<u8> = [0, 0, 0, 0]
+    let update: Vec<u8> = []
+    ptt_push_call(mut update, mut data, .ShellClosePanel)
+    ptt_push_i32(mut update, 1)
+    let view: Vec<u8> = []
+    let (p, l) = ptt_append_data(mut data, plugin.encode_view(plugin.inline([plugin.item("r1", "Server one")])))
+    ptt_push_write(mut view, p, l)
+    ptt_push_i32(mut view, 0)
+    ptt_build_wasm([0x42, 0x01], update, view, data)
+}
+
+priv fn ptn_looping() -> Vec<u8> { ptt_build_wasm([0x42, 0x01], [0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x01], [0x41, 0x00], []) }
+
+/// Stands in for the file index walk, which joins the same way.
+priv fn ptn_long_job(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            std.sys.Clock.sleep(std.time.millis(600))
+            done.notify_all()
+            7u64
+        }
+        join_pumping_reader(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    assert joined is .Ok(value) && value == 7
+}
+
+test "a query goes to the worker, and a newer one goes out after it" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-query")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let st = test_launcher(.Root, false)
+            ptn_setup(mut st, tmp, ptn_one("Server one"), 1)?
+            ptn_ask(mut st, host, "z")
+            ptn_land(mut st, host)
+            assert ptn_answered(st, "z") == 1
+            let n0 = ptt_log_count(st.live.plugin_root.inline_providers[0].inst)
+            ptn_ask(mut st, host, "zz")
+            // The guest is out: this thread holds none, and looks again soon.
+            assert st.live.plugin_root.inline_providers[0].inst is .None && st.live.plugin_root.turns_out == 1
+            assert (app_plugin_next_wait_ms(st, std.sys.Clock.now()) ?? 9999) <= PLUGIN_TURN_POLL_MS
+            ptn_ask(mut st, host, "zzz")
+            ptn_ask(mut st, host, "zzzz")
+            assert st.live.plugin_root.turns_out == 1
+            ptn_land(mut st, host)
+            // The newest one is out already, in the same tick.
+            assert st.live.plugin_root.turns_out == 1 && ptn_answered(st, "zzzz") == 0
+            ptn_land(mut st, host)
+            let p = st.live.plugin_root.inline_providers[0]
+            assert ptn_answered(st, "zzzz") == 1 && !plugin_turn_out(p.turn) && st.live.plugin_root.turns_out == 0
+            assert ptt_log_count(p.inst) == n0 + 2
+            assert st.rows.any(|r: DisplayRow| -> bool { r.plugin_uri == "ext:srv/q0" })
+        }
+    } }
+}
+
+test "search rows come while another frame job pumps, also behind a widget that loops" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-job")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        let clip: [u8] = std.slice.new<u8>(256, 0)
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let vs = LauncherViewState.new()
+            let st = test_launcher(.Root, false)
+            let slow = ptt_build_wasm([0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x01], [0x41, 0x01], [0x41, 0x00], [])
+            let wid = pa_approve(mut st, tmp, "wid", plugin.Grants {}, slow.view_of())?
+            wid.widgets = [ExtWidgetSpec { name: "top", title: "Top" }]
+            let .Some(shown) = ext_approval_review(st.home, wid) else { assert false; return }
+            provide { Store.Live } { assert ext_approval_approve(st.home, wid, shown) }
+            ptn_setup(mut st, tmp, ptn_one("Server one"), 1)?
+            st.catalog.exts.packs.push(wid.clone())
+            ptn_ask(mut st, host, "z")
+            ptn_land(mut st, host)
+            app_plugin_refresh_widgets(mut st, host, now_epoch_s(), std.sys.Clock.now())
+            assert st.live.plugin_root.turns_out == 1 && plugin_turn_out(st.live.plugin_root.plugin_widgets[0].turn)
+            st.query = "zz"
+            st.live.plugin_root.inline_pending_query = "zz"
+            st.live.plugin_root.inline_due_ns = std.sys.Clock.now() + 1_000_000
+            ptn_long_job(host, mut st, mut vs, mut events, mut clip)
+            assert ptn_answered(st, "zz") == 1
+            assert st.live.plugin_root.plugin_widgets[0].trapped && st.live.plugin_root.turns_out == 0
+        }
+    } }
+}
+
+test "a looping search provider traps on the worker and shows nothing" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-loop")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let st = test_launcher(.Root, false)
+            ptn_setup(mut st, tmp, ptn_looping(), 1)?
+            ptn_ask(mut st, host, "zz")
+            assert st.live.plugin_root.turns_out == 1
+            ptn_land(mut st, host)
+            let p = st.live.plugin_root.inline_providers[0]
+            assert p.trapped && p.inst is .None && p.items.is_empty() && !plugin_turn_out(p.turn)
+        }
+    } }
+}
+
+test "an answer after a revoke, a switch-off, a removal, a hide, an update or Quit is not shown" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-late")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            for case in 0..6 {
+                let st = test_launcher(.Root, false)
+                ptn_setup(mut st, tmp, ptn_one("Server one"), 1)?
+                ptn_ask(mut st, host, "z")
+                ptn_land(mut st, host)
+                assert ptn_answered(st, "z") == 1
+                ptn_ask(mut st, host, "zz")
+                let id = st.live.plugin_root.inline_providers[0].instance_id
+                assert st.live.plugin_root.turns_out == 1 && ptn_arrive(st)
+                if case == 0 { provide { Store.Live } { assert app_extension_revoke(mut st, host, "srv") } }
+                if case == 1 { let _ = OverrideStore.set_ext_on(mut st.overrides, "ext:srv/q0", false) }
+                if case == 2 { app_extension_deactivate(mut st, host, "srv") }
+                if case == 3 { app_plugin_root_on_hide(mut st, host) }
+                if case == 4 { st.catalog.exts.packs[0].version = "2.0.0" }
+                if case == 5 { st.should_quit = true }
+                app_plugin_turns_land(mut st, host, std.sys.Clock.now())
+                assert ptn_answered(st, "zz") == 0 && st.live.plugin_root.turns_out == 0
+                assert plugin_copy_find(st, id) is .None
+                for p in st.live.plugin_root.inline_providers { assert p.items.is_empty() && p.inst is .None && !plugin_turn_out(p.turn) }
+            }
+        }
+    } }
+}
+
+test "Return on a row whose guest is out reaches it once, and only while the row is the chosen one" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-key")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            // 0: the row stays chosen. 1: another row is chosen. 2: other text is typed. 3: another screen. 4: hidden.
+            for case in 0..5 {
+                let st = test_launcher(.Root, false)
+                ptn_setup(mut st, tmp, ptn_one("Server one"), 2)?
+                ptn_ask(mut st, host, "zz")
+                ptn_land(mut st, host)
+                assert ptn_answered(st, "zz") == 2
+                let mine: u64 = 0
+                let other: u64 = 0
+                for i in 0..st.rows.len() {
+                    if st.rows[i].plugin_uri == "ext:srv/q0" { mine = i }
+                    if st.rows[i].plugin_uri == "ext:srv/q1" { other = i }
+                }
+                assert mine != other
+                st.selected = mine
+                let n0 = ptt_log_count(st.live.plugin_root.inline_providers[0].inst)
+                ptn_ask(mut st, host, "zz")
+                app_plugin_inline_activate(mut st, host, "ext:srv/q0", "r1", std.sys.Clock.now())
+                app_plugin_inline_activate(mut st, host, "ext:srv/q0", "r1", std.sys.Clock.now())
+                if case == 1 { st.selected = other }
+                if case == 2 { st.query = "zzz" }
+                if case == 3 { st.mode = .Notes }
+                if case == 4 { st.visible = false }
+                ptn_land(mut st, host)
+                let seen = ptt_log_count(st.live.plugin_root.inline_providers[0].inst) - n0
+                assert seen == (if case == 0 { 2 } else { 1 })
+            }
+        }
+    } }
+}
+
+test "a search guest closes the panel only while Root still shows its query" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-close")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            for case in 0..3 {
+                let st = test_launcher(.Root, false)
+                ptn_setup(mut st, tmp, ptn_closing(), 1)?
+                ptn_ask(mut st, host, "zz")
+                assert st.live.plugin_root.turns_out == 1
+                if case == 1 { st.mode = .Notes }
+                if case == 2 { st.query = "other" }
+                ptn_land(mut st, host)
+                assert st.visible == (case != 0)
+            }
+        }
+    } }
+}
+
+test "a widget without rights refreshes through the worker, and nothing starts after a revoke" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-widget")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let wasm = pur_seq_wasm([.Widget(plugin.WidgetCard { title: "Top", value: "Story 1" })])
+            // 0: shown. 1: approval gone from disk before the start. 2: taken back during the turn.
+            for case in 0..3 {
+                let st = test_launcher(.Root, false)
+                let _ = pa_approve(mut st, tmp, "wid", plugin.Grants {}, wasm.view_of())?
+                st.catalog.exts.packs[0].widgets = [ExtWidgetSpec { name: "top", title: "Top" }]
+                let .Some(shown) = ext_approval_review(st.home, st.catalog.exts.packs[0]) else { assert false; return }
+                provide { Store.Live } { assert ext_approval_approve(st.home, st.catalog.exts.packs[0], shown) }
+                st.visible = true
+                if case == 1 { provide { Store.Live } { assert ext_approval_revoke(st.home, "wid") } }
+                app_plugin_refresh_widgets(mut st, host, now_epoch_s(), std.sys.Clock.now())
+                assert st.live.plugin_root.turns_out == (if case == 1 { 0 } else { 1 })
+                assert ptn_arrive(st)
+                if case == 2 { provide { Store.Live } { assert app_extension_revoke(mut st, host, "wid") } }
+                app_plugin_turns_land(mut st, host, std.sys.Clock.now())
+                assert st.live.plugin_root.turns_out == 0
+                if case == 0 {
+                    let w = st.live.plugin_root.plugin_widgets[0]
+                    let .Some(card) = w.card else { assert false; return }
+                    assert card.value == "Story 1" && !w.trapped && w.inst is .None && !plugin_turn_out(w.turn)
+                } else {
+                    for w in st.live.plugin_root.plugin_widgets { assert w.card is .None && w.inst is .None && w.instance_id == 0 }
+                }
+            }
+        }
+    } }
+}
+
+test "Quit closes the desk within the fuel of the turn that runs, with others still waiting" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-quit")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let desk = plugin_turn_desk(true, 0)
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let st = test_launcher(.Root, false)
+            ptn_setup(mut st, tmp, ptn_looping(), 4)?
+            ptn_ask(mut st, host, "zz")
+            assert st.live.plugin_root.turns_out == 4
+            st.should_quit = true
+        }
+    } }
+}
+
+test "the end of a turn wakes a loop that sleeps in its poll" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { std.sys.Threads.Live, LoopWake, ui.WindowHost, switchblade_host.DesktopHost, ExtReviewDisk } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-turn-wake")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let panel = ui.WindowShell.open(320, 200, "Wake", .Dark, .Headless { scale: .Scale1x })
+        defer panel.close()
+        assert panel.is_open()
+        // A posted event turns the offscreen window's own frame clock off: from here only a post ends a poll.
+        assert panel.post_event(ui.EV_MOVE, 0, 0, 0)
+        let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+        while panel.poll(0, mut events) > 0 {}
+        let desk = plugin_turn_desk(true, panel.host_handle())
+        defer plugin_turn_desk_close(move desk)
+        provide { PluginTurnsOn(desk) } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(.Root, false)
+            ptn_setup(mut st, tmp, ptn_looping(), 1)?
+            ptn_ask(mut st, host, "zz")
+            assert st.live.plugin_root.turns_out == 1
+            assert panel.poll(1900, mut events) == 1
+            assert PluginTurns.arrived() == 1
+        }
+    } }
+}

@@ -1,0 +1,173 @@
+/// The browser's way back for an account sign-in: a TCP
+/// listener on 127.0.0.1 only (std.os.tcp_listen: socket, bind, listen on
+/// macOS and Linux; Winsock on Windows), polled each frame without blocking,
+/// one answer, then closed. The page the browser gets is plain text.
+namespace switchblade
+
+/// 127.0.0.1 in host byte order: never another interface.
+priv const ACCOUNT_LOOPBACK: u32 = 0x7f00_0001
+/// Port 0 means any free one: tried from this range, since std.os has no getsockname.
+priv const ACCOUNT_PORT_FIRST: u64 = 49152
+priv const ACCOUNT_PORT_SPAN: u64 = 16384
+priv const ACCOUNT_PORT_TRIES: u64 = 64
+/// A connection gets this long to send its request line.
+priv const ACCOUNT_CONN_MS: u64 = 3000
+priv const ACCOUNT_REQUEST_MAX: u64 = 8192
+/// While a listener is open the loop wakes this often, also hidden, so the browser gets its page within
+/// half a second and a silent connection goes after its 3 s.
+priv const ACCOUNT_LISTEN_WAKE_MS: u64 = 250
+
+@budget(max_heap_allocs: 0)
+priv fn account_listen_wait_ms(st: LauncherState, base: u64) -> u64 {
+    if st.live.http.account_ask is .Some(_) { return std.num.min(base, 1) }
+    for i in 0..st.live.http.accounts.len() {
+        if st.live.http.accounts[i].who_due { return std.num.min(base, 1) }
+        if st.live.http.accounts[i].listener is .Some(_) { return std.num.min(base, ACCOUNT_LISTEN_WAKE_MS) }
+    }
+    base
+}
+
+/// Raw descriptors so the listener can live in state across frames; -1 is none.
+priv struct AccountListener {
+    listen_raw: i32
+    conn_raw: i32
+    conn_deadline: u64
+    got: str
+    port: u64
+}
+
+/// Opens the listener on 127.0.0.1 at port, or at a free port from seed when port is 0.
+priv fn account_listen_open(port: u64, seed: u64) -> Option<AccountListener> needs { std.os.Libc } {
+    let tries = if port == 0 { ACCOUNT_PORT_TRIES } else { 1 }
+    for i in 0..tries {
+        let p = if port == 0 { ACCOUNT_PORT_FIRST + (seed + i * 7919) % ACCOUNT_PORT_SPAN } else { port }
+        match try std.os.tcp_listen(ACCOUNT_LOOPBACK, p.to_u16(), 1) {
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                let back = std.os.from_raw(raw)
+                let nb = (try std.os.set_nonblocking(back)).is_ok()
+                let raw2 = std.os.into_raw(move back)
+                if !nb {
+                    std.os.close_quiet(std.os.from_raw(raw2))
+                    return .None
+                }
+                return .Some(AccountListener { listen_raw: raw2, conn_raw: -1, conn_deadline: 0, got: "", port: p })
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+/// The address the browser is sent back to.
+priv fn account_listen_back(l: AccountListener, path: str) -> str { "http://127.0.0.1:${l.port}$path" }
+
+priv fn account_listen_is_open(l: AccountListener) -> bool { l.listen_raw >= 0 }
+
+priv fn account_close_conn(mut l: AccountListener) needs { std.os.Libc } {
+    if l.conn_raw >= 0 { std.os.close_quiet(std.os.from_raw(l.conn_raw)) }
+    l.conn_raw = -1
+    l.got = ""
+}
+
+/// Closes everything; safe to call twice.
+priv fn account_listen_close(mut l: AccountListener) needs { std.os.Libc } {
+    account_close_conn(mut l)
+    if l.listen_raw >= 0 { std.os.close_quiet(std.os.from_raw(l.listen_raw)) }
+    l.listen_raw = -1
+}
+
+/// One query field, decoded ("" when absent).
+priv fn account_query_field(query: str, name: str) -> str {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? continue
+        if part[0..eq] == name {
+            let out = ""
+            std.enc.push_percent_decode_form_lossy(mut out, part[(eq + 1)..part.len()])
+            return out
+        }
+    }
+    ""
+}
+
+/// The request line "GET /path?query HTTP/1.1" as what the listener heard.
+priv fn account_parse_request(req: str) -> Option<AccountHeard> {
+    let line_end = req.find("\r\n") ?? return .None
+    let line = req[0..line_end]
+    if !line.starts_with("GET ") { return .None }
+    let rest = line[4..line.len()]
+    let sp = rest.find(" ") ?? return .None
+    let target = rest[0..sp]
+    let q = (try target.find("?")).ok()
+    let path = match q { .Some(at) => target[0..at].clone(), .None => target.clone() }
+    let query = match q { .Some(at) => target[(at + 1)..target.len()].clone(), .None => "" }
+    .Some(AccountHeard { path, state: account_query_field(query, "state"), code: account_query_field(query, "code"), error: account_query_field(query, "error") })
+}
+
+priv fn account_reply(raw: i32, status: str, body: str) needs { std.os.Libc } {
+    let text = "HTTP/1.1 $status\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n$body"
+    let fd = std.os.from_raw(raw)
+    let _ = (try std.os.send_all(fd, std.bytes.of_str(text).view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// One poll per frame. Ignored with an empty why means nothing happened. The
+/// first Code or Ended closes the listener: one answer, then closed.
+priv fn account_listen_poll(mut l: AccountListener, mut step: AccountStep, now: u64) -> AccountAnswer needs { std.os.Libc } {
+    if l.listen_raw < 0 { return .Ignored { why: "The sign-in has ended" } }
+    if account_tick(mut step, now) {
+        account_listen_close(mut l)
+        return .Ended { why: "The sign-in took longer than 5 minutes. Try again." }
+    }
+    if l.conn_raw < 0 {
+        let lfd = std.os.from_raw(l.listen_raw)
+        let got = try std.os.accept_nonblocking(lfd)
+        l.listen_raw = std.os.into_raw(move lfd)
+        match got {
+            .Ok(c) => {
+                // Linux and Windows do not pass non-blocking on to an accepted socket: set it, or a
+                // silent connection would block the main loop in recv.
+                if (try std.os.set_nonblocking(c)).is_err() {
+                    std.os.close_quiet(move c)
+                    return .Ignored { why: "" }
+                }
+                l.conn_raw = std.os.into_raw(move c)
+                l.conn_deadline = now + ACCOUNT_CONN_MS
+                l.got = ""
+            },
+            .Err(_) => return .Ignored { why: "" },
+        }
+    }
+    let buf: [u8; 2048] = [0u8; 2048]
+    let cfd = std.os.from_raw(l.conn_raw)
+    let read = try std.os.recv(cfd, mut buf)
+    let _ = std.os.into_raw(move cfd)
+    let ended = match read {
+        .Ok(n) => {
+            if n > 0 { l.got.push(std.text.from_utf8_lossy(buf[0..n])) }
+            n == 0
+        },
+        .Err(std.os.Errno { code }) => code != std.os.EAGAIN,
+    }
+    if !l.got.contains("\r\n") {
+        if ended || now >= l.conn_deadline || l.got.len() > ACCOUNT_REQUEST_MAX { account_close_conn(mut l) }
+        return .Ignored { why: "" }
+    }
+    let heard = account_parse_request(l.got) ?? {
+        account_reply(l.conn_raw, "400 Bad Request", "Not a sign-in answer")
+        account_close_conn(mut l)
+        return .Ignored { why: "Not a sign-in answer" }
+    }
+    let answer = account_hear(mut step, now, heard)
+    match answer {
+        .Ignored { .. } => {
+            account_reply(l.conn_raw, "404 Not Found", "Not found")
+            account_close_conn(mut l)
+        },
+        _ => {
+            account_reply(l.conn_raw, "200 OK", "You can close this tab")
+            account_listen_close(mut l)
+        },
+    }
+    answer
+}

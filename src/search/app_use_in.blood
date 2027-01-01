@@ -1,0 +1,231 @@
+/// Use In: hands the value of a row to another command.
+namespace switchblade
+
+priv fn use_in_sources(st: LauncherState) -> TakerSources needs { std.sys.Clock } {
+    let src = TakerSources { quicklinks: st.catalog.quicklinks.clone(), snippets: st.catalog.snippets.items.clone(), off: use_in_off(st) }
+    for sc in st.catalog.scripts.items { if sc.takes_arg && !script_uses_arg_form(sc) { src.scripts.push(HandScript { title: sc.title.clone(), key: sc.uri_key.clone(), symbol: sc.symbol.clone(), id: sc.id.raw }) } }
+    let now_s = now_epoch_s()
+    for q in st.catalog.quicklinks { src.used.push(TakerUse { key: "use-in:quicklink:${q.keyword}", at_s: (usage_global_score_exact(st.catalog.usage, "use-in:quicklink:${q.keyword}", now_s) * 1000.0).to_i64() }) }
+    src
+}
+
+/// Takers whose part is switched off; Use In does not offer them.
+priv fn use_in_off(st: LauncherState) -> Vec<TakerKind> {
+    let p = st.overrides.parts
+    let off: Vec<TakerKind> = []
+    if chat_off(st.overrides) { off.push(.AskAi) }
+    if screen_off(p, .Translate) { off.push(.Translate) }
+    if screen_off(p, .Notes) { off.push(.SaveNote) }
+    if screen_off(p, .Snippets) { off.push(.SaveSnippet); off.push(.Snippet) }
+    if part_off(p, PART_PLACEHOLDERS) { off.push(.Snippet) }
+    if screen_off(p, .Quicklinks) { off.push(.SaveQuicklink); off.push(.Quicklink); off.push(.WebSearch) }
+    if part_off(p, PART_FILES) { off.push(.SearchFiles) }
+    if part_off(p, PART_TRANSFORMS) || row_actions_off(st) { off.push(.PasteAs) }
+    if part_off(p, PART_SCRIPTS) { off.push(.Script) }
+    off
+}
+
+/// Snippet `id` pasted with the held value as its {clipboard} and {selection}, through the Snippets paste.
+priv fn use_in_paste_snippet(mut st: LauncherState, host: HostHandle, id: u32, text: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let i = SnippetStore.index_of(st.catalog.snippets, SnippetId { raw: id }) ?? return ()
+    let s = st.catalog.snippets.items[i].clone()
+    let needs = snippet_ctx_needs(s.content, st.catalog.snippets.items)
+    needs.clipboard = false
+    needs.selection = false
+    let ctx = app_snippet_ctx_for(st, s.content, now_epoch_s(), needs)
+    if needs.uuid { app_snippet_seed(mut ctx) }
+    ctx.clipboard = text.clone()
+    ctx.selection = text.clone()
+    snip_used(mut st, snippet_key(s), st.query.clone(), now_epoch_s())
+    let exp = snippet_expand_with_cursor(s.content, ctx)
+    exp.notify_paste = snip_notify_paste(s)
+    app_paste_back_snippet(mut st, host, exp, s.name, false, now_ns)
+}
+
+/// The takers the list shows for what is typed.
+priv fn use_in_shown(st: LauncherState) -> Vec<Taker> { use_in_matching(st.use_in, st.query) }
+
+/// The footer verb of a taker row that is not one of Root's own rows.
+priv fn use_in_verb(k: TakerKind) -> str {
+    match k {
+        .SaveSnippet | .SaveNote | .SaveQuicklink => "Save"
+        .PasteAs | .Snippet => "Paste"
+        .Translate => "Translate"
+        _ => "Run"
+    }
+}
+
+/// A taker as the Root row that already does its job, so Return runs through the Root path.
+priv fn use_in_app_row(st: LauncherState, t: Taker) -> DisplayRow {
+    let text = st.use_in.held.text
+    let plain = DisplayRow { kind: DisplayRowKind.Command, title: t.title.clone(), subtitle: "", kind_label: "", copy_text: "", uri_key: t.key.clone(), sf_symbol: t.symbol.clone(), run_label: use_in_verb(t.kind) }
+    match t.kind {
+        .Quicklink => {
+            for q in st.catalog.quicklinks {
+                if q.id.raw == t.id {
+                    let url = use_in_quicklink_url(st.catalog.quicklinks, t, st.use_in.held)
+                    return DisplayRow { title: q.name.clone(), subtitle: "", kind_label: "", uri_key: "", copy_text: url.clone(), url, ..row_from_quicklink_match(quicklink_match_query(q, text, false), 1) }
+                }
+            }
+            plain
+        }
+        .WebSearch => {
+            // Drawn as the command it is (its own magnifying glass); Return runs the quicklink row.
+            let row = use_in_web_row(st, text) ?? return plain
+            DisplayRow { kind: DisplayRowKind.Command, title: t.title.clone(), subtitle: row.subtitle.clone(), kind_label: "", copy_text: "", uri_key: t.key.clone(), sf_symbol: t.symbol.clone(), run_label: "Open" }
+        }
+        .AskAi => if fallback_ask_ai_row(st.catalog.cmds, text) is .Some(r) { DisplayRow { title: t.title.clone(), kind_label: "", ..r } } else { plain }
+        .SearchFiles => if fallback_search_files_row(st.catalog.cmds, text) is .Some(r) { DisplayRow { title: t.title.clone(), kind_label: "", ..r } } else { plain }
+        _ => plain
+    }
+}
+
+/// The Root quicklink row that searches the web for `text`.
+priv fn use_in_web_row(st: LauncherState, text: str) -> Option<DisplayRow> {
+    let i = quicklink_find_idx(st.catalog.quicklinks, USE_IN_WEB_KEYWORD) ?? return .None
+    .Some(DisplayRow { uri_key: "", ..row_from_quicklink_match(quicklink_match_query(st.catalog.quicklinks[i], text, false), 1) })
+}
+
+/// Root rows while Use In is open: the takers that match what is typed.
+priv fn use_in_refresh_rows(mut st: LauncherState) {
+    st.rows = [use_in_app_row(st, t) for t in use_in_shown(st)]
+}
+
+/// The Root list changes under the pointer: no glide, drag or hover carries over to the new rows.
+priv fn use_in_still(mut vs: LauncherViewState) {
+    vs.hover_row = .None
+    vs.row_flip = RootRowFlip {}
+    vs.pin_drag = PinDrag {}
+    vs.file_drag = .None
+    vs.sb_drag = .None
+}
+
+/// ⌘U on a Root row, and "Use In…" in its action menu.
+priv fn app_use_in_open(mut st: LauncherState, mut vs: LauncherViewState, now_ns: u64) -> bool needs { std.sys.Clock } {
+    if !(st.mode is ViewMode.Root) || st.input.active_arg is .Some { return false }
+    if !use_in_open(mut st, HeldGuard {}, use_in_sources(st)) { return false }
+    use_in_refresh_rows(mut st)
+    use_in_still(mut vs)
+    st.use_in.announce = true
+    let _ = now_ns
+    st.dirty = true
+    true
+}
+
+/// What the screen reader says once when the list opens: what it is and how many commands it holds.
+/// The held value stays out of speech.
+priv fn use_in_said(mut st: LauncherState) -> str {
+    if !st.use_in.open || !st.use_in.announce { return "" }
+    st.use_in.announce = false
+    let n = st.rows.len()
+    let t = st.catalog.exts.strings
+    // A handed-on list says how to step back one list; Escape still goes back to Root.
+    if !st.use_in.steps.is_empty() { return text_fill(t, "Handed on, commands: $n. Shift Tab goes back one list.", "$n", "$n") }
+    if n == 1 { return text_for(t, "Use In, 1 command. Escape goes back.") }
+    text_fill(t, "Use In, $$n commands. Escape goes back.", "$$n", "$n")
+}
+
+/// Hiding the launcher closes Use In and leaves Root as it was.
+priv fn use_in_away(mut st: LauncherState) {
+    if use_in_back(mut st) { st.dirty = true }
+}
+
+/// Keys while Use In is open, and ⌘U on Root. True when the key was used.
+priv fn use_in_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, m: KeyMods, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.use_in.open && !(st.mode is ViewMode.Root) { st.use_in = UseInState {} }
+    if !st.use_in.open { return m.only_cmd() && key == 'u' && app_use_in_open(mut st, mut vs, now_ns) }
+    // ⌘U hands the selected taker's output on; Shift+Tab steps back one list.
+    if m.only_cmd() && key == 'u' {
+        if use_in_chain(mut st, use_in_sources(st)) {
+            use_in_refresh_rows(mut st)
+            use_in_still(mut vs)
+            st.use_in.announce = true
+        } else {
+            app_set_toast(mut st, text_for(st.catalog.exts.strings, use_in_no_chain(st)), now_ns)
+        }
+        st.dirty = true
+        return true
+    }
+    if key == KEY_TAB && m.shift && !m.cmd && !m.alt && !m.ctrl {
+        if use_in_step_back(mut st) && st.use_in.open { use_in_refresh_rows(mut st) }
+        use_in_still(mut vs)
+        st.dirty = true
+        return true
+    }
+    if key == KEY_ESCAPE && !m.cmd {
+        let _ = use_in_back(mut st)
+        use_in_still(mut vs)
+        st.dirty = true
+        return true
+    }
+    // Root's Tab (stage a quicklink, ask AI) and its ⌘K menu do not belong to this list: Return is
+    // the one action of a taker.
+    if key == KEY_TAB || (m.only_cmd() && key == 'k') { return true }
+    if key != KEY_RETURN || m.cmd || m.alt || st.selected >= st.rows.len() { return false }
+    let shown = use_in_shown(st)
+    if st.selected >= shown.len() { return false }
+    let t = shown[st.selected].clone()
+    let text = st.use_in.held.text.clone()
+    UsageStore.record_launch(mut st.catalog.usage, t.key, "", now_epoch_s())
+    let back = st.use_in.back.clone()
+    st.use_in = UseInState {}
+    match t.kind {
+        .Translate => {
+            app_enter_mode(mut st, mut vs, host, ViewMode.Translate)
+            app_tr_stage_source(mut st, host, text, now_ns)
+        }
+        .Script => {
+            if t.id.to_u64() < st.catalog.scripts.items.len() {
+                st.input.active_arg = .Some(StagedRootArg.Script { sc: script_at(st.catalog.scripts, ScriptId { raw: t.id }) })
+                st.query = text.clone()
+                app_run_script_cmd(mut st, mut vs, host, ScriptId { raw: t.id }, now_ns)
+                if st.input.active_arg is .Some(StagedRootArg.Script) { st.input.active_arg = .None }
+            }
+        }
+        .Snippet => use_in_paste_snippet(mut st, host, t.id, text, now_ns)
+        .PasteAs => if t.act is .Some(a) { app_paste_as(mut st, host, a, text, now_ns) }
+        .SaveSnippet => {
+            app_enter_mode(mut st, mut vs, host, ViewMode.Snippets)
+            app_save_text_as_snippet(mut st, text, now_ns)
+        }
+        .SaveNote => note_draft_from(mut st, mut vs, host, text, now_ns)
+        .SaveQuicklink => app_open_quicklink_from_page(mut st, mut vs, host, text, "", "", ViewMode.Root, now_ns)
+        .WebSearch => if use_in_web_row(st, text) is .Some(row) {
+            st.rows[st.selected] = row
+            app_activate_root_row(mut st, mut vs, host, st.selected, false, now_ns)
+        }
+        _ => app_activate_root_row(mut st, mut vs, host, st.selected, false, now_ns)
+    }
+    // Root comes back as it was, not with the taker rows.
+    if st.mode is ViewMode.Root {
+        st.query = back.query.clone()
+        st.selected = back.selected
+        st.scroll_y = back.scroll_y
+        st.rows = back.rows.clone()
+        use_in_still(mut vs)
+    }
+    st.dirty = true
+    true
+}
+
+/// Put "Use in…" into the menu before the first dangerous action, which stays last.
+priv fn use_in_add_action(mut acts: Vec<RowAction>) {
+    let out: Vec<RowAction> = Vec.with_capacity(acts.len() + 1)
+    let added = false
+    for a in acts {
+        if !added && action_is_destructive(a.kind) {
+            out.push(act_use_in())
+            added = true
+        }
+        out.push(a.clone())
+    }
+    if !added { out.push(act_use_in()) }
+    acts = out
+}
+
+/// Why ⌘U handed nothing on from the selected taker.
+priv fn use_in_no_chain(st: LauncherState) -> str {
+    let shown = use_in_shown(st)
+    if st.selected < shown.len() && use_in_output(shown[st.selected], st.use_in.held) is .Some { return "This result holds a key or token, so it stays here" }
+    "Only Paste As results can be handed on"
+}

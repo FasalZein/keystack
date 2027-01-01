@@ -1,0 +1,146 @@
+/// Meeting launch preferences are durable. Permission to join is for one reviewed
+/// invitation only and is lost as soon as the visible warning goes away.
+namespace switchblade
+
+pub struct MeetingChoices {
+    pub lead_min: i64 = 30
+    pub opener: str = ""
+}
+
+pub struct MeetingArm {
+    pub url: str = ""
+    pub start_s: i64 = 0
+    pub last_s: i64 = 0
+    pub title: str = ""
+}
+
+priv fn meeting_choices(raw: str) -> MeetingChoices {
+    for line in std.text.split(raw, "\n") {
+        if meeting_row(strip_cr(line)) is .Some(prefs) { return prefs }
+    }
+    MeetingChoices {}
+}
+
+priv fn meeting_row(line: str) -> Option<MeetingChoices> {
+    let fields = std.text.split(line, "\t")
+    if fields.len() != 2 { return .None }
+    let lead = std.num.parse_i64(fields[0]) ?? return .None
+    if lead < 0 || lead > 120 { return .None }
+    .Some(MeetingChoices { lead_min: lead, opener: fields[1].clone() })
+}
+
+priv fn meeting_review(sc: ScheduleState, now: i64) -> Option<MeetingArm> {
+    let ev = ScheduleState.next_meeting(sc, now) ?? return .None
+    if ev.start_s < now + 10 || ev.start_s > now + 1800 || ScheduleState.join_ambiguous(sc, ev, now) { return .None }
+    if !ev.video_url.starts_with("https://") || ev.video_provider is .Web | .None { return .None }
+    .Some(MeetingArm { url: ev.video_url.clone(), start_s: ev.start_s, last_s: now, title: ev.title.clone() })
+}
+
+@derive(Copy)
+priv enum MeetingStep { Wait, Cancel, Open }
+
+priv fn meeting_step(sc: ScheduleState, arm: MeetingArm, visible: bool, now: i64) -> MeetingStep {
+    if !visible || now < arm.last_s || now > arm.last_s + 2 || now > arm.start_s + 1 { return .Cancel }
+    let ev = ScheduleState.next_meeting(sc, now) ?? return .Cancel
+    if ev.start_s != arm.start_s || ev.video_url != arm.url || ev.title != arm.title || ScheduleState.join_ambiguous(sc, ev, now) { return .Cancel }
+    if now >= arm.start_s { .Open } else { .Wait }
+}
+
+priv fn meeting_answer(sc: ScheduleState, q: str, low: str, now: i64, zone: i64) -> Option<ScheduleResponse> {
+    let app = if sc.join.opener.len() == 0 { "Default" } else { sc.join.opener.clone() }
+    if low == "meetings" {
+        return .Some(ScheduleResponse { headline: "Next meeting · ${sc.join.lead_min} min · $app", lines: [
+            "Type meetings 5 for a five-minute preview, or meetings off",
+            "Type join with followed by an installed app name, or join with default",
+            "Type auto join to review one upcoming meeting and stay here until it starts",
+            "Camera and microphone are controlled by your meeting app.",
+        ] })
+    }
+    if low.starts_with("meetings ") {
+        let word = std.text.trim(q[9..q.len()])
+        let minutes: i64 = if word.eq_ignore_ascii_case("off") { 0 } else { std.num.parse_i64(word) ?? return .None }
+        if minutes < 0 || minutes > 120 { return .Some(ScheduleResponse { headline: "Choose 1 to 120 minutes or off" }) }
+        let detail = if minutes == 0 { "Off" } else { "Show the next meeting $minutes minutes before it starts" }
+        return .Some(ScheduleResponse { headline: "Next meeting on Root", lines: [detail], choice: "lead", minutes })
+    }
+    if low.starts_with("join with ") {
+        let name = std.text.trim(q[10..q.len()])
+        let opener = if name.eq_ignore_ascii_case("default") { "" } else { name.clone() }
+        return .Some(ScheduleResponse { headline: "Open meeting links with $name", lines: ["Applies to web links in Schedule, Join Next Meeting and Root."], choice: "opener", opener })
+    }
+    if low != "auto join" { return .None }
+    let review = meeting_review(sc, now) ?? return .Some(ScheduleResponse { headline: "No single upcoming video meeting", lines: ["Choose a secure provider link starting in 10 seconds to 30 minutes."] })
+    let origin = std.text.split(review.url, "/")
+    if origin.len() < 3 { return .None }
+    .Some(ScheduleResponse { headline: "Review one automatic join", choice: "auto", review: .Some(review.clone()), lines: [
+        review.title.clone(), "${sched_fmt_clock(review.start_s, zone, sc.locale)} · ${origin[2]} · $app",
+        "The provider receives your connection. Check your camera and microphone.",
+        "Keep this window open. Esc cancels before the meeting starts.",
+    ] })
+}
+
+priv fn meeting_apply(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let answer = st.live.schedule.response.clone()
+    if answer.review is .Some(review) {
+        let now = now_epoch_s()
+        let arm = meeting_review(st.live.schedule, now) ?? return app_set_toast(mut st, "Meeting changed or too close", now_ns)
+        if arm.start_s != review.start_s || arm.url != review.url || arm.title != review.title { return }
+        st.live.schedule.response.arm = .Some(arm)
+        st.live.schedule.response.choice = ""
+        st.live.schedule.response.headline = "Joining at the start · Esc to cancel"
+        st.dirty = true
+        return
+    }
+    let prefs = st.live.schedule.join.clone()
+    if answer.choice == "opener" {
+        if answer.opener.len() > 0 {
+            let low = std.text.lower(answer.opener)
+            let found = for a in st.catalog.cat.apps { if a.title_lower == low { break true } } else { false }
+            if !found || answer.opener != sched_sanitize_field(answer.opener) { return app_set_toast(mut st, "Use an installed app name", now_ns) }
+        }
+        prefs.opener = answer.opener.clone()
+    } else { prefs.lead_min = answer.minutes }
+    if st.is_live() && save_preferences(st.home, "meeting-choices.tsv", "${prefs.lead_min}\t${prefs.opener}") is .Some(msg) {
+        return app_set_toast(mut st, msg, now_ns)
+    }
+    st.live.schedule.join = prefs
+    app_set_query_plain(mut st, "meetings")
+    app_rebuild_rows(mut st, host)
+    app_set_toast(mut st, "Meeting choice saved", now_ns)
+}
+
+/// Never silently substitute the default browser for the chosen account or app.
+priv fn app_open_meeting(mut st: LauncherState, host: HostHandle, url: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if screen_refused(mut st, .Schedule) { return }
+    if !st.is_live() { return app_say(mut st, "Meeting link ready", now_ns) }
+    let app = st.live.schedule.join.opener.clone()
+    let ok = if app.len() > 0 && (url.starts_with("https://") || url.starts_with("http://")) {
+        if st_quicklink_launch_cmd(st, url, app) is .Some(cmd) {
+            if st.platform.is_windows() { host_open_file_with(url, cmd.prog) } else { run_process_ok(cmd.prog, cmd.args) }
+        } else { false }
+    } else { open_url_opened(url) }
+    if ok { app_hide(mut st, host) } else { app_fail_toast(mut st, "Couldn't open the meeting link. Check that a default browser is set.", now_ns) }
+}
+
+priv fn meeting_tick(mut st: LauncherState, host: HostHandle, now: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.schedule.response.arm is .Some(armed) && now == armed.last_s && st.visible && st.mode is .Schedule { return }
+    let arm = st.live.schedule.response.arm.clone() ?? return
+    let visible = st.visible && st.mode is .Schedule && !st.overlay.actions.open && !screen_off(st.overrides.parts, .Schedule)
+    match meeting_step(st.live.schedule, arm, visible, now) {
+        .Wait => {
+            arm.last_s = now
+            st.live.schedule.response.arm = .Some(arm)
+        }
+        .Cancel => {
+            st.live.schedule.response.arm = .None
+            st.live.schedule.response.headline = "Automatic join canceled"
+            st.dirty = true
+        }
+        .Open => {
+            st.live.schedule.response.arm = .None
+            st.live.schedule.response.headline = "Automatic join ended"
+            st.dirty = true
+            app_open_meeting(mut st, host, arm.url, now_ns)
+        }
+    }
+}

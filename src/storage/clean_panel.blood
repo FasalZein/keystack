@@ -1,0 +1,133 @@
+/// The socket asks for IDs. Only a local event can release those IDs for Trash.
+namespace switchblade
+
+@derive(std.Json)
+pub struct CleanAsk {
+    pub op: str = "storage.review"
+    pub client: str
+    pub ids: Vec<str>
+}
+
+pub struct CleanQuestion { pub ask: CleanAsk, pub content: DialogContent }
+
+pub enum CleanPanel {
+    Unavailable, Idle, Checking(CleanAsk), Question(CleanQuestion),
+    Drawn { question: CleanQuestion, at: u64 }, Approved(CleanAsk), Declined
+}
+
+/// On screen or being carried out. A question waiting behind a hidden panel blocks nothing.
+priv fn clean_busy(st: LauncherState) -> bool {
+    st.clean_panel is .Drawn { .. } | .Approved(_) || (st.visible && st.clean_panel is .Question(_))
+}
+
+priv const CLEAN_LINKS_MAX: u64 = 64
+
+/// Keeps a link clicked while a question is open, to handle once it is answered.
+priv fn clean_keep_link(mut st: LauncherState, body: str) -> bool {
+    if st.clean_links.len() >= CLEAN_LINKS_MAX { return false }
+    st.clean_links.push(body.clone())
+    true
+}
+
+/// Held links in arrival order, once no question is on screen or being carried out.
+priv fn clean_take_links(mut st: LauncherState) -> Vec<str> {
+    if clean_busy(st) || st.clean_links.is_empty() { return [] }
+    std.mem.take(mut st.clean_links)
+}
+
+priv fn clean_prompt(panel: CleanPanel) -> Option<DialogContent> {
+    match panel {
+        .Question(q) => .Some(q.content.clone())
+        .Drawn { question, .. } => .Some(question.content.clone())
+        _ => .None
+    }
+}
+
+priv fn clean_question(ask: CleanAsk, review: CleanReview) -> Option<CleanQuestion> needs { TextMeasure } {
+    if !(review.action is .Trash) || clean_selected(review.rows, ask.ids, .Trash) is .None { return .None }
+    let paths: Vec<str> = []
+    for row in review.rows {
+        let path = std.text.split(row.proof, "\t")
+        if path.len() != 11 || path[10].contains("  ") { return .None }
+        let file = path[10]
+        paths.push("~/$file")
+    }
+    let client = ask.client
+    let content = DialogContent {
+        title: "Move these files to Trash?", action: "Move to Trash", danger: true,
+        summary: if client.len() == 0 { "Asked by an unnamed program (not verified)" } else { "Asked by $client (not verified)" },
+        consequences: paths,
+        detail: "Check archives for personal files. You may need to rebuild or download these files again."
+    }
+    // A truncated list cannot authorize even the visible rows.
+    let layout = control_dialog_layout(content, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), false)
+    let bullets: u64 = 0
+    for first in layout.bullets { if first { bullets += 1 } }
+    if bullets != review.rows.len() || layout.rect.h > PANEL_H { return .None }
+    for line in layout.lines { if line.contains("…") { return .None } }
+    for line in layout.summaries { if line.contains("…") { return .None } }
+    .Some(CleanQuestion { ask: ask.clone(), content })
+}
+
+priv fn clean_drawn(mut panel: CleanPanel, now: u64) {
+    if panel is .Question(q) { panel = .Drawn { question: q.clone(), at: now } }
+}
+
+priv fn clean_decide(mut panel: CleanPanel, decision: DialogDecision, now: u64) {
+    if decision is .Cancel && (panel is .Question(_) | .Drawn { .. }) { panel = .Declined; return }
+    if decision is .Confirm && panel is .Drawn { question, at } && now >= at && now - at >= 500_000_000 {
+        panel = .Approved(question.ask.clone())
+    }
+}
+
+/// Only app_dispatch_event passes host input here, never command handlers.
+priv fn clean_event(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent, now: u64) -> bool needs { TextMeasure, ProcExposure, Panel } {
+    let kind = host_event_kind(ev)
+    if st.clean_panel is .Declined && st.visible && kind is .Text { st.clean_panel = .Idle }
+    let content = clean_prompt(st.clean_panel) ?? return false
+    // Never over what a person types elsewhere: it waits until Keystack is opened and drawn.
+    if !st.visible && st.clean_panel is .Question(_) { return false }
+    let decision = DialogDecision.Pending
+    if !st.visible || st.should_quit || st.headless || st.demo || kind is .Blur | .Hotkey | .Quit {
+        decision = .Cancel
+    } else if kind is .Key {
+        let dialog = ControlDialog.CancelFocused
+        decision = ControlDialog.key(mut dialog, ev.a.to_u32(), ev.mods)
+    } else if kind is .Down {
+        let layout = control_dialog_layout(content, ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), false)
+        let x = ev.a.to_f32() / 16.0
+        let y = ev.b.to_f32() / 16.0
+        if layout.cancel.contains(x, y) { decision = .Cancel }
+        if layout.action.contains(x, y) { decision = .Confirm }
+    }
+    if decision is .Confirm && (!proc_panel_exposed(host) || !host_panel_has_key_focus(host)) { decision = .Cancel }
+    // A delayed event batch can contain input queued before presentation.
+    clean_decide(mut st.clean_panel, decision, std.num.min(ev.t_ns, now))
+    // Each other key press starts the wait again, so Cmd Return typed in flow does not approve.
+    if (kind is .Key | .Text) && st.clean_panel is .Drawn { question, at } && now > at {
+        st.clean_panel = .Drawn { question: question.clone(), at: now }
+    }
+    if decision != .Pending { st.dirty = true; st.rt.stale_actions_in_batch = true }
+    !(kind is .Tick | .Resize | .Quit | .Blur | .Contrast)
+}
+
+/// Any program of the same user can claim any name or none, so rights cannot be enforced here; a name only selects policy.
+priv fn clean_permission(store: str, client: str) -> bool needs { std.sys.Fs } {
+    client.len() == 0 || agent_access(store, client) is .Manage
+}
+
+priv fn clean_stage(mut st: LauncherState, raw: str) -> str needs { std.sys.Fs } {
+    if !st.is_live() || st.headless || !st.platform.is_macos() || st.clean_panel is .Unavailable {
+        return ctl_ok_json("{\"listOnly\":true}")
+    }
+    if !(st.clean_panel is .Idle) || st.should_quit || st.controls_gallery is .Some || st.mode is .Onboarding ||
+        st.rt.quit_question is .Some || st.overlay.develop is .Some || proc_review_open(st) || clip_review_open(st) ||
+        screen_off(st.overrides.parts, .Storage) { return ctl_err_json("Storage review is unavailable or busy.") }
+    let bad = ctl_err_json("Choose up to four current review IDs.")
+    if raw.len() > 4096 { return bad }
+    let ask = (try std.json.decode<CleanAsk>(raw)).ok() ?? return bad
+    if ask.op != "storage.review" || ask.ids.is_empty() || ask.ids.len() > 4 || raw != std.json.encode<CleanAsk>(ask) { return bad }
+    if !clean_permission(st.home, ask.client) { return ctl_err_json("A named client needs Manage to request review.") }
+    st.clean_panel = .Checking(ask)
+    ctl_ok_json("{\"checking\":true}")
+}

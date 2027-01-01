@@ -1,0 +1,277 @@
+namespace switchblade
+
+test "Long extension titles keep the full spoken name in at most two lines" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } {
+            let st = ec_launcher()
+            assert st.demo && st.headless
+            let route = KsRoute { page: "settings", sub: "extensions" }
+            let k = ks_window_proof(mut st, KsProof { route, w: KS_MIN_W, worst: true, keys: ["find", "=Entwicklungsumgebung", "down", "enter"] }) ?? { assert false; return }
+            defer k.sh.close()
+            let name = ks_body_id().child("head").child("hero").child("title").child("name")
+            let i = k.win.win.slab.v.decl.find(name) ?? { assert false; return }
+            // Two lines: about 2.4 sizes with the Mac font, 2.7 on Linux. Three lines are more than 3.5.
+            assert k.win.win.slab.shown.presented[i.to_u64()].h <= 3.0 * ks_type_title().size_pt
+            let title = "Entwicklungsumgebung für außergewöhnlich lange Erweiterungsnamen 👩🏽‍💻"
+            let sem = k.win.win.a11y.node(name) ?? { assert false; return }
+            let at = if sem.label_len == title.len().to_u32() { sem.label_at } else { sem.value_at }
+            assert sem.label_len == title.len().to_u32() || sem.value_len == title.len().to_u32()
+            for j: u64 in 0..title.len() { assert k.win.win.a11y.curr.bytes[at.to_u64() + j] == title.byte(j) }
+        }
+    }
+}
+
+test "Extension details record in place, restore focus and reject a bad or conflicting chord" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        for (query, key) in [("ports", cmd_slug(.OpenPortManager)), ("snippets", cmd_slug(.OpenSnippets))] {
+            let st = test_launcher(.Root, true)
+            st.catalog.cmds = builtin_commands_for(st.platform)
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:clipboard", 9, MOD_CMD | MOD_SHIFT, "⌘⇧V")
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let bare = ui.slab.Mods {}
+            let cmd = ui.slab.Mods { cmd: true }
+            let chord = ui.slab.Mods { cmd: true, shift: true }
+            ks_test_ext_open(mut k, query)
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k)
+            // Wide enough for the Alias column.
+            k.input(.Resize { width: 1000.0, height: KS_MIN_H }); kt_step(mut k)
+            kt_reveal(mut k)
+            kt_key(mut k, .Tab, bare)
+            let cell = k.win.eph.focus
+            assert k.win.a11y.speak(cell).contains("hotkey")
+            let hit = k.win.slab.v.decl.find(cell) ?? { assert false; return }
+            let box = k.win.slab.v.decl.parent[hit.to_u64()]
+            assert k.win.slab.v.decl.style_of(box.to_u64()).fill_color == .Some(k.app.colors().select)
+            kt_key(mut k, .Enter, bare)
+            assert ks_ext_inside(k.app) && k.app.overlay is .Recorder
+            assert ks_test_draw_bytes(k).contains("Recording…") && ks_test_draw_bytes(k).contains("Hold")
+            kt_key(mut k, .Char { ch: 'm' }, bare)
+            assert !k.app.pages.settings.keys.rec.note.is_empty() && ks_test_draw_bytes(k).contains(k.app.pages.settings.keys.rec.note)
+            kt_key(mut k, .Char { ch: 'v' }, chord)
+            assert ks_test_draw_bytes(k).contains("Opens")
+            kt_key(mut k, .Enter, cmd)
+            assert k.app.wants.is_empty()
+            kt_key(mut k, .Escape, bare)
+            assert k.win.eph.focus == cell && ks_ext_inside(k.app) && k.app.pages.settings.keys.recording is .Off
+            kt_key(mut k, .Enter, bare)
+            kt_key(mut k, .Char { ch: 'm' }, chord)
+            assert ks_test_draw_bytes(k).contains("⌘↵")
+            kt_key(mut k, .Enter, bare)
+            assert k.app.wants.is_empty()
+            kt_key(mut k, .Enter, cmd)
+            assert ks_apply(mut k, mut st, mut vs, host, 2); kt_step(mut k)
+            assert OverrideStore.get_hotkey(st.overrides, key) is .Some
+            assert k.win.eph.focus == cell && ks_ext_inside(k.app) && k.app.pages.settings.keys.recording is .Off
+            kt_key(mut k, .Enter, bare)
+            kt_key(mut k, .Escape, bare)
+            assert k.win.eph.focus == cell && OverrideStore.get_hotkey(st.overrides, key) is .Some
+            kt_key(mut k, .Enter, bare)
+            kt_key(mut k, .Backspace, cmd)
+            assert k.app.overlay is .Recorder && ks_test_draw_bytes(k).contains("No shortcut") && k.app.wants.is_empty()
+            kt_key(mut k, .Enter, cmd)
+            assert ks_apply(mut k, mut st, mut vs, host, 3); kt_step(mut k)
+            assert OverrideStore.get_hotkey(st.overrides, key) is .None && k.win.eph.focus == cell && ks_ext_inside(k.app)
+            kt_key(mut k, .Enter, bare)
+            k.send(.Run { cmd: .Back }); kt_step(mut k)
+            assert ks_ext_list(k.app) && k.app.pages.settings.keys.recording is .Off && k.app.wants.is_empty()
+        }
+    }
+}
+
+test "Undo from a sidebar review returns to the same tool with permission intact and no re-enable" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-sidebar-undo")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, true)
+            assert trial_fixture(mut st, tmp)
+            let pack = st.catalog.exts.packs[0].clone()
+            let .Some(review) = ext_approval_review(st.home, pack) else { assert false; return }
+            assert ext_approval_approve(st.home, pack, review)
+            let k = kt_open(st)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let bare = ui.slab.Mods {}
+            kt_cmd(mut k, .Sidebar)
+            kt_key(mut k, .End, bare)
+            let id = k.win.eph.focus
+            assert k.win.a11y.speak(id).contains(pack.title)
+            kt_key(mut k, .Enter, bare)
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k)
+            kt_reveal(mut k)
+            assert k.win.a11y.speak(k.win.eph.focus).contains(pack.title)
+            kt_key(mut k, .Tab, bare)
+            kt_key(mut k, .Tab, bare)
+            assert k.win.a11y.speak(k.win.eph.focus).contains("Turn off")
+            kt_key(mut k, .Enter, bare)
+            assert k.app.overlay is .Ask { ask } && ask.shortcut_only && k.app.wants.is_empty()
+            ks_ext_asked(mut k.app, 0)
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, DELIVERY_SETTLE_NS + 2)
+            kt_step(mut k)
+            assert ks_ext_list(k.app) && k.win.eph.focus == id
+            assert !st.overrides.ext_allows(ext_pack_key(pack.slug))
+            assert ext_approval_review(st.home, pack) is .Some(after) && after.approved
+            kt_key(mut k, .Enter, bare)
+            assert ks_apply(mut k, mut st, mut vs, host, 3)
+            kt_step(mut k)
+            assert k.app.pages.settings.ext.page is .Package { page } && !page.row.on
+            assert !ks_test_draw_bytes(k).contains("Keep it on?")
+        }
+    }
+}
+
+test "header and command switches follow the live visibility; navigating and redrawing never writes" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        let k = kt_open(st)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        let bare = ui.slab.Mods {}
+        ks_test_ext_open(mut k, "ports")
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        let master = ks_body_id().child("head").child("hero").child("toggle tool:ports").child("hit")
+        assert k.win.control(master) is .Some
+        kt_reveal(mut k)
+        kt_key(mut k, .Enter, bare)
+        assert k.app.overlay is .Alias { item, .. } && item.key == cmd_slug(.OpenPortManager)
+        kt_key(mut k, .Escape, bare)
+        kt_key(mut k, .Tab, bare)
+        assert k.win.a11y.speak(k.win.eph.focus).contains("hotkey")
+        kt_key(mut k, .Tab, bare)
+        assert k.app.wants.is_empty() && !ks_apply(mut k, mut st, mut vs, host, 2)
+        kt_key(mut k, .Enter, bare)
+        assert ks_apply(mut k, mut st, mut vs, host, 3)
+        kt_step(mut k)
+        assert OverrideStore.is_hidden(st.overrides, cmd_slug(.OpenPortManager))
+        assert !OverrideStore.is_hidden(st.overrides, cmd_slug(.OpenActivityInspector))
+        kt_key(mut k, .Tab, ui.slab.Mods { shift: true })
+        kt_key(mut k, .Tab, ui.slab.Mods { shift: true })
+        kt_key(mut k, .Tab, ui.slab.Mods { shift: true })
+        assert k.win.eph.focus == master
+        kt_key(mut k, .Enter, bare)
+        assert ks_apply(mut k, mut st, mut vs, host, 4)
+        kt_step(mut k)
+        assert OverrideStore.is_hidden(st.overrides, cmd_slug(.OpenActivityInspector))
+        assert k.app.pages.settings.ext.page is .Package { page } && !page.row.on
+        kt_key(mut k, .Enter, bare)
+        assert ks_apply(mut k, mut st, mut vs, host, 5)
+        kt_step(mut k)
+        assert !OverrideStore.is_hidden(st.overrides, cmd_slug(.OpenPortManager))
+        assert !OverrideStore.is_hidden(st.overrides, cmd_slug(.OpenActivityInspector))
+        assert k.app.pages.settings.ext.page is .Package { page } && page.row.on
+    }
+}
+
+
+test "an extension's page holds what the list leaves out, and one main button while approval is missing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        ks_worst_extensions(mut st)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for (query, waits, words) in [("ports", false, ["See and stop the programs that use ports.", "Activity", "Checks every 3 s · system ports hidden", "What it may do", "Built into Keystack"]),
+            ("Workspace 7", true, ["Off until you approve it", "Approve this version", "What it may do", "Manifest", "SHA-256"])] {
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            ks_test_ext_open(mut k, query)
+            assert ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k); kt_step(mut k)
+            let text = ks_test_draw_bytes(k)
+            for word in words { assert text.contains(word) }
+            assert (k.win.slab.v.decl.find(ks_ext_approve_id(k.app)) is .Some) == waits
+            let hero = ks_body_id().child("head").child("hero")
+            assert (k.win.slab.v.decl.find(hero.child("toggle tool:ports")) is .Some) == !waits
+            // Focus arrives on it from the keyboard: seen, and Return opens the question at once.
+            if waits {
+                assert k.win.eph.focus == ks_ext_approve_id(k.app) && k.app.ringed(ks_ext_approve_id(k.app))
+                kt_key(mut k, .Enter, ui.slab.Mods {})
+                assert k.app.overlay is .Ask { ask } && ask.permission
+            }
+        }
+    }
+}
+
+
+test "a password row says Set or Not set, who reads it, and Forget asks first on the shortcut only" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        ks_worst_extensions(mut st)
+        let k = kt_open(st)
+        k.win.prefer(.Instant)
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let bare = ui.slab.Mods {}
+        ks_test_ext_open(mut k, "Workspace 6")
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        k.input(.Resize { width: KS_MIN_W, height: KS_MIN_H }); kt_step(mut k)
+        let drawn = ks_test_draw_bytes(k)
+        assert drawn.contains("Only sent to api.github.com. The extension cannot read it.") && drawn.contains("The extension can read this.")
+        assert drawn.contains("Get it at github.com") && k.app.wants.is_empty()
+        assert drawn.contains("Not set") && drawn.contains("Change") && drawn.contains("Forget") && drawn.contains("Add")
+        assert k.app.pages.settings.ext.page is .Package { page } && page.fields[0].set && !page.fields[1].set
+        let found = false
+        for _i: u64 in 0..40 {
+            kt_key(mut k, .Tab, bare)
+            if k.win.a11y.speak(k.win.eph.focus).contains("Forget") { found = true; break }
+        }
+        assert found
+        let forget = k.win.eph.focus
+        kt_step(mut k)
+        kt_key(mut k, .Enter, bare)
+        assert k.app.overlay is .Ask { ask } && ask.shortcut_only && ask.danger && k.app.wants.is_empty()
+        // Plain Return answers Cancel, the focused button of the question: nothing is forgotten.
+        kt_key(mut k, .Enter, bare)
+        kt_step(mut k)
+        assert !(k.app.overlay is .Ask) && k.app.wants.is_empty() && k.win.eph.focus == forget
+        kt_key(mut k, .Enter, bare)
+        assert k.app.overlay is .Ask
+        kt_key(mut k, .Escape, bare)
+        kt_step(mut k)
+        kt_step(mut k)
+        assert !(k.app.overlay is .Ask) && k.app.wants.is_empty()
+        // Focus goes back to Forget: in the window, or as the next focus the page restores.
+        assert k.win.eph.focus == forget || (k.app.focus_next is .Id { id } && id == forget) || k.app.focus == forget
+        kt_key(mut k, .Escape, bare)
+        assert ks_ext_list(k.app)
+    }
+}
+
+test "Page Down, End, Page Up and Home move the page of one extension" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(st.platform)
+        let k = kt_open(st)
+        k.win.prefer(.Instant)
+        k.input(.Resize { width: 780.0, height: 480.0 })
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        ks_test_ext_open(mut k, "ports")
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        assert ks_ext_inside(k.app)
+        let id = ui.Id { bits: 0 }
+        let most: f32 = 0.0
+        for sc in k.win.routing.displayed.scrolls { if sc.key != ks_side_list().bits { id = ui.Id { bits: sc.key }; most = sc.most } }
+        assert most > 0.0
+        let bare = ui.slab.Mods {}
+        kt_key(mut k, .Home, bare)
+        assert k.win.eph.scroll_of(id) == 0.0
+        kt_key(mut k, .PageDown, bare)
+        assert k.win.eph.scroll_of(id) > 0.0
+        kt_key(mut k, .End, bare)
+        assert k.win.eph.scroll_of(id) == most
+        kt_key(mut k, .Home, bare)
+        assert k.win.eph.scroll_of(id) == 0.0
+    }
+}

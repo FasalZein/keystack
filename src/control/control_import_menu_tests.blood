@@ -1,0 +1,156 @@
+/// ctl import while the person has a clip's menu open.
+namespace switchblade
+
+priv fn cim_menu_state(home: str) -> LauncherState needs { AppServices, std.sys.Clock } {
+    let st = test_launcher(ViewMode.Clipboard, false)
+    st.platform = Platform.MacOS
+    st.visible = true
+    st.home = home.clone()
+    st.overrides.clip_retention = ClipRetention.Forever
+    st.clipboard = clip_test_history()
+    st.clipboard.retention = ClipRetention.Forever
+    let _ = ClipboardHistory.record(mut st.clipboard, "first", 2_000)
+    let _ = ClipboardHistory.record(mut st.clipboard, "second", 2_005)
+    let _ = ClipboardHistory.record(mut st.clipboard, "chosen", 2_010)
+    let _ = app_save_clipboard(mut st)
+    app_refresh_clip_keep(mut st, .Some(st.clipboard.items[0].id))
+    st
+}
+
+priv const CIM_PAYLOAD: str = "{\"clipboardHistory\":{\"clipboardEntries\":[{\"items\":[{\"representations\":[{\"mimeType\":\"text/plain\",\"content\":\"imported\"}]}]}]}}"
+
+priv fn cim_pinned(st: LauncherState) -> str {
+    for e in st.clipboard.items { if e.pinned { return e.text.clone() } }
+    "none"
+}
+
+priv fn cim_import(mut st: LauncherState, mut vs: LauncherViewState, root: str) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if (try std.sys.Fs.write("$root/b.rayconfig", std.bytes.of_str(CIM_PAYLOAD))) is .Err(_) { return false }
+    let r = ctl_dispatch_live(mut st, mut vs, HostHandle { raw: 0 }, ctl_req_json("import", CtlImportArgs { path: "$root/b.rayconfig", clipboard_only: true }), 50)
+    ctl_response_is_ok(r) && st.clipboard.items.len() == 4
+}
+
+priv fn cim_texts(st: LauncherState) -> str { std.text.join([e.text.clone() for e in st.clipboard.items], ",") }
+
+test "ctl import closes an open clip menu and its question, and the selection stays on its clip" {
+    provide { std.sys.Host, AppTest } {
+        for action in ["pin entry", "delete entry"] {
+            let td = std.r#test.TempDir.with_prefix("sb-cim-a")?
+            let root = td.path().clone()
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let st = cim_menu_state(resolve_store_home("/fixture", "$root/home"))
+                assert st.clipboard.items[st.selected].text == "chosen"
+                app_open_actions(mut st, host)
+                app_set_actions_query(mut st, host, action)
+                assert st.overlay.actions.open
+                // The question of Delete Entry is open when the import comes.
+                if action == "delete entry" { app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 40) }
+                assert cim_import(mut st, mut vs, root)
+                assert !st.overlay.actions.open
+                assert st.clipboard.items[st.input.clip_indices[st.selected]].text == "chosen"
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 200)
+                let all = cim_texts(st)
+                assert all.contains("imported") && all.contains("first") && all.contains("second") && all.contains("chosen")
+                assert cim_pinned(st) == "none"
+            }
+        }
+    }
+}
+
+test "a clip deleted before ctl import comes back with Undo after it" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-cim-b")?
+        let root = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            let vs = LauncherViewState.new()
+            let st = cim_menu_state(resolve_store_home("/fixture", "$root/home"))
+            let _ = ClipboardHistory.record(mut st.clipboard, "extra", 2_020)
+            let _ = app_save_clipboard(mut st)
+            let id = st.clipboard.items[3].id
+            assert st.clipboard.items[3].text == "first"
+            assert app_clip_delete_kept(mut st, id, 10)
+            let offer = st.overlay.undo.offer.clone() ?? return assert false
+            let .Clips { gone } = offer.kept else { return assert false }
+            assert cim_import(mut st, mut vs, root)
+            app_clip_bring_back(mut st, gone, 60)
+            let all = cim_texts(st)
+            assert all.contains("first") && all.contains("imported") && all.contains("extra")
+        }
+    }
+}
+
+test "ctl import saves a clip whose save had failed first, and is refused while that still fails" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-cim-d")?
+        let root = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            let vs = LauncherViewState.new()
+            let st = cim_menu_state(resolve_store_home("/fixture", "$root/home"))
+            let tsv_path = host_data_path(st.home, "clipboard.tsv")
+            let saved = std.sys.Fs.read_text(tsv_path)?
+            let _ = ClipboardHistory.record(mut st.clipboard, "unsaved", 2_020)
+            st.clipboard.save_failed = true
+            // A folder in place of the file: no save works.
+            std.sys.Fs.remove(tsv_path)?
+            std.sys.Fs.create_dir_mode(tsv_path, 448)?
+            assert !cim_import(mut st, mut vs, root)
+            assert cim_texts(st) == "unsaved,chosen,second,first" && st.clipboard.save_failed
+            std.sys.Fs.remove(tsv_path)?
+            std.sys.write_text(tsv_path, saved)?
+            let _ = cim_import(mut st, mut vs, root)
+            for all in [cim_texts(st), std.sys.Fs.read_text(tsv_path)?] {
+                assert all.contains("unsaved") && all.contains("imported") && all.contains("first")
+            }
+            assert !st.clipboard.save_failed
+        }
+    }
+}
+
+test "ctl import keeps the clips that are never saved to disk" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-cim-e")?
+        let root = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.AcceptClipImport } {
+            let vs = LauncherViewState.new()
+            let st = cim_menu_state(resolve_store_home("/fixture", "$root/home"))
+            let _ = ClipboardHistory.record(mut st.clipboard, "session only", 2_020)
+            st.clipboard.items[0].temporary = true
+            let _ = cim_import(mut st, mut vs, root)
+            let all = cim_texts(st)
+            assert all.contains("session only") && all.contains("imported") && all.contains("first")
+            assert !std.sys.Fs.read_text(host_data_path(st.home, "clipboard.tsv"))?.contains("session only")
+        }
+    }
+}
+
+test "the history that opens late keeps the menu and the selection on the clip copied meanwhile" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-cim-c")?
+        let root = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let st = cim_menu_state(resolve_store_home("/fixture", "$root/home"))
+            let saved = st.clipboard.clone()
+            st.clipboard = clip_test_history()
+            let _ = ClipboardHistory.record(mut st.clipboard, "meanwhile", 3_000)
+            let _ = ClipboardHistory.record(mut st.clipboard, "later", 3_001)
+            st.clipboard.unlock = .Unlocking { ticket: 1 }
+            let id = st.clipboard.items[1].id
+            app_refresh_clip_keep(mut st, .Some(id))
+            app_open_actions(mut st, host)
+            assert st.overlay.actions.open
+            assert clip_unlock_apply(mut st, ClipUnlockAnswer { ticket: 1, history: saved, key: [], note: "", encrypt: false })
+            assert st.clipboard.items.len() == 5 && !st.overlay.actions.open
+            assert st.clipboard.items[st.input.clip_indices[st.selected]].text == "meanwhile"
+            let at = clip_find_id(st.clipboard.items, id) ?? return assert false
+            assert st.clipboard.items[at].text == "meanwhile"
+        }
+    }
+}

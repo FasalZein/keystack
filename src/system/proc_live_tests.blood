@@ -1,0 +1,107 @@
+/// Real runs of the process backends on macOS and Linux: the test builds and starts its own
+/// listener, finds it with its port and owner, stops it after confirmation, and refuses it after
+/// a change. Signals reach only processes this test started.
+namespace switchblade
+
+/// A listener on 127.0.0.1, port chosen by the system. With "grow" it opens a second listener
+/// once the file named by its second argument exists.
+priv const LIVE_LISTENER_C: str = "#include <arpa/inet.h>\n#include <netinet/in.h>\n#include <string.h>\n#include <sys/socket.h>\n#include <unistd.h>\nstatic int lis(void){int s=socket(AF_INET,SOCK_STREAM,0);struct sockaddr_in a;memset(&a,0,sizeof a);a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);a.sin_port=0;if(bind(s,(struct sockaddr*)&a,sizeof a)||listen(s,4))return -1;return s;}\nint main(int c,char**v){if(lis()<0)return 2;int grown=0;for(int i=0;i<1200;i++){if(c>2&&!grown&&access(v[2],F_OK)==0){if(lis()<0)return 3;grown=1;}usleep(50000);}return 0;}\n"
+
+priv fn live_dir() -> str needs { std.sys.Process, std.sys.Env } { "${std.sys.temp_dir()}/ks-proc-live-${std.sys.Process.pid()}" }
+
+/// Builds the listener with the system C compiler; `.None` when there is none.
+priv fn live_build() -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir: str = live_dir()
+    let bin: str = "$dir/ks-listener"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let src: [u8] = LIVE_LISTENER_C
+        std.sys.Fs.write("$dir/l.c", src.to_vec())?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "cc", args: ["-O1", "-o", bin.clone(), "$dir/l.c"], cwd: dir.clone(),
+            stdout: .Null, stderr: .Null, timeout_ns: 60_000_000_000,
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.sys.Nonzero { .. } => return .None,
+    }
+    .Some(bin)
+}
+
+priv fn live_spawn(bin: str, args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: false, detached: false }
+    (try { std.sys.spawn_io(std.sys.Command { program: bin.clone(), args: args.clone(), cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 0 }, opts)? }).ok()
+}
+
+/// Scans until `pid` shows `want` listeners (up to about 10 s).
+priv fn live_wait(pid: u32, want: u64) -> Option<(ProcScan, ProcFacts)> needs { System, std.sys.Clock } {
+    for _ in 0..100 {
+        match proc_scan() {
+            .Some(s) => match proc_scan_find(s, pid) {
+                .Some(p) => {
+                    let n: u64 = match p.listeners { .Some(l) => l.len(), .None => 0 }
+                    if n == want { return .Some((s.clone(), p.clone())) }
+                },
+                .None => {},
+            },
+            .None => {},
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    .None
+}
+
+test "live: a started listener is found with its port and owner and stopped after confirmation" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, System.Live } {
+        let bin: str = live_build() ?? { assert false; return }
+        let child = live_spawn(bin, []) ?? { assert false; return }
+        let pid: u32 = child.pid()
+        let found = live_wait(pid, 1)
+        let (scan, p) = found.clone() ?? (ProcScan { me: ProcSelf { pid: 0, uid: 0 }, procs: [] }, ProcFacts { pid: 0, name: "" })
+        let ls: Vec<ProcListener> = p.listeners.clone() ?? []
+        let port: u16 = if ls.len() == 1 { ls[0].port } else { 0 }
+        let stopped: StopFlow = {
+            let (reviewed, _) = stop_step(stop_flow_new(), StopEvent.Review(p.clone()), scan.me)
+            proc_stop_drive(reviewed, StopEvent.Confirm, scan.me)
+        }
+        let exit = (try { child.wait_within(5_000_000_000)? }).ok() ?? .None
+        if exit is .None { std.sys.IoChild.abort(move child) } else {
+            match std.sys.IoChild.detach(move child) {
+                .Ok => {},
+                .Err(std.sys.IoDetachError { child: leftover, error: _ }) => std.sys.IoChild.abort(move leftover),
+            }
+        }
+        assert found is .Some
+        assert p.uid == Option.Some(scan.me.uid) && p.owner is .Some && p.start_us is .Some
+        assert (p.exe ?? "").ends_with("/ks-listener")
+        // macOS reports the port only (TCP, any family); Linux the address too.
+        assert port > 0 && (ls[0].addr.contains("127.0.0.1") || ls[0].proto == .Tcp)
+        assert stopped.phase == .AskedToStop
+        assert exit is .Some
+    }
+}
+
+test "live: a listener that changed after review is refused and keeps running" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, System.Live } {
+        let bin: str = live_build() ?? { assert false; return }
+        let flag: str = "${live_dir()}/grow"
+        let child = live_spawn(bin, ["grow", flag.clone()]) ?? { assert false; return }
+        let pid: u32 = child.pid()
+        let first = live_wait(pid, 1)
+        let (scan, p) = first.clone() ?? (ProcScan { me: ProcSelf { pid: 0, uid: 0 }, procs: [] }, ProcFacts { pid: 0, name: "" })
+        let (reviewed, _) = stop_step(stop_flow_new(), StopEvent.Review(p.clone()), scan.me)
+        let _ = (try { std.sys.Fs.write(flag, [1u8])? }).ok()
+        let grown = live_wait(pid, 2)
+        let after: StopFlow = proc_stop_drive(reviewed, StopEvent.Confirm, scan.me)
+        // A reused pid: the same pid with any other start time is refused by the backend itself.
+        let reused: u64 = System.proc_signal_checked(pid, (p.start_us ?? 0) + 1, false)
+        let still = (try { child.try_wait()? }).ok() ?? .None
+        std.sys.IoChild.abort(move child)
+        assert first is .Some && grown is .Some
+        assert after.phase == .Refused && after.refusal == Option.Some(ProcRefusal.ListenersChanged)
+        assert proc_stop_code(reused) == .Reused
+        assert still is .None
+    }
+}

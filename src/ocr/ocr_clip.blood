@@ -1,0 +1,142 @@
+/// Copied images become searchable by their text without a per-clip action when the person turns
+/// on "Find Images by Their Text" (Files settings). The read runs in the host, off the event loop;
+/// its answer comes back through the one ClipOcrReady drain (file_ocr.blood) like a per-clip read.
+/// `st.overlay.ocr_auto` tags the readings nobody asked for: when their text arrives the rules are
+/// asked again, and they never show a message.
+namespace switchblade
+
+/// Most automatic readings waiting at once. The Linux queue takes every reading it is given, so a
+/// full queue drops automatic readings here and never one a person asked for.
+priv const OCR_AUTO_MAX: u64 = 32
+
+/// Most images remembered as read by themselves without a text to keep; the oldest go first.
+priv const OCR_AUTO_EMPTY_MAX: u64 = 512
+
+/// The reader here. On Linux, Tesseract counts when the start-up PATH scan or a later reading found it.
+priv fn ocr_engine_here(st: LauncherState) -> OcrEngine {
+    ocr_engine(st.platform, st.live.linux_desk.tools.any(|t: str| -> bool { t == "tesseract" }))
+}
+
+/// Whether the text of any image may be read by itself now, whatever the image.
+priv fn ocr_auto_any(st: LauncherState) -> OcrGate {
+    if clip_encrypt_active(st) { return .Private }
+    ocr_gate(st.overrides.image_text, st.overrides.parts, false, ocr_engine_here(st))
+}
+
+/// The row of each image, by its path.
+priv fn ocr_image_rows(items: Vec<ClipEntry>) -> Map<str, u64> {
+    let rows: Map<str, u64> = Map.with_capacity(items.len() * 2)
+    for i: u64 in 0..items.len() { if items[i].kind is .Image { rows.insert(items[i].image_path.clone(), i) } }
+    rows
+}
+
+/// Whether the text of `e` may be read, or kept once read, without anybody asking for it.
+priv fn ocr_auto_allowed(st: LauncherState, e: ClipEntry) -> OcrGate {
+    if clip_encrypt_active(st) { return .Private }
+    ocr_gate(st.overrides.image_text, st.overrides.parts, ocr_clip_private(e, st.overrides), ocr_engine_here(st))
+}
+
+/// Why the newest clip is or is not read now; `.Read` only for an unread, unencrypted image.
+priv fn ocr_auto_gate(st: LauncherState) -> OcrGate { ocr_auto_gate_at(st, 0) }
+
+priv fn ocr_auto_gate_at(st: LauncherState, i: u64) -> OcrGate {
+    if i >= st.clipboard.items.len() { return .SettingOff }
+    let e = st.clipboard.items[i]
+    if !(e.kind is .Image) || e.ocr_done || e.indexing || e.image_path.is_empty() { return .SettingOff }
+    ocr_auto_allowed(st, e)
+}
+
+/// Start reading the newest clip when it is an image the setting lets us read. An image that gave
+/// nothing to keep is not read again by itself in the same run.
+priv fn ocr_auto_read_newest(mut st: LauncherState, host: HostHandle) needs { Lookup } { ocr_auto_read_at(mut st, host, 0) }
+
+/// Once encryption is off: read the images it kept from being read, newest first, by the same rules. At
+/// most OCR_AUTO_MAX wait at once; the rest follow as answers land ([[ocr_auto_read_next]]).
+priv fn ocr_auto_read_skipped(mut st: LauncherState, host: HostHandle) needs { Lookup } {
+    let later: Vec<str> = []
+    for k in 0..st.clipboard.items.len() {
+        // Oldest first here: the next one is taken from the end.
+        let i = st.clipboard.items.len() - 1 - k
+        if ocr_auto_gate_at(st, i) is .Read { later.push(st.clipboard.items[i].image_path.clone()) }
+    }
+    st.overlay.ocr_auto_later = move later
+    ocr_auto_read_next(mut st, host)
+}
+
+/// Ask for the next images of [[ocr_auto_read_skipped]] while there is room. The rules are asked again for
+/// each one now. Every image is asked for once in a pass, so a reader that gives nothing ends it. When no
+/// image may be read at all, the whole list goes at once.
+priv fn ocr_auto_read_next(mut st: LauncherState, host: HostHandle) needs { Lookup } {
+    if st.overlay.ocr_auto_later.is_empty() { return }
+    if !(ocr_auto_any(st) is .Read) { st.overlay.ocr_auto_later = []; return }
+    // The next ones are near the top of the history. After a run of refused ones each row is looked at once.
+    let rows: Map<str, u64> = Map.new()
+    let looked: u64 = 0
+    while st.overlay.ocr_auto.len() < OCR_AUTO_MAX {
+        let path = st.overlay.ocr_auto_later.pop() ?? return
+        looked += 1
+        if looked == 2 * OCR_AUTO_MAX { rows = ocr_image_rows(st.clipboard.items) }
+        let found = if looked < 2 * OCR_AUTO_MAX { clip_find_image(st.clipboard.items, path) } else { clip_join_at(rows, path) }
+        let i = found ?? continue
+        ocr_auto_read_at(mut st, host, i)
+        // A full reader (Windows) refuses: this one waits for the next answer.
+        if !st.clipboard.items[i].indexing && !st.overlay.ocr_auto.is_empty() && ocr_auto_gate_at(st, i) is .Read && !st.overlay.ocr_auto_empty.contains(path) {
+            st.overlay.ocr_auto_later.push(path)
+            return
+        }
+    }
+}
+
+priv fn ocr_auto_read_at(mut st: LauncherState, host: HostHandle, i: u64) needs { Lookup } {
+    if !st.is_live() || !(ocr_auto_gate_at(st, i) is .Read) { return }
+    let path = st.clipboard.items[i].image_path.clone()
+    if st.overlay.ocr_auto_empty.contains(path) { return }
+    if !st.overlay.ocr_auto.contains(path) {
+        if st.overlay.ocr_auto.len() >= OCR_AUTO_MAX || !host_ocr_image(host, path) { return }
+        st.overlay.ocr_auto.push(path)
+    }
+    st.clipboard.items[i].indexing = true
+}
+
+/// Take `path` off the automatic readings; false when it was not one.
+priv fn ocr_auto_take(mut st: LauncherState, path: str) -> bool {
+    let n = st.overlay.ocr_auto.len()
+    st.overlay.ocr_auto.retain(|p: str| -> bool { p != path })
+    st.overlay.ocr_auto.len() != n
+}
+
+/// The answer of an automatic reading. The rules are asked again: a no drops the text. Never shows a
+/// message. True when the clip got a text.
+priv fn ocr_auto_land(mut st: LauncherState, path: str, text: str) -> bool {
+    let i = clip_find_image(st.clipboard.items, path) ?? return false
+    if !st.clipboard.items[i].indexing { return false }
+    st.clipboard.items[i].indexing = false
+    st.dirty = true
+    if text == OCR_NO_READER || !(ocr_auto_allowed(st, st.clipboard.items[i]) is .Read) { return false }
+    let keep = ocr_text_to_keep(st.overrides, text)
+    if keep.is_empty() {
+        st.overlay.ocr_auto_empty.push(path.clone())
+        if st.overlay.ocr_auto_empty.len() > OCR_AUTO_EMPTY_MAX { let _ = (try st.overlay.ocr_auto_empty.remove(0)).ok() }
+        return false
+    }
+    ClipboardHistory.set_image_ocr(mut st.clipboard, path, keep)
+}
+
+/// Save after an automatic reading, without a word: a failed save is retried by the prune tick.
+priv fn ocr_auto_save(mut st: LauncherState) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if app_save_clipboard(mut st) { app_unlink_evicted_clip_files(mut st) }
+    else if !st.clipboard.read_failed { st.clipboard.save_failed = true }
+    if st.mode is .Clipboard { app_refresh_clip_keep(mut st, app_selected_clip_id(st)) }
+}
+
+/// Start the reading a person asked for. One that already runs by itself becomes the asked one.
+priv fn ocr_read_asked(mut st: LauncherState, host: HostHandle, path: str) -> bool needs { Lookup } {
+    ocr_auto_take(mut st, path) || host_ocr_image(host, path)
+}
+
+/// What an answer says about Tesseract on Linux, so installing it needs no restart.
+priv fn ocr_note_reader(mut st: LauncherState, path: str, text: str) {
+    if !st.platform.is_linux() || !file_ocr_picture(path) { return }
+    st.live.linux_desk.tools.retain(|t: str| -> bool { t != "tesseract" })
+    if text != OCR_NO_READER { st.live.linux_desk.tools.push("tesseract") }
+}

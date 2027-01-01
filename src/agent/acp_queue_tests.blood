@@ -1,0 +1,102 @@
+namespace switchblade
+
+priv fn acpq_ask(mut c: AcpConn, id: u64, now: u64) -> Vec<AcpOutput> {
+    let text = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"S\",\"toolCall\":{\"toolCallId\":\"t$id\",\"title\":\"Read file $id\",\"kind\":\"read\"},\"options\":[{\"optionId\":\"ok\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"kind\":\"reject_once\"}]}}"
+    acp_step(mut c, AcpInput.Line { text, now_ns: now })
+}
+
+priv fn acpq_update(mut c: AcpConn, id: u64, now: u64) -> Vec<AcpOutput> {
+    let text = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"S\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t$id\",\"status\":\"failed\"}}}"
+    acp_step(mut c, AcpInput.Line { text, now_ns: now })
+}
+
+test "parallel asks keep FIFO order, refuse queued answers and retire only the changed call" {
+    let c = acpt_ready("{}")
+    let _ = acp_step(mut c, AcpInput.Prompt { text: "demo" })
+    let _ = acpq_ask(mut c, 1, 10)
+    let _ = acpq_ask(mut c, 2, 20)
+    let _ = acpq_ask(mut c, 3, 30)
+    assert c.asks.len() == 3 && c.asks[0].ask_id == "1"
+    let early = acp_step(mut c, AcpInput.Answer { ask_id: "3", option_id: "ok" })
+    assert acpt_sends(early).len() == 0 && c.asks.len() == 3
+    let _ = acpq_update(mut c, 2, 40)
+    assert c.asks.len() == 2 && c.asks[0].ask_id == "1"
+    let _ = acp_step(mut c, AcpInput.PermissionTimeout)
+    assert c.asks.len() == 1 && c.asks[0].asked_ns == 30 && c.asks[0].ask_id == "3"
+    let sends = acpt_sends(acp_step(mut c, AcpInput.Answer { ask_id: "3", option_id: "ok" }))
+    assert sends.len() == 1 && acpt_selected(sends[0]) is .Some(sel) && sel.0 == 3 && sel.1 == "ok"
+    assert c.phase == AcpPhase.Running && c.asks.len() == 0
+}
+
+test "queued asks get a full timeout on promotion and never survive cancellation, duplicate ids or overflow" {
+    for fault in ["cancel", "duplicate", "overflow"] {
+        let c = acpt_ready("{}")
+        let _ = acp_step(mut c, AcpInput.Prompt { text: "demo" })
+        let _ = acpq_ask(mut c, 1, 10)
+        let _ = acpq_ask(mut c, 2, 15)
+        let _ = acp_step(mut c, AcpInput.Tick { now_ns: 110, timeout_ns: 100 })
+        assert c.asks.len() == 1 && c.asks[0].asked_ns == 15 && c.asks[0].shown_ns == 110
+        assert acp_step(mut c, AcpInput.Tick { now_ns: 209, timeout_ns: 100 }).len() == 0
+        for id in 3..ACP_ASK_LIMIT + 2 { let _ = acpq_ask(mut c, id, 209) }
+        assert c.asks.len() == ACP_ASK_LIMIT
+        if fault == "cancel" {
+            let sends = acpt_sends(acp_step(mut c, AcpInput.Cancel))
+            assert sends.len() == ACP_ASK_LIMIT + 1
+            let late = acpt_sends(acpq_ask(mut c, 91, 220))
+            assert late.len() == 1 && late[0].contains("cancelled")
+        } else {
+            if fault == "duplicate" { let _ = acp_step(mut c, AcpInput.PermissionTimeout) }
+            let _ = acpq_ask(mut c, if fault == "duplicate" { 1 } else { 99 }, 211)
+            assert c.phase == AcpPhase.Failed
+        }
+        assert c.asks.len() == 0
+    }
+}
+
+/// Independent FIFO oracle: after each input check both the outgoing grant and
+/// the remaining displayed/waiting sequence, including after loss and restart.
+test "acp permission interleavings never grant a queued or retired request" (seed: u64) {
+    let rng = seed
+    let c = acpt_ready("{}")
+    let _ = acp_step(mut c, AcpInput.Prompt { text: "demo" })
+    let pending: Vec<u64> = []
+    for step in 1..100 {
+        rng = snip_splitmix(rng)
+        let action = rng % 12
+        let head = if pending.len() > 0 { pending[0] } else { 0 }
+        let target = if pending.len() > 0 && rng % 5 != 0 { pending[(rng / 16) % pending.len()] } else { rng % step }
+        let expected = action == 5 && target == head && head != 0
+        let outs: Vec<AcpOutput> = if action < 4 && pending.len() < ACP_ASK_LIMIT {
+            pending.push(step)
+            acpq_ask(mut c, step, step)
+        } else if action == 4 {
+            for i in 0..pending.len() {
+                if pending[i] == target { let _ = (try pending.remove(i)).ok(); break () }
+            }
+            acpq_update(mut c, target, step)
+        } else if action == 5 || action == 6 {
+            if head == target && head != 0 { let _ = (try pending.remove(0)).ok() }
+            acp_step(mut c, AcpInput.Answer { ask_id: "$target", option_id: if action == 5 { "ok" } else { "no" } })
+        } else if action == 7 {
+            if head != 0 { let _ = (try pending.remove(0)).ok() }
+            acp_step(mut c, AcpInput.PermissionTimeout)
+        } else if action == 8 || action == 9 {
+            pending.clear()
+            if action == 8 { acp_step(mut c, AcpInput.Cancel) } else { acp_step(mut c, AcpInput.ChildLost { reason: "exit" }) }
+        } else { acp_step(mut c, AcpInput.Tick { now_ns: step, timeout_ns: 1000 }) }
+        let granted = false
+        for wire in acpt_sends(outs) {
+            if acpt_selected(wire) is .Some(answer) && answer.1 == "ok" {
+                assert expected && !granted && answer.0 == head
+                granted = true
+            }
+        }
+        assert granted == expected && pending.len() == c.asks.len()
+        for i in 0..pending.len() { assert c.asks[i].ask_id == "${pending[i]}" }
+        if c.phase == AcpPhase.Cancelling || c.phase == AcpPhase.Failed {
+            assert acp_step(mut c, AcpInput.Answer { ask_id: "$head", option_id: "ok" }).len() == 0
+            c = acpt_ready("{}")
+            let _ = acp_step(mut c, AcpInput.Prompt { text: "next" })
+        }
+    }
+}

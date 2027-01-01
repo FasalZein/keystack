@@ -1,0 +1,240 @@
+namespace switchblade
+
+/// Inspect the actual private file after each broker step, not the guest's
+/// acknowledgement. Use one 31-call timer burst so the check stays bounded.
+test "timer storage stays in memory until a checkpoint" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let dir = std.os.env("KS_RAYCAST_TEST_DIR") ?? ""
+            if dir.is_empty() { test_left_out("Raycast timer storage: see src/raycast/README.md"); return }
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-save")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.visible = true
+            st.rt.synthetic_catalog = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let raw = std.text.replace(ext_script_manifest("demo"), "main.ts", "main.raycast")
+            let manifest = std.text.replace(raw, "[[commands]]", "[capabilities]\nstore=true\n[[commands]]")
+            let source = "// github.com/raycast/extensions/0123456789abcdef0123456789abcdef01234567\nconst id=setInterval(()=>{clearInterval(id);for(let i=0;i<31;i++)api.LocalStorage.setItem('count',i+'x'.repeat(16384))},16); module.exports.default=()=>React.createElement(api.Detail,{markdown:'demo'})"
+            std.sys.Fs.write("$tmp/main.raycast", std.bytes.of_str(source))?
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(manifest))?
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(manifest, true).manifest, .UserExt, "$tmp/switchblade.toml", "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let .Some(review) = ext_approval_review(st.home, pack) else { assert false; return }
+            assert ext_approval_approve(st.home, pack, review)
+            let cmd = st.catalog.exts.items[0].clone()
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "", 1)
+            let .Some(auth) = plugin_current_authority(st, st.live.plugin.instance_id) else { assert false; return }
+            let own = ray_store_dir(st.home, "demo")
+            assert oca_ensure_dir_0700(own)
+            let path = "$own/values.kv"
+            let .Queued(event) = st.live.plugin.script.clone() else { assert false; return }
+            script_step(mut st.live.plugin, .Begin)
+            let run = JsRun.new(JsScript { binary: "$dir/keystack-raycast", file: "session.ray.js", source, query: "" }, event)
+            let start = std.sys.Clock.now()
+            let state = RaySession { last_input: start, approved_at: start }
+            let empty = plugin.host.PluginKv.new()
+            let broker = JsBroker.new(pack.wasm_grants, pack.wasm_grants, empty, empty)
+            let out = script_empty_outcome()
+            let writes = 0u64
+            let previous = 0u64
+            let longest = 0u64
+            let joined = scope {
+                let task = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+                loop {
+                    let before = std.sys.Clock.now()
+                    assert before - start < JS_DEADLINE_NS && !js_finished(run)
+                    assert ray_step(mut state, host, mut st, run, mut broker, auth, mut out) is .Ok
+                    longest = std.num.max(longest, std.sys.Clock.now() - before)
+                    if broker.host.kv.rev() != previous {
+                        previous = broker.host.kv.rev()
+                        if plugin_load_kv(path).rev() == previous { writes += 1 }
+                    }
+                    if state.phase is .Showing { next_tick: 0 } { break }
+                    app_pump_frame(host, mut st, mut vs, 4, mut events, mut clip)
+                }
+                js_abort(run, mut broker, mut out)
+                std.tasks.Task.join(move task)
+            }
+            let _ = js_finish(move run, mut broker, mut out)
+            let _ = std.os.eprint("Ray timer: $previous commits, $writes inline writes, longest step $longest ns\n") ?? ()
+            let proof = std.os.env("SB_PLUGIN_PROOF_DIR") ?? ""
+            if !proof.is_empty() {
+                std.sys.Fs.write("$proof/timer.txt", std.bytes.of_str("$previous commits, $writes inline writes, longest step $longest ns\n"))?
+            }
+            assert joined is .Ok && previous == 31 && writes == 0
+            assert ray_flush(host, mut st, mut vs, mut events, mut clip, auth, 0, broker.host.kv)
+            assert plugin_load_kv(path).rev() == 31
+            assert !ray_flush(host, mut st, mut vs, mut events, mut clip, auth, 0, broker.host.kv)
+        }
+    }
+}
+
+priv fn rv_kv(entries: u64) -> plugin.host.PluginKv {
+    let kv = plugin.host.PluginKv.new()
+    for i in 0..entries {
+        let _ = kv.commit([plugin.StoreOp { key: "k$i", value: .Some(std.bytes.of_str("value $i")) }], .None)
+    }
+    kv
+}
+
+/// Each stop of the move is a state on disk: old file only, common file
+/// written but old file not yet retired, both done. Every one reads the newest values.
+test "a Raycast store moves to the common file and a stop at any step loses nothing" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-move")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let old = ray_old_values_path(home, "demo")
+            let common = plugin_kv_path(home, "demo")
+            assert oca_ensure_dir_0700(ray_store_dir(home, "demo"))
+            let first = rv_kv(2)
+            assert Store.write_private(old, first.encode_text())
+            // Stop before the move: the old file is read.
+            assert ray_values_load(home, "demo").encode_text() == first.encode_text()
+            // A stale writer changes nothing.
+            let next = rv_kv(3)
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", 1, next) is .Conflict
+            assert Store.read_private_checked(common) is .Missing
+            assert Store.read_private(old) == first.encode_text()
+            // Stop after the common file was written, before the old one was retired:
+            // the move wrote its mark first.
+            assert Store.write_private(ray_move_mark_path(home, "demo"), ray_move_mark_text(next.encode_text(), first.encode_text()))
+            assert Store.write_private(common, next.encode_text())
+            assert ray_values_load(home, "demo").encode_text() == next.encode_text()
+            Store.unlink(common)
+            // The whole move.
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", first.rev(), next) is .Saved
+            assert Store.read_private(common) == next.encode_text()
+            assert ray_values_load(home, "demo").encode_text() == next.encode_text()
+            // An older Keystack reads only the old file: it is told the store is damaged
+            // and cannot write over the moved values.
+            let older = plugin_load_kv(old)
+            assert older.is_corrupt()
+            assert !plugin_revision_matches(Store.read_private_checked(old), 0) && !plugin_revision_matches(Store.read_private_checked(old), next.rev())
+            // Later saves go to the common file only.
+            let last = rv_kv(4)
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", next.rev(), last) is .Saved
+            assert ray_values_load(home, "demo").encode_text() == last.encode_text()
+            // A store first made by this version leaves the note for older versions too.
+            let fresh_old = ray_old_values_path(home, "fresh")
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "fresh", 0, rv_kv(1)) is .Saved
+            assert plugin_load_kv(fresh_old).is_corrupt()
+            assert ray_values_load(home, "fresh").rev() == rv_kv(1).rev()
+            // Remove with Data takes the common file and the old folder.
+            assert delivery_purge(home, "demo") is .Ok
+            assert Store.read_private_checked(common) is .Missing
+            assert !(try std.sys.Fs.lstat(ray_store_dir(home, "demo"))).is_ok()
+        }
+    }
+}
+
+/// plugin-SLUG.kv left by another extension of the same
+/// slug (removed without its data) beside the Raycast extension's own values.
+test "a common file of another extension with the same slug is set aside, never read or written over" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-foreign")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let old = ray_old_values_path(home, "demo")
+            let common = plugin_kv_path(home, "demo")
+            let aside = plugin_kind_path(home, "demo", .SetAside)
+            assert oca_ensure_dir_0700(ray_store_dir(home, "demo"))
+            let own = rv_kv(5)
+            let foreign = rv_kv(1)
+            assert Store.write_private(old, own.encode_text())
+            assert Store.write_private(common, foreign.encode_text())
+            // A mark of an earlier move that names other text does not adopt it either.
+            assert Store.write_private(ray_move_mark_path(home, "demo"), ray_move_mark_text("other", own.encode_text()))
+            let loaded = ray_values_load(home, "demo")
+            assert loaded.encode_text() == own.encode_text()
+            // A save that read the foreign revision is refused.
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", foreign.rev(), rv_kv(6)) is .Conflict
+            assert Store.read_private(common) == foreign.encode_text() && Store.read_private(old) == own.encode_text()
+            let next = rv_kv(6)
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", loaded.rev(), next) is .Saved
+            assert Store.read_private(aside) == foreign.encode_text()
+            assert Store.read_private(common) == next.encode_text()
+            assert ray_values_load(home, "demo").encode_text() == next.encode_text()
+            // Remove with Data takes the file set aside too.
+            assert delivery_purge(home, "demo") is .Ok
+            assert Store.read_private_checked(aside) is .Missing
+        }
+    }
+}
+
+/// No old file yet beside a leftover common file.
+/// The same picture with a mark that names the common file is a move of ours
+/// that stopped before the note: that one is read.
+test "a Raycast extension without old values never reads another extension's common file" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-leftover")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let common = plugin_kv_path(home, "demo")
+            let foreign = rv_kv(3)
+            assert Store.write_private(common, foreign.encode_text())
+            assert ray_values_load(home, "demo").rev() == 0
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", foreign.rev(), rv_kv(4)) is .Conflict
+            assert Store.read_private(common) == foreign.encode_text()
+            let next = rv_kv(2)
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", 0, next) is .Saved
+            assert Store.read_private(plugin_kind_path(home, "demo", .SetAside)) == foreign.encode_text()
+            assert ray_values_load(home, "demo").encode_text() == next.encode_text()
+
+            let mine = rv_kv(1)
+            assert oca_ensure_dir_0700(ray_store_dir(home, "stopped"))
+            assert Store.write_private(ray_move_mark_path(home, "stopped"), ray_move_mark_text(mine.encode_text(), ""))
+            assert Store.write_private(plugin_kv_path(home, "stopped"), mine.encode_text())
+            assert ray_values_load(home, "stopped").encode_text() == mine.encode_text()
+        }
+    }
+}
+
+/// The move stopped after the common file (the note did
+/// not stand) and an older Keystack then saved to the old file.
+test "a value an older copy saved to the old file after a stopped move is taken over, not replaced by the note" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-ray-older")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let old = ray_old_values_path(home, "demo")
+            let common = plugin_kv_path(home, "demo")
+            assert oca_ensure_dir_0700(ray_store_dir(home, "demo"))
+            let five = rv_kv(5)
+            let six = rv_kv(6)
+            assert Store.write_private(old, five.encode_text())
+            assert Store.write_private(ray_move_mark_path(home, "demo"), ray_move_mark_text(six.encode_text(), five.encode_text()))
+            assert Store.write_private(common, six.encode_text())
+            assert ray_values_load(home, "demo").rev() == six.rev()
+            // An older Keystack checks the old file against its revision 5 and writes 7 there.
+            assert plugin_revision_matches(Store.read_private_checked(old), 5)
+            let older = rv_kv(7)
+            assert Store.write_private(old, older.encode_text())
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", 6, rv_kv(8)) is .Conflict
+            assert Store.read_private(old) == older.encode_text()
+            assert ray_values_load(home, "demo").encode_text() == older.encode_text()
+            let next = rv_kv(8)
+            assert ray_values_save(home, PluginPackage { manifest: "demo" }, "demo", older.rev(), next) is .Saved
+            assert plugin_load_kv(old).is_corrupt()
+            assert ray_values_load(home, "demo").encode_text() == next.encode_text()
+        }
+    }
+}

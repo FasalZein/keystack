@@ -1,0 +1,109 @@
+/// A single edit, valid until the next user action. Undo never overwrites
+/// external edits and goes through the same private writer as Save.
+namespace switchblade
+
+pub struct ShortcutUndo {
+    pub key: str
+    pub title: str
+    pub label: str
+    pub message: str
+    pub before: Vec<UserHotkey>
+    pub after: Vec<UserHotkey>
+    pub previous: SummonHotkey
+    pub expected: SummonHotkey
+}
+
+priv fn app_recorder_save(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.overlay.actions.rec.can_save() { return () }
+    let r = st.overlay.actions.rec.clone()
+    if r.before != st.overrides.hotkeys || r.preference != st.overrides.summon_hotkey {
+        app_set_recorder_note(mut st, "Shortcuts changed. Cancel and try again.")
+        return ()
+    }
+    let title = if r.key.starts_with("snip:") { "Snippet" } else { r.title.clone() }
+    if r.stage is .Review { draft } {
+        app_recorder_bind(mut st, mut vs, host, draft.mac_keycode, draft.mods, draft.label, now)
+    } else if r.is_summon() { app_recorder_reset_summon(mut st, host, now) }
+    else { app_clear_hotkey(mut st, mut vs, host, r.key, title, now) }
+    if st.overlay.actions.recording() {
+        // A failed registration can have restored the old slot during rollback.
+        if r.is_summon() && st.is_live() && st.panel.active_hotkey_registered { host_unregister_summon_hotkey(host) }
+        return ()
+    }
+    if r.before == st.overrides.hotkeys && r.preference == st.overrides.summon_hotkey { return () }
+    let label = if r.is_summon() { recorder_label(st.platform, summon_hotkey_raw_label(st.panel.active_summon_hotkey)) } else { r.proposed.clone() }
+    let message = if label.is_empty() { "Removed shortcut for $title" } else { "opens $title" }
+    st.overlay.shortcut_undo = .Some(ShortcutUndo { key: r.key.clone(), title, label, message, before: r.before.clone(), after: st.overrides.hotkeys.clone(), previous: r.preference, expected: st.overrides.summon_hotkey })
+    st.overlay.feedback.announce = true
+    if st.mode is .Onboarding { app_onboarding_go(mut st, 1) }
+}
+
+priv fn shortcut_failure(mut st: LauncherState, message: str, now: u64) {
+    app_set_toast(mut st, message, now)
+    st.overlay.feedback.announce = true
+    st.overlay.feedback.phase = .Failure
+    st.overlay.toast_until_ns = 0
+}
+
+priv fn app_undo_shortcut(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, undo: ShortcutUndo, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.overrides.hotkeys != undo.after || st.overrides.summon_hotkey != undo.expected {
+        shortcut_failure(mut st, "Shortcuts changed. Check Keyboard settings.", now)
+        return ()
+    }
+    if undo.key == SUMMON_RECORDER_KEY {
+        let plan = summon_plan(st, undo.previous)
+        let (kc, bits) = summon_hotkey_chord(plan.target)
+        if OverrideStore.find_hotkey_key(st.overrides, st.platform, kc, bits) is .Some(owner) {
+            let reason = app_recorder_owner(st, owner)
+            shortcut_failure(mut st, reason, now)
+            return ()
+        }
+        let prev = st.panel.active_summon_hotkey
+        let registered = st.panel.active_hotkey_registered
+        let spotlight = st.panel.spotlight_owns_cmd_space
+        if app_commit_summon(mut st, host, plan, .KeepSpotlight) is .Err(reason) { shortcut_failure(mut st, reason, now); return () }
+        if !app_save_bindings(mut st) {
+            app_rollback_summon_hotkey(mut st, host, undo.expected, prev, registered, spotlight)
+            shortcut_failure(mut st, "Couldn’t restore the shortcut.", now)
+            return ()
+        }
+    } else {
+        for h in undo.before {
+            if h.key == undo.key && app_recorder_reserved(st, h.mac_keycode, h.mods) { shortcut_failure(mut st, "Shortcut now opens Keystack.", now); return () }
+        }
+        st.overrides.hotkeys = undo.before.clone()
+        app_probe_hotkey_apps(mut st)
+        let failed = app_sync_custom_hotkeys(st, host)
+        if failed.any(|key: str| -> bool { key == undo.key }) || !app_save_bindings(mut st) {
+            st.overrides.hotkeys = undo.after.clone()
+            app_probe_hotkey_apps(mut st)
+            let _ = app_sync_custom_hotkeys(st, host)
+            shortcut_failure(mut st, "Couldn’t restore the shortcut.", now)
+            return ()
+        }
+    }
+    app_after_hotkeys_changed(mut st, mut vs, host, undo.key)
+    app_say_name(mut st, "Restored shortcut settings for $$name", undo.title, now)
+    st.overlay.feedback.announce = true
+}
+
+priv fn shortcut_undo_event(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ev: ui.HostEvent, kind: HostEventKind, now: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let press = ev.kind == ui.EV_A11Y_ACTION && ev.mods == ui.A11Y_ACT_PRESS
+    let id = if press { ui.a11y_event_id(ev).bits } else { 0 }
+    if press && st.overlay.actions.recording() {
+        if id == LIT_AX_DIALOG + 1 { app_recorder_back(mut st, host) }
+        else if id == LIT_AX_DIALOG + 2 { app_recorder_save(mut st, mut vs, host, now) }
+        else if id == LIT_AX_DIALOG + 3 { app_recorder_key(mut st, mut vs, host, KEY_BACKSPACE, 0, MOD_CMD, now) }
+        return true
+    }
+    if !(kind is .Key | .Text | .Down | .RightDown | .Hotkey | .Blur | .Scroll) && id != LIT_AX_UNDO { return false }
+    if st.overlay.toast_until_ns == 0 && st.overlay.feedback.phase is .Failure { app_clear_toast(mut st); st.dirty = true }
+    if st.overlay.shortcut_undo is .None { return false }
+    let undo = std.mem.replace(mut st.overlay.shortcut_undo, .None) ?? return false
+    st.dirty = true
+    let key = kind is .Key && ev.a == 'z' && ev.mods & (SUMMON_MOD_MASK | MOD_REPEAT) == MOD_CMD
+    let click = kind is .Down && (hit_test_footer_hint(vs, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) ?? "") == "Undo"
+    if !key && !click && id != LIT_AX_UNDO { return false }
+    app_undo_shortcut(mut st, mut vs, host, undo, now)
+    true
+}

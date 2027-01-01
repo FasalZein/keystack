@@ -1,0 +1,149 @@
+/// Second start: only an ok reply counts as shown, a quitting copy is waited for, and a copy that
+/// lives but does not answer ends this start with one plain sentence. No real app: the socket is
+/// made up from a script file in a temporary folder.
+namespace switchblade
+
+/// Take the next line of the script in `dir` and note it in `dir/log`; "" once the script is used up.
+priv fn ss_take(dir: str) -> str needs { std.sys.Fs } {
+    let script = std.sys.Fs.read_text("$dir/script") ?? ""
+    if script.is_empty() { return "" }
+    let cut = find_sub_from(script, "\n", 0) ?? script.len()
+    let head = script[0..cut].clone()
+    let rest = if cut < script.len() { script[(cut + 1)..script.len()].clone() } else { "" }
+    let _ = std.sys.Fs.write("$dir/script", std.bytes.of_str(rest)) ?? ()
+    let log = std.sys.Fs.read_text("$dir/log") ?? ""
+    let _ = std.sys.Fs.write("$dir/log", std.bytes.of_str("$log$head ")) ?? ()
+    head
+}
+
+/// A made-up socket: a bind takes the socket only on "bind"; an ask answers "ok", "timeout",
+/// "error", "empty" or, on "none", nothing connects. On "hung" the client's read times out: the call
+/// takes 5 s on the test clock and returns nothing. A used-up script stays held and answers a timeout.
+priv layer SecondStartScript(move dir: str): ControlSocket needs { std.sys.Fs } {
+    fn start_at(_host: HostHandle, _path: str) -> bool { ss_take(dir) == "bind" }
+    fn stop(_host: HostHandle) {}
+    fn take(_host: HostHandle) -> Option<(u64, str)> { .None }
+    fn reply(_host: HostHandle, _req_id: u64, _resp: str) {}
+    fn call(_path: str, _req_json: str) -> Option<str> {
+        let t = ss_take(dir)
+        if t == "ok" { return .Some("{\"ok\":true,\"result\":{\"shown\":true}}") }
+        if t == "error" { return .Some("{\"ok\":false,\"error\":\"busy\"}") }
+        if t == "empty" { return .Some("") }
+        if t == "none" { return .None }
+        if t == "hung" {
+            let now = std.num.parse_u64(std.sys.Fs.read_text("$dir/now") ?? "0") ?? 0
+            let _ = std.sys.Fs.write("$dir/now", std.bytes.of_str("${now + 5_000_000_000}")) ?? ()
+            return .None
+        }
+        .Some("{\"ok\":false,\"error\":\"timeout\"}")
+    }
+    fn stdin_readline() -> Option<str> { .None }
+    fn hot_request(_req_id: u64, _path: str) -> bool { false }
+}
+
+/// The test clock: the time a "hung" call wrote, else 0.
+priv layer SecondStartClock(move dir: str): std.sys.Clock needs { std.sys.Fs } {
+    fn now() -> u64 { std.num.parse_u64(std.sys.Fs.read_text("$dir/now") ?? "0") ?? 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Run one second start against `script`; returns its end phase and the socket calls it made.
+priv fn ss_run(name: str, script: str) -> (SecondPhase, str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let dir = "${std.sys.temp_dir()}/sb-second-start-${std.sys.Process.pid()}-$name"
+    let _ = std.sys.Fs.remove_tree(dir) ?? ()
+    defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    let _ = std.sys.Fs.write("$dir/script", std.bytes.of_str(script)) ?? ()
+    let phase = provide { SecondStartScript(dir.clone()), SecondStartClock(dir.clone()) } {
+        second_start_run(HostHandle { raw: 0 }, "$dir/keystack.sock", "show")
+    }
+    (phase, std.sys.Fs.read_text("$dir/log") ?? "")
+}
+
+test "a second start counts only an ok reply as shown, never a timeout, an error or an empty reply" {
+    provide { std.sys.Host } {
+        let (shown, _) = ss_run("ok", "ok")
+        assert shown is SecondPhase.Shown
+        // The first copy was quitting: its socket answered a timeout, then it was gone, so this start runs.
+        let (quit, calls) = ss_run("quit", "timeout\nbind")
+        assert quit is SecondPhase.Run && calls == "timeout bind "
+        // Its socket was already closed: nothing connects, then the socket is free.
+        let (closed, _) = ss_run("closed", "none\nheld\nnone\nbind")
+        assert closed is SecondPhase.Run
+        // Still starting: asked again until it answers.
+        let (late, _) = ss_run("late", "timeout\nheld\nempty\nheld\nerror\nheld\nok")
+        assert late is SecondPhase.Shown
+    }
+}
+
+test "a copy that lives but never answers ends the second start after the named number of asks" {
+    provide { std.sys.Host } {
+        let (silent, calls) = ss_run("silent", "")
+        assert silent is SecondPhase.Silent
+        // The used-up script stays held and answers a timeout to all six asks.
+        assert calls == ""
+        let (empty, _) = ss_run("empty", "empty\nheld\nempty\nheld\nempty\nheld\nempty\nheld\nempty\nheld\nempty")
+        assert empty is SecondPhase.Silent
+        // Nobody listens and the socket cannot be taken: start without it, as before this change.
+        let script = ""
+        for _ in 0..SECOND_START_QUIET_TRIES { script.push("none\nheld\n") }
+        let (alone, _) = ss_run("alone", script)
+        assert alone is SecondPhase.Alone
+        // A hung first copy: every ask connects and the client's own read times out after 5 s.
+        // That is a living copy, never "nobody listens", so no second full copy starts beside it.
+        let hung = ""
+        for _ in 0..SECOND_START_QUIET_TRIES { hung.push("hung\nheld\n") }
+        let (stuck, stuck_calls) = ss_run("hung", hung)
+        assert stuck is SecondPhase.Silent
+        assert stuck_calls.starts_with("hung held hung held")
+        // A call that fails at once is still nobody listening.
+        assert second_start_no_reply(10, 10) is SecondStartEvent.NoAnswer
+        assert second_start_no_reply(10, 10 + SECOND_START_HUNG_NS) is SecondStartEvent.ReplyNotOk
+        assert second_start_no_reply(10, 5) is SecondStartEvent.NoAnswer
+        assert SECOND_START_SILENT_TEXT == "Keystack is already running but does not answer; quit it or wait, then start it again."
+    }
+}
+
+test "second start steps: only an ok shows, only a bind runs, and every run of events ends" {
+    let events = [SecondStartEvent.Bound, SecondStartEvent.Held, SecondStartEvent.ReplyOk, SecondStartEvent.ReplyNotOk, SecondStartEvent.NoAnswer]
+    let phases = [SecondPhase.Bind, SecondPhase.Ask, SecondPhase.Run, SecondPhase.Shown, SecondPhase.Silent, SecondPhase.Alone]
+    let ends: u64 = 0
+    for p in phases {
+        for asks: u64 in 0..SECOND_START_ASKS {
+            for quiet: u64 in 0..SECOND_START_QUIET_TRIES {
+                let s = SecondStart { phase: p, asks, quiet }
+                for e in events {
+                    let n = second_start_step(s, e)
+                    let live = p is SecondPhase.Bind || p is SecondPhase.Ask
+                    if live && n.phase != SecondPhase.Bind && n.phase != SecondPhase.Ask { ends += 1 }
+                    if !live { assert n.phase == p }
+                    if live && n.phase is SecondPhase.Shown { assert p is SecondPhase.Ask && e is SecondStartEvent.ReplyOk }
+                    if live && n.phase is SecondPhase.Run { assert p is SecondPhase.Bind && e is SecondStartEvent.Bound }
+                    if live && n.phase is SecondPhase.Silent { assert e is SecondStartEvent.ReplyNotOk && asks + 1 == SECOND_START_ASKS }
+                    if live && n.phase is SecondPhase.Alone { assert e is SecondStartEvent.NoAnswer && quiet + 1 == SECOND_START_QUIET_TRIES }
+                }
+            }
+        }
+    }
+    // Bind+Bound, Ask+ReplyOk for every count, plus the last not-ok ask and the last silent try.
+    assert ends == 2 * SECOND_START_ASKS * SECOND_START_QUIET_TRIES + SECOND_START_QUIET_TRIES + SECOND_START_ASKS
+    // Every sequence of socket events ends within a bound: seeded runs of the driver's alternation.
+    let bound = 2 * (SECOND_START_ASKS + 1) * (SECOND_START_QUIET_TRIES + 1)
+    let x: u64 = 7
+    for _ in 0..500 {
+        let s = SecondStart {}
+        let steps: u64 = 0
+        while s.phase is SecondPhase.Bind || s.phase is SecondPhase.Ask {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let r = (x >> 33) % 100
+            let e = if s.phase is SecondPhase.Bind {
+                if r < 3 { SecondStartEvent.Bound } else { SecondStartEvent.Held }
+            } else if r < 2 { SecondStartEvent.ReplyOk } else if r < 50 { SecondStartEvent.NoAnswer } else { SecondStartEvent.ReplyNotOk }
+            s = second_start_step(s, e)
+            steps += 1
+            assert steps <= bound
+        }
+    }
+}

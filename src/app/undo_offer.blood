@@ -1,0 +1,344 @@
+/// One Undo toast for every delete that has no Trash of its own (aliases, clipboard limits; clips and
+/// the paste stack next): the deleted value is kept in memory only while its toast shows, then it is
+/// gone. Snippets and quicklinks keep theirs in trash.tsv (link_trash.blood) and use the same toast.
+/// A delete that cannot be taken back once done (clipboard limits) waits instead: nothing is deleted
+/// or saved for UNDO_WAIT_NS, whatever message shows meanwhile, so a crash or quit loses nothing.
+/// Only that time, Cmd+Z, or a second agreement that replaces it ([[undo_wait_drop_limits]]) ends a
+/// wait. Every undoable step takes a turn (a number that grows, [[undo_turn]]): Cmd+Z takes back the
+/// newest, whatever its kind (an offer, a wait, an ignore-list removal, a Settings window step).
+/// Never put private text (clip contents) in the message: it is spoken and reaches ctl.
+namespace switchblade
+
+/// How long a waiting delete can still be undone.
+priv const UNDO_WAIT_NS: u64 = 8_000_000_000
+
+/// What one delete kept for Undo. A new kind adds a variant here and a branch in
+/// [[undo_offer_bring_back]] (done, kept; waits too) and, for a waiting kind, in [[undo_wait_do]].
+pub enum UndoKept {
+    /// Aliases taken from item `key`, each with its place in `OverrideStore.aliases`.
+    Aliases { key: str, title: str, removed: Vec<KeptAlias> }
+    /// Agreed clipboard limits (and the clips they delete), not applied yet, and the limits saved
+    /// when they were agreed: changed elsewhere meanwhile, nothing is done.
+    ClipLimits { review: ClipReview, base: ClipLimitsBase }
+    /// Deleted clips and the picture files held back from the unlink while the toast shows.
+    Clips { gone: ClipRemoval }
+    /// A cleared Paste Deck, in its order.
+    PasteStack { ids: Vec<ClipId> }
+}
+
+/// The three clipboard limits as saved.
+@derive(Eq, Copy)
+pub struct ClipLimitsBase {
+    pub retention: ClipRetention
+    pub items: ClipMaxItems
+    pub bytes: ClipMaxBytes
+}
+
+pub fn ClipLimitsBase.of(o: OverrideStore) -> ClipLimitsBase {
+    ClipLimitsBase { retention: o.clip_retention, items: o.clip_max_items, bytes: o.clip_max_bytes }
+}
+
+/// One removed alias and where it stood.
+@derive(Eq)
+pub struct KeptAlias {
+    pub at: u64
+    pub alias: str
+}
+
+/// A done delete's value and the toast that offers it; gone with that toast.
+pub struct UndoOffer {
+    pub ticket: ControlToast
+    pub kept: UndoKept
+    pub turn: u64
+}
+
+/// A delete not done yet, until `until_ns`.
+pub struct UndoWait {
+    pub kept: UndoKept
+    pub turn: u64
+    pub until_ns: u64
+}
+
+/// Shared by the launcher and the Settings window: either one's Cmd+Z takes back what the other agreed.
+pub struct UndoState {
+    pub offer: Option<UndoOffer> = .None
+    pub waits: Vec<UndoWait> = []
+    /// The last turn given out ([[undo_turn]]).
+    pub turn: u64 = 0
+    /// The turns of the open ignore-list page's removals, oldest first, as its undo stack.
+    pub page_turns: Vec<u64> = []
+    /// Pictures of an ended clip offer wait for the next frame's unlink ([[undo_run_due]]).
+    pub release_due: bool = false
+    /// Whether the first frame looked for a limits change the last run quit during.
+    pub quit_checked: bool = false
+}
+
+/// A new turn for an undoable step: the newest step has the highest.
+pub fn undo_turn(mut st: LauncherState) -> u64 {
+    st.overlay.undo.turn += 1
+    st.overlay.undo.turn
+}
+
+/// An ignore-list page removed an entry (its stack now holds `depth`).
+pub fn undo_page_pushed(mut st: LauncherState, depth: u64) {
+    let turn = undo_turn(mut st)
+    st.overlay.undo.page_turns.push(turn)
+    let n = st.overlay.undo.page_turns.len()
+    if n <= depth { return () }
+    // The page dropped its oldest entries; drop their turns too.
+    let kept: Vec<u64> = []
+    for i: u64 in (n - depth)..n { kept.push(st.overlay.undo.page_turns[i]) }
+    st.overlay.undo.page_turns = move kept
+}
+
+/// An ignore-list page put entries back (its stack now holds `depth`).
+pub fn undo_page_popped(mut st: LauncherState, depth: u64) {
+    while st.overlay.undo.page_turns.len() > depth { let _ = (try st.overlay.undo.page_turns.pop()).ok() }
+}
+
+/// The turn of the open ignore-list page's newest removal, 0 when it has none.
+priv fn undo_page_turn(st: LauncherState) -> u64 {
+    if settings_ignored_undo(st).is_empty() { return 0 }
+    let n = st.overlay.undo.page_turns.len()
+    if n == 0 { 0 } else { st.overlay.undo.page_turns[n - 1] }
+}
+
+priv fn undo_kept_waits(k: UndoKept) -> bool { k is .ClipLimits }
+
+/// Show `message` with how to undo it and keep `kept`: a done delete until that toast ends, a
+/// waiting one for UNDO_WAIT_NS.
+pub fn undo_offer(mut st: LauncherState, move kept: UndoKept, message: str, now_ns: u64) needs { Store } {
+    undo_offer_show(mut st, move kept, "$message · ${st.platform.mod_symbol()}Z to undo", now_ns)
+}
+
+/// An Undo that could not be saved: `message` says why, and the same value stays on offer.
+pub fn undo_offer_again(mut st: LauncherState, move kept: UndoKept, message: str, now_ns: u64) needs { Store } {
+    undo_offer_show(mut st, move kept, "$message · ${st.platform.mod_symbol()}Z to try again", now_ns)
+}
+
+priv fn undo_offer_show(mut st: LauncherState, move kept: UndoKept, message: str, now_ns: u64) needs { Store } {
+    let waits = undo_kept_waits(kept)
+    let ticket = control_toast_show(mut st, .Undo, message, now_ns)
+    let turn = undo_turn(mut st)
+    if waits {
+        st.overlay.toast_until_ns = now_ns + UNDO_WAIT_NS
+        st.overlay.undo.waits.push(UndoWait { kept, turn, until_ns: now_ns + UNDO_WAIT_NS })
+        undo_wait_mark_sync(st)
+    } else {
+        undo_offer_toast_ended(mut st)
+        st.overlay.undo.offer = .Some(UndoOffer { ticket, kept, turn })
+    }
+}
+
+/// The Undo key as a question names it.
+pub fn undo_key_words(platform: Platform) -> str { if platform.is_macos() { "Cmd Z" } else { "Ctrl Z" } }
+
+/// Deleted clips on offer while the launcher is hidden (the Settings window deletes them there): showing
+/// the launcher starts with a clean message line, so the offer is lifted off first and put back after.
+pub struct UndoLifted {
+    pub offer: UndoOffer
+    pub message: str
+}
+
+pub fn undo_offer_lift(mut st: LauncherState) -> Option<UndoLifted> {
+    if !undo_offer_open(st) || !(st.overlay.undo.offer is .Some(o) && o.kept is .Clips) { return .None }
+    let offer = std.mem.replace(mut st.overlay.undo.offer, .None) ?? return .None
+    .Some(UndoLifted { offer, message: st.overlay.toast.clone() })
+}
+
+/// Show a lifted offer again; a newer message ends it, as it ends any offer.
+pub fn undo_offer_put_back(mut st: LauncherState, move lifted: Option<UndoLifted>, now_ns: u64) {
+    let l = lifted ?? return ()
+    let offer = l.offer
+    if st.overlay.toast.is_empty() { offer.ticket = control_toast_show(mut st, .Undo, l.message, now_ns) }
+    st.overlay.undo.offer = .Some(offer)
+    if !undo_offer_open(st) { undo_offer_toast_ended(mut st) }
+}
+
+/// True while a done delete's toast still shows.
+pub fn undo_offer_open(st: LauncherState) -> bool {
+    match st.overlay.undo.offer {
+        .Some(o) => o.ticket.current(st)
+        .None => false
+    }
+}
+
+/// What the message on screen offers to undo, wherever its value is kept.
+@derive(Eq, Copy)
+pub enum UndoNamed { Nothing, Offer, Snippet, Quicklink }
+
+/// THE answer to "what does Cmd+Z take back while this message shows", for the launcher and the Settings
+/// window alike. .Nothing: no message names a done delete, so the newest step by its turn goes.
+@budget(max_heap_allocs: 0)
+pub fn undo_named(st: LauncherState) -> UndoNamed {
+    if undo_offer_open(st) { return .Offer }
+    if st.overlay.snip_panel.removed is .Some && st.overlay.snip_panel.ticket is .Some(t) && t.kind is .Undo && t.current(st) { return .Snippet }
+    if st.overlay.snip_panel.link_removed is .Some && st.overlay.snip_panel.link_ticket is .Some(t) && t.kind is .Undo && t.current(st) { return .Quicklink }
+    .Nothing
+}
+
+/// Take back what the message on screen names; false when it names nothing.
+pub fn undo_named_run(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match undo_named(st) {
+        .Nothing => return false
+        .Offer => {
+            let offer = std.mem.replace(mut st.overlay.undo.offer, .None) ?? return false
+            control_toast_dismiss(mut st, offer.ticket)
+            undo_offer_bring_back(mut st, mut vs, host, offer.kept, now_ns)
+        }
+        .Snippet => snip_restore(mut st, host, now_ns)
+        .Quicklink => link_restore(mut st, mut vs, host, now_ns)
+    }
+    true
+}
+
+/// True while a waiting delete can still be taken back.
+pub fn undo_wait_open(st: LauncherState) -> bool { !st.overlay.undo.waits.is_empty() }
+
+/// [[app_clear_toast]] calls this for every new or cleared message: a done delete's value is
+/// forgotten. Waiting deletes do not depend on the message.
+pub fn undo_offer_toast_ended(mut st: LauncherState) {
+    let old = std.mem.replace(mut st.overlay.undo.offer, .None) ?? return ()
+    // Held picture files of deleted clips go to the ordinary unlink now.
+    if old.kept is .Clips { gone } { st.clipboard.evicted_image_paths.append_cloned(gone.files); st.overlay.undo.release_due = true }
+}
+
+/// Cmd+Z (Ctrl+Z on Windows and Linux) takes the newest delete back, a waiting one even after its
+/// message is gone; true when the key was used. A message that names a deleted snippet or quicklink goes
+/// first ([[undo_named]]). Any other key passes on, and so does Cmd+Z when the open ignore-list page
+/// removed something newer (its own key puts that back) or a form with its own text undo is open.
+pub fn undo_offer_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.overlay.actions.open { return false }
+    let cmd_z = (mods | MOD_REPEAT) == (MOD_CMD | MOD_REPEAT) && (key == 'z' || key == 'Z')
+    if cmd_z && undo_named(st) is .Snippet | .Quicklink {
+        if snip_editor_open(st) || template_form_open(st) || st.overlay.snip_panel.review is .Some { return false }
+        if (mods & MOD_REPEAT) == 0 { let _ = undo_named_run(mut st, mut vs, host, now_ns) }
+        return true
+    }
+    let open = undo_offer_open(st)
+    let offer_turn: u64 = match st.overlay.undo.offer { .Some(o) => if open { o.turn } else { 0 }, .None => 0 }
+    let wait_turn = undo_wait_newest_turn(st)
+    if cmd_z && undo_page_turn(st) > std.num.max(offer_turn, wait_turn) { return false }
+    if cmd_z && wait_turn > offer_turn {
+        if (mods & MOD_REPEAT) == 0 { undo_wait_take_back(mut st, now_ns) }
+        return true
+    }
+    if offer_turn == 0 { return false }
+    if cmd_z && (mods & MOD_REPEAT) == 0 { return undo_named_run(mut st, mut vs, host, now_ns) }
+    // A held key never ends the offer, whichever key it is; a held Cmd+Z waits for a new press.
+    if (mods & MOD_REPEAT) != 0 { return cmd_z }
+    let offer = std.mem.replace(mut st.overlay.undo.offer, .None) ?? return false
+    let ev = ui.HostEvent { kind: ui.EV_KEY, mods, a: key.to_i32(), b: 0, t_ns: now_ns }
+    let _ = control_toast_key(mut st, offer.ticket, ev)
+    if offer.ticket.current(st) { st.overlay.undo.offer = .Some(offer) }
+    else if offer.kept is .Clips { gone } { st.clipboard.evicted_image_paths.append_cloned(gone.files); st.overlay.undo.release_due = true }
+    false
+}
+
+/// The turn of the newest waiting delete, 0 when none waits.
+pub fn undo_wait_newest_turn(st: LauncherState) -> u64 {
+    let turn: u64 = 0
+    for w in st.overlay.undo.waits { turn = std.num.max(turn, w.turn) }
+    turn
+}
+
+/// Drop the newest waiting delete: nothing of it was saved or deleted. False when none waits.
+pub fn undo_wait_take_back(mut st: LauncherState, now_ns: u64) -> bool needs { Store } {
+    let w = st.overlay.undo.waits.pop() ?? return false
+    undo_wait_mark_sync(st)
+    match w.kept {
+        .ClipLimits { review, .. } => if review.change is .Held {
+            clip_held_keep(mut st)
+            app_set_toast(mut st, "Kept ${clip_count(review.victims.len())}", now_ns)
+        } else { app_set_toast(mut st, "Kept ${clip_count(review.victims.len())}; the limits stay as they were", now_ns) }
+        _ => ()
+    }
+    st.dirty = true
+    true
+}
+
+/// A newer limits change was agreed or saved: every waiting one is dropped, none carried out.
+/// The count dropped, so the caller can say so.
+pub fn undo_wait_drop_limits(mut st: LauncherState) -> u64 needs { Store } {
+    let dropped: u64 = 0
+    let i: u64 = 0
+    while i < st.overlay.undo.waits.len() {
+        if !(st.overlay.undo.waits[i].kept is .ClipLimits { .. }) { i += 1; continue }
+        let _ = (try st.overlay.undo.waits.remove(i)).ok() ?? break
+        dropped += 1
+    }
+    if dropped > 0 { undo_wait_mark_sync(st) }
+    dropped
+}
+
+/// Take a done delete back through its owner's normal save.
+priv fn undo_offer_bring_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, kept: UndoKept, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    match kept {
+        .Aliases { key, title, removed } => app_alias_bring_back(mut st, mut vs, host, key, title, removed, now_ns)
+        .Clips { gone } => app_clip_bring_back(mut st, gone, now_ns)
+        .PasteStack { ids } => app_paste_deck_bring_back(mut st, ids, now_ns)
+        .ClipLimits { .. } => ()
+    }
+}
+
+/// Every frame, headless too: do the waiting deletes whose time is over.
+pub fn undo_run_due(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.overlay.undo.quit_checked && st.visible {
+        // First visible frame: the last run quit while agreed limits waited; say once that they
+        // stayed. The mark stays on disk until the panel shows, so a hidden start keeps it.
+        st.overlay.undo.quit_checked = true
+        let note = if st.is_live() { undo_wait_mark_take(st.home) } else { "" }
+        if !note.is_empty() { app_set_toast(mut st, note, now_ns) }
+    }
+    if st.overlay.undo.release_due {
+        st.overlay.undo.release_due = false
+        app_unlink_evicted_clip_files(mut st)
+    }
+    if st.overlay.undo.waits.is_empty() || !st.overlay.undo.waits.any(|w: UndoWait| -> bool { w.until_ns <= now_ns }) { return () }
+    let i: u64 = 0
+    while i < st.overlay.undo.waits.len() {
+        if st.overlay.undo.waits[i].until_ns > now_ns { i += 1; continue }
+        let w = (try st.overlay.undo.waits.remove(i)).ok() ?? break
+        undo_wait_mark_sync(st)
+        undo_wait_do(mut st, host, w.kept, now_ns)
+    }
+}
+
+priv fn undo_wait_do(mut st: LauncherState, host: HostHandle, kept: UndoKept, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    match kept {
+        .ClipLimits { review, base } => clip_review_finish(mut st, host, review, base, now_ns)
+        _ => ()
+    }
+}
+
+/// A small mark in the private data folder while a limits change waits: a quit or crash during
+/// the wait leaves it, and the next start says once that the limits stayed ([[undo_wait_mark_take]]).
+priv const UNDO_WAIT_MARK: str = "clip-limits-waiting"
+
+priv fn undo_wait_mark_sync(st: LauncherState) needs { Store } {
+    if !st.is_live() { return () }
+    undo_wait_mark(st.home, st.overlay.undo.waits.any(|w: UndoWait| -> bool { w.kept is .ClipLimits { .. } }))
+}
+
+pub fn undo_wait_mark(home: str, waiting: bool) needs { Store } {
+    if home.is_empty() { return () }
+    let path = host_data_path(home, UNDO_WAIT_MARK)
+    if waiting { let _ = Store.write_private(path, "1\n") } else { Store.unlink(path) }
+}
+
+/// At start: the line to show when the last run quit during a limits wait (removed once read), or "".
+pub fn undo_wait_mark_take(home: str) -> str needs { Store, std.sys.Fs } {
+    if home.is_empty() { return "" }
+    let path = host_data_path(home, UNDO_WAIT_MARK)
+    if store_read_private_checked(path) is ConfigRead.Missing { return "" }
+    Store.unlink(path)
+    "Clipboard limits stayed as they were: the app quit before the change was made."
+}
+
+/// Milliseconds until the next waiting delete is due, so an idle loop wakes for it.
+pub fn undo_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
+    if st.overlay.undo.waits.is_empty() { return .None }
+    let next: u64 = 0xffff_ffff_ffff_ffff
+    for w in st.overlay.undo.waits { next = std.num.min(next, w.until_ns) }
+    .Some(if next <= now_ns { 0 } else { (next - now_ns) / 1_000_000 + 1 })
+}

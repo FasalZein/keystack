@@ -1,0 +1,360 @@
+namespace switchblade
+
+/// Stable identities for incremental accessibility updates.
+priv const LIT_AX_MENU: u64 = 0x4b53_4d45_4e55_0000
+priv const LIT_AX_DIALOG: u64 = 0x4b53_4449_414c_0000
+priv const LIT_AX_FOOTER: u64 = 0x4b53_464f_4f54_0000
+priv const LIT_AX_FILTER: u64 = LIT_AX_MENU - 1
+priv const LIT_AX_ROWS: u64 = 0x4b53_524f_5753_0000
+priv const LIT_AX_UNDO: u64 = LIT_AX_ROWS - 2
+priv const LIT_AX_RECOVERY: u64 = LIT_AX_ROWS - 1
+priv const LIT_AX_KIND: u64 = LIT_AX_ROWS - 3
+
+@derive(Eq)
+pub struct LitElement {
+    id: u64
+    parent: u64
+    rect: ui.Rect
+    label: str
+    role: ui.slab.Role = .MenuItem
+    // Diff borrowed details by content, as Slab does. Never retain private bytes or hashes.
+    detail: Option<u64> = .None
+    action_title: u64 = 0
+    selected: bool = false
+    position: u32 = 0
+    count: u32 = 0
+    actions_hint: bool = false
+    danger: bool = false
+    guidance: str = ""
+    disabled: bool = false
+}
+
+/// Fallback titles quote the entire search. Describe the action, not the
+/// user's argument, including when it becomes the menu heading, whether or not real results stand
+/// beside it.
+priv fn lit_row_speech(row: DisplayRow) -> str {
+    if plugin_row_is_fallback(row) || root_file_recovery(row) {
+        if row.ask_prompt.len() > 0 { return "Ask AI" }
+        if root_file_recovery(row) { return "Find files" }
+        if row.kind is .Dictionary { return "Define" }
+        if row.kind is .Quicklink && row.kind_label == "Search Web" { return "Search ${row.subtitle}" }
+    }
+    row_said(row)
+}
+
+/// A row whose words inspect masks in a designed layout while private data is hidden from other
+/// programs. His own screen and screen reader always get the words.
+priv fn lit_row_private(row: DisplayRow) -> bool {
+    row.sensitive || row.kind is .Clipboard | .Contact | .Snippet | .OpenCodeSession | .Bookmark | .SshHost | .RecentProject || row_transform_pastes(row)
+}
+
+priv fn lit_collect_rows(mut vs: LauncherViewState, st: LauncherState, lv: ListViewport, sy: f32, clip: ui.Rect) {
+    if !lit_root(st) || !lit_panel_visible(st) || st.live.strip_sel is .Some || st.selected >= st.rows.len() { return () }
+    let actions = st.overlay.actions
+    vs.lit_nodes.push(LitElement { id: LIT_AX_ROWS, parent: 0, rect: clip, label: "Results", role: .List })
+    for i in lv.first_row(sy)..lv.end_row(sy) {
+        let row = st.rows[i]
+        let r = ui.Rect.new(ROOT_PILL_X, lv.row_y(sy, i), ROOT_PILL_W, lv.row_height(i))
+        // His own screen reader hears what his screen draws; only answers to other programs are cut.
+        vs.lit_nodes.push(LitElement {
+            id: LIT_AX_ROWS + i + 1, parent: LIT_AX_ROWS, rect: ui.slab.clip_to(clip, r).offset(-clip.x, -clip.y), role: .ListItem,
+            label: lit_row_speech(row),
+            detail: .Some(std.hash.fnv1a(row.subtitle)),
+            actions_hint: i == st.selected && !actions.open && search_keys_active(st)
+                && search_action(st.overrides.search_keys, st.platform, st.input.key_mode, 'k', MOD_CMD) is .Actions,
+            selected: i == st.selected, position: (i + 1).to_u32(), count: st.rows.len().to_u32(),
+        })
+    }
+}
+
+priv fn lit_panel_visible(st: LauncherState) -> bool {
+    st.visible && st.overlay.card is .None && st.rt.quit_question is .None && !clip_review_open(st) && !proc_review_open(st)
+        && !st.overlay.actions.rec.active && !st.overlay.actions.alias_ed.active
+}
+
+/// A separate root, at the settled hit-test bounds. Native hosts accumulate
+/// parent offsets, so scroll-clipped items and the field are local to the menu.
+priv fn lit_collect_actions(mut vs: LauncherViewState, actions: ActionsMenuState, t: InterfaceTexts) {
+    let menu = actions_popover_rect(actions)
+    let heading = for el in vs.lit_nodes { if el.role is .ListItem && el.selected { break el.label.clone() } } else { "Actions" }
+    let empty = actions.filtered.is_empty()
+    let name = if launcher_menu_open(actions) { "Keystack" } else if kind_menu_open(actions) { text_for(t, "Show only") } else if tr_menu_title(actions) is .Some(title) { title } else { heading }
+    let guidance = if !empty { "" } else if kind_menu_open(actions) { text_for(t, "No kinds match.") } else { text_for(t, if actions.query.is_empty() { "No actions" } else { "No actions. Press Esc to clear." }) }
+    vs.lit_nodes.push(LitElement {
+        id: LIT_AX_MENU, parent: 0, rect: menu, label: name, role: .Menu, guidance,
+    })
+    for slot: u64 in 0..actions_popover_rows(actions) {
+        let i = actions.scroll + slot
+        if i >= actions.filtered.len() { break () }
+        let act = actions.filtered[i]
+        let rect = actions_row_rect(actions, slot)
+        if rect.h <= 0.0 { continue }
+        vs.lit_nodes.push(LitElement {
+            id: LIT_AX_MENU + i + 1, parent: LIT_AX_MENU, role: .MenuItem, rect: rect.offset(-menu.x, -menu.y),
+            label: "", action_title: std.hash.fnv1a(if act.caption.is_empty() { act.title } else { act.caption }),
+            detail: .Some(std.hash.fnv1a(act.shortcut)), danger: action_danger(act), selected: i == actions.selected,
+        })
+    }
+    vs.lit_nodes.push(LitElement {
+            id: LIT_AX_FILTER, parent: LIT_AX_MENU, rect: actions_search_rect(actions).offset(-menu.x, -menu.y),
+            label: if kind_menu_open(actions) { text_for(t, "Search kinds") } else if tr_menu_title(actions) is .Some { TR_MENU_SEARCH } else { text_for(t, ACTIONS_SEARCH_PLACEHOLDER) }, role: .TextField, detail: if empty || actions.query.is_empty() { .None } else { .Some(std.hash.fnv1a(actions.query)) },
+        })
+}
+
+/// A modal replaces the whole background tree. Keep the title and both
+/// actions separate from their descriptions and use parent-relative bounds.
+priv fn lit_collect_dialog(mut vs: LauncherViewState, c: DialogContent, layout: ControlDialogLayout) {
+    let r = layout.rect
+    vs.lit_nodes.clear()
+    // Titles and summaries can be generated strings. Retain their bytes in
+    // one warm buffer, not a pair of new string owners per frame.
+    vs.lit_dialog.clear()
+    vs.lit_dialog.push_str(c.title)
+    vs.lit_title_len = c.title.len()
+    vs.lit_dialog.push_str(c.summary)
+    vs.lit_nodes.push(LitElement { id: LIT_AX_DIALOG, parent: 0, role: .Dialog, rect: r, label: "",
+        action_title: std.hash.fnv1a(c.title), detail: .Some(std.hash.fnv1a(c.summary)) })
+    vs.lit_nodes.push(LitElement { id: LIT_AX_DIALOG + 1, parent: LIT_AX_DIALOG, role: .Button, rect: layout.cancel.offset(-r.x, -r.y), label: c.cancel.clone(), guidance: "Escape" })
+    vs.lit_nodes.push(LitElement {
+        id: LIT_AX_DIALOG + 2, parent: LIT_AX_DIALOG, role: .Button,
+        rect: layout.action.offset(-r.x, -r.y), label: c.action.clone(), guidance: if layout.action_default { if vs.linux_keys { "Enter" } else { "Return" } }
+            else if vs.linux_keys { "Control Enter" } else { "Command Return" }
+    })
+}
+
+priv fn lit_sync_panel(mut vs: LauncherViewState, st: LauncherState, host: HostHandle) needs { Panel, Notify } {
+    if !vs.lit_nodes.is_empty() && vs.lit_nodes[0].role is .Dialog {
+        if !st.visible { vs.lit_nodes.clear() }
+    } else { lit_panel_tail(mut vs, st) }
+    if vs.lit_nodes == vs.lit_sent { return () }
+    lit_pack_access(mut vs, st)
+    lit_sync_access(mut vs, host)
+}
+
+priv fn lit_panel_tail(mut vs: LauncherViewState, st: LauncherState) {
+    if st.visible && st.overlay.card is .OpenWith { shown } {
+        lit_collect_picker(mut vs, st, shown)
+        return
+    }
+    if st.visible && st.overlay.import_page is .Some(page) { return lit_collect_import_page(mut vs, page) }
+    // A retried submission replaces the menu tail, never the painted list.
+    for i in 0..vs.lit_nodes.len() {
+        if vs.lit_nodes[i].id != LIT_AX_UNDO && (lit_ask_node(vs.lit_nodes[i].id) || !(vs.lit_nodes[i].role is .List | .ListItem | .Heading)) { vs.lit_nodes.truncate(i); break () }
+    }
+    if lit_panel_visible(st) {
+        if st.overlay.actions.open { lit_collect_actions(mut vs, st.overlay.actions, st.catalog.exts.strings) }
+        else if !(st.mode is .Onboarding) {
+            lit_collect_proc_filter(mut vs, st)
+            let asks = lit_asks(st)
+            if asks { lit_collect_ask(mut vs, st) }
+            lit_collect_footer(mut vs, asks)
+            lit_collect_kind(mut vs, st)
+            design_access(mut vs, st)
+        }
+        if !st.overlay.actions.open && vs.footer_menu_visible {
+            vs.lit_nodes.push(LitElement { id: LIT_AX_FILTER - 1, parent: 0, rect: footer_menu_rect(), label: if vs.menu_key_free { "Keystack menu, F9" } else { "Keystack menu" }, role: .Button })
+        }
+    }
+}
+
+/// A narrowed Root speaks its heading as a button (a click widens) and, once
+/// when it appears, the way back to every kind.
+priv fn lit_collect_kind(mut vs: LauncherViewState, st: LauncherState) {
+    if !(st.mode is ViewMode.Root) || !(st.scope is SearchScope.Root) || st.root_kind is .All || vs.scope_pill_w <= 0.0 { return () }
+    let t = st.catalog.exts.strings
+    vs.lit_nodes.push(LitElement {
+        id: LIT_AX_KIND, parent: 0, rect: SCOPE_PILL_RECT.with_w(vs.scope_pill_w), role: .Button,
+        label: text_for(t, root_kind_heading(st.root_kind)), guidance: text_for(t, KIND_WAY_BACK),
+    })
+}
+
+/// The menu can be filtered while the root already has no matches.
+/// Compare each independently and let the active menu speak first.
+priv fn lit_empty_guidance(vs: LauncherViewState) -> str {
+    for id in [LIT_AX_MENU, LIT_AX_RECOVERY, LIT_AX_KIND] {
+        for el in vs.lit_nodes {
+            if el.id != id { continue }
+            if el.guidance.is_empty() || vs.lit_sent.any(|old: LitElement| -> bool { old.id == id && !old.guidance.is_empty() }) { return "" }
+            return el.guidance.clone()
+        }
+    }
+    ""
+}
+
+priv fn lit_commit_access(mut vs: LauncherViewState) {
+    let next = std.mem.replace(mut vs.lit_nodes, [])
+    vs.lit_nodes = std.mem.replace(mut vs.lit_sent, next)
+}
+
+priv fn lit_action_speech(mut out: std.bytes.Bytes, shortcut: str, danger: bool, platform: Platform) {
+    let mac = platform.is_macos()
+    if !shortcut.is_empty() {
+        out.push_str(", ")
+        // Expand the keycap glyphs directly into the reusable wire buffer.
+        for key: u32 in shortcut.chars() {
+            match key {
+                0x2318 => out.push_str(if mac { "Command " } else { "Control " }) // ⌘
+                0x2325 => out.push_str(if mac { "Option " } else { "Alt " }) // ⌥
+                0x21e7 => out.push_str("Shift ") // ⇧
+                0x2303 => out.push_str(if mac { "Control " } else if platform.is_windows() { "Windows " } else { "Super " }) // ⌃
+                0x2726 => out.push_str("Hyper ") // ✦
+                0x21a9 | 0x21b5 => out.push_str(if mac { "Return" } else { "Enter" }) // ↩ ↵
+                0x232b => out.push_str(if mac { "Delete" } else { "Backspace" }) // ⌫
+                0x21e5 => out.push_str("Tab")
+                0x238b => out.push_str("Escape") // ⎋
+                0x2190 => out.push_str("Left")
+                0x2191 => out.push_str("Up")
+                0x2192 => out.push_str("Right")
+                0x2193 => out.push_str("Down")
+                _ => { let _ = out.push_scalar(key) }
+            }
+        }
+    }
+    if danger { out.push_str(", destructive") }
+}
+
+priv fn lit_pack_access(mut vs: LauncherViewState, st: LauncherState) {
+    vs.lit_removed.clear()
+    vs.lit_ax.clear()
+    vs.lit_bytes.clear()
+    for el in vs.lit_sent {
+        if !vs.lit_nodes.any(|item: LitElement| -> bool { item.id == el.id }) { vs.lit_removed.push(el.id) }
+    }
+    for el in vs.lit_nodes {
+        let at = vs.lit_bytes.len()
+        let modal = el.id == LIT_AX_DIALOG && el.detail.is_some()
+        if modal { vs.lit_bytes.push_bytes(vs.lit_dialog.view_of()[0..vs.lit_title_len]) }
+        else if el.parent == LIT_AX_PICKER + 2 && el.role is .ListItem {
+            vs.lit_bytes.push_str(st.overlay.open_with.apps[el.id - LIT_AX_PICKER - 3].name)
+        }
+        else if el.id >= LIT_AX_FOOTER && el.id - LIT_AX_FOOTER < vs.footer_hits.len() {
+            let hit = vs.footer_hits[el.id - LIT_AX_FOOTER]
+            if hit.speech is .Some((off, len, _)) {
+                vs.lit_bytes.push_bytes(vs.text.view_of()[off.to_u64()..(off + len).to_u64()])
+            } else { vs.lit_bytes.push_str(hit.label) }
+        } else if el.role is .MenuItem {
+            let act = st.overlay.actions.filtered[el.id - LIT_AX_MENU - 1]
+            vs.lit_bytes.push_str(if act.caption.is_empty() { act.title } else { act.caption })
+            lit_action_speech(mut vs.lit_bytes, act.shortcut, el.danger, st.platform)
+        } else if lit_ask_node(el.id) {
+            vs.lit_bytes.push_str(lit_ask_words(vs, st, el.id - LIT_AX_ASK))
+            lit_action_speech(mut vs.lit_bytes, lit_ask_keys(vs, st, el.id - LIT_AX_ASK), false, st.platform)
+        } else { vs.lit_bytes.push_str(el.label) }
+        let value = vs.lit_bytes.len()
+        if modal { vs.lit_bytes.push_bytes(vs.lit_dialog.view_of()[vs.lit_title_len..vs.lit_dialog.len()]) }
+        else if el.id == LIT_AX_UNDO || el.id == LIT_AX_DIALOG || el.parent == LIT_AX_DIALOG { vs.lit_bytes.push_str(el.guidance) }
+        if el.id == LIT_AX_PICKER && el.detail is .Some { vs.lit_bytes.push_str(st.overlay.open_with.file_name) }
+        if el.parent == LIT_AX_PICKER || el.parent == LIT_AX_PICKER + 2 {
+            if el.role is .TextField && el.detail is .Some { vs.lit_bytes.push_str(st.overlay.open_with.query) }
+            else { vs.lit_bytes.push_str(el.guidance) }
+        } else if el.role is .TextField && el.detail is .Some {
+            vs.lit_bytes.push_str(if el.id == LIT_AX_PROC_FILTER { st.query } else { st.overlay.actions.query })
+        }
+        if el.role is .ListItem && el.detail is .Some {
+            vs.lit_bytes.push_str(st.rows[el.position.to_u64() - 1].subtitle)
+        }
+        if el.actions_hint {
+            if vs.lit_bytes.len() > value { vs.lit_bytes.push_str(", ") }
+            vs.lit_bytes.push_str(if st.platform.is_macos() { "Actions, Command K" } else { "Actions, Control K" })
+        }
+        let r = el.rect
+        vs.lit_ax.push(ui.slab.A11yNode {
+            id: el.id, parent: el.parent, x: r.x, y: r.y, w: r.w, h: r.h,
+            label_at: at.to_u32(), label_len: (value - at).to_u32(),
+            value_at: value.to_u32(), value_len: (vs.lit_bytes.len() - value).to_u32(),
+            pos_in_set: el.position, set_size: el.count, role: el.role.raw(),
+            flags: if el.disabled { ui.slab.DISABLED } else if el.selected { ui.slab.SELECTABLE | ui.slab.SELECTED } else if el.role is .ListItem { ui.slab.SELECTABLE } else { 0 }, reserved: 0, pad: 0,
+        })
+    }
+}
+
+/// Only accepted updates advance the empty-result announcement and removal baseline.
+priv fn lit_sync_access(mut vs: LauncherViewState, host: HostHandle) needs { Panel, Notify } {
+    if Panel.a11y_update(host, vs.lit_ax.view_of(), vs.lit_removed.view_of(), vs.lit_bytes.view_of()) {
+        let message = lit_empty_guidance(vs)
+        if !message.is_empty() { host_announce(host, message) }
+        lit_commit_access(mut vs)
+    }
+}
+
+priv fn footer_speech(mut vs: LauncherViewState, label: str) -> Option<(u32, u32, u64)> {
+    let (off, len) = view_push_text(mut vs.text, label)
+    .Some((off, len, std.hash.fnv1a(label)))
+}
+
+priv fn lit_push_hit(mut vs: LauncherViewState, i: u64) {
+    let hit = vs.footer_hits[i]
+    let title = if hit.speech is .Some((_, _, hash)) { hash } else { std.hash.fnv1a(hit.label) }
+    vs.lit_nodes.push(LitElement { id: LIT_AX_FOOTER + i, parent: 0, rect: hit.rect, role: .Button, label: "", action_title: title })
+}
+
+/// `asks`: the words that stand on the page of a question are in the tree already, at their place.
+priv fn lit_collect_footer(mut vs: LauncherViewState, asks: bool = false) {
+    if !asks {
+        for i: u64 in 0..vs.footer_hits.len() { lit_push_hit(mut vs, i) }
+        return
+    }
+    // From left to right: the capsule draws its words from its end.
+    let from: f32 = -1.0
+    for _ in 0..vs.footer_hits.len() {
+        let next: Option<u64> = .None
+        for i: u64 in 0..vs.footer_hits.len() {
+            let r = vs.footer_hits[i].rect
+            if r.bottom() < FOOTER_TOP || r.x <= from { continue }
+            if next is .Some(n) && vs.footer_hits[n].rect.x <= r.x { continue }
+            next = .Some(i)
+        }
+        let i = next ?? break ()
+        from = vs.footer_hits[i].rect.x
+        lit_push_hit(mut vs, i)
+    }
+}
+
+priv const LIT_AX_PROC_FILTER: u64 = 0x4b53_5052_4f43_0000
+
+priv fn lit_collect_proc_filter(mut vs: LauncherViewState, st: LauncherState) {
+    if !proc_panel_active(st) { return }
+    let rect = vs.mode_search ?? return ()
+    vs.lit_nodes.push(LitElement {
+        id: LIT_AX_PROC_FILTER, parent: 0, role: .TextField, rect, label: proc_filter_label(st.live.inspector.page),
+        detail: if st.query.is_empty() { .None } else { .Some(std.hash.fnv1a(st.query)) },
+    })
+}
+
+priv const LIT_AX_PICKER: u64 = 0x4b53_5049_434b_0000
+
+/// A separate modal tree, not rows in the launcher's result list. Publish
+/// the basename, never the containing folder or a private filter.
+priv fn lit_collect_picker(mut vs: LauncherViewState, st: LauncherState, shown: u64) {
+    let ow = st.overlay.open_with
+    let r = open_with_rect(shown)
+    let total = ow.filtered.len()
+    let start = open_with_window_start(ow.selected, total, shown)
+    vs.lit_nodes.clear()
+    vs.lit_nodes.push(LitElement { id: LIT_AX_PICKER, parent: 0, role: .Dialog, rect: r, label: "Open In…",
+        detail: .Some(std.hash.fnv1a(ow.file_name)) })
+    vs.lit_nodes.push(LitElement { id: LIT_AX_PICKER + 1, parent: LIT_AX_PICKER, role: .TextField,
+        rect: open_with_input_rect(shown).offset(-r.x, -r.y), label: "Filter apps",
+        detail: if ow.query.is_empty() { .None } else { .Some(std.hash.fnv1a(ow.query)) } })
+    if total == 0 {
+        vs.lit_nodes.push(LitElement { id: LIT_AX_PICKER + 2, parent: LIT_AX_PICKER, role: .Label,
+            rect: open_with_row_rect(0, 1).offset(-r.x, -r.y), label: "No matching apps" })
+        return
+    }
+    if shown == 0 { return }
+    let first = open_with_row_rect(0, shown)
+    let list = first.with_h(open_with_row_rect(shown - 1, shown).bottom() - first.y)
+    vs.lit_nodes.push(LitElement { id: LIT_AX_PICKER + 2, parent: LIT_AX_PICKER, role: .List,
+        rect: list.offset(-r.x, -r.y), label: "Applications" })
+    for i: u64 in 0..shown {
+        let index = start + i
+        if index >= total { break () }
+        let app = ow.apps[ow.filtered[index]]
+        vs.lit_nodes.push(LitElement {
+            id: LIT_AX_PICKER + 3 + ow.filtered[index], parent: LIT_AX_PICKER + 2, role: .ListItem,
+            rect: open_with_row_rect(i, shown).offset(-list.x, -list.y), label: "", action_title: std.hash.fnv1a(app.name),
+            guidance: if app.is_default { "Default" } else { "" }, selected: index == ow.selected,
+            position: (index + 1).to_u32(), count: total.to_u32(),
+        })
+    }
+}

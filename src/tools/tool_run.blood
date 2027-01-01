@@ -1,0 +1,321 @@
+/// One run of a tool: its states and its one step function. Every change to a run goes through
+/// tool_step; tool_session.blood only feeds it what the child wrote and carries out its effects.
+namespace switchblade
+
+/// Most results one run keeps: INDEX_LIVE_CAP (src/search/index.blood), the launcher's cap on
+/// file rows it holds live. Past it the run ends as Done with `truncated` and the child is ended.
+pub const TOOL_RESULTS_MAX: u64 = INDEX_LIVE_CAP
+/// Most result bytes one run keeps (paths and line text): ACP_OUTQ_MAX (64 MiB), the
+/// repository's limit on bytes held for one child.
+pub const TOOL_KEEP_BYTES_MAX: u64 = ACP_OUTQ_MAX
+/// Stderr kept for the error list: ACP_STDERR_KEEP (16 KiB); dropped bytes are counted.
+pub const TOOL_STDERR_KEEP: u64 = ACP_STDERR_KEEP
+/// `--top` given to bdu: STORAGE_LIMIT (src/storage/storage.blood), the rows the Storage page keeps.
+pub const TOOL_BDU_TOP: u64 = STORAGE_LIMIT
+
+/// Linux arm64: a dense 978 kB bgrep JSON record took 40 ms to decode. Limit that
+/// indivisible work to 64 KiB; skip whole larger records and report the omission.
+priv const TOOL_GREP_RECORD_MAX: u64 = 64 * 1024
+/// A 512-entry bdu document (192 kB) decoded in 3.25 ms. Allow 256 KiB, not the
+/// result cache's 64 MiB: the entire tree is decoded in one final pump.
+priv const TOOL_DU_DOC_MAX: u64 = 256 * 1024
+
+/// What a page asks for. `query` is a regular expression for bgrep (a literal with `literal`)
+/// and a pattern for bfd; bdu ignores it.
+pub struct ToolRequest {
+    pub tool: ToolId,
+    pub query: str,
+    pub root: str,
+    pub literal: bool = false,
+    pub ignore_case: bool = false,
+    pub include_hidden: bool = false,
+    /// bgrep: read the patterns from this file (one per line) instead of `query`, so the words never
+    /// stand on a command line other users can read.
+    pub pattern_file: str = "",
+    /// Folders searched after `root` in the same run.
+    pub more_roots: Vec<str> = [],
+}
+
+/// The program's arguments: always separate words, never a shell line. A query that starts with
+/// `-` stays a query (bgrep takes it after `-e`; bfd and bdu after `--`).
+pub fn tool_args(r: ToolRequest) -> Vec<str> {
+    match r.tool {
+        ToolId.Bgrep => {
+            let a: Vec<str> = ["--json", "--no-config"]
+            if r.literal { a.push("-F") }
+            if r.ignore_case { a.push("-i") }
+            if r.include_hidden { a.push("--hidden"); a.push("--no-ignore") }
+            if r.pattern_file.len() > 0 {
+                a.push("-f")
+                a.push(r.pattern_file.clone())
+            } else {
+                a.push("-e")
+                a.push(r.query.clone())
+            }
+            a.push("--")
+            a.push(r.root.clone())
+            for m in r.more_roots { a.push(m.clone()) }
+            a
+        }
+        ToolId.Bfd => {
+            let a: Vec<str> = ["-0"]
+            if r.include_hidden { a.push("--hidden"); a.push("--no-ignore") }
+            if r.ignore_case { a.push("-i") }
+            if r.literal { a.push("-F") }
+            a.push("--")
+            a.push(r.query.clone())
+            a.push(r.root.clone())
+            a
+        }
+        ToolId.Bdu => ["--json", "--no-tui", "--top", "$TOOL_BDU_TOP", "--", r.root.clone()]
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum ToolPhase {
+    Idle,
+    Running,
+    /// Ended with results and no error.
+    Done,
+    /// Ended with results and errors (a folder without permission): show both.
+    Partial,
+    /// Ran to its end and found nothing.
+    NoMatch,
+    /// The search could not run (bad pattern, missing root, crash): `message` says why.
+    Failed,
+    Cancelled,
+}
+
+pub fn tool_phase_is_over(p: ToolPhase) -> bool {
+    !(p == ToolPhase.Idle || p == ToolPhase.Running)
+}
+
+pub enum ToolHit {
+    Grep { m: BgrepMatch },
+    File { path: Vec<u8> },
+}
+
+pub enum ToolInput {
+    Start,
+    Stdout { bytes: Vec<u8> },
+    Stderr { bytes: Vec<u8> },
+    /// The child ended with this exit code (-1 when a signal ended it).
+    Exited { code: i64 },
+    /// The child could not be started or its pipes broke.
+    Lost { why: str },
+    Cancel,
+}
+
+@derive(Copy, std.Eq)
+pub enum ToolEffect {
+    /// End the child and its process group (Job Object on Windows).
+    Kill,
+}
+
+pub struct ToolRun {
+    pub tool: ToolId,
+    pub phase: ToolPhase,
+    pub hits: Vec<ToolHit>,
+    pub du: Option<BduReport>,
+    /// Error lines from the tool's stderr and records it could not read.
+    pub errors: Vec<str>,
+    pub message: str,
+    pub truncated: bool,
+    pub exit_code: Option<i64>,
+    pub kept_bytes: u64,
+    pub stderr_dropped: u64,
+    /// bgrep wrote its summary record: the search ran to its end.
+    pub summary_seen: bool,
+    pub searched: u64,
+    /// Rises on each change, so a page redraws only when it moved.
+    pub rev: u64,
+    priv lines: AcpFramer,
+    priv nul: ToolNulSplit,
+    priv doc: Vec<u8>,
+    priv err_buf: Vec<u8>,
+}
+
+pub fn ToolRun.new(tool: ToolId) -> ToolRun {
+    let lines = AcpFramer.new()
+    lines.max_line = TOOL_GREP_RECORD_MAX
+    ToolRun {
+        tool, phase: ToolPhase.Idle, hits: [], du: .None, errors: [], message: "", truncated: false, exit_code: .None,
+        kept_bytes: 0, stderr_dropped: 0, summary_seen: false, searched: 0, rev: 0, lines, nul: ToolNulSplit.new(), doc: [], err_buf: [],
+    }
+}
+
+priv fn tool_hit_size(h: ToolHit) -> u64 {
+    match h {
+        ToolHit.Grep { m } => m.path.len() + m.text.len() + 16 * m.ranges.len() + 32
+        ToolHit.File { path } => path.len() + 16
+    }
+}
+
+/// Keeps one hit; false when the run is full (it is then over, truncated).
+priv fn tool_keep(mut run: ToolRun, h: ToolHit, mut fx: Vec<ToolEffect>) -> bool {
+    let size = tool_hit_size(h)
+    if run.hits.len() >= TOOL_RESULTS_MAX || run.kept_bytes + size > TOOL_KEEP_BYTES_MAX {
+        run.truncated = true
+        run.phase = if run.errors.len() > 0 { ToolPhase.Partial } else { ToolPhase.Done }
+        fx.push(ToolEffect.Kill)
+        return false
+    }
+    run.kept_bytes += size
+    run.hits.push(h.clone())
+    true
+}
+
+priv fn tool_take_lines(mut run: ToolRun, frames: Vec<AcpFrame>, mut fx: Vec<ToolEffect>) {
+    for f in frames {
+        if run.phase != ToolPhase.Running { return () }
+        match f {
+            AcpFrame.Line { text } => match bgrep_parse_line(text) {
+                BgrepRecord.Match { m } => { let _ = tool_keep(mut run, ToolHit.Grep { m: m.clone() }, mut fx) }
+                BgrepRecord.Summary { searched, .. } => { run.summary_seen = true; run.searched = searched }
+                BgrepRecord.Other => ()
+                BgrepRecord.Junk { text: t } => run.errors.push("Unreadable output: $t")
+            }
+            AcpFrame.Oversize { bytes } => run.errors.push("A result line of $bytes bytes was skipped.")
+            AcpFrame.BadUtf8 { bytes } => run.errors.push("A $bytes-byte output line that is not UTF-8 was skipped.")
+        }
+    }
+}
+
+priv fn tool_take_paths(mut run: ToolRun, items: Vec<ToolNulItem>, mut fx: Vec<ToolEffect>) {
+    for it in items {
+        if run.phase != ToolPhase.Running { return () }
+        match it {
+            ToolNulItem.Path { bytes } => { let _ = tool_keep(mut run, ToolHit.File { path: bytes.clone() }, mut fx) }
+            ToolNulItem.Oversize { bytes } => run.errors.push("A path of $bytes bytes was skipped.")
+        }
+    }
+}
+
+priv fn tool_take_stdout(mut run: ToolRun, chunk: [u8], mut fx: Vec<ToolEffect>) {
+    match run.tool {
+        ToolId.Bgrep => {
+            let frames = acp_frame_feed(mut run.lines, chunk)
+            tool_take_lines(mut run, frames, mut fx)
+        }
+        ToolId.Bfd => {
+            let items = tool_nul_feed(mut run.nul, chunk)
+            tool_take_paths(mut run, items, mut fx)
+        }
+        ToolId.Bdu => {
+            if run.doc.len() + chunk.len() > TOOL_DU_DOC_MAX {
+                run.phase = ToolPhase.Failed
+                run.message = "The disk usage report was larger than 256 KiB. Try a smaller folder."
+                fx.push(ToolEffect.Kill)
+                return ()
+            }
+            for i in 0..chunk.len() { run.doc.push(chunk[i]) }
+        }
+    }
+}
+
+priv fn tool_take_stderr(mut run: ToolRun, chunk: [u8]) {
+    for i in 0..chunk.len() {
+        if run.err_buf.len() >= TOOL_STDERR_KEEP { run.stderr_dropped += 1 } else { run.err_buf.push(chunk[i]) }
+    }
+}
+
+priv fn tool_stderr_lines(run: ToolRun) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(std.text.from_utf8_lossy(run.err_buf[0..run.err_buf.len()]), "\n") {
+        let t = std.text.trim(l)
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+/// bgrep 0.1.9 emits a summary even for an inaccessible root. Exit 2 means Partial
+/// only with a hit or a positive searches count; 0 means match and 1 means none.
+/// bfd 0 ran (none when nothing printed), 1 and 2 error; bdu 0 done, 1 or 2 with a report
+/// is Partial unless the root itself failed.
+priv fn tool_finish(mut run: ToolRun, code: i64) {
+    run.exit_code = .Some(code)
+    match run.tool {
+        ToolId.Bgrep => {
+            let frames = acp_frame_finish(mut run.lines)
+            let fx: Vec<ToolEffect> = []
+            tool_take_lines(mut run, frames, mut fx)
+        }
+        ToolId.Bfd => {
+            let items = tool_nul_finish(mut run.nul)
+            let fx: Vec<ToolEffect> = []
+            tool_take_paths(mut run, items, mut fx)
+        }
+        ToolId.Bdu => ()
+    }
+    if run.phase != ToolPhase.Running { return () }
+    for l in tool_stderr_lines(run) { run.errors.push(l.clone()) }
+    if run.stderr_dropped > 0 {
+        let n = run.stderr_dropped
+        run.errors.push("$n more bytes of errors were not kept.")
+    }
+    let has = run.hits.len() > 0
+    let errs = run.errors.len() > 0
+    let first_err = if errs { run.errors[0].clone() } else { "" }
+    run.phase = match run.tool {
+        ToolId.Bgrep => {
+            if code == 0 { if errs { ToolPhase.Partial } else { ToolPhase.Done } }
+            else if code == 1 { if errs { ToolPhase.Partial } else { ToolPhase.NoMatch } }
+            else if code == 2 && (has || run.searched > 0) { ToolPhase.Partial }
+            else { ToolPhase.Failed }
+        }
+        ToolId.Bfd => {
+            if code != 0 { ToolPhase.Failed }
+            else if !has { if errs { ToolPhase.Partial } else { ToolPhase.NoMatch } }
+            else if errs { ToolPhase.Partial } else { ToolPhase.Done }
+        }
+        ToolId.Bdu => {
+            let text = std.text.from_utf8_lossy(run.doc[0..run.doc.len()])
+            run.doc = []
+            match bdu_parse(text) {
+                .Some(rep) => {
+                    let failed_root = rep.error.len() > 0
+                    if failed_root { run.message = rep.error.clone() }
+                    let partial = rep.error_count > 0 || code != 0
+                    run.du = .Some(rep)
+                    if failed_root { ToolPhase.Failed } else if partial { ToolPhase.Partial } else { ToolPhase.Done }
+                }
+                .None => {
+                    run.message = if errs { first_err.clone() } else { "bdu did not print its report." }
+                    ToolPhase.Failed
+                }
+            }
+        }
+    }
+    if run.phase == ToolPhase.Failed && run.message.len() == 0 {
+        let n = tool_name(run.tool)
+        run.message = if errs { first_err } else { "$n ended with exit code $code." }
+    }
+}
+
+/// The one place a run changes. Input after the run is over is ignored (a late read, a second
+/// Cancel), so a cancelled or replaced run never shows results again.
+pub fn tool_step(mut run: ToolRun, input: ToolInput) -> Vec<ToolEffect> {
+    let fx: Vec<ToolEffect> = []
+    match input {
+        ToolInput.Start => if run.phase == ToolPhase.Idle { run.phase = ToolPhase.Running; run.rev += 1 }
+        ToolInput.Stdout { bytes } => if run.phase == ToolPhase.Running { tool_take_stdout(mut run, bytes[0..bytes.len()], mut fx); run.rev += 1 }
+        ToolInput.Stderr { bytes } => if run.phase == ToolPhase.Running { tool_take_stderr(mut run, bytes[0..bytes.len()]); run.rev += 1 }
+        ToolInput.Exited { code } => if run.phase == ToolPhase.Running { tool_finish(mut run, code); run.rev += 1 }
+        ToolInput.Lost { why } => {
+            if !tool_phase_is_over(run.phase) {
+                run.phase = ToolPhase.Failed
+                run.message = why.clone()
+                fx.push(ToolEffect.Kill)
+                run.rev += 1
+            }
+        }
+        ToolInput.Cancel => {
+            if !tool_phase_is_over(run.phase) {
+                run.phase = ToolPhase.Cancelled
+                fx.push(ToolEffect.Kill)
+                run.rev += 1
+            }
+        }
+    }
+    fx
+}

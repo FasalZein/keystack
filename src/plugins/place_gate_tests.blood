@@ -1,0 +1,88 @@
+namespace switchblade
+
+/// An approved package with a command in the clipboard's menu or the footer, and `find` without a place.
+priv fn gate_state(tmp: str, raw: str, code: Vec<u8>, script: str = "") -> LauncherState needs { std.sys.Fs, Extensions, Store } fails { std.sys.IoError } {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.demo = false
+    st.headless = false
+    st.home = resolve_store_home("/Users/demo", tmp)
+    std.sys.Fs.make_dir_all("$tmp/share")?
+    std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(raw))?
+    if script.is_empty() { std.sys.Fs.write("$tmp/main.wasm", code)? } else { std.sys.Fs.write(if raw.contains("recipe.txt") { "$tmp/recipe.txt" } else { "$tmp/main.ts" }, std.bytes.of_str(script))? }
+    let parsed = parse_ext_manifest(raw, true)
+    assert place_why(parsed) == ""
+    let seen: Map<str, bool> = Map.new()
+    st.catalog.exts = ExtRegistry.new()
+    assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, "$tmp/switchblade.toml", "", "")
+    let pack = st.catalog.exts.packs[0].clone()
+    let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return st }
+    assert ext_approval_approve(st.home, pack, shown)
+    st
+}
+
+test "the command without a place asks its site in the launcher, the placed one never does" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            // The module traps unless its request is taken.
+            let code = pt_checked_call(.HttpSend(plugin.HttpRequest { url: "https://a.org/" }), .Req(plugin.ReqId { raw: 1 }))
+            let st = gate_state(tmp, place_manifest("clipboard.row.actions", "[needs]\ninternet=['a.org']\n", true), code)?
+            let host = HostHandle { raw: 0 }
+            assert st.catalog.exts.items.len() == 1
+            let g = st.catalog.exts.packs[0].wasm_grants.clone()
+            // Whoever starts the placed command as an ordinary one gets no site either.
+            for (command, sends) in [("find", true), ("copy", false)] {
+                let ctx = plugin.InitContext { trigger: .Command { name: command.clone(), arg: "" }, plugin: plugin.Info { slug: "fixture", version: "" } }
+                let result = plugin_launcher_spawn(mut st, host, 7, code.view_of(), g, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, plugin_make_turn(st, host, 1))
+                assert result.is_ok() == sends
+                if result is .Ok((_, out)) { assert out.effects.len() == 1 && out.effects[0] is .HttpSend(h) && h.url == "https://a.org/" }
+            }
+        }
+    }
+}
+
+test "the command without a place opens with the settings of the package's page, and stops when the package is loaded again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-gate-settings")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let raw = "${place_manifest("root.footer", "", true)}[[settings]]\nname='tone'\ntitle='Tone'\ntype='text'\ndefault='calm'\n"
+            let st = gate_state(tmp, raw, pt_reload_guest("Found"))?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            app_launch_wasm_plugin(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "find", false, "", .None, 1_000_000)
+            assert st.live.plugin.error_msg == "" && st.live.plugin.flat_items[0].title == "Found"
+            let g = st.catalog.exts.packs[0].wasm_grants.clone()
+            let trigger = plugin.Trigger.Command { name: "find", arg: "" }
+            assert plugin.host.settings_for(g, trigger, plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) == .Ok([plugin.SettingEntry { id: "tone", value: "calm" }])
+            assert app_extension_reload(mut st, host, "fixture") is .Ok
+            assert st.live.plugin.inst is .None && st.catalog.exts.items.len() == 1
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "a run of a panel event is refused a site by the gate, also when its caller hands it every right; a card gets it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let call = plugin.HostCall.HttpSend(plugin.HttpRequest { url: "https://a.org/" })
+            let words = "the place app.shown runs by itself, so it cannot contact a site"
+            for (trigger, answer) in [(plugin.Trigger.Lifecycle, plugin.HostReply.Err(plugin.Error { kind: .Denied, detail: words })),
+                (.Widget { name: "card" }, .Req(plugin.ReqId { raw: 1 })), (.Inline { name: "find" }, .Req(plugin.ReqId { raw: 1 }))] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-gate-own")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let code = pt_checked_call(call, answer)
+                let st = gate_state(tmp, "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[needs]\ninternet=['a.org']\n[[places]]\nat='app.shown'\n[[places]]\nat='root.widget'\nname='card'\n", code)?
+                let host = HostHandle { raw: 0 }
+                let g = st.catalog.exts.packs[0].wasm_grants.clone()
+                let ctx = plugin.InitContext { trigger: trigger.clone(), plugin: plugin.Info { slug: "fixture", version: "" } }
+                // The module traps unless the answer is exactly the one above.
+                let result = plugin_launcher_spawn(mut st, host, 7, code.view_of(), g, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, plugin_make_turn(st, host, 1))
+                let .Ok((_, out)) = result else { assert false; return }
+                assert out.effects.is_empty() == (answer is .Err(_))
+            }
+        }
+    }
+}

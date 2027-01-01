@@ -1,0 +1,218 @@
+/// Modal confirmations default to Cancel. The owner consumes
+/// all input while open and revalidates the selected object before committing.
+namespace switchblade
+
+priv const CONTROL_DIALOG_W: f32 = 480.0
+priv const CONTROL_DIALOG_PAD: f32 = 22.0
+priv const CONTROL_DIALOG_TOP: f32 = 20.0
+priv const CONTROL_DIALOG_SPINE: f32 = 72.0
+/// The tile with the question's icon, left of its words, and the icon in it.
+priv const CONTROL_DIALOG_BADGE: f32 = 34.0
+priv const CONTROL_DIALOG_GLYPH: f32 = 20.0
+/// From one line of the question's text to the next, and the room above and below its buttons.
+priv const CONTROL_DIALOG_LINE: f32 = 20.0
+priv const CONTROL_DIALOG_FOOT: f32 = 16.0
+
+@derive(Eq, Copy)
+pub enum ControlDialog { Closed, CancelFocused }
+
+@derive(Eq, Copy)
+pub enum DialogDecision { Pending, Cancel, Confirm }
+
+pub struct DialogContent {
+    pub title: str
+    pub summary: str
+    pub consequences: Vec<str> = []
+    pub detail: str = ""
+    pub action: str
+    /// Safe actions such as opening a Settings pane can take plain Return.
+    /// Destructive confirmations always default to Cancel.
+    priv action_on_return: bool = false
+    priv cancel: str = "Cancel"
+    pub danger: bool = false
+    pub symbol: str = "exclamationmark.triangle"
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ControlDialog.key(mut d: ControlDialog, key: u32, bits: u32) -> DialogDecision {
+    if d == ControlDialog.Closed || (bits & MOD_REPEAT) != 0 { return .Pending }
+    let mods = KeyMods.from_bits(bits)
+    if key == KEY_RETURN && mods.only_cmd() {
+        d = .Closed
+        return .Confirm
+    }
+    if key == KEY_ESCAPE || (key == KEY_RETURN && !mods.cmd && !mods.shift && !mods.alt && !mods.ctrl) {
+        d = .Closed
+        return .Cancel
+    }
+    .Pending
+}
+
+pub struct ControlDialogLayout {
+    pub rect: ui.Rect
+    pub cancel: ui.Rect
+    pub action: ui.Rect
+    pub keys: str
+    priv action_default: bool
+    pub titles: Vec<str>
+    pub summaries: Vec<str>
+    pub lines: Vec<str>
+    pub bullets: Vec<bool>
+    pub notes: Vec<str>
+}
+
+/// What a press at `x`, `y` holds down with Return: Cmd on the action, nothing on Cancel. So a press
+/// gives an answer the way its shortcut does, with every check of that shortcut.
+@budget(max_heap_allocs: 0)
+priv fn dialog_press_mods(l: ControlDialogLayout, x: f32, y: f32) -> Option<u32> {
+    if l.action.contains(x, y) { .Some(MOD_CMD) } else if l.cancel.contains(x, y) { .Some(0) } else { .None }
+}
+
+/// The launcher has a fixed 460pt height. Bound each region so the
+/// confirmation controls never scroll out. Prefer a complete path or DNS
+/// segment, falling back to graphemes for an oversized component.
+priv fn dialog_wrap(txt: str, size: f32, weight: u64, width: f32, limit: u64) -> Vec<str> needs { TextMeasure } {
+    let out: Vec<str> = []
+    if limit == 0 { return out }
+    for line in onb_wrap(txt, size, weight, width) {
+        let start: u64 = 0
+        while start < line.len() {
+            if out.len() == limit {
+                let last = out[limit - 1].clone()
+                out[limit - 1] = lc_truncate_fit("$last…", width, size, weight)
+                return out
+            }
+            let length = if view_text_w(line[start..line.len()], size, weight) <= width { line.len() - start } else { lc_fit_cut(line[start..line.len()], width, size, weight) }
+            let end = start + length
+            if end < line.len() {
+                let boundary = start
+                let i = start
+                while i < end {
+                    let next = std.text.next_grapheme(line, i)
+                    if next > end { break () }
+                    if i > start && (line.byte(i) == '/' || line.byte(i) == '\\' || line.byte(i) == '.') { boundary = next }
+                    i = next
+                }
+                end = if boundary > start && out.len() + 1 < limit { boundary }
+                    else if i > start { i } else { std.text.next_grapheme(line, start) }
+            }
+            out.push(line[start..end].clone())
+            start = end
+        }
+    }
+    out
+}
+
+/// The sentences of a question's text, each with its full stop.
+priv fn dialog_sentences(text: str) -> Vec<str> {
+    let parts = std.text.split(text, ". ")
+    let out: Vec<str> = []
+    for i in 0..parts.len() { out.push(if i + 1 == parts.len() { parts[i].clone() } else { "${parts[i]}." }) }
+    out
+}
+
+pub fn control_dialog_layout(content: DialogContent, clip: ui.Rect, pc: bool) -> ControlDialogLayout needs { TextMeasure } {
+    let w = std.num.min(CONTROL_DIALOG_W, clip.w - 2.0 * INSET_OUTER)
+    let text_w = w - CONTROL_DIALOG_SPINE - CONTROL_DIALOG_PAD
+    let titles = dialog_wrap(content.title, TYPE_HEADLINE, 2, text_w, 3)
+    let notes = dialog_wrap(content.detail, TYPE_LABEL, 0, text_w, 3)
+    let lines: Vec<str> = []
+    let bullets: Vec<bool> = []
+    let line_w = text_w - 16.0
+    // A clipboard reset has no bullets. Let its full warning use that space
+    // rather than losing the final sentence to an arbitrary two-line cap.
+    let fixed = CONTROL_DIALOG_TOP + titles.len().to_f32() * 22.0 + notes.len().to_f32() * CONTROL_DIALOG_LINE + 2.0 * CONTROL_DIALOG_FOOT + CONTROL_BUTTON_H + if notes.len() > 0 { 8.0 } else { 0.0 }
+    let room = clip.h - 2.0 * INSET_OUTER - fixed
+    let limit = if content.consequences.is_empty() { std.num.max(1.0, room / CONTROL_DIALOG_LINE).to_u64() } else { 2 }
+    // Each sentence on its own line while there is room; else the text runs on, so its end is never cut.
+    let summaries: Vec<str> = []
+    for sentence in dialog_sentences(content.summary) {
+        for line in dialog_wrap(sentence, TYPE_LABEL, 0, text_w, limit + 1) { summaries.push(line.clone()) }
+    }
+    if summaries.len() > limit { summaries = dialog_wrap(content.summary, TYPE_LABEL, 0, text_w, limit) }
+    let base_h = fixed + summaries.len().to_f32() * CONTROL_DIALOG_LINE
+    let max_items = std.num.max(1.0, (clip.h - 2.0 * INSET_OUTER - base_h - 6.0) / CONTROL_DIALOG_LINE).to_u64()
+    for item in content.consequences {
+        if lines.len() == max_items {
+            let last = lines[max_items - 1].clone()
+            if !last.ends_with("…") { lines[max_items - 1] = lc_truncate_fit("$last…", line_w, TYPE_LABEL, 0) }
+            break ()
+        }
+        let first = true
+        for line in dialog_wrap(item, TYPE_LABEL, 0, line_w, max_items - lines.len()) {
+            lines.push(line.clone())
+            bullets.push(first)
+            first = false
+        }
+    }
+    let h = base_h
+    h += lines.len().to_f32() * CONTROL_DIALOG_LINE
+    if lines.len() > 0 { h += 6.0 }
+    let r = ui.Rect.new(snap_half_pt(clip.x + (clip.w - w) * 0.5), snap_half_pt(clip.y + (clip.h - h) * 0.5), w, h)
+    let action_default = content.action_on_return && !content.danger
+    let keys = if !action_default { dialog_hint(false, pc) } else if pc { "Enter" } else { "↵" }
+    let action_w = dialog_button_width(content.action, keys)
+    let cancel_w = dialog_button_width(content.cancel, dialog_hint(true, pc))
+    let lane = r.inset_xy(CONTROL_DIALOG_PAD, 0.0).offset(0.0, h - CONTROL_DIALOG_FOOT - CONTROL_BUTTON_H).with_h(CONTROL_BUTTON_H)
+    let (cancel, action) = dialog_pair(lane, cancel_w, action_w)
+    ControlDialogLayout { rect: r, cancel, action, keys, action_default, titles, summaries, lines, bullets, notes }
+}
+
+pub fn control_dialog_draw(mut vs: LauncherViewState, d: ControlDialog, content: DialogContent, clip: ui.Rect, more_contrast: bool) -> Option<ui.Rect> needs { TextMeasure } {
+    if d == ControlDialog.Closed { return .None }
+    .Some(view_emit_dialog(mut vs, content, clip, more_contrast))
+}
+
+/// Both overlay owners use the same question, measurements and spoken bounds.
+priv fn view_emit_dialog(mut vs: LauncherViewState, content: DialogContent, clip: ui.Rect, more_contrast: bool) -> ui.Rect needs { TextMeasure } {
+    let prior = vs.more_contrast
+    vs.more_contrast = more_contrast
+    let layout = control_dialog_layout(content, clip, vs.linux_keys)
+    let r = layout.rect
+    let text_w = r.w - CONTROL_DIALOG_SPINE - CONTROL_DIALOG_PAD
+    lit_collect_dialog(mut vs, content, layout)
+    dialog_answers_keep(mut vs, content, layout)
+    // Footer text in the overlay pass would otherwise float in front of
+    // the scrim and advertise the background Return action.
+    for i in 0..vs.buffers.runs.len() {
+        let run = vs.buffers.runs[i]
+        if uh_rect_from_simd(run.rect).y >= FOOTER_TOP { vs.buffers.runs[i].rgba[3] = view_fade_a8(run.rgba[3], if vs.th.mode == .Light { 0.62 } else { 0.40 }) }
+    }
+    let scrim = vs.th.ember(.Scrim, more_contrast)
+    // Header runs already sit over the scrim. Fading their ink as well makes
+    // the search placeholder unreadable, especially on light panels.
+    if !vs.ember_panel { view_dim_overlay_runs(mut vs, 1.0 - scrim.a) }
+    view_layer_box(mut vs, clip, clip, LAYER_OV, PANEL_RADIUS, 0.0, scrim, ui.Color.clear())
+    let at = vs.buffers.quads.len()
+    view_smoke(mut vs, r, clip, EMBER_DIALOG_RADIUS, at, SMOKE_DROP)
+    let badge = ui.Rect.new(r.x + CONTROL_DIALOG_PAD, r.y + 21.0, CONTROL_DIALOG_BADGE, CONTROL_DIALOG_BADGE)
+    view_dialog_badge(mut vs, badge, content.symbol, content.danger, r)
+    let line = ui.Rect.new(r.x + CONTROL_DIALOG_SPINE, r.y + CONTROL_DIALOG_TOP, text_w, 22.0)
+    for title in layout.titles {
+        view_text(mut vs, line, r, title, size: TYPE_HEADLINE, weight: 2, align: RUN_OV, ink: Ink.Title)
+        line.y += 22.0
+    }
+    for summary in layout.summaries {
+        view_text(mut vs, line.with_h(CONTROL_DIALOG_LINE), r, summary, size: TYPE_LABEL, align: RUN_OV, ink: Ink.Quiet)
+        line.y += CONTROL_DIALOG_LINE
+    }
+    if layout.lines.len() > 0 { line.y += 6.0 }
+    for i: u64 in 0..layout.lines.len() {
+        if layout.bullets[i] { view_text(mut vs, line.with_w(12.0), r, "•", size: TYPE_LABEL, align: RUN_OV, ink: Ink.Quiet) }
+        view_text(mut vs, line.offset(16.0, 0.0).with_w(text_w - 16.0), r, layout.lines[i], size: TYPE_LABEL, align: RUN_OV, ink: Ink.Quiet)
+        line.y += CONTROL_DIALOG_LINE
+    }
+    if layout.notes.len() > 0 { line.y += 8.0 }
+    for note in layout.notes {
+        view_text(mut vs, line.with_h(CONTROL_DIALOG_LINE), r, note, size: TYPE_LABEL, align: RUN_OV, ink: Ink.Quiet)
+        line.y += CONTROL_DIALOG_LINE
+    }
+    let cancel = layout.cancel
+    // Reached with Tab, a harmless answer becomes the main one; a dangerous one only takes an edge.
+    let reached = vs.answers.reached
+    let first = layout.action_default || reached && !content.danger
+    view_dialog_button(mut vs, cancel, r, content.cancel, dialog_hint(true, vs.linux_keys), !first, false, false)
+    view_dialog_button(mut vs, layout.action, r, content.action, layout.keys, first, content.danger, reached)
+    vs.more_contrast = prior
+    cancel
+}

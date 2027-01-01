@@ -1,0 +1,221 @@
+/// Draws one hit of Search Text or Find Files, with the found words marked.
+namespace switchblade
+
+priv fn file_issue(p: FilePage, i: u64) -> str {
+    if i < p.run.errors.len() { p.run.errors[i].clone() } else { "The tool did not report which folders it skipped." }
+}
+
+priv fn file_relative(path: str, root: str) -> str {
+    if trim_trailing_slash(path) == trim_trailing_slash(root) { return "" }
+    if path.starts_with("$root/") || path.starts_with("$root\\") { return path[(root.len() + 1)..path.len()].clone() }
+    if path.len() == 0 { "Path is not UTF-8" } else { path.clone() }
+}
+
+/// Keep the distinguishing leaf of long paths. Copy path is lossless, as is the inspector label in demo.
+priv fn file_tail(text: str, width: f32, size: f32, weight: u64) -> str needs { TextMeasure } {
+    if text.len() <= 128 && view_text_w(text, size, weight) <= width { return text.clone() }
+    let lo: u64 = 0
+    let hi = std.num.min(text.len(), 128)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let start = utf8_floor(text, text.len() - mid)
+        if view_text_w("…${text[start..text.len()]}", size, weight) <= width { lo = mid } else { hi = mid - 1 }
+    }
+    let start = utf8_floor(text, text.len() - lo)
+    "…${text[start..text.len()]}"
+}
+
+/// At most this many hits are marked in one line of text.
+priv const FILE_MARKS_MAX: u64 = 64
+
+priv fn file_marks(text: str, query: str) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = []
+    if query.len() == 0 { return ranges }
+    let hay = if std.text.lower(query) == query { std.text.lower(text) } else { text.clone() }
+    if hay.len() != text.len() { return ranges }
+    let i: u64 = 0
+    while i < hay.len() && ranges.len() < FILE_MARKS_MAX {
+        let at = std.text.find_sub_in(hay, i, hay.len(), query) ?? break
+        i = at + query.len()
+        ranges.push((at, i))
+    }
+    ranges
+}
+
+/// Paint one measured line of text, overlaying marks on the exact engine byte ranges. Centre an offscreen hit rather than showing only the beginning of a very long source line.
+priv fn file_marked(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, raw: str, ranges: Vec<(u64, u64)>, name: bool) needs { TextMeasure } {
+    file_marked_as(mut vs, r, clip, raw, ranges, TextOptions { size: if name { TYPE_ROW } else { TYPE_CHIP }, weight: if name { 1 } else { 4 } }, false)
+}
+
+/// The text of a hit without its indent, and where the found words stand in it.
+priv fn file_hit_words(p: FilePage, i: u64) -> (str, Vec<(u64, u64)>) {
+    if i >= p.run.hits.len() { return ("", []) }
+    let .Grep { m } = p.run.hits[i] else { return ("", []) }
+    let whole = std.text.from_utf8_lossy(m.text[0..m.text.len()])
+    let words = std.text.trim(whole)
+    let marks: Vec<(u64, u64)> = []
+    if whole.len() == m.text.len() {
+        let indent = whole.len() - std.text.trim_start(whole).len()
+        for (a, b) in m.ranges { if a >= indent && b - indent <= words.len() { marks.push((a - indent, b - indent)) } }
+    }
+    (words, marks)
+}
+
+priv fn file_marked_as(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, raw: str, ranges: Vec<(u64, u64)>, o: TextOptions, fitted: bool) needs { TextMeasure } {
+    let size = o.size
+    let weight = o.weight
+    let at = if ranges.len() > 0 { std.num.min(ranges[0].0, raw.len()) } else { 0 }
+    let start = if at > 32 && !fitted { utf8_floor(raw, at - 15) } else { 0 }
+    let end = utf8_floor(raw, std.num.min(start + 256, raw.len()))
+    let prefix = if start > 0 { "…" } else { "" }
+    let body = std.text.replace(std.text.replace(std.text.replace(raw[start..end].clone(), "\r", " "), "\n", " "), "\t", " ")
+    let text = view_fit_text("$prefix$body", r.w - 1.0, size, weight.to_u64())
+    for (a, b) in ranges {
+        if a < start || b <= a || b > end { continue }
+        let x0 = a - start + prefix.len()
+        let x1 = b - start + prefix.len()
+        if x0 >= text.len() { break }
+        if utf8_floor(text, x0) != x0 || utf8_floor(text, std.num.min(x1, text.len())) != std.num.min(x1, text.len()) { continue }
+        let x = r.x + view_text_w(text[0..x0], size, weight.to_u64())
+        let w = view_text_w(text[x0..std.num.min(x1, text.len())], size, weight.to_u64())
+        view_box(mut vs, ui.Rect.new(x - 1.0, r.y + (r.h - 16.0) * 0.5, w + 2.0, 16.0), clip, 3.0, RULE_W, file_tone(vs, .TokenChip), file_tone(vs, .TokenRing))
+    }
+    view_text(mut vs, r, clip, text, size: size, weight: weight, ink: o.ink)
+}
+
+/// Where the matches start behind a line number of up to three digits, and the name of their file with them.
+priv const FILE_MATCH_X: f32 = 50.0
+/// How many lines the preview shows after the match.
+priv const FILE_PREVIEW_AFTER: u64 = 3
+priv const FILE_GROUP_DROP: f32 = 4.0
+/// The one line where matches and file names start: further right when a number of the list has more digits.
+priv fn file_match_x(p: FilePage) -> f32 needs { TextMeasure } {
+    let most: u64 = 999
+    for hit in p.run.hits { if hit is .Grep { m } && m.line > most { most = m.line } }
+    if most < 1000 { FILE_MATCH_X } else { SPINE_X + view_text_w("$most", TYPE_CHIP, 4).ceil() + 1.0 + PAD_INNER }
+}
+
+/// The column of line numbers in the preview: one width for the whole list, with room for the lines after the last match.
+priv fn file_preview_gutter(p: FilePage) -> f32 needs { TextMeasure } {
+    let most: u64 = 0
+    for hit in p.run.hits { if hit is .Grep { m } && m.line > most { most = m.line } }
+    std.num.max(32.0, view_text_w("${most + FILE_PREVIEW_AFTER}", TYPE_CHIP, 4) + 10.0)
+}
+
+priv fn file_group_draw(mut vs: LauncherViewState, p: FilePage, g: u64, line: ui.Rect, clip: ui.Rect) needs { TextMeasure } {
+    // The name of a file stands nearer to its own matches than to those of the file above.
+    let at = line.offset(0.0, FILE_GROUP_DROP)
+    let start = file_match_x(p)
+    file_glyph(mut vs, ui.Rect.new(start - GAP_ITEM - 14.0, at.y + 3.0, 14.0, 14.0), clip, "ember.file", .Quiet)
+    let label = file_tail(file_relative(p.groups[g].path, p.root), 324.0 - start, TYPE_BODY, 2)
+    view_text(mut vs, ui.Rect.new(start, at.y, 326.0 - start, 20.0), clip, label, size: TYPE_BODY, ink: .Quiet, weight: 2)
+    view_text(mut vs, ui.Rect.new(file_width(p) - SPINE_X - 48.0, at.y, 48.0, 20.0), clip, format_u64_commas(p.groups[g].count), size: TYPE_BODY, weight: WEIGHT_TABULAR, ink: .Faint, align: 2)
+}
+
+priv fn file_hit_draw(mut vs: LauncherViewState, p: FilePage, i: u64, line: ui.Rect, clip: ui.Rect) needs { TextMeasure } {
+    match p.run.hits[i] {
+        .Grep { m } => {
+            let digits = "${m.line}"
+            let w = std.num.max(22.0, view_text_w(digits, TYPE_CHIP, 4) + 1.0)
+            let start = file_match_x(p)
+            let end = start - PAD_INNER
+            view_text(mut vs, ui.Rect.new(end - w, line.y, w, 20.0), clip, digits, size: TYPE_CHIP, weight: 4, align: 2, ink: .Quiet)
+            let body = std.text.from_utf8_lossy(m.text[0..m.text.len()])
+            file_marked(mut vs, ui.Rect.new(start, line.y, 380.0 - start, 20.0), clip, body, m.ranges, false)
+        }
+        .File { path } => {
+            let full = file_path(path)
+            let name = if full.len() == 0 { "Path is not UTF-8" } else { open_with_file_basename(full) }
+            let folder = full.ends_with("/") || full.ends_with("\\")
+            let icon = ui.Rect.new(SPINE_X, line.y - 2.0, ROW_ICON_SIZE, ROW_ICON_SIZE)
+            if folder { file_tile(mut vs, icon, clip, "ember.folder") }
+            else { file_glyph(mut vs, icon, clip, "ember.file", .Quiet) }
+            let dir = file_relative(path_parent_dir(trim_trailing_slash(full)), p.root)
+            let available = std.num.max(184.0, 290.0 - view_text_w(dir, TYPE_LABEL, 0))
+            let shown = file_middle(name, p.query, available - 3.0, TYPE_ROW, 1)
+            let width = std.num.min(view_text_w(shown, TYPE_ROW, 1) + 3.0, available)
+            file_marked(mut vs, ui.Rect.new(ROW_TEXT_X, line.y, width, 20.0), clip, shown, file_marks(shown, p.query), true)
+            let rest = 294.0 - width
+            view_text(mut vs, ui.Rect.new(ROW_TEXT_X + width - 3.0 + GAP_ITEM, line.y, rest, 20.0), clip, file_tail(dir, rest - 1.0, TYPE_LABEL, 0), ink: .Quiet, size: TYPE_LABEL)
+        }
+    }
+}
+
+priv fn file_detail(mut vs: LauncherViewState, st: LauncherState, clip: ui.Rect) needs { TextMeasure } {
+    if st.selected >= st.files.run.hits.len() { return () }
+    // Text starts on the pane's text line; `x` is 20 pt left of it, boxes stand 10 pt outside it.
+    let x = file_width(st.files) + SPINE_X - 20.0
+    let w = PANEL_W - SPINE_X - x - 20.0
+    let path = file_selected(st.files, st.selected)
+    let grep = st.files.run.tool == ToolId.Bgrep
+    let y: f32 = if grep { 138.0 } else { 144.0 }
+    view_rule(mut vs, ui.Rect.new(file_width(st.files) - RULE_W, 90.0, RULE_W, ROOT_FOOTER_TOP - 90.0), clip, file_tone(vs, .Hairline))
+    if grep {
+        file_glyph(mut vs, ui.Rect.new(x + 20.0, 106.0, 20.0, 20.0), clip, "ember.file", .Quiet)
+        let label = file_tail(file_short(path, file_home(st)), w - 28.0, TYPE_BODY, 4)
+        view_text(mut vs, ui.Rect.new(x + 48.0, 106.0, w - 28.0, 20.0), clip, label, size: TYPE_BODY, weight: 4)
+    } else {
+        let full = open_with_file_basename(path)
+        let size = if view_text_w(full, ROOT_TYPE_SEARCH, 2) > w - 72.0 { TYPE_HEADLINE } else { ROOT_TYPE_SEARCH }
+        let title = file_wrapped(full, w - 38.0, size, 2, 2)
+        let width: f32 = 0.0
+        for i in 0..title.len() {
+            width = view_text_w(title[i], size, 2) + 2.0
+            if i > 0 { y += 22.0 }
+            view_text(mut vs, ui.Rect.new(x + 20.0, y - 38.0, width, 26.0), clip, title[i], size: size, weight: 2)
+        }
+        let kind = if st.files.preview.folder { "Folder" } else { std.text.upper(file_preview_ext(path)) }
+        if width + 12.0 + view_text_w(kind, TYPE_LABEL, 0) <= w {
+            view_text(mut vs, ui.Rect.new(x + 28.0 + width, y - 33.0, w - width - 8.0, 20.0), clip, kind, size: TYPE_LABEL, ink: .Quiet)
+        }
+    }
+    let lines = st.files.preview.lines.clone()
+    let first = st.files.preview.first
+    if lines.len() == 0 {
+        if st.files.run.hits[st.selected] is ToolHit.Grep { m } {
+            lines.push(std.text.from_utf8_lossy(m.text[0..m.text.len()]))
+            first = m.line
+        }
+    }
+    let bottom = if st.files.fixture is .Some { ROOT_FOOTER_TOP - 42.0 } else { ROOT_LIST_BOTTOM }
+    let folder_text = file_short(path_parent_dir(trim_trailing_slash(path)), file_home(st))
+    let folder_lines = if grep { [] } else { file_wrapped(folder_text, w - 115.0, TYPE_CHIP, 4, 3) }
+    let extra = if grep { 0.0 } else { (folder_lines.len() - 1).to_f32() * 16.0 }
+    let limit = if grep { lines.len() } else { std.num.min(lines.len(), std.num.max(1.0, ((bottom - y - 124.0 - extra) / 18.0).floor()).to_u64()) }
+    let h = limit.to_f32() * 18.0 + 24.0
+    if limit == 0 {
+        view_text(mut vs, ui.Rect.new(x + 20.0, y + 2.0, w, 20.0), clip, if st.files.preview.folder { "Folder" } else { "No text preview available" }, size: TYPE_LABEL, ink: .Quiet)
+    } else { file_box(mut vs, ui.Rect.new(x + 10.0, y, w + 20.0, h), clip) }
+    let gutter = if grep { file_preview_gutter(st.files) } else { 0.0 }
+    for i in 0..limit {
+        let top = y + 11.0 + 18.0 * i.to_f32()
+        if grep {
+            let n = i + first
+            let selected = n == file_line(st.files, st.selected)
+            if selected { view_fill(mut vs, ui.Rect.new(x + 10.0, top + 1.0, w + 20.0, 18.0), clip, 0.0, file_tone(vs, .Selection)) }
+            view_text(mut vs, ui.Rect.new(x + 20.0, top, gutter, 20.0), clip, "$n", size: TYPE_CHIP, weight: 4, align: 2, ink: .Quiet)
+            let ranges = if selected && st.files.run.hits[st.selected] is ToolHit.Grep { m } { m.ranges.clone() } else if !st.files.regex { file_marks(lines[i], st.files.query) } else { [] }
+            file_marked(mut vs, ui.Rect.new(x + 32.0 + gutter, top, w - gutter - 24.0, 20.0), clip, lines[i], ranges, false)
+        } else {
+            view_text(mut vs, ui.Rect.new(x + 20.0, top, w, 20.0), clip, view_fit_text(lines[i], w - 2.0, TYPE_CHIP, 4), size: TYPE_CHIP, weight: 4)
+        }
+    }
+    if !grep {
+        let top = y + h + 12.0
+        for (label, value) in [("Folder", folder_text.clone()), ("Size", st.files.preview.size.clone()), ("Modified", st.files.preview.modified.clone())] {
+            view_rule(mut vs, ui.Rect.new(x + 20.0, top, w, RULE_W), clip, file_tone(vs, .Hairline))
+            view_text(mut vs, ui.Rect.new(x + 20.0, top + 4.0, 104.0, 20.0), clip, text_for(vs.texts, label), ink: .Faint)
+            let folder = label == "Folder"
+            if folder {
+                for j in 0..folder_lines.len() {
+                    view_text(mut vs, ui.Rect.new(x + 134.0, top + 4.0 + j.to_f32() * 16.0, w - 114.0, 20.0), clip, folder_lines[j], size: TYPE_CHIP, weight: 4)
+                }
+                top += extra
+            } else {
+                view_text(mut vs, ui.Rect.new(x + 134.0, top + 4.0, w - 114.0, 20.0), clip, if value.len() == 0 { "—" } else { time_said(vs.texts, value) }, size: TYPE_LABEL)
+            }
+            top += ROOT_GROUP_H
+        }
+        view_rule(mut vs, ui.Rect.new(x + 20.0, top, w, RULE_W), clip, file_tone(vs, .Hairline))
+    }
+}

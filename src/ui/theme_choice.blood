@@ -1,0 +1,110 @@
+/// Colours from an extension, or the built-in ones.
+namespace switchblade
+
+/// Cached at discovery/selection, never parsed or looked up in the frame loop.
+priv struct ColorVariant {
+    regular: PackageColors
+    increased: PackageColors
+}
+
+priv fn color_variant(p: plugin.Palette) -> Option<ColorVariant> {
+    let .Ok(regular) = package_colors(p, false) else { return .None }
+    let .Ok(increased) = package_colors(p, true) else { return .None }
+    .Some(ColorVariant { regular, increased })
+}
+
+priv struct ColorChoice {
+    strength: Option<u64> = .None
+    title: str = "Keystack"
+    reason: str = ""
+    source: str = ""
+    first: Option<ColorVariant> = .None
+    second: Option<ColorVariant> = .None
+    always: bool = false
+}
+
+priv fn color_choice_slug(choice: str) -> str {
+    if choice.ends_with(":always") { choice[0..choice.len() - 7].clone() } else { choice.clone() }
+}
+
+priv fn resolve_colors(reg: ExtRegistry, ov: OverrideStore) -> ColorChoice {
+    if ov.color_package.is_empty() { return ColorChoice {} }
+    let slug = color_choice_slug(ov.color_package)
+    for pack in reg.packs {
+        if slug != pack.slug { continue }
+        let .Some(p) = pack.wasm_grants.palette else { break }
+        if !ov.ext_allows(ext_pack_key(slug)) { return ColorChoice { title: pack.title.clone(), reason: "Package is off · Using Keystack colors" } }
+        let reason = if reg.retained_theme == slug { "Invalid manifest · Keeping last good colors" } else { "" }
+        let second: Option<ColorVariant> = if pack.other_theme is .Some(other) { color_variant(other) } else { .None }
+        return ColorChoice { reason, second, strength: pack.glass_strength, title: pack.title.clone(), source: pack.manifest_path.clone(), first: color_variant(p), always: ov.color_package.ends_with(":always") }
+    }
+    ColorChoice { title: slug, reason: "Package not found · Using Keystack colors" }
+}
+
+/// A bad edit is not an uninstall. Keep only a data-only pack, never a command or code
+/// from an old version. Re-register to assign fresh IDs and preserve the pack switch.
+priv fn retain_broken_theme(st: LauncherState, mut fresh: ExtRegistry) needs { std.sys.Fs } {
+    let path = st.catalog.exts.colors.source
+    if path.is_empty() { return () }
+    let slug = color_choice_slug(st.overrides.color_package)
+    for pack in fresh.packs { if pack.slug == slug || pack.manifest_path == path { return () } }
+    let meta = std.sys.Fs.lstat(path) ?? return ()
+    if !(meta.kind is .File) { return () }
+    if meta.len != 0 && !fresh.warnings.any(|w: str| -> bool { w.starts_with("$path:") }) { return () }
+    for pack in st.catalog.exts.packs {
+        if pack.slug != slug || pack.manifest_path != path || pack.wasm_grants.palette is .None { continue }
+        let old = ExtManifest { schema: 2, slug: slug.clone(), title: pack.title.clone(), other_theme: pack.other_theme.clone(), glass_strength: pack.glass_strength, wasm_grants: pack.wasm_grants.clone() }
+        let seen: Map<str, bool> = Map.new()
+        if ExtRegistry.register_manifest(mut fresh, mut seen, old, pack.source, path, "", "") { fresh.retained_theme = slug }
+        break
+    }
+}
+
+priv fn refresh_colors(mut st: LauncherState) {
+    let next = resolve_colors(st.catalog.exts, st.overrides)
+    st.catalog.exts.colors = next
+    st.dirty = true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn app_palette(st: LauncherState, camera: bool, fallback: Theme) -> Palette {
+    let mode = st.overrides.appearance.theme(st.panel.system_dark)
+    let choice = st.catalog.exts.colors
+    if !camera && choice.first is .Some(first) {
+        let pair = if first.regular.mode != mode && choice.second is .Some(second) { second } else { first }
+        if pair.regular.mode == mode || choice.always {
+            let colors = if launcher_more_contrast(st) { pair.increased } else { pair.regular }
+            return Palette { mode: colors.mode, colors: .Some(colors) }
+        }
+    }
+    Palette { mode: if camera { .Dark } else { fallback }, accent: st.overrides.accent }
+}
+
+/// Offscreen proofs accept only an explicitly supplied data-only manifest, never installed code.
+priv fn proof_theme(mut st: LauncherState, args: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..args.len() {
+        if args[i] != "--demo-theme" || i + 1 >= args.len() { continue }
+        let path = args[i + 1]
+        let raw = std.sys.Fs.read_text(path) ?? return ()
+        let parsed = parse_ext_manifest(raw, true)
+        if !parsed.ok || parsed.manifest.wasm_grants.palette is .None { return () }
+        let seen: Map<str, bool> = Map.new()
+        for pack in st.catalog.exts.packs { seen.insert(pack.slug.clone(), true) }
+        if ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .Demo, path, "", "") {
+            st.overrides.color_package = parsed.manifest.slug.clone()
+        }
+        return ()
+    }
+}
+
+priv fn use_colors(mut st: LauncherState, slug: str, now: u64) needs { AppServices } {
+    let before = st.overrides.color_package.clone()
+    st.overrides.color_package = slug.clone()
+    if st.is_live() && !try_save_override_store(st.home, mut st.overrides) {
+        st.overrides.color_package = before
+        app_fail_toast(mut st, "Couldn’t save the color package", now)
+        return ()
+    }
+    refresh_colors(mut st)
+    app_say_name(mut st, "Using $$name colors", st.catalog.exts.colors.title, now)
+}

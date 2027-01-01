@@ -1,0 +1,215 @@
+/// Optional schema-2 features. Reject unsupported levels even during live discovery.
+namespace switchblade
+
+priv fn ext_apply_input(mut spec: plugin.InputSpec, key: str, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    if key == "options" {
+        spec.options = ext_expect_str_list(val, line, key, mut diags) ?? return ()
+    } else if key == "sites" {
+        spec.sites = ext_expect_str_list(val, line, key, mut diags) ?? return ()
+    } else if key == "default" && val is .Bool { v } {
+        spec.initial = if v { "true" } else { "false" }
+    } else if key == "required" {
+        spec.required = ext_expect_bool(val, line, key, mut diags) ?? return ()
+    } else {
+        let value = ext_expect_str(val, line, key, mut diags) ?? return ()
+        if key == "name" { spec.name = value }
+        else if key == "command" { spec.command = value }
+        else if key == "title" { spec.title = value }
+        else if key == "default" { spec.initial = value }
+        else if key == "help_url" { spec.help_url = value }
+        else if key == "type" {
+            if plugin.input_kind_of(value) is .Some(kind) { spec.kind = kind }
+            else { ext_push_err(mut diags, line, "ext.manifest.invalid_input", "unsupported input type") }
+        } else { ext_push_unknown_key(mut diags, true, line, "input", key) }
+    }
+}
+
+priv fn ext_validate_features(mut m: ExtManifest, seen: ExtV2Seen, mut diags: Vec<ExtDiagnostic>) {
+    // Schema 3: colours, words, keys, units and designs stand together and beside commands (ext_manifest_v3.blood).
+    let v3_looks = seen.v3 && (!m.designs.is_empty() || !m.texts.part.is_empty() || !m.units.is_empty() || m.wasm_grants.palette.is_some() || m.other_theme.is_some())
+    if v3_looks { ext_v3_looks(mut m, mut diags) }
+    if !v3_looks && !m.designs.is_empty() {
+        design_validate(mut m, seen, mut diags)
+        if m.script.is_empty() && m.wasm.is_empty() { return }
+    }
+    if v3_looks && m.script.is_empty() && m.wasm.is_empty() && !v3_runs(m) { return ext_v3_looks_alone(m, mut diags) }
+    // A look never lifts the rule that level 2 needs places.
+    if v3_looks && m.wasm_grants.features == 2 && m.designs.is_empty() && m.adds.is_empty() && m.replaces.is_empty() {
+        ext_push_err(mut diags, 1, "ext.manifest.places", "code or a command that runs something gets level 2 only with [[places]]: drop the features line")
+    }
+    if !v3_looks && !m.texts.part.is_empty() { return ext_validate_texts(m, seen, mut diags) }
+    let enabled = m.wasm_grants.features == plugin.FEATURE_LEVEL
+    if seen.has_script { ext_validate_script(m, seen, mut diags) }
+    if !v3_looks && !m.units.is_empty() { ext_validate_units(mut m, seen, mut diags); return () }
+    let level_two = m.wasm_grants.features == 2
+    if !m.adds.is_empty() || !m.replaces.is_empty() { ext_validate_adds(mut m, seen, mut diags) }
+    if !v3_looks && ((level_two && m.designs.is_empty() && m.wasm_grants.palette is .None && m.adds.is_empty() && m.replaces.is_empty()) || (m.other_theme.is_some() && (!level_two || m.wasm_grants.palette is .None))) {
+        ext_push_err(mut diags, 1, "ext.manifest.theme", "[other_theme] needs features = 2 and [theme]; level 2 requires a standalone theme, [[adds]] or [[replaces]]")
+    }
+    if !v3_looks && m.wasm_grants.palette is .Some(palette) {
+        if (!enabled && !level_two) || m.schema != 2 || !seen.has_abi || seen.has_script || seen.has_wasm || seen.other_table || !m.app.is_empty() {
+            ext_push_err(mut diags, 1, "ext.manifest.theme", "a standalone theme requires schema = 2, abi = 1, features = 1 or 2 and no code or other tables")
+        }
+        ext_check_palettes(palette, m.other_theme, mut diags)
+        return ()
+    }
+    if enabled && (m.schema != 2 || !seen.has_abi || (m.wasm.is_empty() && m.script.is_empty())) {
+        ext_push_err(mut diags, 1, "ext.manifest.features", "features = 1 requires schema = 2, abi = 1 and wasm or script")
+    }
+    let page = level_two && !m.wasm_grants.settings.is_empty() && m.adds.any(|a: RowAdd| -> bool { place_root(a.part) })
+    if !enabled && (seen.feature_key || (!page && !m.wasm_grants.settings.is_empty()) || !m.wasm_grants.filters.is_empty()) {
+        ext_push_err(mut diags, 1, "ext.manifest.features", "new settings and capabilities require features = 1")
+    }
+    ext_validate_background(m, mut diags)
+    ext_validate_folders(mut m, seen, mut diags)
+    ext_validate_apps(mut m, seen, mut diags)
+    ext_validate_talk(m, seen, mut diags)
+    if !enabled && !page { return () }
+    // A returned snippet or file may contain credentials. Withhold guest-provided log and
+    // trap text and redact snapshots even when the author omitted the sensitive flag.
+    if m.wasm_grants.allows(.SnippetsRead) || m.wasm_grants.allows(.ReadChoice) || m.wasm_grants.allows(.Pick) {
+        m.wasm_grants.sensitive = true
+        m.caps.sensitive = true
+    }
+    let names: Map<str, bool> = Map.new()
+    let commands: Map<str, bool> = Map.new()
+    for cmd in m.commands {
+        if ext_command_exec(cmd, true) is .Some(.Wasm { .. }) { commands.insert(cmd.name.clone(), true) }
+    }
+    ext_validate_arguments(mut m, mut diags)
+    ext_validate_setting_sites(m, mut diags)
+    ext_validate_filters(mut m, commands, mut diags)
+    for i in 0..m.wasm_grants.settings.len() {
+        let spec = m.wasm_grants.settings[i].clone()
+        if page && (!spec.command.is_empty() || !(spec.kind is .Text | .Dropdown | .Checkbox) || spec.title.len() > 96
+            || std.text.trim(spec.title).is_empty() || plugin.sanitize_text(spec.title, false) != spec.title) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "place settings need a short title and package-wide text, checkbox or dropdown")
+        }
+        if !ext_slug_valid(spec.name) || (!spec.command.is_empty() && !commands.contains(spec.command)) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "expected setting name and optional plugin command name")
+        }
+        if names.contains(spec.name) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "setting names must be unique within a package")
+        }
+        names.insert(spec.name.clone(), true)
+        if spec.kind is .Site && !spec.initial.is_empty() {
+            spec.initial = plugin.site_origin(spec.initial)
+            if spec.initial.is_empty() { ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "the default of a site is one address, such as https://photos.example.org") }
+            m.wasm_grants.settings[i].initial = spec.initial.clone()
+        }
+        if !spec.sites.is_empty() { ext_validate_sites(ext_sites_beside_talk(spec, m.wasm_grants.talk), m.wasm_grants.http, mut diags) }
+        if spec.kind is .Password {
+            if !m.wasm_grants.secrets || !spec.initial.is_empty() {
+                ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "passwords require secrets and cannot have manifest defaults")
+            }
+            m.wasm_grants.sensitive = true
+            m.caps.sensitive = true
+        }
+        if spec.required && (page || (spec.kind is .Checkbox | .Dropdown)) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "required belongs to a setting of a command that starts empty, not to a checkbox or dropdown")
+        }
+        if !spec.help_url.is_empty() && (page || plugin_help_site(spec.help_url).is_empty()) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "help_url is one https address of at most 300 bytes on a setting of a command")
+        }
+        if spec.kind is .Checkbox && spec.initial.is_empty() { m.wasm_grants.settings[i].initial = "false" }
+        if spec.kind is .Dropdown && spec.initial.is_empty() && !spec.options.is_empty() {
+            m.wasm_grants.settings[i].initial = spec.options[0].clone()
+        }
+        if !spec.valid_options() || !spec.accepts(m.wasm_grants.settings[i].initial) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "invalid setting options or default")
+        }
+    }
+}
+
+/// Exact hosts only: a site must also be allowed by http, and plain http only
+/// reaches a literal address of this computer.
+priv fn ext_validate_sites(spec: plugin.InputSpec, http: Vec<str>, mut diags: Vec<ExtDiagnostic>) {
+    if !(spec.kind is .Password) {
+        return ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "sites belong only to a password setting")
+    }
+    if spec.sites.len() > 8 { ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "a password names at most 8 sites") }
+    for site in spec.sites {
+        // The site a person enters: checked with the setting it names, filled in when the package is loaded.
+        if !site_setting(site).is_empty() && http.contains(site) { continue }
+        let local = site.starts_with("http://")
+        let authority = if local { site[7..site.len()].clone() } else { site.clone() }
+        let url = if local { "$site/" } else { "https://$site/" }
+        if authority.is_empty() || authority.contains("*") || authority.contains("/") || authority.contains("@")
+            || authority.contains("?") || authority.contains("#") || std.text.lower(site) != site
+            || (local && plugin_local_scope(site) != "this computer")
+            || !plugin.url_host_allowed(url, [site.clone()]) || !plugin.url_host_allowed(url, http) {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_input", "each password site is an exact host that http also allows; http:// only for this computer")
+        }
+    }
+}
+
+priv fn ext_begin_argument(mut m: ExtManifest, ci: u64) -> TomlSection {
+    if m.wasm_grants.features == plugin.FEATURE_LEVEL && ext_command_exec(m.commands[ci], true) is .Some(.Wasm { .. }) {
+        let name = m.commands[ci].name.clone()
+        m.wasm_grants.arguments.push(plugin.InputSpec { command: move name })
+        return .TypedArg
+    }
+    m.commands[ci].args.push(ExtArgSpec {})
+    .CommandArg
+}
+
+priv fn ext_apply_argument(mut args: Vec<plugin.InputSpec>, key: str, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let i = args.len() - 1
+    if key == "optional" || key == "required" {
+        let b = ext_expect_bool(val, line, key, mut diags) ?? return ()
+        args[i].optional = if key == "required" { !b } else { b }
+    } else if key == "placeholder" {
+        args[i].title = ext_expect_str(val, line, key, mut diags) ?? return ()
+    } else if key == "command" || key == "default" {
+        ext_push_unknown_key(mut diags, true, line, "argument", key)
+    } else { ext_apply_input(mut args[i], key, val, line, mut diags) }
+}
+
+priv fn ext_validate_arguments(mut m: ExtManifest, mut diags: Vec<ExtDiagnostic>) {
+    let names: Map<str, bool> = Map.new()
+    let blocked: Map<str, bool> = Map.new()
+    for command in m.commands {
+        if command.wasm_inline || !command.args.is_empty() { blocked.insert(command.name.clone(), true) }
+    }
+    for spec in m.wasm_grants.arguments {
+        let key = "${spec.command}/${spec.name}"
+        if !ext_slug_valid(spec.name) || names.contains(key) || blocked.contains(spec.command) || !spec.valid_options()
+            || (spec.kind is .Checkbox) || !spec.sites.is_empty() {
+            ext_push_err(mut diags, 1, "ext.manifest.invalid_argument", "expected unique named arguments other than a checkbox on a command without arg shorthand")
+        }
+        if spec.kind is .Password { m.wasm_grants.sensitive = true; m.caps.sensitive = true }
+        names.insert(key, true)
+    }
+}
+
+priv fn ext_apply_arg_kv(mut arg: ExtArgSpec, key: str, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if key == "name" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { arg.name = std.text.trim(s) }
+    } else if key == "placeholder" || key == "title" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { arg.placeholder = std.text.trim(s) }
+    } else if key == "optional" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { arg.optional = b }
+    } else if key == "required" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { arg.optional = !b }
+    } else {
+        ext_push_unknown_key(mut diags, strict || key == "type" || key == "options", line, "[[commands.arguments]]", key)
+    }
+}
+
+priv fn ext_apply_palette(mut target: Option<plugin.Palette>, key: str, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let value = ext_expect_str(val, line, key, mut diags) ?? return ()
+    let palette = target.clone() ?? return ()
+    if key == "background" { palette.background = value }
+    else if key == "foreground" { palette.foreground = value }
+    else if key == "accent" { palette.accent = value }
+    else { ext_push_unknown_key(mut diags, true, line, "theme", key) }
+    target = .Some(move palette)
+}
+
+priv fn ext_readable_palette(palette: plugin.Palette) -> bool {
+    if palette.background.len() != 7 || palette.foreground.len() != 7 || palette.accent.len() != 7 { return false }
+    let bg = color_parse_hex(palette.background) ?? return false
+    let fg = color_parse_hex(palette.foreground) ?? return false
+    let accent = color_parse_hex(palette.accent) ?? return false
+    color_contrast_ratio(fg, bg) >= 4.5 && color_contrast_ratio(accent, bg) >= 4.5
+}

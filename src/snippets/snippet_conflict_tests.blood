@@ -1,0 +1,132 @@
+namespace switchblade
+
+test "the conflict dialog only advertises this system's Save Copy shortcut" {
+    for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        let st = test_launcher(.Root, true)
+        st.platform = platform
+        st.overlay.snip_ed.open = true
+        st.overlay.snip_ed.question = .Conflict
+        let vs = LauncherViewState.new()
+        vs.linux_keys = !platform.is_macos()
+        provide { TextMeasure.Fixed } { render_snippet_editor_view(mut vs, st, vt_full()) }
+        let text = bytes_into_str(vs.text)
+        assert text.contains("Library changed on disk")
+        assert text.contains("⌘S saves") == platform.is_macos()
+        assert text.contains("Ctrl+S saves") == !platform.is_macos()
+        assert !text.contains("⌘S /")
+        assert vt_find_run(vs, "Save") is .None && vs.footer_hits.len() == 0
+    }
+}
+
+test "External changes: reload is explicit, copying preserves the external row, invalid tags need a separate approval" {
+    provide { std.sys.Host, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let (tmp, home) = store_fault_home("snip-disk")
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let st = test_launcher(.Snippets, false)
+        st.home = home.clone()
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let first = ";ab\tFirst\tx\tOriginal\n"
+        let newer = ";ab\tFirst\tx\tExternal\n"
+        assert save_snippets_tsv_raw(home, first, .None)
+        st.catalog.snippets = load_snippet_store(home)
+        app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[0].id))
+        st.overlay.snip_ed.content = snip_field_at_end("Draft", false)
+        assert host_write_config_text(home, "snippets.tsv", newer)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 1)
+        assert st.overlay.snip_ed.question is .Conflict
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 2)
+        assert st.overlay.snip_ed.content.text == "Draft" && host_read_config_text(home, "snippets.tsv") == newer
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 3)
+        app_handle_key(mut st, mut vs, host, 's', MOD_CMD, 4)
+        let copied = load_snippet_store(home)
+        assert copied.items.len() == 2 && copied.items[0].content == "External" && copied.items[1].content == "Draft"
+        app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[0].id))
+        st.overlay.snip_ed.content = snip_field_at_end("Other edit", false)
+        assert host_write_config_text(home, SNIP_TAG_FILE, "bad JSON")
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 5)
+        assert st.overlay.snip_ed.question is .Conflict
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 6)
+        assert !snip_editor_open(st) && st.catalog.snippets.tags_unreadable
+        app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[0].id))
+        st.overlay.snip_ed.tags.tags = [snip_tag_option("demo")]
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 7)
+        assert st.overlay.snip_ed.question is .ReplaceTags && host_read_config_text(home, SNIP_TAG_FILE) == "bad JSON"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 8)
+        assert !snip_editor_open(st) && load_snippet_store(home).items[0].tags == ["demo"]
+    } }
+}
+
+test "a broken tags file stops no save without tags, and is left alone" {
+    provide { std.sys.Host, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        for unreadable in [false, true] {
+            let (tmp, home) = store_fault_home("snip-badtags")
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Snippets, false)
+            st.home = home.clone()
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            assert save_snippets_tsv_raw(home, ";ab\tFirst\tx\tOriginal\n", .None)
+            // A folder in its place cannot be read as text at all.
+            if unreadable { let _ = std.sys.Fs.make_dir_all(host_config_path(home, SNIP_TAG_FILE)) ?? () }
+            else { assert host_write_config_text(home, SNIP_TAG_FILE, "bad JSON") }
+            st.catalog.snippets = load_snippet_store(home)
+            assert st.catalog.snippets.tags_unreadable && st.catalog.snippets.tags_source is .Some != unreadable
+            app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[0].id))
+            st.overlay.snip_ed.content = snip_field_at_end("Edited", false)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 1)
+            assert !snip_editor_open(st) && load_snippet_store(home).items[0].content == "Edited"
+            if !unreadable { assert host_read_config_text(home, SNIP_TAG_FILE) == "bad JSON" }
+            app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[0].id))
+            st.overlay.snip_ed.tags.tags = [snip_tag_option("demo")]
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 2)
+            assert snip_editor_open(st) && load_snippet_store(home).items[0].tags.len() == 0
+            assert st.overlay.snip_ed.question is .ReplaceTags != unreadable
+            if unreadable { assert st.overlay.snip_ed.note == SNIP_TAGS_UNREADABLE }
+        }
+    } }
+}
+
+test "a draft that waits while its keyword's owner is edited can still be saved" {
+    provide { std.sys.Host, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let (tmp, home) = store_fault_home("snip-owner")
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let st = test_launcher(.Snippets, false)
+        st.home = home.clone()
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        assert save_snippets_tsv_raw(home, ";ab\tOwner\tx\tOne\n;cd\tDraft\tx\tTwo\n", .None)
+        st.catalog.snippets = load_snippet_store(home)
+        app_open_snippet_editor(mut st, .Some(st.catalog.snippets.items[1].id))
+        st.overlay.snip_ed.keyword = snip_field_at_end(";ab", false)
+        snip_resolve(mut st, false)
+        assert st.overlay.snip_ed.name.text == "Owner" && st.overlay.snip_panel.suspended is .Some
+        st.overlay.snip_ed.keyword = snip_field_at_end(";xy", false)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 1)
+        assert snip_editor_open(st) && st.overlay.snip_ed.name.text == "Draft"
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 2)
+        assert !snip_editor_open(st)
+        let saved = load_snippet_store(home)
+        assert saved.items[0].keyword == ";xy" && saved.items[1].keyword == ";ab"
+    } }
+}
+
+test "A duplicate keyword keeps tags and the full editor still and both fixes reachable" {
+    provide { std.sys.Host, AppTest } {
+        let st = se_launcher()
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        app_enter_mode(mut st, mut vs, host, .Snippets)
+        snip_proof(mut st, host, "snippets-typing")
+        let before = se_snapshot(mut vs, st)
+        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+        let after = se_snapshot(mut vs, st)
+        for id in ["snip_ed:tags", "snip_ed:text", "snip_ed:placeholders"] {
+            let .Some(a) = se_find(before, id) else { assert false; return }
+            let .Some(b) = se_find(after, id) else { assert false; return }
+            assert a.rect == b.rect
+        }
+        assert after.audit_warnings.is_empty()
+        assert se_find(after, "snip_ed:use") is .Some && se_find(after, "snip_ed:open") is .Some
+    }
+}

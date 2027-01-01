@@ -1,0 +1,141 @@
+/// The one gate for an Allow of an assistant's request. Every way to allow (key, click, menu, accessibility press, for
+/// OpenCode, ACP, Pi and a tool call of an extension) ends in ai_answer_permission, which asks ai_gate. It says yes only to
+/// the very question that stood whole, with nothing over it, on the shown panel for half a second.
+namespace switchblade
+
+priv const AI_LOOK_NS: u64 = 500_000_000
+
+/// How much of the question the person saw. Only frames of the panel move it forward.
+@derive(Copy, Eq)
+pub enum AiLook {
+    /// No line was drawn with nothing over it.
+    Unseen
+    /// Some lines were, or all of them but not for half a second without a break.
+    Part
+    /// Every line was, and it stands free since `at`.
+    Whole { at: u64 }
+    /// It was whole for half a second, and now the Actions menu is over it.
+    Covered { at: u64 }
+}
+
+/// What was drawn of which question. Written only by ai_sight_step, with `seen` and `total` of AiReview.
+pub struct AiSight {
+    /// The exact question and the visit of the panel (ai_sight_key).
+    pub key: str = ""
+    pub look: AiLook = .Unseen
+    /// When the panel last took the keyboard. A key before that was meant for another app.
+    pub front_ns: u64 = 0
+    /// This frame holds the page of a question.
+    on_page: bool = false
+}
+
+priv enum AiSightStep {
+    /// A frame begins, and ends. One without the question ends what was seen of it.
+    Begin
+    End
+    /// The page of this question is laid out.
+    Asked { key: str, total: u64 }
+    /// Its lines up to `end` were drawn with nothing over them.
+    Drawn { end: u64, now: u64 }
+    /// It was drawn under the Actions menu.
+    Covered { now: u64 }
+    /// The full answer stands in its place, something else is over it, or the panel is hidden.
+    Away
+    /// The frame drawn for `frame` reached the screen only now.
+    Shown { frame: u64, now: u64 }
+    /// The panel took the keyboard.
+    Front { now: u64 }
+    Gone
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_looked(at: u64, now: u64) -> bool { now >= at && now - at >= AI_LOOK_NS }
+
+/// The only place that changes what counts as seen.
+priv fn ai_sight_step(mut vs: LauncherViewState, step: AiSightStep) {
+    match step {
+        .Begin => vs.ai_sight.on_page = false
+        .End => if !vs.ai_sight.on_page { ai_sight_step(mut vs, .Gone) }
+        .Asked { key, total } => {
+            vs.ai_sight.on_page = true
+            if vs.ai_sight.key == key && vs.ai_review.total == total { return () }
+            vs.ai_sight.key = key.clone()
+            vs.ai_sight.look = .Unseen
+            vs.ai_review = AiReview { total }
+        }
+        .Drawn { end, now } => {
+            vs.ai_review.seen = std.num.max(vs.ai_review.seen, end)
+            vs.ai_sight.look = if !ai_review_ready(vs) { .Part } else {
+                match vs.ai_sight.look {
+                    .Whole { at } | .Covered { at } => AiLook.Whole { at }
+                    _ => AiLook.Whole { at: now }
+                }
+            }
+        }
+        .Covered { now } => if vs.ai_sight.look is .Whole { at } {
+            vs.ai_sight.look = if ai_looked(at, now) { .Covered { at } } else { .Part }
+        }
+        .Away => {
+            vs.ai_sight.on_page = true
+            if !(vs.ai_sight.look is .Unseen) { vs.ai_sight.look = .Part }
+        }
+        .Shown { frame, now } => if vs.ai_sight.look is .Whole { at } && at == frame && now > frame { vs.ai_sight.look = .Whole { at: now } }
+        .Front { now } => vs.ai_sight.front_ns = now
+        .Gone => {
+            if !vs.ai_sight.key.is_empty() { vs.ai_sight.key = "" }
+            vs.ai_sight.look = .Unseen
+            vs.ai_review = AiReview {}
+        }
+    }
+}
+
+/// The question as it is drawn, and the visit: to hide the panel or to open a view starts a new one.
+priv fn ai_sight_key(st: LauncherState) -> str { "${st.panel.left}:${ai_seen_key(st.chat)}" }
+
+/// The question that waits is the one the last frame held.
+priv fn ai_sight_holds(st: LauncherState, vs: LauncherViewState) -> bool {
+    st.visible && !vs.ai_sight.key.is_empty() && vs.ai_sight.key == ai_sight_key(st)
+}
+
+/// Something other than the Actions menu stands over the page, or in its place (render_launcher, render_overlay).
+priv fn ai_page_blocked(st: LauncherState) -> bool {
+    !lit_panel_visible(st) || st.chat.picker.open || st.clean_panel is .Question(_) | .Drawn { .. } || whole_message_shown(st)
+        || st.overlay.peek is .Some || st.overlay.shortcut_undo is .Some || st.overlay.develop is .Some || st.overlay.fields_gallery is .Some
+        || st.overlay.import_page is .Some || template_form_open(st) || script_output_open(st) || whats_new_open(st)
+}
+
+@derive(Copy, Eq)
+priv enum AiGateAnswer {
+    Yes
+    /// It was not drawn, or is not the question that was.
+    Unseen
+    /// Its last line was not drawn.
+    More
+    /// It did not stand there for half a second.
+    Soon
+}
+
+/// May the question that waits be allowed now? `aimed` is a press on the row itself: it was meant for this panel, also when
+/// the panel took the keyboard with it.
+priv fn ai_gate(st: LauncherState, vs: LauncherViewState, now: u64, aimed: bool) -> AiGateAnswer {
+    if !ai_sight_holds(st, vs) || st.chat.review_answer || ai_page_blocked(st) || vs.ai_sight.look is .Unseen { return .Unseen }
+    if !ai_review_ready(vs) { return .More }
+    let stood = match vs.ai_sight.look { .Whole { at } | .Covered { at } => ai_looked(at, now), _ => false }
+    if !stood || (!aimed && vs.ai_sight.front_ns > 0 && !ai_looked(vs.ai_sight.front_ns, now)) { return .Soon }
+    .Yes
+}
+
+/// To deny is possible at once, but only what was drawn.
+priv fn ai_gate_deny(st: LauncherState, vs: LauncherViewState) -> bool {
+    ai_sight_holds(st, vs) && !st.chat.review_answer && !(vs.ai_sight.look is .Unseen)
+}
+
+/// The question took the place of a part of the answer. Selected text that does not stand there whole is dropped, so that
+/// no key copies what is out of view.
+priv fn ai_drop_selection(mut st: LauncherState, vs: LauncherViewState) {
+    if !(st.mode is .Chat) || st.chat.review_answer || !chat_sel_non_empty(st.chat.sel) || ai_panel(st.chat) != AiPanel.Permission || !ai_sight_holds(st, vs) { return () }
+    let (a, b) = (st.chat.sel.anchor.line, st.chat.sel.focus.line)
+    if std.num.min(a, b) >= vs.ai_line_first && std.num.max(a, b) < vs.ai_line_end { return () }
+    st.chat.sel = ChatSelection {}
+    st.dirty = true
+}

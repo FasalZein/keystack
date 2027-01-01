@@ -1,0 +1,456 @@
+/// Shared persistence and live-instance synchronization for plugin KV and secret stores.
+/// Fails closed when an existing store file cannot be read or decoded, and propagates each
+/// committed store snapshot to every other running instance of the same plugin slug.
+namespace switchblade
+
+/// Load a plugin KV or secrets file. Missing or empty files start empty; unreadable, oversized,
+/// or malformed files return a corrupt `PluginKv` so writes fail closed instead of wiping data.
+priv fn plugin_load_kv(path: str) -> plugin.host.PluginKv needs { Store } {
+    if path.len() == 0 { return plugin.host.PluginKv.new() }
+    plugin_kv_from_read(Store.read_private_checked(path))
+}
+
+priv fn plugin_kv_from_read(read: ConfigRead) -> plugin.host.PluginKv {
+    match read {
+        ConfigRead.Missing => plugin.host.PluginKv.new()
+        ConfigRead.Failed => plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "plugin store file could not be read")
+        ConfigRead.Text { text } => {
+            if text.len() == 0 {
+                plugin.host.PluginKv.new()
+            } else {
+                match plugin.host.PluginKv.decode_text(text, plugin.MAX_STORE_BYTES) {
+                    .Ok(kv) => kv
+                    .Err(msg) => plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "plugin store is unreadable: $msg")
+                }
+            }
+        }
+    }
+}
+
+priv fn plugin_has_sibling_instance(st: LauncherState, slug: str, source_instance_id: u64) -> bool {
+    for k in 0..plugin_copy_count(st) {
+        let c = plugin_copy_at(st, k)
+        if plugin_copy_slug_is(st, c, slug) && plugin_copy_id(st, c) != source_instance_id && plugin_copy_running(st, c) { return true }
+    }
+    false
+}
+
+priv fn plugin_apply_kv_to_slot(mut slot: Option<plugin.host.PluginInstance>, kv: plugin.host.PluginKv, is_secrets: bool) {
+    let taken = std.mem.replace(mut slot, Option<plugin.host.PluginInstance>.None)
+    if taken is .Some(inst) {
+        if is_secrets {
+            inst.replace_secrets(kv.clone())
+        } else {
+            inst.replace_kv(kv.clone())
+        }
+        slot = .Some(move inst)
+    }
+}
+
+/// Propagate `kv` to every running copy of `slug` other than `source_instance_id` (hooks get no secrets).
+priv fn plugin_sync_live_kv(
+    mut st: LauncherState,
+    slug: str,
+    source_instance_id: u64,
+    kv: plugin.host.PluginKv,
+    is_secrets: bool,
+) {
+    if slug.len() == 0 { return () }
+    for k in 0..plugin_copy_count(st) {
+        let c = plugin_copy_at(st, k)
+        if plugin_copy_slug_is(st, c, slug) && plugin_copy_id(st, c) != source_instance_id { plugin_copy_apply_kv(mut st, c, kv, is_secrets) }
+    }
+}
+
+/// ABI 1 reports mutations after the guest returns. Until the private writer
+/// commits, retain one snapshot per store and block reads/writes by every sibling.
+priv struct PendingPluginSave {
+    slug: str
+    owner: u64
+    secrets: bool
+    snapshot: plugin.host.PluginKv
+    wait: SaveWait
+    /// Whose data it is, also when the catalog lists another installation by now.
+    package: PluginPackage
+}
+
+/// Why a save waits. Only plugin_wait_after, plugin_saves_step (the limit), plugin_save_warning (told) and the last try of
+/// plugin_end_saves change it. Locked and Late are never dropped, also when their copy closes (owner 0 then), and are tried
+/// again by plugin_saves_step and at Quit.
+@derive(Copy)
+priv enum SaveWait {
+    /// A lock was taken. Nobody heard of it: what the extension says is held back (plugin_say). `since`: when the loop first saw it.
+    Locked { since: u64 }
+    /// Still taken after PLUGIN_LOCK_WAIT_NS: the person read that it could not be saved.
+    Late
+    /// Refused, by a full disk for one: said after every turn.
+    Refused
+    /// The extension went away under it: it can never be saved. `told` once the person heard it.
+    Gone { told: bool }
+}
+
+priv fn plugin_wait_after(wait: SaveWait, why: PluginSaved) -> SaveWait {
+    match why {
+        .Busy => if wait is .Locked { .. } { wait } else { .Late }
+        .Gone => .Gone { told: wait is .Gone { told: true } }
+        .Saved | .Failed | .Stale => .Refused
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_wait_lock(wait: SaveWait) -> bool { wait is .Locked { .. } | .Late }
+
+priv const PLUGIN_NOT_SAVED: str = "Extension data was not saved"
+/// The last word while it may still be saved: never "not saved".
+priv const PLUGIN_NOT_YET_SAVED: str = "Extension data could not be saved yet. Keystack keeps trying"
+
+/// What an extension said while its save waits for a lock.
+priv struct PluginWords { slug: str, title: str, text: str, kind: PluginSay }
+
+/// Where a message of an extension goes: to the launcher's own line, or to the system as a notification.
+@derive(Copy, Eq)
+priv enum PluginSay { Line, System }
+
+priv fn plugin_pending_save(st: LauncherState, slug: str, secrets: bool) -> Option<u64> {
+    for i: u64 in 0..st.live.plugin_root.pending_saves.len() {
+        let p = st.live.plugin_root.pending_saves[i]
+        if p.slug == slug && p.secrets == secrets { return .Some(i) }
+    }
+    .None
+}
+
+/// True while data of `slug` is not on disk and nothing but a later try can bring it there. Until then none of its
+/// messages may say "Saved", and it may not close the panel: the person has to see that the save failed.
+@budget(max_heap_allocs: 0)
+priv fn plugin_save_lost(st: LauncherState, slug: str) -> bool {
+    for p in st.live.plugin_root.pending_saves { if p.slug == slug && !(p.wait is .Locked { .. }) { return true } }
+    false
+}
+
+/// True while a save of `slug` only waits for a lock, within the limit.
+@budget(max_heap_allocs: 0)
+priv fn plugin_save_waits(st: LauncherState, slug: str) -> bool {
+    for p in st.live.plugin_root.pending_saves { if p.slug == slug && p.wait is .Locked { .. } { return true } }
+    false
+}
+
+/// Every message of an extension passes here. While its save waits for a lock the message waits too, as it may say
+/// "Saved"; plugin_saves_step says it once the save is on disk, and never when it is not. Of the line only the newest
+/// message is kept, as it shows one; every notification is.
+priv fn plugin_say(mut st: LauncherState, host: HostHandle, kind: PluginSay, title: str, slug: str, text: str, now_ns: u64) needs { Notify } {
+    if plugin_save_waits(st, slug) {
+        if kind is .Line { st.live.plugin_root.words.retain(|w: PluginWords| -> bool { w.slug != slug || w.kind is .System }) }
+        st.live.plugin_root.words.push(PluginWords { slug: slug.clone(), title: title.clone(), text: text.clone(), kind })
+    } else if kind is .Line { plugin_root_toast(mut st, host, title, slug, text, now_ns) }
+    else { let _ = host_notify_timer(host, "Extension: $slug", text) }
+}
+
+/// True while a save of `slug` waits for a lock, also past the limit: it may still be saved.
+@budget(max_heap_allocs: 0)
+priv fn plugin_save_held(st: LauncherState, slug: str) -> bool {
+    for p in st.live.plugin_root.pending_saves { if p.slug == slug && plugin_wait_lock(p.wait) { return true } }
+    false
+}
+
+/// True while the open extension's new screen is held back past the limit.
+@budget(max_heap_allocs: 0)
+priv fn plugin_view_late(st: LauncherState) -> bool { st.live.plugin.view_waits && !plugin_save_waits(st, st.live.plugin.slug) && plugin_save_held(st, st.live.plugin.slug) }
+
+/// A save off the loop that met a taken lock waits with all others, for the installation in `package`. False when another
+/// copy's save of the same file waits already: one save waits, not two, so this change is lost, and said.
+priv fn plugin_hand_save(mut st: LauncherState, slug: str, owner: u64, secrets: bool, move snapshot: plugin.host.PluginKv, move package: PluginPackage, why: PluginSaved) -> bool needs { Store } {
+    if plugin_pending_save(st, slug, secrets) is .Some { let _ = plugin_drop_change(mut st, slug, owner, secrets); return false }
+    st.live.plugin_root.pending_saves.push(PendingPluginSave { slug: slug.clone(), owner, secrets, snapshot, package, wait: plugin_wait_after(.Locked { since: 0 }, why) })
+    true
+}
+
+/// Drops what waits of one file, with what was said about it.
+priv fn plugin_saves_forget(mut st: LauncherState, slug: str, secrets: bool) {
+    st.live.plugin_root.pending_saves.retain(|p: PendingPluginSave| -> bool { p.slug != slug || p.secrets != secrets })
+    st.live.plugin_root.words.retain(|w: PluginWords| -> bool { w.slug != slug })
+}
+
+/// What Reset Data did. Part: one file is empty now, the other is still there.
+@derive(Copy, Eq)
+priv enum PluginReset { All, Part, Nothing }
+
+/// Reset Data, one file after the other, never waiting for a lock.
+priv fn plugin_reset_data(mut st: LauncherState, slug: str) -> PluginReset needs { Store, std.sys.Clock } {
+    let all = true
+    let some = false
+    for secrets in [false, true] {
+        let path = plugin_data_path(st.home, slug, secrets)
+        let had = plugin_pending_save(st, slug, secrets) is .Some || (!path.is_empty() && !(Store.read_private_checked(path) is .Missing))
+        if !path.is_empty() {
+            let change = PluginPublication { name: plugin_kind_file(slug, if secrets { .Passwords } else { .Values }), expected: .Missing, text: "", package: .Some(plugin_manifest(st, slug)) }
+            if !(Store.empty_extension(st.home, change, now_epoch_ms()) is .Saved) { all = false; continue }
+        }
+        plugin_saves_forget(mut st, slug, secrets)
+        plugin_sync_live_kv(mut st, slug, 0, plugin_load_kv(path), secrets)
+        if had { some = true }
+    }
+    if all { .All } else if some { .Part } else { .Nothing }
+}
+
+priv fn plugin_data_path(home: str, slug: str, secrets: bool) -> str {
+    if secrets { plugin_secrets_path(home, slug) } else { plugin_kv_path(home, slug) }
+}
+
+priv const PLUGIN_SAVE_TRIES: u64 = 3
+
+/// Writes the keys that `snap` changed into the file as it is now, and no others: whatever another copy, a sign-in or
+/// Settings wrote since `snap` was read stays. The write takes the file's lock and refuses when a byte changed since the
+/// read, then all of it is done again. Gives the store that running copies hold from now on.
+priv fn plugin_write_snapshot(home: str, package: PluginPackage, slug: str, secrets: bool, snap: plugin.host.PluginKv) -> Result<plugin.host.PluginKv, PluginSaved> needs { Store } {
+    let path = plugin_data_path(home, slug, secrets)
+    if path.is_empty() || snap.is_corrupt() { return .Err(.Failed) }
+    for _ in 0..PLUGIN_SAVE_TRIES {
+        let read = Store.read_private_checked(path)
+        let disk = plugin_kv_from_read(read)
+        let next = match snap.over(disk) {
+            .Ok(kv) => kv
+            .Err(e) => return .Err(if e.kind is .Conflict | .Quota { PluginSaved.Stale } else { PluginSaved.Failed })
+        }
+        // Tokens that wait for the disk are in `snap` and not in the file (account_tokens_kv).
+        let live = if snap.stands_on(disk) { snap.saved() } else { next.clone() }
+        if next.rev() == disk.rev() { return .Ok(move live) }
+        let saved = Store.save_extension(home, PluginPublication { name: plugin_kind_file(slug, if secrets { .Passwords } else { .Values }),
+            expected: read.clone(), text: next.encode_text(), package: .Some(package.clone()) })
+        if saved is .Saved { return .Ok(move live) }
+        if !(saved is .Failed) || Store.read_private_checked(path) == read { return .Err(saved) }
+    }
+    .Err(.Failed)
+}
+
+/// Save and hand on what the guest wrote. False when it is not on disk and will not be tried again by
+/// itself: then no message of the extension may say "Saved" and the panel stays (plugin_save_warning tells it).
+/// True also while it waits for a lock: then plugin_say holds the messages back.
+/// The copy goes on with what the file holds now.
+priv fn plugin_persist_kv(mut st: LauncherState, slug: str, source_instance_id: u64, mut inst: plugin.host.PluginInstance, is_secrets: bool) -> bool needs { Store } {
+    let (ok, live) = plugin_persist(mut st, slug, source_instance_id, if is_secrets { inst.secrets_snapshot() } else { inst.kv_snapshot() }, is_secrets)
+    if move live is .Some(kv) { if is_secrets { inst.replace_secrets(move kv) } else { inst.replace_kv(move kv) } }
+    ok
+}
+
+priv fn plugin_persist(mut st: LauncherState, slug: str, source_instance_id: u64, move snap: plugin.host.PluginKv, is_secrets: bool) -> (bool, Option<plugin.host.PluginKv>) needs { Store } {
+    if slug.len() == 0 { return (true, .None) }
+    if snap.is_corrupt() { return (false, .None) }
+    if plugin_pending_save(st, slug, is_secrets) is .Some(i) {
+        let own = st.live.plugin_root.pending_saves[i].owner == source_instance_id
+        // The same copy: what it holds now has all that waits in it.
+        if own { st.live.plugin_root.pending_saves[i].snapshot = snap.clone() }
+        let live = plugin_retry_save(mut st, slug, is_secrets)
+        if own {
+            if plugin_pending_save(st, slug, is_secrets) is .Some(k) { return (st.live.plugin_root.pending_saves[k].wait is .Locked { .. }, .None) }
+            return (!st.live.plugin_root.dropped.contains(slug), move live)
+        }
+        // A copy that started before the other save began to wait. One save waits, not two: this one is lost, and said.
+        if plugin_pending_save(st, slug, is_secrets) is .Some { return (false, plugin_drop_change(mut st, slug, source_instance_id, is_secrets)) }
+    }
+    let live = snap.saved()
+    if st.home.len() > 0 {
+        let package = plugin_manifest(st, slug)
+        match plugin_write_snapshot(st.home, package, slug, is_secrets, snap) {
+            .Ok(kv) => live = kv.clone()
+            .Err(.Stale) => return (false, plugin_drop_change(mut st, slug, source_instance_id, is_secrets))
+            .Err(why) => {
+                let _ = plugin_hand_save(mut st, slug, source_instance_id, is_secrets, move snap, move package, why)
+                return (why is .Busy, .None)
+            }
+        }
+    }
+    if plugin_has_sibling_instance(st, slug, source_instance_id) {
+        plugin_sync_live_kv(mut st, slug, source_instance_id, live, is_secrets)
+    }
+    (true, .Some(move live))
+}
+
+/// A change that can never be saved: every copy goes on with the file as it is, and the person is told.
+priv fn plugin_drop_change(mut st: LauncherState, slug: str, source_instance_id: u64, secrets: bool) -> Option<plugin.host.PluginKv> needs { Store } {
+    if !st.live.plugin_root.dropped.contains(slug) { st.live.plugin_root.dropped.push(slug.clone()) }
+    // While another save waits the copies keep the store they cannot change.
+    let disk = if plugin_pending_save(st, slug, secrets) is .Some { plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "Extension data was not saved") }
+        else { plugin_load_kv(plugin_data_path(st.home, slug, secrets)) }
+    plugin_sync_live_kv(mut st, slug, source_instance_id, disk, secrets)
+    .Some(move disk)
+}
+
+priv fn plugin_save_warning(mut st: LauncherState, host: HostHandle, slug: str, now_ns: u64) needs { Notify } {
+    let news = st.live.plugin_root.dropped.contains(slug)
+    if news { st.live.plugin_root.dropped.retain(|it: str| -> bool { it != slug }) }
+    for i in 0..st.live.plugin_root.pending_saves.len() {
+        let wait = st.live.plugin_root.pending_saves[i].wait
+        if st.live.plugin_root.pending_saves[i].slug != slug || plugin_wait_lock(wait) || wait is .Gone { told: true } { continue }
+        news = true
+        // Of a removed extension it is said once; a full disk is worth saying again.
+        if wait is .Gone { .. } { st.live.plugin_root.pending_saves[i].wait = .Gone { told: true } }
+    }
+    if news { plugin_say_lost(mut st, host, slug, PLUGIN_NOT_SAVED, now_ns) }
+}
+
+priv fn plugin_say_lost(mut st: LauncherState, host: HostHandle, slug: str, text: str, now_ns: u64) needs { Notify } {
+    st.live.plugin_root.words.retain(|w: PluginWords| -> bool { w.slug != slug })
+    if st.visible { app_fail_toast(mut st, "$slug: $text", now_ns) }
+    else { plugin_root_toast(mut st, host, "", slug, text, now_ns) }
+}
+
+priv fn plugin_gave_up(mut st: LauncherState, owner: u64) { if owner != 0 && owner == st.live.plugin.instance_id { st.live.plugin.gave_up = true } }
+
+/// Before the next guest turn, retry once. An unavailable store uses the
+/// host's existing Io replies, including the secret-header injection path.
+priv fn plugin_retry_save(mut st: LauncherState, slug: str, secrets: bool) -> Option<plugin.host.PluginKv> needs { Store } {
+    let i = plugin_pending_save(st, slug, secrets) ?? return .None
+    let package = st.live.plugin_root.pending_saves[i].package.clone()
+    package.held = st.live.plugin_root.removing.contains(slug)
+    match plugin_write_snapshot(st.home, package, slug, secrets, st.live.plugin_root.pending_saves[i].snapshot) {
+        .Err(.Stale) => {
+            plugin_gave_up(mut st, st.live.plugin_root.pending_saves[i].owner)
+            let _ = (try st.live.plugin_root.pending_saves.remove(i)).ok() ?? return .None
+            plugin_drop_change(mut st, slug, 0, secrets)
+        }
+        .Err(why) => {
+            st.live.plugin_root.pending_saves[i].wait = plugin_wait_after(st.live.plugin_root.pending_saves[i].wait, why)
+            .Some(plugin.host.PluginKv.corrupt(plugin.MAX_STORE_BYTES, "Extension data was not saved"))
+        }
+        .Ok(live) => {
+            let _ = (try st.live.plugin_root.pending_saves.remove(i)).ok() ?? return .None
+            plugin_sync_live_kv(mut st, slug, 0, live, secrets)
+            .Some(live.clone())
+        }
+    }
+}
+
+priv fn plugin_initial_store(mut st: LauncherState, slug: str, secrets: bool) -> plugin.host.PluginKv needs { Store } {
+    if plugin_retry_save(mut st, slug, secrets) is .Some(kv) { return kv }
+    plugin_load_kv(plugin_data_path(st.home, slug, secrets))
+}
+
+priv fn plugin_prepare_stores(mut st: LauncherState, slug: str, mut inst: plugin.host.PluginInstance) needs { Store } {
+    if st.live.plugin_root.pending_saves.len() == 0 { return () }
+    if plugin_retry_save(mut st, slug, false) is .Some(kv) { inst.replace_kv(move kv) }
+    if plugin_retry_save(mut st, slug, true) is .Some(sec) { inst.replace_secrets(move sec) }
+}
+
+/// Last chance for the owner. On permanent failure release the barrier and
+/// put siblings back on the last durable revision, never the failed snapshot.
+/// What only found a lock taken stays without an owner, unless this is the `last` try.
+priv fn plugin_finish_saves(mut st: LauncherState, host: HostHandle, owner: u64) needs { Store, Notify, std.sys.Clock } { plugin_end_saves(mut st, host, owner, false) }
+
+priv fn plugin_end_saves(mut st: LauncherState, host: HostHandle, owner: u64, last: bool) needs { Store, Notify, std.sys.Clock } {
+    let i = st.live.plugin_root.pending_saves.len()
+    while i > 0 {
+        i -= 1
+        if st.live.plugin_root.pending_saves[i].owner != owner { continue }
+        let slug = st.live.plugin_root.pending_saves[i].slug.clone()
+        let secrets = st.live.plugin_root.pending_saves[i].secrets
+        let _ = plugin_retry_save(mut st, slug, secrets)
+        // Saved or dropped: it left the list.
+        if plugin_pending_save(st, slug, secrets) != .Some(i) || !plugin_wait_lock(st.live.plugin_root.pending_saves[i].wait) { continue }
+        if last { st.live.plugin_root.pending_saves[i].wait = .Refused } else { st.live.plugin_root.pending_saves[i].owner = 0 }
+    }
+    // What is left is lost. Values and passwords of one extension are one sentence.
+    let warned: Vec<str> = []
+    i = st.live.plugin_root.pending_saves.len()
+    while i > 0 {
+        i -= 1
+        if st.live.plugin_root.pending_saves[i].owner != owner || plugin_wait_lock(st.live.plugin_root.pending_saves[i].wait) { continue }
+        let slug = st.live.plugin_root.pending_saves[i].slug.clone()
+        let secrets = st.live.plugin_root.pending_saves[i].secrets
+        if !warned.contains(slug) { plugin_save_warning(mut st, host, slug, std.sys.Clock.now()); warned.push(slug.clone()) }
+        try { st.live.plugin_root.pending_saves.remove(i)? } catch { std.NotFound { .. } => continue }
+        plugin_gave_up(mut st, owner)
+        let disk = plugin_load_kv(plugin_data_path(st.home, slug, secrets))
+        plugin_sync_live_kv(mut st, slug, owner, disk, secrets)
+    }
+    for slug in st.live.plugin_root.dropped.clone() { plugin_save_warning(mut st, host, slug, std.sys.Clock.now()) }
+}
+
+/// The app is quitting: give every owner's waiting data its last chance, once each.
+priv fn plugin_finish_all_saves(mut st: LauncherState, host: HostHandle) needs { Store, Notify, std.sys.Clock } { plugin_end_all_saves(mut st, host, false) }
+
+priv fn plugin_end_all_saves(mut st: LauncherState, host: HostHandle, last: bool) needs { Store, Notify, std.sys.Clock } {
+    let owners: Vec<u64> = []
+    for p in st.live.plugin_root.pending_saves { if !owners.contains(p.owner) { owners.push(p.owner) } }
+    for owner in owners { plugin_end_saves(mut st, host, owner, last) }
+}
+
+priv const PLUGIN_SAVES_STEP_NS: u64 = 20_000_000
+
+/// Each frame: what found a lock taken is written as soon as it is free, whether its copy is still open or not. Then what
+/// the extension said meanwhile is said; past the limit the person reads that it could not be saved.
+priv fn plugin_saves_step(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Store, Notify, std.sys.Clock } {
+    if !plugin_saves_due(st) || now_ns < st.live.plugin_root.saves_at { return () }
+    st.live.plugin_root.saves_at = now_ns + PLUGIN_SAVES_STEP_NS
+    plugin_finish_saves(mut st, host, 0)
+    let i = st.live.plugin_root.pending_saves.len()
+    while i > 0 {
+        i -= 1
+        if i >= st.live.plugin_root.pending_saves.len() || !plugin_wait_lock(st.live.plugin_root.pending_saves[i].wait) || st.live.plugin_root.pending_saves[i].owner == 0 { continue }
+        let slug = st.live.plugin_root.pending_saves[i].slug.clone()
+        let _ = plugin_retry_save(mut st, slug, st.live.plugin_root.pending_saves[i].secrets)
+        // Another reason by now: that is worth saying.
+        plugin_save_warning(mut st, host, slug, now_ns)
+    }
+    for i in 0..st.live.plugin_root.pending_saves.len() {
+        let .Locked { since } = st.live.plugin_root.pending_saves[i].wait else { continue }
+        if since == 0 { st.live.plugin_root.pending_saves[i].wait = .Locked { since: std.num.max<u64>(now_ns, 1) } }
+        else if now_ns >= since + PLUGIN_LOCK_WAIT_NS { plugin_saves_late(mut st, host, st.live.plugin_root.pending_saves[i].slug.clone(), now_ns) }
+    }
+    let words = std.mem.replace(mut st.live.plugin_root.words, [])
+    for w in words {
+        if plugin_save_lost(st, w.slug) { continue }
+        // Goes back to the list while the save still waits.
+        plugin_say(mut st, host, w.kind, w.title, w.slug, w.text, now_ns)
+    }
+}
+
+/// The limit of a taken lock is over. It is said once for all that waits of `slug`, and all of it is tried again.
+priv fn plugin_saves_late(mut st: LauncherState, host: HostHandle, slug: str, now_ns: u64) needs { Notify } {
+    for i in 0..st.live.plugin_root.pending_saves.len() {
+        if st.live.plugin_root.pending_saves[i].slug == slug && st.live.plugin_root.pending_saves[i].wait is .Locked { .. } { st.live.plugin_root.pending_saves[i].wait = .Late }
+    }
+    plugin_say_lost(mut st, host, slug, PLUGIN_NOT_YET_SAVED, now_ns)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_saves_due(st: LauncherState) -> bool {
+    let pr = st.live.plugin_root
+    !pr.pending_saves.is_empty() || !pr.words.is_empty() || !pr.dropped.is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_saves_wait_ms(st: LauncherState) -> Option<u64> {
+    for p in st.live.plugin_root.pending_saves { if plugin_wait_lock(p.wait) { return .Some(PLUGIN_SAVES_STEP_NS / 1_000_000) } }
+    if st.live.plugin_root.words.is_empty() && st.live.plugin_root.dropped.is_empty() && !st.live.plugin.view_waits { .None } else { .Some(PLUGIN_SAVES_STEP_NS / 1_000_000) }
+}
+
+/// The last step of Quit that writes for extensions, after every copy closed. Values, passwords and new sign-in tokens
+/// that still wait are tried until they are saved, for PLUGIN_LOCK_WAIT_NS at most; what is left is lost and said.
+priv fn plugin_saves_at_quit(mut st: LauncherState, host: HostHandle) needs { AppServices, std.sys.Clock } {
+    accounts_at_quit(mut st, host)
+    let until = std.sys.Clock.now() + PLUGIN_LOCK_WAIT_NS
+    loop {
+        plugin_finish_all_saves(mut st, host)
+        plugin_keep_tokens(mut st, "")
+        if st.live.plugin_root.pending_saves.is_empty() && !st.live.http.accounts.any(|s: AccountSession| -> bool { s.held is .Some(_) }) { return () }
+        if std.sys.Clock.now() >= until { break () }
+        std.sys.Clock.sleep(std.time.millis(PLUGIN_LOCK_STEP_MS))
+    }
+    let lost: Vec<str> = []
+    for p in st.live.plugin_root.pending_saves { if !lost.contains(p.slug) { lost.push(p.slug.clone()) } }
+    for s in st.live.http.accounts { if s.held is .Some(_) && !lost.contains(s.slug) { lost.push(s.slug.clone()) } }
+    plugin_end_all_saves(mut st, host, true)
+    for slug in lost { host_announce(host, "$slug: Extension data was not saved before shutdown") }
+}
+
+/// Persist and sync the active `ViewMode.Plugin` instance's KV or secrets store.
+priv fn app_plugin_persist_store(mut st: LauncherState, is_secrets: bool) -> bool needs { Store } {
+    let slug = st.live.plugin.slug.clone()
+    if slug.len() == 0 { return true }
+    let instance_id = st.live.plugin.instance_id
+    let taken = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    let .Some(inst) = taken else { return true }
+    let ok = plugin_persist_kv(mut st, slug, instance_id, mut inst, is_secrets)
+    st.live.plugin.inst = .Some(move inst)
+    ok
+}

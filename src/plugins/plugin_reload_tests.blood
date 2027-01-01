@@ -1,0 +1,118 @@
+namespace switchblade
+
+priv fn pt_reload_guest(title: str) -> Vec<u8> {
+    let encoded = plugin.encode_view(.List(plugin.ListView { sections: [plugin.Section { title: "Test", items: [plugin.ListItem { id: "row", title: title.clone() }] }] }))
+    let body: Vec<u8> = [0x41, 0, 0x41]
+    pt_push_sleb_i32(mut body, encoded.len().to_i32())
+    body.push(0x10); body.push(0); body.push(0x41); body.push(0)
+    pt_build_wasm([0x42, 1], body, encoded)
+}
+
+test "reloading a broken, trapping or invalid extension leaves the real old guest running until a good update" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reload")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let manifest = "$tmp/switchblade.toml"
+            let code = "$tmp/plugin.wasm"
+            let raw = feature_manifest("")
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            std.sys.Fs.write(code, pt_reload_guest("Before"))?
+            let parsed = parse_ext_manifest(raw, false)
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, manifest, "", "")
+            let cmd = st.catalog.exts.items[0].clone()
+            app_launch_wasm_plugin(mut st, mut vs, host, cmd, "open", false, "", .None, 1_000_000)
+            let id = st.live.plugin.instance_id
+            assert st.live.plugin.flat_items[0].title == "Before" && id != 0
+            for bad in [std.bytes.of_str("not wasm"), pt_build_wasm([0], [0x41, 0], [])] {
+                std.sys.Fs.write(code, bad)?
+                assert app_extension_reload(mut st, host, "demo") is .Err(msg) && msg.contains("Kept")
+                app_plugin_refresh_view(mut st, host, 2_000_000)
+                assert st.live.plugin.instance_id == id && st.live.plugin.flat_items[0].title == "Before"
+            }
+            provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "reload-kept") }
+            std.sys.Fs.write(code, pt_reload_guest("After"))?
+            std.sys.Fs.write(manifest, std.bytes.of_str("schema=9"))?
+            assert app_extension_reload(mut st, host, "demo") is .Err
+            assert st.live.plugin.instance_id == id && st.live.plugin.flat_items[0].title == "Before"
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            assert app_extension_reload(mut st, host, "demo") == .Ok("Reloaded demo")
+            assert st.live.plugin.instance_id != id && st.live.plugin.flat_items[0].title == "After"
+            assert st.live.plugin.title == cmd.title && st.live.plugin.symbol == cmd.symbol
+            provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "reload-replaced") }
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "a reload never runs a changed module before this version is approved" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reload-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let manifest = "$tmp/switchblade.toml"
+            let code = "$tmp/plugin.wasm"
+            let raw = feature_manifest("features=1\n[capabilities]\nhttp=['example.com']")
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            std.sys.Fs.write(code, pt_reload_guest("Before"))?
+            let parsed = parse_ext_manifest(raw, false)
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, manifest, "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return }
+            assert ext_approval_approve(st.home, pack, shown)
+            let cmd = st.catalog.exts.items[0].clone()
+            app_launch_wasm_plugin(mut st, mut vs, host, cmd, "open", false, "", .None, 1_000_000)
+            assert st.live.plugin.instance_id != 0
+            std.sys.Fs.write(code, pt_reload_guest("After"))?
+            assert app_extension_reload(mut st, host, "demo") is .Ok(msg) && msg.contains("Review this version")
+            assert st.live.plugin.instance_id == 0 && st.live.plugin.inst is .None
+            app_launch_wasm_plugin(mut st, mut vs, host, cmd, "open", false, "", .None, 2_000_000)
+            assert st.live.plugin.instance_id == 0 && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "with the extension view off an extension with only a widget still reloads, one with a command does not" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reload-off")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(ViewMode.Root, true)
+            let host = HostHandle { raw: 0 }
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let manifest = "$tmp/switchblade.toml"
+            std.sys.Fs.write("$tmp/plugin.wasm", pt_reload_guest("Widget"))?
+            let widget = "schema = 2\nabi = 1\nslug = \"demo\"\ntitle = \"Demo\"\nwasm = \"plugin.wasm\"\n[[widgets]]\nname = \"w\"\ntitle = \"W\"\n"
+            let both = "$widget[[commands]]\nname = \"open\"\ntitle = \"Open\"\n"
+            part_set(mut st.overrides.parts, screen_part(.Plugin).slot, true)
+            for (before, after, ok) in [(widget.clone(), widget.clone(), true), (both.clone(), both.clone(), false), (widget.clone(), both.clone(), false)] {
+                std.sys.Fs.write(manifest, std.bytes.of_str(before))?
+                let parsed = parse_ext_manifest(before, false)
+                let seen: Map<str, bool> = Map.new()
+                st.catalog.exts = ExtRegistry.new()
+                assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, manifest, "", "")
+                std.sys.Fs.write(manifest, std.bytes.of_str(after))?
+                let said = app_extension_reload(mut st, host, "demo")
+                if ok { assert said == .Ok("Reloaded demo") } else { assert said == .Err("Extension view is turned off") }
+            }
+        }
+    }
+}

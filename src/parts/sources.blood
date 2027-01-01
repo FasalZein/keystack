@@ -1,0 +1,100 @@
+/// Root providers are independent of their editors. The app catalog is also
+/// used by shortcut editing and the Quicklinks app picker.
+namespace switchblade
+
+@budget(max_heap_allocs: 0)
+priv fn root_files_on(parts: PartStates) -> bool { !part_off(parts, PART_FILES) }
+
+@budget(max_heap_allocs: 0)
+priv fn part_result_off(parts: PartStates, key: str) -> bool {
+    (part_off(parts, PART_APPS) && key.starts_with("app:"))
+        || (part_off(parts, PART_PANES) && key.starts_with("pane:"))
+        || (key.starts_with("layout:") && screen_off(parts, .Windows))
+        || (part_off(parts, PART_SCRIPTS) && key.starts_with("script:"))
+        || (key.starts_with("snip:") && screen_off(parts, .Snippets))
+        || (part_off(parts, PART_LINKS) && key.starts_with("ql:"))
+        || (part_off(parts, PART_EXTENSIONS) && key.starts_with("ext:"))
+}
+
+priv fn part_strip_on(st: LauncherState) -> bool {
+    !part_off(st.overrides.parts, PART_WIDGETS) || st.mode is .Widgets
+}
+
+priv fn part_rates_on(parts: PartStates) -> bool { !part_off(parts, PART_RATES) }
+
+priv fn part_rates(home: str, demo: bool, parts: PartStates) -> RatesState needs { std.sys.Fs } {
+    if !part_rates_on(parts) { return RatesState {} }
+    if demo { RatesState { table: RateTable.demo() } } else { rates_decode_cache_tsv(load_rates_cache_tsv(home)) }
+}
+
+priv fn part_scripts(home: str, demo: bool, parts: PartStates, scan_path: bool) -> ScriptCatalog needs { Extensions, std.sys.Fs } {
+    if part_off(parts, PART_SCRIPTS) { return ScriptCatalog.new() }
+    if demo { ScriptCatalog.demo() } else { ScriptCatalog.load_from_dir(home, scan_path) }
+}
+
+priv fn parts_sources(mut st: LauncherState, host: HostHandle, before: PartStates, rates: str) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let after = st.overrides.parts
+    if price_surface_on(before) != price_surface_on(after) {
+        st.live.price = if st.is_live() && price_surface_on(after) && widgets_follow_stock(st.live.widgets_cfg) {
+            load_price_cache(st.home, st.live.widgets_cfg.price_symbol)
+        } else { PriceState {} }
+    }
+    if part_rates_on(before) != part_rates_on(after) { st.live.rates = if st.is_live() && part_rates_on(after) { rates_decode_cache_tsv(rates) } else { part_rates(st.home, true, after) } }
+    if root_files_on(before) != root_files_on(after) {
+        let on = root_files_on(after)
+        if !on && !st.screenshots.active { st.scope = .Root }
+        st.input.folder = .None
+        st.idx = if on && !st.is_live() { SearchIndex.from_entries(demo_file_entries()) } else { SearchIndex.from_entries([]) }
+        if on && st.is_live() { st.idx.rules = idx_rules_read(st.home, st_user_home(st)) }
+        st.rt.idx_stale = on && st.is_live()
+        st.rt.reindex_feedback = .None
+        if st.rt.watching && !st.platform.is_macos() {
+            app_watch_stop(mut st, host)
+            app_watch_start(mut st, host)
+        }
+    }
+    if !st.catalog.exts.safe_start && part_off(before, PART_SCRIPTS) != part_off(after, PART_SCRIPTS) {
+        st.catalog.scripts = part_scripts(st.home, !st.is_live(), after, st.overrides.scripts_scan_path && st.platform.is_linux())
+    }
+    if part_off(after, PART_INLINE) && !part_off(before, PART_INLINE) { app_plugin_root_on_hide(mut st, host) }
+    if part_off(after, PART_BACKGROUND) != part_off(before, PART_BACKGROUND) { st.live.plugin_root.previous_tick = .None }
+    plugin_used_parts_changed(mut st, before, after)
+}
+
+/// Do not drop a staged argument or abandon work owned by an active worker.
+priv fn parts_sources_validate(st: LauncherState, mut requested: PartStates) -> str {
+    let reason = ""
+    if !part_rates_on(requested) && (st.live.rates.fiat_in_flight || st.live.rates.crypto_in_flight) {
+        part_set(mut requested, PART_RATES, false)
+        reason = "Wait for the exchange rate refresh to finish first."
+    }
+    if !root_files_on(requested) && st.rt.idx_scanning {
+        part_set(mut requested, PART_FILES, false)
+        reason = "Wait for file indexing to finish before turning Files off."
+    }
+    if part_off(requested, PART_LINKS) && (root_has_staged_ql(st) || (template_form_open(st) && st.overlay.tpl_form.target is .Quicklink { .. })) {
+        part_set(mut requested, PART_LINKS, false)
+        reason = "Finish using your quicklink before turning Quicklink results off."
+    }
+    if part_off(requested, PART_SCRIPTS) && root_has_staged_script(st) {
+        part_set(mut requested, PART_SCRIPTS, false)
+        reason = "Finish entering the script argument first."
+    }
+    if part_off(requested, PART_EXTENSIONS) && root_has_staged_ext(st) {
+        part_set(mut requested, PART_EXTENSIONS, false)
+        reason = "Finish entering the extension argument first."
+    }
+    if part_off(requested, PART_BACKGROUND) && st.live.plugin_root.background.len() > 0 {
+        part_set(mut requested, PART_BACKGROUND, false)
+        reason = "Wait for running extension jobs to finish before turning Background runs off."
+    }
+    if part_off(requested, PART_WIDGETS) && st.live.plugin_root.plugin_widgets.any(|w: PluginWidgetEntry| -> bool { w.req_map.len() > 0 }) {
+        part_set(mut requested, PART_WIDGETS, false)
+        reason = "Wait for the extension widget refresh to finish first."
+    }
+    if part_off(requested, PART_INLINE) && st.live.plugin_root.inline_providers.any(|p: InlineProvider| -> bool { p.req_map.len() > 0 }) {
+        part_set(mut requested, PART_INLINE, false)
+        reason = "Wait for the inline extension request to finish first."
+    }
+    reason
+}

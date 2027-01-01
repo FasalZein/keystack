@@ -1,0 +1,260 @@
+/// Values a person may change that no older setting row holds: motion, message time, sounds, the order
+/// of search and the navigation of the launcher. One [[OwnKey]] is one key of settings.toml, one row of
+/// overrides.tsv and one line in Settings, so every list of settings needs a single branch for all.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum OwnKey { Motion, MessageSeconds, TimerSound, ExpansionSound, SearchOrder, SearchSources, NumberKeys, EmacsKeys, CycleViews, KeepSearch, HiddenActions }
+
+/// Less keeps fades; None also leaves out the drops of Confetti.
+@derive(Eq, Copy)
+pub enum MotionChoice { System, Less, None }
+
+/// A name for a sound of the system; never a file.
+@derive(Eq, Copy)
+pub enum SoundChoice { Standard, Soft, Bright, Deep, Silent }
+
+/// The groups under the best match, by their places in [[OWN_GROUPS]].
+priv const OWN_GROUPS: [str; 4] = ["snippets", "matches", "guesses", "offers"]
+priv const OWN_SOURCES: [str; 4] = ["apps", "commands", "links", "files"]
+priv const OWN_ORDER: [u64; 4] = [0, 1, 2, 3]
+/// The least is how long a message stayed before this was a setting. An offer to undo has no end time.
+priv const MESSAGE_SECONDS_MIN: u64 = 3
+priv const MESSAGE_SECONDS_MAX: u64 = 15
+/// What one place in search.sources is worth: more than an app gains by running, less than a better match.
+priv const SOURCE_STEP_CB: i64 = 300
+
+@derive(Eq)
+pub struct OwnValues {
+    motion: MotionChoice = .System
+    message_seconds: u64 = 3
+    timer: SoundChoice = .Standard
+    expansion: SoundChoice = .Standard
+    groups: [u64; 4] = OWN_ORDER
+    sources: [u64; 4] = OWN_ORDER
+    /// Built-in actions left out of the Actions menu ([[action_hide]]).
+    hidden: Vec<str> = []
+}
+
+/// A value as settings.toml writes it, and its words in Settings.
+pub struct OwnChoice {
+    json: str
+    label: str
+}
+
+@budget(max_heap_allocs: 0)
+priv fn motion_slug(m: MotionChoice) -> str { match m { .System => "system", .Less => "less", .None => "none" } }
+
+@budget(max_heap_allocs: 0)
+priv fn motion_from(raw: str) -> MotionChoice { match raw { "less" => .Less, "none" => .None, _ => .System } }
+
+@budget(max_heap_allocs: 0)
+priv fn sound_slug(s: SoundChoice) -> str {
+    match s { .Standard => "standard", .Soft => "soft", .Bright => "bright", .Deep => "deep", .Silent => "none" }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sound_from(raw: str) -> SoundChoice {
+    match raw { "soft" => .Soft, "bright" => .Bright, "deep" => .Deep, "none" => .Silent, _ => .Standard }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sound_code(s: SoundChoice) -> u64 {
+    match s { .Standard => 0, .Soft => 1, .Bright => 2, .Deep => 3, .Silent => 4 }
+}
+
+/// What the native side gets: bit 0 all sounds, bits 8 to 15 the timer, bits 16 to 23 text expansion.
+@budget(max_heap_allocs: 0)
+priv fn feedback_word(on: bool, v: OwnValues) -> u64 {
+    (if on { 1 } else { 0 }) | (sound_code(v.timer) << 8) | (sound_code(v.expansion) << 16)
+}
+
+/// The named places first, in the order given, then the rest in their usual order; None for an unknown name.
+priv fn own_value_order(names: [str; 4], words: Vec<str>) -> Option<[u64; 4]> {
+    let picked: Vec<u64> = []
+    for raw in words {
+        let word = std.text.lower(std.text.trim(raw))
+        let i = for i: u64 in 0..4 { if names[i] == word { break i } } else { return .None }
+        if !picked.contains(i) { picked.push(i) }
+    }
+    for i: u64 in 0..4 { if !picked.contains(i) { picked.push(i) } }
+    .Some([picked[0], picked[1], picked[2], picked[3]])
+}
+
+priv fn own_value_names(names: [str; 4], order: [u64; 4]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i: u64 in 0..4 { out.push(names[order[i]].clone()) }
+    out
+}
+
+/// What a source gains or loses by its place; 0 for everything in the usual order.
+@budget(max_heap_allocs: 0)
+priv fn source_shift(v: OwnValues, source: u64) -> i64 {
+    for i: u64 in 0..4 { if v.sources[i] == source { return (source.to_i64() - i.to_i64()) * SOURCE_STEP_CB } }
+    0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn message_ns(v: OwnValues) -> u64 { v.message_seconds * 1_000_000_000 }
+
+/// A failure needs reading: twice the plain life.
+@budget(max_heap_allocs: 0)
+priv fn failure_ns(v: OwnValues) -> u64 { message_ns(v) * 2 }
+
+priv fn own_value_json(v: OwnValues, c: LauncherChoices, key: OwnKey) -> str {
+    match key {
+        .Motion => jstr(motion_slug(v.motion))
+        .MessageSeconds => "${v.message_seconds}"
+        .TimerSound => jstr(sound_slug(v.timer))
+        .ExpansionSound => jstr(sound_slug(v.expansion))
+        .SearchOrder => std.json.encode<Vec<str>>(own_value_names(OWN_GROUPS, v.groups))
+        .SearchSources => std.json.encode<Vec<str>>(own_value_names(OWN_SOURCES, v.sources))
+        .NumberKeys => jstr(number_rows_slug(c.rows))
+        .EmacsKeys => jbool(c.emacs)
+        .CycleViews => jbool(c.cycle)
+        .KeepSearch => jstr("${resume_seconds(c.resume)}")
+        .HiddenActions => std.json.encode<Vec<str>>(v.hidden)
+    }
+}
+
+priv fn own_value_default_json(key: OwnKey) -> str { own_value_json(OwnValues {}, LauncherChoices {}, key) }
+
+priv fn own_value_allowed(key: OwnKey) -> Vec<str> {
+    match key {
+        .Motion => ["system", "less", "none"]
+        .TimerSound | .ExpansionSound => ["standard", "soft", "bright", "deep", "none"]
+        .NumberKeys => ["9", "10", "pins", "off"]
+        .KeepSearch => ["0", "15", "60", "300"]
+        .MessageSeconds | .SearchOrder | .SearchSources | .EmacsKeys | .CycleViews | .HiddenActions => []
+    }
+}
+
+/// Validate and store one key; the store is untouched on an error.
+priv fn own_value_set(mut o: OverrideStore, own: OwnKey, name: str, val: std.json.Value, platform: Platform) -> Result<(), str> {
+    let id = ConfigKey.Own { key: own }
+    match own {
+        .Motion => o.values.motion = motion_from(cfg_parse_enum_str(name, id, val, platform, false)?)
+        .MessageSeconds => o.values.message_seconds = cfg_parse_u64_bounds(name, val, MESSAGE_SECONDS_MIN, MESSAGE_SECONDS_MAX)?
+        .TimerSound => o.values.timer = sound_from(cfg_parse_enum_str(name, id, val, platform, false)?)
+        .ExpansionSound => o.values.expansion = sound_from(cfg_parse_enum_str(name, id, val, platform, false)?)
+        .SearchOrder => o.values.groups = own_value_order(OWN_GROUPS, cfg_parse_list_items(name, val)?)
+            ?? return .Err("invalid value for $name: use snippets, matches, guesses and offers, in your order")
+        .SearchSources => o.values.sources = own_value_order(OWN_SOURCES, cfg_parse_list_items(name, val)?)
+            ?? return .Err("invalid value for $name: use apps, commands, links and files, in your order")
+        .NumberKeys => o.search_keys.choices.rows = number_rows_from(cfg_parse_enum_str(name, id, val, platform, true)?)
+        .EmacsKeys => o.search_keys.choices.emacs = cfg_parse_bool(name, val)?
+        .CycleViews => o.search_keys.choices.cycle = cfg_parse_bool(name, val)?
+        .KeepSearch => o.search_keys.choices.resume = resume_from(cfg_parse_enum_str(name, id, val, platform, true)?)
+        .HiddenActions => cfg_set_actions_hidden(mut o, name, val)?
+    }
+    .Ok(())
+}
+
+priv fn own_value_reset(mut o: OverrideStore, key: OwnKey) {
+    let v = OwnValues {}
+    let c = LauncherChoices {}
+    match key {
+        .Motion => o.values.motion = v.motion
+        .MessageSeconds => o.values.message_seconds = v.message_seconds
+        .TimerSound => o.values.timer = v.timer
+        .ExpansionSound => o.values.expansion = v.expansion
+        .SearchOrder => o.values.groups = v.groups
+        .SearchSources => o.values.sources = v.sources
+        .NumberKeys => o.search_keys.choices.rows = c.rows
+        .EmacsKeys => o.search_keys.choices.emacs = c.emacs
+        .CycleViews => o.search_keys.choices.cycle = c.cycle
+        .KeepSearch => o.search_keys.choices.resume = c.resume
+        .HiddenActions => o.values.hidden = []
+    }
+}
+
+priv fn own_value_ordered(names: [str; 4], first: Vec<str>, label: str) -> OwnChoice {
+    OwnChoice { json: std.json.encode<Vec<str>>(own_value_names(names, own_value_order(names, first) ?? OWN_ORDER)), label: label.clone() }
+}
+
+/// What the line in Settings offers. An order of a person's own is written in settings.toml.
+priv fn own_value_choices(key: OwnKey) -> Vec<OwnChoice> {
+    match key {
+        .Motion => [OwnChoice { json: "\"system\"", label: "Like the system" }, OwnChoice { json: "\"less\"", label: "Less" }, OwnChoice { json: "\"none\"", label: "None" }]
+        .MessageSeconds => [OwnChoice { json: "3", label: "3 seconds" }, OwnChoice { json: "5", label: "5 seconds" }, OwnChoice { json: "8", label: "8 seconds" }, OwnChoice { json: "15", label: "15 seconds" }]
+        .TimerSound | .ExpansionSound => [
+            OwnChoice { json: "\"standard\"", label: "Standard" }, OwnChoice { json: "\"soft\"", label: "Soft" }, OwnChoice { json: "\"bright\"", label: "Bright" },
+            OwnChoice { json: "\"deep\"", label: "Deep" }, OwnChoice { json: "\"none\"", label: "None" },
+        ]
+        .SearchOrder => [own_value_ordered(OWN_GROUPS, ["snippets"], "Snippets and files"), own_value_ordered(OWN_GROUPS, ["matches"], "Apps and commands"), own_value_ordered(OWN_GROUPS, ["offers"], "Use it with")]
+        .SearchSources => [own_value_ordered(OWN_SOURCES, ["apps"], "Apps"), own_value_ordered(OWN_SOURCES, ["commands"], "Commands"), own_value_ordered(OWN_SOURCES, ["links"], "Quicklinks"), own_value_ordered(OWN_SOURCES, ["files"], "Files")]
+        .HiddenActions => [OwnChoice { json: "[]", label: "None" }]
+        .NumberKeys | .EmacsKeys | .CycleViews | .KeepSearch => []
+    }
+}
+
+priv fn own_value_label(v: OwnValues, key: OwnKey) -> str {
+    let now = own_value_json(v, LauncherChoices {}, key)
+    for choice in own_value_choices(key) { if choice.json == now { return choice.label.clone() } }
+    if key is .HiddenActions { own_value_hidden_label(v.hidden.len()) } else if key is .MessageSeconds { "${v.message_seconds} seconds" } else { "Your order" }
+}
+
+/// How many are out; None is also what brings them all back.
+priv fn own_value_hidden_label(n: u64) -> str {
+    if n == 0 { "None" } else if n == 1 { "1 action" } else { "$n actions" }
+}
+
+/// The value one step on. From an order of a person's own, the first choice.
+priv fn own_value_next(v: OwnValues, c: LauncherChoices, key: OwnKey, forward: bool) -> str {
+    let now = own_value_json(v, c, key)
+    let choices = own_value_choices(key)
+    let n = choices.len()
+    for i: u64 in 0..n { if choices[i].json == now { return choices[(if forward { i + 1 } else { i + n - 1 }) % n].json.clone() } }
+    if n > 0 { choices[0].json.clone() } else { "" }
+}
+
+priv fn own_value_encode(mut buf: std.bytes.Bytes, v: OwnValues) {
+    let d = OwnValues {}
+    if v.motion != d.motion { buf.push_str("MO\t${motion_slug(v.motion)}\n") }
+    if v.message_seconds != d.message_seconds { buf.push_str("TM\t${v.message_seconds}\n") }
+    if v.timer != d.timer { buf.push_str("TS\t${sound_slug(v.timer)}\n") }
+    if v.expansion != d.expansion { buf.push_str("XS\t${sound_slug(v.expansion)}\n") }
+    if v.groups != d.groups { buf.push_str("SO\t${std.text.join(own_value_names(OWN_GROUPS, v.groups), ",")}\n") }
+    if v.sources != d.sources { buf.push_str("SW\t${std.text.join(own_value_names(OWN_SOURCES, v.sources), ",")}\n") }
+}
+
+/// Read one row; false for a tag of something else. A damaged value reads as the usual one.
+priv fn own_value_decode(mut v: OwnValues, tag: str, raw: str) -> bool {
+    match tag {
+        "MO" => v.motion = motion_from(raw)
+        "TM" => v.message_seconds = std.num.clamp(std.num.parse_u64(raw) ?? MESSAGE_SECONDS_MIN, MESSAGE_SECONDS_MIN, MESSAGE_SECONDS_MAX)
+        "TS" => v.timer = sound_from(raw)
+        "XS" => v.expansion = sound_from(raw)
+        "SO" => v.groups = own_value_order(OWN_GROUPS, std.text.split(raw, ",")) ?? OWN_ORDER
+        "SW" => v.sources = own_value_order(OWN_SOURCES, std.text.split(raw, ",")) ?? OWN_ORDER
+        _ => return false
+    }
+    true
+}
+
+priv fn own_value_meta(key: OwnKey) -> SettingMeta {
+    let row = SettingRow.Own { key }
+    match key {
+        .Motion => SettingMeta { row, support: .All, slug: "motion", title: "Motion", symbol: "wind", section: .Appearance, keywords: "motion animation reduce less none fade spring move", linux_keywords: "", cycles: true }
+        .TimerSound => SettingMeta { row, support: .All, slug: "timer_sound", title: "Timer Sound", symbol: "bell", section: .General, keywords: "sound timer alarm done chime ring quiet", linux_keywords: "", cycles: true }
+        .ExpansionSound => SettingMeta { row, support: .MacOnly, slug: "expansion_sound", title: "Text Expansion Sound", symbol: "speaker.wave.2.fill", section: .General, keywords: "sound snippet expansion typing tick quiet", linux_keywords: "", cycles: true }
+        .SearchOrder => SettingMeta { row, support: .All, slug: "search_order", title: "First Group Under the Best Match", symbol: "list.number", section: .Search, keywords: "order groups results snippets matches use it with sort", linux_keywords: "", cycles: true }
+        .SearchSources => SettingMeta { row, support: .All, slug: "search_sources", title: "Prefer in Search", symbol: "arrow.up.arrow.down", section: .Search, keywords: "weight rank prefer apps commands quicklinks files first order", linux_keywords: "", cycles: true }
+        .HiddenActions => SettingMeta { row, support: .All, slug: "hidden_actions", title: "Hidden Actions", symbol: "eye.slash", section: .Appearance, keywords: "actions hidden hide menu bring back show", linux_keywords: "", cycles: true }
+        // The navigation keys have their own card on the Keyboard page.
+        .MessageSeconds | .NumberKeys | .EmacsKeys | .CycleViews | .KeepSearch => SettingMeta { row, support: .All, slug: "message_seconds", title: "Messages Stay For", symbol: "clock", section: .General, keywords: "message toast time seconds notice undo longer", linux_keywords: "", cycles: true }
+    }
+}
+
+priv fn own_value_meaning(key: OwnKey) -> str {
+    match key {
+        .Motion => "Less keeps fades and drops movement. None stops both."
+        .MessageSeconds => "How long a message stays. A failure stays twice as long."
+        .TimerSound => "What plays when a timer is done."
+        .ExpansionSound => "What plays when a snippet expands, if that sound is on."
+        .SearchOrder => "The best match stays on top."
+        .HiddenActions => "Listed in settings.toml. None brings them all back."
+        .SearchSources => "These win when two results match about equally well."
+        .NumberKeys | .EmacsKeys | .CycleViews | .KeepSearch => ""
+    }
+}

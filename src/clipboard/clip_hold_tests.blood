@@ -1,0 +1,160 @@
+/// Saved clips past the limits are never deleted by a start, an unlock or a new copy: the Clipboard view
+/// asks, and only a yes (after its Undo time) deletes them. Then a new copy removes the oldest as always.
+namespace switchblade
+
+priv const CH_WAIT: u64 = 8_000_000_000
+
+/// A file of `n` rows, newest first; with `image_bytes` each is a picture of that size.
+priv fn ch_raw(n: u64, image_bytes: u64) -> str needs { std.sys.Clock } {
+    let raw = "SWITCHBLADE_CLIP_V2\n"
+    let top = now_epoch_s() - 10
+    for i: u64 in 0..n {
+        let at = top - i.to_i64()
+        if image_bytes > 0 { raw.push("0\t$at\t4\t10\t10\t/demo/$i.png\t\t\t\t$image_bytes\n") }
+        else { raw.push("0\t$at\t0\t0\t0\t\trow-$i\n") }
+    }
+    raw
+}
+
+priv fn ch_rows(home: str) -> u64 needs { std.sys.Fs } {
+    std.text.split(std.sys.Fs.read_text(host_data_path(home, "clipboard.tsv")) ?? "", "\n").len() - 2
+}
+
+/// The app after a start on the saved file, with the Clipboard view open.
+priv fn ch_start(home: str, items: ClipMaxItems) -> LauncherState needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let st = kr_live_state(home, load_clipboard_history(home))
+    st.overrides.clip_retention = .Forever
+    st.overrides.clip_max_items = items
+    app_clip_apply_limits(mut st, HostHandle { raw: 0 }, now_epoch_s())
+    st.visible = true
+    st.mode = .Clipboard
+    st
+}
+
+test "a start deletes no saved clip past the limits, and new copies are saved beside them" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            for turn in 0..3u64 {
+                let td = std.r#test.TempDir.with_prefix("sb-clip-hold")?
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                let home = resolve_store_home("/unused", td.path().clone())
+                assert save_clipboard_tsv_raw(home, ch_raw(25_000, if turn == 2 { 26_000 } else { 0 }))
+                let st = ch_start(home, if turn == 0 { .FiveThousand } else { .Unlimited })
+                assert st.clipboard.items.len() == 25_000 && ch_rows(home) == 25_000
+                assert clip_past_limits(st.clipboard) == (turn != 1)
+                assert ClipboardHistory.record(mut st.clipboard, "fresh copy", now_epoch_s())
+                assert app_save_clipboard(mut st)
+                assert ch_rows(home) == 25_001
+                let host = HostHandle { raw: 0 }
+                clip_held_ask(mut st, host, 10)
+                assert clip_review_open(st) == (turn != 1)
+                let wanted: u64 = match turn { 0 => 20_001, 1 => 0, _ => 4_375 }
+                if st.panel.settings.clip_review is .Some(r) { assert r.victims.len() == wanted }
+            }
+        }
+    }
+}
+
+test "only a yes deletes clips on hold, after its Undo time; then a new copy removes the oldest again" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-hold-yes")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, ch_raw(520, 0))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 10)
+            assert clip_review_open(st)
+            let .Some(review) = st.panel.settings.clip_review.clone() else { assert false; return }
+            let asked = clip_review_content(st, review)
+            assert asked.title == "Delete 20 clips past your limits?" && asked.summary.contains("500 clips, 512 MB")
+            // Plain Return is No: the clips stay, and nothing asks again in this run.
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 20)
+            assert !clip_review_open(st) && st.panel.settings.clip_kept is .Some
+            clip_held_ask(mut st, host, 30)
+            assert !clip_review_open(st)
+            assert ClipboardHistory.record(mut st.clipboard, "copied after no", now_epoch_s())
+            assert app_save_clipboard(mut st)
+            assert ch_rows(home) == 521
+
+            // The next start asks again. Cmd Return agrees, Cmd Z takes it back.
+            st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 40)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 50)
+            assert undo_wait_open(st) && ch_rows(home) == 521
+            clip_held_ask(mut st, host, 55)
+            assert !clip_review_open(st)
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 60)
+            undo_run_due(mut st, host, 50 + CH_WAIT)
+            assert ch_rows(home) == 521 && st.panel.settings.clip_kept is .Some && st.overlay.toast == "Kept 21 clips"
+
+            // A yes still counts when something is copied before its time is over.
+            st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 70)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 80)
+            assert ClipboardHistory.record(mut st.clipboard, "copied meanwhile", now_epoch_s())
+            assert app_save_clipboard(mut st)
+            assert ch_rows(home) == 522
+            undo_run_due(mut st, host, 80 + CH_WAIT)
+            // Exactly the 21 named ones went; the one that the copy put past the limit is asked about by itself.
+            assert ch_rows(home) == 501 && st.clipboard.items[0].text == "copied meanwhile" && st.overlay.toast == "Deleted 21 clips"
+            clip_held_ask(mut st, host, 90 + CH_WAIT)
+            assert st.panel.settings.clip_review is .Some(r) && r.victims.len() == 1
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 100 + CH_WAIT)
+            undo_run_due(mut st, host, 100 + 2 * CH_WAIT)
+            assert ch_rows(home) == 500 && !clip_past_limits(st.clipboard)
+            let oldest = st.clipboard.items[499].text.clone()
+            assert ClipboardHistory.record(mut st.clipboard, "one more", now_epoch_s())
+            assert app_save_clipboard(mut st)
+            assert ch_rows(home) == 500 && clip_find_text(st.clipboard.items, oldest) is .None
+        }
+    }
+}
+
+test "a clip pinned after the yes is never deleted by it" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-clip-hold-pin")?
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let home = resolve_store_home("/unused", td.path().clone())
+            assert save_clipboard_tsv_raw(home, ch_raw(520, 0))
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = ch_start(home, .FiveHundred)
+            clip_held_ask(mut st, host, 10)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 20)
+            st.clipboard.items[519].pinned = true
+            undo_run_due(mut st, host, 20 + CH_WAIT)
+            assert st.clipboard.items.len() == 501 && clip_find_text(st.clipboard.items, "row-519") is .Some
+            assert st.overlay.toast == "Deleted 19 clips; the rest changed meanwhile"
+            clip_held_ask(mut st, host, 30 + CH_WAIT)
+            assert !clip_review_open(st)
+        }
+    }
+}
+
+test "an unlocked history past the limits is held before the copies made meanwhile join it" {
+    provide { std.sys.Host } {
+        let held = ClipboardHistory.decode_tsv(ch_raw(520, 0))
+        held.max_items = .FiveHundred
+        held.retention = .Forever
+        let pending = ClipboardHistory.new()
+        ClipboardHistory.set_recording(mut pending, true)
+        assert ClipboardHistory.record(mut pending, "copied while locked", now_epoch_s())
+        clip_unlock_join(mut held, pending)
+        assert held.items.len() == 521 && clip_past_limits(held)
+        // Brought within the limits by hand, a new copy removes the oldest again.
+        while held.items.len() > 500 { assert ClipboardHistory.delete_at(mut held, held.items[0].id, 10) }
+        ClipboardHistory.set_recording(mut held, true)
+        assert ClipboardHistory.record(mut held, "fits again", now_epoch_s())
+        assert held.items.len() == 500 && !clip_past_limits(held)
+        // Within the limits each copy replaces the oldest clip.
+        let full = ClipboardHistory.decode_tsv(ch_raw(500, 0))
+        full.max_items = .FiveHundred
+        full.retention = .Forever
+        clip_unlock_join(mut full, pending)
+        assert full.items.len() == 500 && !clip_past_limits(full)
+    }
+}

@@ -1,0 +1,217 @@
+namespace switchblade
+
+test "keyboard chooser only grants the selected snapshot to the requesting guest and revoke drops it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-granted")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let pack = pt_approved_pack(tmp, "pick=true\nread_choice=true\n[[settings]]\nname='source'\ntype='file'")?
+            let guest = pt_reload_guest("Demo")
+            std.sys.Fs.write(pack.wasm_path, guest)?
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            // The paths below are of this computer, and a typed one is judged by its rules.
+            st.platform = Platform.detect()
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            st.catalog.exts.packs = [pack.clone()]
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Demo", grants: pack.wasm_grants.clone() }
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 1_000_000)
+            let .Some(current) = st.live.plugin.authority.clone() else { assert false; return }
+            let messages = PluginMessages {}
+            let pick = plugin.Request.Pick { setting: "source" }
+            assert plugin_native_call(home, host, PartStates {}, current, false, pick, mut messages) == plugin_refusal(.Denied)
+            assert plugin_native_call(home, host, PartStates {}, current, true, pick, mut messages) == .Ok
+            st.live.plugin_root.requested = move messages.requested
+            app_plugin_requested_action(mut st, mut vs, host, 2_000_000)
+            assert st.live.plugin.picking is .Some(.Editing(_))
+            let selected = "$tmp/demo.txt"
+            std.sys.Fs.write(selected, [7u8])?
+            app_plugin_form_insert(mut st, host, selected, 3_000_000)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 4_000_000)
+            app_plugin_requested_action(mut st, mut vs, host, 5_000_000)
+            let .Some(chosen) = st.live.plugin.authority.clone() else { assert false; return }
+            let .Some(choice) = chosen.choice else { assert false; return }
+            let read = plugin.Request.ReadChoice { handle: choice.root }
+            let output = PluginMessages {}
+            assert plugin_native_call(home, host, PartStates {}, current, false, read, mut output) == plugin_refusal(.Denied)
+            assert plugin_native_call(home, host, PartStates {}, chosen, false, read, mut output) == .Bytes([7u8])
+            let manual = plugin.SettingEntry { id: "source", value: "${choice.root}" }
+            // A typed number is no path, so it is not kept; a typed path is, and never brings the old choice with it.
+            assert app_extension_setting_edit(mut st, host, "demo", "", manual) is .Err
+            assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "source", value: selected.clone() }) is .Ok
+            let .Some(edited) = st.live.plugin.authority.clone() else { assert false; return }
+            assert plugin_native_call(home, host, PartStates {}, edited, false, read, mut output) == plugin_refusal(.Denied)
+            assert app_extension_revoke(mut st, host, "demo")
+            assert st.live.plugin.authority is .None
+            assert plugin_native_call(home, host, PartStates {}, chosen, false, read, mut output) == plugin_refusal(.Denied)
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+priv fn pt_gate_pack(root: str, features: str) -> ExtPackSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = feature_manifest(features)
+    let parsed = parse_ext_manifest(text, false)
+    let path = "$root/switchblade.toml"
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    std.sys.Fs.write("$root/plugin.wasm", pt_reload_guest("Hello"))?
+    ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt, manifest_path: path,
+        app_bundle_id: "", app_path: "", cmd_count: 1, wasm_path: "$root/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+}
+
+test "no guest of any feature level starts before this exact version is approved, nor after an edit or revoke" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            for features in ["", "features=1\n[capabilities]\nhttp=['example.com']"] {
+                let pack = pt_gate_pack(tmp, features)?
+                let guest = pt_reload_guest("Hello")
+                let st = test_launcher(ViewMode.Root, true)
+                st.home = home.clone()
+                st.visible = true
+                st.demo = false
+                st.headless = false
+                st.catalog.exts.packs = [pack.clone()]
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Demo", grants: pack.wasm_grants.clone() }
+                assert ext_reviewable(pack)
+                st.rt.settings_entry = .None
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 1_000_000)
+                assert st.live.plugin.instance_id == 0 && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+                assert st.rt.settings_entry == .Some(KsEntry.Extensions)
+                assert plugin_root_spawn(mut st, host, "demo", "", pack.wasm_path, pack.wasm_grants, .Inline { name: "open" }, 7, 1_000_000) is .None
+                let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+                assert !shown.approved && ext_approval_approve(home, pack, shown)
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 2_000_000)
+                assert st.live.plugin.instance_id != 0 && st.live.plugin.error_msg.is_empty()
+                let edited = pt_reload_guest("Edited")
+                std.sys.Fs.write(pack.wasm_path, edited)?
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, edited.view_of(), 3_000_000)
+                assert st.live.plugin.instance_id == 0 && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+                std.sys.Fs.write(pack.wasm_path, guest)?
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 4_000_000)
+                assert st.live.plugin.instance_id != 0
+                assert app_extension_revoke(mut st, host, "demo")
+                assert st.live.plugin.instance_id == 0 && st.live.plugin.inst is .None
+                app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 5_000_000)
+                assert st.live.plugin.instance_id == 0 && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}
+
+test "a running guest closes at the next catalog check once its module changed or its approval file is gone" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-recheck")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let pack = pt_gate_pack(tmp, "features=1\n[capabilities]\nhttp=['example.com']")?
+            let guest = pt_reload_guest("Hello")
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            st.catalog.exts.packs = [pack.clone()]
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Demo", grants: pack.wasm_grants.clone() }
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 1_000_000)
+            assert st.live.plugin.instance_id != 0
+            plugin_close_unapproved(mut st, host)
+            assert st.live.plugin.instance_id != 0
+            std.sys.Fs.write(pack.wasm_path, pt_reload_guest("Edited"))?
+            plugin_close_unapproved(mut st, host)
+            assert st.live.plugin.instance_id == 0 && st.live.plugin.inst is .None
+            std.sys.Fs.write(pack.wasm_path, guest)?
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 2_000_000)
+            assert st.live.plugin.instance_id != 0
+            assert ext_approval_revoke(home, "demo")
+            plugin_close_unapproved(mut st, host)
+            assert st.live.plugin.instance_id == 0
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "a revoke from the terminal ends the running copy and its queued start through ext_reload" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-revoke-cli")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let pack = pt_gate_pack(tmp, "features=1\n[capabilities]\nhttp=['example.com']")?
+            let guest = pt_reload_guest("Hello")
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            st.catalog.exts.packs = [pack.clone()]
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let meta = PluginLaunchMeta { slug: "demo", command: "open", title: "Demo", grants: pack.wasm_grants.clone() }
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, guest.view_of(), 1_000_000)
+            assert st.live.plugin.instance_id != 0
+            let cap = "$tmp/req.json"
+            provide { CtlCaptureSocket(cap.clone()) } { assert ext_cli_revoke(["ext", "revoke", "demo"], home) == 0 }
+            let _ = ctl_dispatch_live(mut st, mut vs, host, std.sys.Fs.read_text(cap)?, 2_000_000)
+            assert st.live.plugin.instance_id == 0 && st.live.plugin.inst is .None && st.live.plugin.start_job is .Idle
+            assert plugin_start_step(mut st.live.plugin, .Begin) is .None
+        }
+    }
+}
+
+test "a plugin widget starts through its refresh only after this version is approved, with the package's own rights" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-widget-gate")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let raw = feature_manifest("features=1\n[capabilities]\nhttp=['example.com']\n[[widgets]]\nname = \"w\"\ntitle = \"W\"")
+            let path = "$tmp/switchblade.toml"
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            std.sys.Fs.write("$tmp/plugin.wasm", pt_reload_guest("Hello"))?
+            let parsed = parse_ext_manifest(raw, false)
+            assert parsed.ok
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.visible = true
+            st.demo = false
+            st.headless = false
+            let seen: Map<str, bool> = Map.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, path, "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let host = HostHandle { raw: 0 }
+            app_plugin_refresh_widgets(mut st, host, 1_000, 1_000_000)
+            assert st.live.plugin_root.plugin_widgets.len() == 1
+            assert st.live.plugin_root.plugin_widgets[0].grants == pack.wasm_grants
+            assert st.live.plugin_root.plugin_widgets[0].trapped && st.live.plugin_root.plugin_widgets[0].instance_id == 0
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert !shown.approved && ext_approval_approve(home, pack, shown)
+            app_plugin_refresh_widgets(mut st, host, 2_000, 2_000_000)
+            assert !st.live.plugin_root.plugin_widgets[0].trapped
+        }
+    }
+}

@@ -1,0 +1,178 @@
+/// What a copy still gets after the person left (plugin_later.blood). With a made-up disk and runner.
+namespace switchblade
+
+test "a script for an app ends when the person leaves, and the one behind it never starts" {
+    if !std.os.macos() { return () }
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+        defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+        provide { SlowLater(disk) } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            later_setup(mut st, mut vs, h, "apps = ['Music']", .AppScript { app: "Music", script: "return 1" })?
+            later_go(mut st, LATER_T0)
+            later_go(mut st, LATER_T0 + LATER_S)
+            app_plugin_later_tick(mut st, host, LATER_T0 + LATER_S)
+            let .Some(out) = st.live.plugin_root.later[1].out else { assert false; return }
+            assert slow_given(disk) == 1 && st.live.plugin_root.later[1].waiting.len() == 1
+            app_hide(mut st, host)
+            app_plugin_tick(mut st, host, LATER_T0 + 2 * LATER_S)
+            assert std.sync.Shared.with_mutex<SlowDisk, u64>(disk, { mut d: SlowDisk => d.stopped }) == out.router_id
+            assert st.live.plugin_root.later[1].waiting.is_empty()
+            slow_open(disk, true)
+            for i in 3..60u64 { app_plugin_tick(mut st, host, LATER_T0 + i * LATER_S) }
+            assert slow_given(disk) == 1
+            app_plugin_close(mut st, host)
+        }
+    } }
+}
+
+test "a copy nobody looks at reads no folder: its answer waits for the person" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+        defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+        provide { SlowLater(disk) } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            later_setup(mut st, mut vs, h, later_notes("read"), .FolderList { folder: "~/Notes", path: "" })?
+            slow_open(disk, true)
+            later_go(mut st, LATER_T0)
+            for i in 0..5u64 { app_plugin_tick(mut st, host, LATER_T0 + i * 10_000_000) }
+            // Each answer asks again: while the person looks, this goes on.
+            assert slow_given(disk) >= 4
+            app_hide(mut st, host)
+            let (given, events) = (slow_given(disk), later_events(st))
+            for i in 0..100u64 { app_plugin_tick(mut st, host, LATER_T0 + 3600 * LATER_S + i * 10_000_000) }
+            assert slow_given(disk) == given && later_events(st) == events
+            assert app_plugin_next_wait_ms(st, LATER_T0 + 3601 * LATER_S) is .None
+            // Back: the answer that waited is told, and the chain goes on.
+            st.visible = true
+            app_plugin_resume(mut st, host, LATER_T0 + 3602 * LATER_S)
+            for i in 0..5u64 { app_plugin_tick(mut st, host, LATER_T0 + 3602 * LATER_S + i * 10_000_000) }
+            assert later_events(st) > events + 1 && slow_given(disk) > given
+            // An answer that waited is not told when the approval went meanwhile.
+            assert st.live.plugin_root.later[0].out is .Some
+            app_hide(mut st, host)
+            app_plugin_tick(mut st, host, LATER_T0 + 3700 * LATER_S)
+            assert st.live.plugin_root.later_held.len() >= 1 && ext_approval_revoke(st.home, "demo")
+            st.visible = true
+            app_plugin_resume(mut st, host, LATER_T0 + 3701 * LATER_S)
+            app_plugin_tick(mut st, host, LATER_T0 + 3701 * LATER_S)
+            assert st.live.plugin_root.later_held.is_empty()
+            assert st.live.plugin_root.used.entries.any(|e: PluginUsedEntry| -> bool { e.rec.lines.any(|l: PluginUsedLine| -> bool { l.what == "read folders" && l.refused }) })
+            // A command without a screen has nobody who comes back: it is told, and its requests are numbered.
+            st.live.plugin.suspended = true
+            assert later_away(st, .Active) && later_refuses(st, .Active)
+            st.live.plugin.no_view = true
+            st.live.plugin.later_asked = LATER_UNSEEN_ASKS - 1
+            assert !later_away(st, .Active) && !later_refuses(st, .Active)
+            st.live.plugin.later_asked += 1
+            assert !later_away(st, .Active) && later_refuses(st, .Active)
+            app_plugin_close(mut st, host)
+        }
+    } }
+}
+
+/// The worker's answers without a disk: the first request is a write, each read brings just under 4 MiB.
+priv layer BigReads(given: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): PluginLater {
+    fn give(_lane: u64, move job: LaterJob) -> Option<LaterJob> { std.sync.Shared.with_mutex<Vec<u64>, ()>(given, { mut g: Vec<u64> => g.push(job.router_id) }); .None }
+    fn take(_lane: u64) -> Option<LaterDone> {
+        let (id, count) = std.sync.Shared.with_mutex<Vec<u64>, (u64, u64)>(given, { mut g: Vec<u64> => (g[g.len() - 1], g.len()) })
+        .Some(LaterDone { router_id: id, reply: if count == 1 { .Ok } else { .Bytes(Vec.zeroed_u8(4_190_000)) } })
+    }
+    fn lost(_lane: u64) -> bool { false }
+    fn stop(_router_id: u64) {}
+}
+
+test "reads and writes of one turn share 16 MiB, and the next turn starts anew" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let given = std.sync.Shared.new_mutex<Vec<u64>>([])
+        defer std.sync.Shared.release_mutex<Vec<u64>>(move given)
+        provide { BigReads(given) } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            later_setup(mut st, mut vs, h, later_notes("change"), .FolderList { folder: "~/Notes", path: "" })?
+            // The guest of this test has no room for such answers: only the launcher's side is asked.
+            let id = st.live.plugin.instance_id
+            let map: Vec<(u64, u64)> = []
+            let read = plugin.Request.FolderRead { folder: "~/Notes", path: "a.md" }
+            let write = plugin.Request.FolderChange { folder: "~/Notes", path: "a.md", data: Vec.zeroed_u8(4_190_000) }
+            let taken = std.mem.replace(mut st.live.plugin.inst, .None)
+            if taken is .Some(inst) { inst.close() }
+            let turn: u64 = 0
+            for i in 0..8u64 {
+                plugin_later_send(mut st.live.http, mut st.live.plugin_root, id, mut map, plugin.host.OutboundLater { req_id: plugin.ReqId { raw: 100 + i }, request: if i == 0 { write.clone() } else { read.clone() } }, mut turn, LATER_T0)
+            }
+            for i in 0..20u64 { app_plugin_later_tick(mut st, host, LATER_T0 + i) }
+            // One write and four reads pass 16 MiB; the other three are answered and never begun.
+            let begun = std.sync.Shared.with_mutex<Vec<u64>, u64>(given, { mut g: Vec<u64> => g.len() })
+            assert begun == 5 && st.live.plugin_root.later[0].waiting.is_empty() && st.live.plugin_root.later_bytes.is_empty()
+            // Writes alone: the fifth passes the limit, the sixth is refused when it is asked.
+            let turn: u64 = 0
+            for i in 0..6u64 { plugin_later_send(mut st.live.http, mut st.live.plugin_root, id, mut map, plugin.host.OutboundLater { req_id: plugin.ReqId { raw: 200 + i }, request: write.clone() }, mut turn, LATER_T0) }
+            assert st.live.plugin_root.later[0].waiting.len() == 5 && st.live.plugin_root.later_held.len() == 1
+            app_plugin_close(mut st, host)
+        }
+    } }
+}
+
+/// The open screen of the test becomes a row of the main list (mode = "inline").
+priv fn away_as_row(mut st: LauncherState) {
+    let row = InlineProvider { uri_key: "ext:demo/open", slug: "demo", pack_title: "Demo", command: "open", wasm_path: st.live.plugin.wasm_path.clone(), version: "0.1.0",
+        grants: st.live.plugin.grants.clone(), instance_id: st.live.plugin.instance_id }
+    row.authority = st.live.plugin.authority.clone()
+    row.inst = std.mem.replace(mut st.live.plugin.inst, Option<plugin.host.PluginInstance>.None)
+    st.live.plugin.instance_id = 0
+    st.live.plugin.authority = .None
+    st.live.plugin.slug = ""
+    st.live.plugin_root.inline_providers.push(move row)
+    st.mode = .Root
+}
+
+test "a row of the main list stops as an open screen does when the person goes to another screen" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let host = HostHandle { raw: 0 }
+        for apps in [false, true] {
+            if apps && !std.os.macos() { continue }
+            let h = folder_home()?
+            defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+            let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+            defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+            provide { SlowLater(disk) } {
+                let st = test_launcher(.Root, false)
+                let vs = LauncherViewState.new()
+                later_setup(mut st, mut vs, h, if apps { "apps = ['Music']" } else { later_notes("read") },
+                    if apps { .AppScript { app: "Music", script: "return 1" } } else { .FolderList { folder: "~/Notes", path: "" } })?
+                away_as_row(mut st)
+                slow_open(disk, !apps)
+                for i in 0..2u64 { app_plugin_inline_send_event(mut st, host, 0, .Action { id: "go", item_id: "" }, LATER_T0 + i, false) }
+                for i in 0..5u64 { app_plugin_tick(mut st, host, LATER_T0 + i * 10_000_000) }
+                // In the list: the first script runs and one waits; each folder answer asks again.
+                assert if apps { slow_given(disk) == 1 && st.live.plugin_root.later[1].waiting.len() == 1 } else { slow_given(disk) >= 2 }
+                app_enter_mode(mut st, mut vs, host, .Clipboard)
+                assert st.visible && st.mode is .Clipboard
+                app_plugin_tick(mut st, host, LATER_T0 + LATER_S)
+                let given = slow_given(disk)
+                if apps { assert std.sync.Shared.with_mutex<SlowDisk, u64>(disk, { mut d: SlowDisk => d.stopped }) != 0 && st.live.plugin_root.later[1].waiting.is_empty() }
+                slow_open(disk, true)
+                for i in 0..100u64 { app_plugin_tick(mut st, host, LATER_T0 + 2 * LATER_S + i * 10_000_000) }
+                assert slow_given(disk) == given
+                // Back in the list a folder row goes on.
+                if !apps {
+                    app_enter_mode(mut st, mut vs, host, .Root)
+                    for i in 0..5u64 { app_plugin_tick(mut st, host, LATER_T0 + 4 * LATER_S + i * 10_000_000) }
+                    assert slow_given(disk) > given
+                }
+            }
+        }
+    } }
+}

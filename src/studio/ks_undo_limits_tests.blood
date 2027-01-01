@@ -1,0 +1,236 @@
+namespace switchblade
+
+priv fn ur_do(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, msg: KsSetMsg, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    k.send(ks_set_msg(msg))
+    let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, now)
+}
+
+test "Clear History deletes the unpinned clips with clipboard actions switched off" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Clipboard, true)
+        let pinned = clip_make_entry(ClipId { raw: 2 }, "kept", 2)
+        pinned.pinned = true
+        st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "demo", 1), pinned]
+        st.input.clip_indices = [0]
+        st.selected = 0
+        st.overrides.appearance = .Dark
+        part_set(mut st.overrides.parts, PART_CLIP_ACTIONS, true)
+        assert row_actions_off(st)
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1)
+        ur_do(mut k, mut st, mut vs, .ClearClips { named: action_confirm_target(st, .ClearClips) }, 2_000_000_000)
+        assert st.clipboard.items.len() == 1 && st.clipboard.items[0].pinned
+        assert k.app.pages.settings.undo.past.is_empty()
+        // Nothing left to delete: the person is told and the list stays.
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 3_000_000_000)
+        ur_do(mut k, mut st, mut vs, .ClearClips { named: action_confirm_target(st, .ClearClips) }, 4_000_000_000)
+        assert st.clipboard.items.len() == 1 && k.app.pages.settings.undo.past.len() == 1
+        assert st.overlay.toast.contains("No unpinned clips to clear")
+    }
+}
+
+test "The Clear history question names how many clips go and the switch's reset names the switch" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let pinned = clip_make_entry(ClipId { raw: 3 }, "kept", 3)
+        pinned.pinned = true
+        st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "a", 1), clip_make_entry(ClipId { raw: 2 }, "b", 2), pinned.clone()]
+        let k = kt_open(st)
+        ks_test_page(mut k, "clipboard")
+        let clear = ks_actions(k.app).find(|a: KsAction| -> bool { a.title == "Clear history…" }) ?? { assert false; return }
+        k.send(clear.msg)
+        assert k.app.overlay is .Ask { ask } && ask.title == "Delete 2 clips?" && ask.yes == "Delete clips"
+        assert !ks_actions(k.app).any(|a: KsAction| -> bool { a.title == "Reset clipboard history" })
+        // Page search reaches the row by what it does.
+        k.app.find.set("delete")
+        assert ks_actions(k.app).any(|a: KsAction| -> bool { a.title == "Clear history…" })
+        st.clipboard.items = [pinned]
+        ks_sync(mut k.app, st)
+        k.app.find.set("")
+        let none = ks_actions(k.app).find(|a: KsAction| -> bool { a.title == "Clear history…" }) ?? { assert false; return }
+        k.send(none.msg)
+        assert k.app.overlay is .Ask { ask } && ask.yes.is_empty()
+    }
+}
+
+test "A settings.toml edit from outside is never this person's step" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ks-undo-rep-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let vs = LauncherViewState.new()
+            let st = tabs_state(Platform.MacOS)
+            st.home = home.clone()
+            st.demo = false
+            st.headless = false
+            st.settings_file.enabled = true
+            let host = HostHandle { raw: 0 }
+            assert host_write_config_text(home, SETTINGS_FILE, "window_gaps = 3\n")
+            assert settings_file_poll(mut st, host, 1) && st.overrides.window_gaps_pt == 3
+            let k = kt_open(st)
+            ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_000_000_000)
+            assert k.app.pages.settings.undo.past.len() == 1
+            let path = settings_file_path(home)
+            let text = std.sys.Fs.read_text(path) ?? ""
+            assert host_write_config_text(home, SETTINGS_FILE, std.text.replace(text, "window_gaps = 3", "window_gaps = 9"))
+            ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_050_000_000)
+            assert st.overrides.window_gaps_pt == 9
+            for s in k.app.pages.settings.undo.past { assert !s.parts.any(|p: KsUndoPart| -> bool { p.id == .WindowGaps }) }
+            ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 3_000_000_000)
+            ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 4_000_000_000)
+            assert st.overrides.window_gaps_pt == 9
+            assert (std.sys.Fs.read_text(path) ?? "").contains("window_gaps = 9")
+        }
+    }
+}
+
+test "An undo leaves a setting changed elsewhere and says so" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1)
+        // ctl or another copy sets a third value meanwhile.
+        st.overrides.appearance = if st.overrides.appearance == .Light { .System } else { .Light }
+        let shown = st.overrides.appearance
+        ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 2_000_000_000)
+        assert st.overrides.appearance == shown && st.overlay.toast.contains("changed elsewhere")
+    }
+}
+
+test "A reset of all settings ends the list" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Reset { row: .Appearance }, 1_000_000_000)
+        assert k.app.pages.settings.undo.past.len() == 1
+        st.overrides.window_gaps_pt = 7
+        let _ = ctl_config_reset_all_live(mut st, HostHandle { raw: 0 }, 2_000_000_000)
+        ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 3_000_000_000)
+        assert st.overrides.appearance != .Dark
+        assert k.app.pages.settings.undo.past.is_empty()
+    }
+}
+
+test "A change that cannot be taken back stops Cmd+Z there" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_000_000_000)
+        let light = st.overrides.appearance
+        let ret = st.overrides.clip_retention
+        ur_do(mut k, mut st, mut vs, .Step { row: .ClipRetention, forward: true }, 5_000_000_000)
+        let ret2 = st.overrides.clip_retention
+        assert ret2 != ret
+        ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 9_000_000_000)
+        assert st.overrides.clip_retention == ret2 && st.overrides.appearance == light
+        assert st.overlay.toast.contains("can’t be undone")
+        ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 10_000_000_000)
+        assert st.overrides.appearance == light
+    }
+}
+
+test "Cmd+Z in a search field with typing to undo takes back the typing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_000_000_000)
+        kt_cmd(mut k, KsCmd.Find)
+        kt_type(mut k, "ab")
+        kt_key(mut k, .Backspace, ui.slab.Mods {})
+        kt_key(mut k, .Backspace, ui.slab.Mods {})
+        assert k.app.find.value.is_empty()
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 2_000_000_000)
+        assert !k.app.find.value.is_empty() && st.overrides.appearance != .Dark
+    }
+}
+
+test "Two quick presses on a choice are two steps" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_000_000_000)
+        let mid = st.overrides.appearance
+        ur_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1_200_000_000)
+        assert k.app.pages.settings.undo.past.len() == 2
+        ur_do(mut k, mut st, mut vs, .Undo { redo: false }, 3_000_000_000)
+        assert st.overrides.appearance == mid
+    }
+}
+
+test "the clear question names the Undo key only where it brings the clips back, and it does after the launcher opens" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            for mode in [ViewMode.Root, ViewMode.Clipboard] {
+                let st = test_launcher(mode, true)
+                st.platform = platform
+                let vs = LauncherViewState.new()
+                st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "a", 1), clip_make_entry(ClipId { raw: 2 }, "b", 2)]
+                let k = kt_open(st)
+                k.app.platform = platform
+                ks_test_page(mut k, "clipboard")
+                let key = if platform.is_macos() { "⌘Z" } else { "Ctrl+Z" }
+                assert ks_clear_clips_ask(k.app) is .Ask { ask } && ask.body == "Pinned clips stay. Press $key right after to undo."
+                // The Settings window is open, the launcher hidden: it is opened and takes the key.
+                st.visible = false
+                ur_do(mut k, mut st, mut vs, .ClearClips { named: action_confirm_target(st, .ClearClips) }, 2_000_000_000)
+                assert st.clipboard.items.is_empty()
+                app_summon(mut st, mut vs, host, 3_000_000_000)
+                assert st.visible && st.overlay.toast.contains("to undo")
+                app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 4_000_000_000)
+                assert st.clipboard.items.len() == 2
+                // Too many pictures to keep: the question says so and names no key.
+                st.clipboard.items[0].image_bytes = CLIP_UNDO_MAX_BYTES + 1
+                assert ks_sync_changed(mut k.app, st)
+                assert ks_clear_clips_ask(k.app) is .Ask { ask } && ask.body.contains("can’t be undone") && !ask.body.contains(" Z")
+            }
+        }
+    }
+}
+
+test "The Clear history question is about the clips it named and asks again when the list changed" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        for told in [true, false] {
+            let st = test_launcher(.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "a", 1)]
+            let k = kt_open(st)
+            ks_test_page(mut k, "clipboard")
+            k.send(ks_clear_clips_ask(k.app)); kt_step(mut k)
+            assert k.app.overlay is .Ask { ask } && ask.title == "Delete 1 clip?"
+            st.clipboard.items.push(clip_make_entry(ClipId { raw: 2 }, "b", 2))
+            // The window may have heard of the new clip, or only the launcher knows it.
+            if told { assert ks_sync_changed(mut k.app, st); kt_step(mut k) }
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            let _ = ks_apply(mut k, mut st, mut vs, host, 1)
+            kt_step(mut k)
+            assert st.clipboard.items.len() == 2
+            assert k.app.overlay is .Ask { ask } && ask.title == "Delete 2 clips?"
+            // As many clips, but another one: the number alone is not the question.
+            st.clipboard.items[1].id = ClipId { raw: 3 }
+            if told { assert ks_sync_changed(mut k.app, st); kt_step(mut k) }
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            let _ = ks_apply(mut k, mut st, mut vs, host, 2)
+            kt_step(mut k)
+            assert st.clipboard.items.len() == 2 && k.app.overlay is .Ask { .. }
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            assert ks_apply(mut k, mut st, mut vs, host, 3)
+            assert st.clipboard.items.is_empty()
+        }
+    }
+}

@@ -1,0 +1,107 @@
+/// Tests approve a guest the way a person does: its manifest and module lie on disk, the gate refuses
+/// them, Settings shows the review and Allow saves that exact version. Nothing here loosens the gate.
+namespace switchblade
+
+/// `Extensions` that reads manifests, modules and approvals from disk and runs or opens nothing.
+priv layer ExtReviewDisk: Extensions needs { std.sys.Fs } {
+    fn read_manifest(path: str) -> str { std.sys.Fs.read_text(path) ?? "" }
+    fn read_wasm(path: str) -> Vec<u8> { std.sys.Fs.read(path) ?? [] }
+    fn stamp(path: str) -> Option<std.sys.Stat> { (try std.sys.Fs.stat(path)).ok() }
+    fn approval_matches(path: str, expected: str) -> bool { ext_approval_matches(path, expected) ?? false }
+    fn publish(_home: str, _change: PluginPublication) -> plugin.host.SaveResult { .Failed }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn program_digest(_path: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(_path: str) -> str { "" }
+    fn approved_programs(_path: str) -> Vec<str> { [] }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(_app_path: str) -> bool { false }
+    fn resolve_exec(_bin: str, _app_path: str) -> str { "" }
+    fn run_argv(_host: HostHandle, _tag: str, _argv: Vec<str>, _mode_code: u64, _ctx: ExtRunContext) -> bool { false }
+    fn open_url(url: str) -> bool { ext_url_allowed(url) }
+    fn scan_scripts_raw(_dir: str, _cap: u64) -> str { "" }
+    fn run_script(_host: HostHandle, _path: str, _mode_code: u64, _ctx: ScriptRunContext) -> bool { false }
+    fn script_read(_host: HostHandle) -> str { "" }
+}
+
+/// The `[capabilities]` lines a manifest needs to declare exactly `g`.
+priv fn pa_caps(g: plugin.Grants) -> str {
+    let out = if g.features == 0 { "[capabilities]\n" } else { "features = ${g.features}\n[capabilities]\n" }
+    if !g.http.is_empty() { out = "${out}http = ['${std.text.join(g.http, "', '")}']\n" }
+    match g.clipboard {
+        .Write => out = "${out}clipboard = 'write'\n",
+        .ReadWrite => out = "${out}clipboard = 'read_write'\n",
+        .None => {},
+    }
+    if g.store { out = "${out}store = true\n" }
+    if g.secrets { out = "${out}secrets = true\n" }
+    if g.notify { out = "${out}notify = true\n" }
+    if !g.open_schemes.is_empty() { out = "${out}open = ['${std.text.join(g.open_schemes, "', '")}']\n" }
+    if g.selection { out = "${out}selection = true\n" }
+    out
+}
+
+/// List `bytes` as the user package `slug` with exactly `grants` in `st`, under `tmp` (and `st.home`, when unset). The gate refuses
+/// it until the review Settings shows is approved; then this exact version starts. Returns the package.
+priv fn pa_approve(mut st: LauncherState, tmp: str, slug: str, grants: plugin.Grants, bytes: [u8]) -> ExtPackSummary
+    needs { Extensions, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    let dir = "$tmp/ext-$slug"
+    std.sys.Fs.make_dir_all("$tmp/share")?
+    std.sys.Fs.make_dir_all(dir)?
+    let raw = "schema = 2\nabi = 1\nslug = \"$slug\"\ntitle = \"$slug\"\nwasm = \"plugin.wasm\"\n${pa_caps(grants)}\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n"
+    let path = "$dir/switchblade.toml"
+    std.sys.Fs.write(path, std.bytes.of_str(raw))?
+    let module: Vec<u8> = []
+    for b in bytes { module.push(b) }
+    std.sys.Fs.write("$dir/plugin.wasm", module)?
+    // A version approved earlier in this home is taken back first, so every call shows the refusal.
+    let parsed = parse_ext_manifest(raw, false)
+    assert parsed.ok && parsed.manifest.wasm_grants == grants
+    if st.home.is_empty() { st.home = resolve_store_home("/Users/demo", tmp) }
+    // The data folder, not `st.home`: that is no path when it names a folder of its own (STORE_HOME_PREFIX).
+    std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+    st.catalog.exts = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, path, "", "")
+    let pack = st.catalog.exts.packs[0].clone()
+    assert pack.slug == slug && pack.wasm_grants == grants && !st.demo
+    provide { Store.Live } { assert ext_approval_revoke(st.home, slug) }
+    assert !plugin_start_allowed(st, slug, bytes, grants)
+    let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return pack }
+    assert !shown.approved
+    provide { Store.Live } { assert ext_approval_approve(st.home, pack, shown) }
+    assert plugin_start_allowed(st, slug, bytes, grants)
+    pack
+}
+
+/// Approve `bytes` for `meta.slug` the way a person does, then start it as the launcher does.
+priv fn pa_spawn(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, tmp: str, meta: PluginLaunchMeta, bytes: [u8], now_ns: u64)
+    needs { AppServices, std.sys.Clock, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    let _ = pa_approve(mut st, tmp, meta.slug, meta.grants, bytes)?
+    app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes, now_ns)
+}
+
+/// List a text package from the person's folder whose command runs a program with the clipboard, as
+/// pack 0 of `st`. Its commands wait until the review Settings shows is approved; then they run.
+priv fn pa_approve_text(mut st: LauncherState, tmp: str) -> ExtPackSummary
+    needs { Extensions, std.sys.Fs, switchblade_host.DesktopHost } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$tmp/share")?
+    if st.home.is_empty() { st.home = resolve_store_home("/Users/demo", tmp) }
+    let raw = "schema = 1\nslug = \"demo\"\ntitle = \"Demo\"\n[[commands]]\nname = \"run\"\ntitle = \"Run\"\nargv = [\"/bin/echo\", \"{clipboard}\"]\n"
+    let path = "$tmp/text.toml"
+    std.sys.Fs.write(path, std.bytes.of_str(raw))?
+    let parsed = parse_ext_manifest(raw, false)
+    assert parsed.ok && !st.demo
+    st.catalog.exts = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, path, "", "")
+    let pack = st.catalog.exts.packs[0].clone()
+    let cmd = st.catalog.exts.items[0].clone()
+    assert pack.runs_text && !ext_text_allowed(st, cmd)
+    let .Some(shown) = ext_approval_review(st.home, pack) else { assert false; return pack }
+    assert !shown.approved
+    provide { Store.Live } { assert ext_approval_approve(st.home, pack, shown) }
+    assert ext_text_allowed(st, cmd)
+    pack
+}

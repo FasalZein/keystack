@@ -1,0 +1,383 @@
+/// Braces: paths, alternatives and filters. `{secret:NAME}` passes through untouched, for the host to fill in.
+namespace recipe
+
+/// What is known while a block runs: the innermost element last.
+pub struct Known {
+    pub typed: str = ""
+    pub value: str = ""
+    pub more: str = ""
+    pub now_s: i64 = 0
+    pub nr: u64 = 0
+    pub here: Vec<std.json.Value> = []
+    pub names: Vec<str> = []
+    pub named: Vec<std.json.Value> = []
+    /// The answers of the last fetch and its also lines.
+    pub answers: Vec<std.json.Value> = []
+}
+
+/// A filled text, and whether every brace in it said something.
+pub struct Filled {
+    pub text: str
+    pub whole: bool
+}
+
+pub fn text_of(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Null => ""
+        std.json.Value.Bool { value } => if value { "true" } else { "false" }
+        std.json.Value.Number { value } => value.text.clone()
+        std.json.Value.Str { value } => value.clone()
+        _ => std.json.encode<std.json.Value>(v)
+    }
+}
+
+pub fn says(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Null => false
+        std.json.Value.Str { value } => value.len() > 0
+        std.json.Value.List { items } => items.len() > 0
+        _ => true
+    }
+}
+
+pub fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// One step down a path: a key of an object or a number in a list.
+pub fn step_into(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() { if keys[i] == key { return .Some(values[i].clone()) } }
+            .None
+        }
+        std.json.Value.List { items } => {
+            let n = std.num.parse_u64(key) ?? return .None
+            if n < items.len() { .Some(items[n].clone()) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn walk(v: std.json.Value, rest: Vec<str>, from: u64) -> Option<std.json.Value> {
+    let cur = v.clone()
+    for i in from..rest.len() { cur = step_into(cur, rest[i]) ?? return .None }
+    .Some(cur)
+}
+
+/// What a path stands for: `.`, the element; else the first part is looked up from the inside out.
+pub fn lookup(k: Known, path: str) -> Option<std.json.Value> {
+    let p = path.trim()
+    if p.starts_with(TEXT_MARK) { return .Some(text_value(decoded(p[TEXT_MARK.len()..]))) }
+    if p == "." {
+        if k.here.len() > 0 { return .Some(k.here[k.here.len() - 1].clone()) }
+        return if k.answers.len() > 0 { .Some(k.answers[0].clone()) } else { .None }
+    }
+    let parts = p.split(".")
+    let head = parts[0].clone()
+    let n = k.here.len()
+    for j in 0..n {
+        let found = step_into(k.here[n - 1 - j], head)
+        if found is .Some(_) { return walk(found ?? std.json.Value.Null, parts, 1) }
+    }
+    let m = k.names.len()
+    for j in 0..m {
+        if k.names[m - 1 - j] == head { return walk(k.named[m - 1 - j], parts, 1) }
+    }
+    match head {
+        "typed" => return .Some(text_value(k.typed))
+        "value" => return .Some(text_value(k.value))
+        "more" => return .Some(text_value(k.more))
+        "nr" => return .Some(text_value("${k.nr}"))
+        _ => {}
+    }
+    for a in k.answers {
+        let found = walk(a, parts, 0)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// A text that stands in a recipe as one value: {text:…}, encoded, so no character of it is read as part of the line.
+priv const TEXT_MARK: str = "text:"
+
+/// How a filled value is written: as it is, encoded for an address or a form body, escaped inside a JSON body, or as
+/// one value of a condition.
+@derive(Eq, Copy)
+pub enum Way {
+    Text
+    Address
+    Form
+    Json
+    Value
+}
+
+/// Where the text of a line lands. The one place that decides it, for what a recipe fills in and for what the
+/// launcher puts into a recipe before it runs.
+pub fn way_of(word: str, said: str) -> Way {
+    if word == "fetch" || word == "also" || word == "open" { return .Address }
+    if word == "when" || (word == "else" && said.starts_with("when ")) { return .Value }
+    if word != "body" { return .Text }
+    let t = said.trim()
+    if is_form(t) { return .Form }
+    if t.starts_with("[") || t.starts_with("\"") || (t.starts_with("{") && t[1..].trim().starts_with("\"")) { .Json } else { .Text }
+}
+
+/// A form body, name=value&…: what stands before the first = is a name or a brace.
+priv fn is_form(said: str) -> bool {
+    let i: u64 = 0
+    while i < said.len() {
+        let b = said.byte(i)
+        if b == '=' { return i > 0 }
+        if b == '{' { i = (closing(said, i) ?? return false) + 1; continue }
+        if !(stays(b) || b == '[' || b == ']' || b == '%' || b == '+' || b == '&') { return false }
+        i += 1
+    }
+    false
+}
+
+/// A value as it may stand there: one value, whatever is in it.
+pub fn written(text: str, way: Way) -> str {
+    match way {
+        .Address | .Form => encoded(text)
+        .Json => json_inside(text)
+        .Value => "{$TEXT_MARK${encoded(text)}}"
+        .Text => text.clone()
+    }
+}
+
+/// Fill in every brace of `said`. In an address, what is filled in is encoded; in a JSON body, escaped.
+pub fn fill(k: Known, said: str, address: bool) -> Filled { fill_as(k, said, if address { .Address } else { .Text }) }
+
+pub fn fill_as(k: Known, said: str, way: Way) -> Filled {
+    let out = std.bytes.Bytes.new()
+    let whole = true
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < said.len() {
+        if said.byte(i) != '{' { i += 1; continue }
+        let c = closing(said, i) ?? said.len()
+        if c == said.len() || !is_fill(said[i + 1..c]) { i += 1; continue }
+        out.push_str(said[from..i])
+        let inner = said[i + 1..c].clone()
+        if inner.starts_with("secret:") {
+            out.push_str("{$inner}")
+        } else {
+            let (text, said_something) = filled(k, inner)
+            if !said_something { whole = false }
+            // A form body may name the encoding itself: {typed|encode} is encoded once.
+            let named = way is .Form && inner.split("|").any(|f: str| -> bool { f.trim() == "encode" })
+            out.push_str(if named { text } else { written(text, way) })
+        }
+        i = c + 1
+        from = i
+    }
+    out.push_str(said[from..said.len()])
+    Filled { text: out.to_str() ?? "", whole }
+}
+
+/// One brace: alternatives with commas, then filters with bars.
+priv fn filled(k: Known, inner: str) -> (str, bool) {
+    let parts = inner.split("|")
+    let v: Option<std.json.Value> = .None
+    for alt in parts[0].split(",") {
+        let found = lookup(k, alt)
+        if found is .Some(_) && says(found ?? std.json.Value.Null) { v = found; break }
+    }
+    let text = match v { .Some(x) => text_of(x), .None => "" }
+    let had = v is .Some(_)
+    for i in 1..parts.len() {
+        let (name, arg) = match (try std.text.find(parts[i], ":")).ok() {
+            .Some(at) => (parts[i][0..at].trim().clone(), parts[i][at + 1..].clone())
+            .None => (parts[i].trim().clone(), "")
+        }
+        if name == "or" {
+            if text.len() == 0 { text = text_of(operand(k, arg) ?? text_value(arg)); had = true }
+            continue
+        }
+        if name == "json" { text = match v { .Some(x) => std.json.encode<std.json.Value>(x), .None => "" }; continue }
+        if text.len() == 0 { continue }
+        text = filtered(k, name, arg, text)
+    }
+    let some = had && text.len() > 0
+    (text, some)
+}
+
+priv fn filtered(k: Known, name: str, arg: str, text: str) -> str {
+    match name {
+        "map" => mapped(arg, text)
+        "short" => short(text)
+        "thousands" => thousands(text)
+        "date" => match seconds_of(text) { .Some(s) => civil(s), .None => text.clone() }
+        "ago" => match seconds_of(text) { .Some(s) => ago(k.now_s - s), .None => text.clone() }
+        "plain" => plain(text)
+        "clip" => clipped(text, std.num.parse_u64(arg) ?? 60)
+        "encode" => encoded(text)
+        _ => text.clone()
+    }
+}
+
+priv fn mapped(arg: str, text: str) -> str {
+    let other = text.clone()
+    for pair in arg.split(",") {
+        let at = std.text.find(pair, "=") ?? continue
+        let key = pair[0..at].trim()
+        if key == text { return pair[at + 1..].clone() }
+        if key == "*" { other = pair[at + 1..].clone() }
+    }
+    other
+}
+
+/// 12300 as 12.3K.
+pub fn short(text: str) -> str {
+    let n = std.num.parse_f64(text) ?? return text.clone()
+    let units = ["", "K", "M", "B"]
+    let x = n
+    let u: u64 = 0
+    while (x >= 1000.0 || x <= -1000.0) && u < 3 { x = x / 1000.0; u += 1 }
+    if u == 0 { return text.clone() }
+    let tenths = (x * 10.0 + (if x < 0.0 { -0.5 } else { 0.5 })).to_i64()
+    // 999,950 rounds up to the next unit, not to 1000K.
+    if (tenths >= 10000 || tenths <= -10000) && u < 3 { tenths = tenths / 1000; u += 1 }
+    let sign = if tenths < 0 { "-" } else { "" }
+    let t = if tenths < 0 { -tenths } else { tenths }
+    let whole = t / 10
+    let rest = t % 10
+    if rest == 0 || whole >= 100 { "$sign${whole}${units[u]}" } else { "$sign${whole}.${rest}${units[u]}" }
+}
+
+/// 12300 as 12,300.
+pub fn thousands(text: str) -> str {
+    let digits_end = std.text.find(text, ".") ?? text.len()
+    let lead: u64 = if text.starts_with("-") { 1 } else { 0 }
+    for i in lead..digits_end { if text.byte(i) < '0' || text.byte(i) > '9' { return text.clone() } }
+    let out = std.bytes.Bytes.new()
+    out.push_str(text[0..lead])
+    let n = digits_end - lead
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push_byte(',') }
+        out.push_byte(text.byte(lead + i))
+    }
+    out.push_str(text[digits_end..text.len()])
+    out.to_str() ?? text.clone()
+}
+
+/// Seconds since 1970 from a number or from the start of an ISO time such as 2026-12-31T10:00:00Z.
+pub fn seconds_of(text: str) -> Option<i64> {
+    if (try std.num.parse_i64(text)).ok() is .Some(n) {
+        // Milliseconds are read as seconds; what lies beyond any calendar is no time.
+        if n < -100000000000000 || n > 100000000000000 { return .None }
+        return .Some(if n > 100000000000 { n / 1000 } else { n })
+    }
+    if text.len() < 10 || text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    // Only ASCII is cut below, so a letter of another script is never cut in two.
+    for i in 0..std.num.min(text.len(), 19) { if text.byte(i) >= 0x80 { return .None } }
+    let y = std.num.parse_i64(text[0..4]) ?? return .None
+    let m = std.num.parse_i64(text[5..7]) ?? return .None
+    let d = std.num.parse_i64(text[8..10]) ?? return .None
+    let s: i64 = days_from_civil(y, m, d) * 86400
+    if text.len() >= 19 && (text.byte(10) == 'T' || text.byte(10) == ' ') {
+        let hh = std.num.parse_i64(text[11..13]) ?? 0
+        let mm = std.num.parse_i64(text[14..16]) ?? 0
+        let ss = std.num.parse_i64(text[17..19]) ?? 0
+        return .Some(s + hh * 3600 + mm * 60 + ss)
+    }
+    .Some(s)
+}
+
+priv fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The day of a time, as 2026-12-31.
+pub fn civil(s: i64) -> str {
+    let z0 = (if s >= 0 { s } else { s - 86399 }) / 86400 + 719468
+    let era = (if z0 >= 0 { z0 } else { z0 - 146096 }) / 146097
+    let doe = z0 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$y-${two(m)}-${two(d)}"
+}
+
+/// How long ago, in the largest unit.
+pub fn ago(d: i64) -> str {
+    if d < 60 { return "just now" }
+    if d < 3600 { return "${d / 60} min ago" }
+    if d < 86400 { return "${d / 3600} h ago" }
+    let days = d / 86400
+    if days == 1 { "1 day ago" } else if days < 365 { "$days days ago" } else { "${days / 365} y ago" }
+}
+
+/// HTML without its tags, with the common entities read.
+pub fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '<' { inside = true; continue }
+        if b == '>' && inside { inside = false; continue }
+        if !inside { out.push_byte(b) }
+    }
+    let s = out.to_str() ?? ""
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&").trim().clone()
+}
+
+/// At most `most` bytes, never cutting a letter in two, with … when cut.
+pub fn clipped(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = most
+    while end > 0 && (text.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    "${text[0..end].trim()}…"
+}
+
+/// The value of a {text:…}; None for anything else.
+pub fn operand(k: Known, said: str) -> Option<std.json.Value> {
+    if said.starts_with("{$TEXT_MARK") && said.ends_with("}") { lookup(k, said[1..said.len() - 1]) } else { .None }
+}
+
+priv fn stays(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' }
+
+/// What encoded wrote, read back.
+priv fn decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() && hex_of(text.byte(i + 1)) < 16 && hex_of(text.byte(i + 2)) < 16 {
+            out.push_byte(hex_of(text.byte(i + 1)) * 16 + hex_of(text.byte(i + 2)))
+            i += 3
+        } else { out.push_byte(text.byte(i)); i += 1 }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_of(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 16 } }
+
+/// Percent-encoding for a piece of an address: letters, digits and - _ . ~ stay.
+pub fn encoded(text: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if stays(b) { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// A text as it may stand between the quotes of a JSON string.
+pub fn json_inside(text: str) -> str {
+    let quoted = std.json.encode<std.json.Value>(text_value(text))
+    quoted[1..quoted.len() - 1].clone()
+}

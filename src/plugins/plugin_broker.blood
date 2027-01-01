@@ -1,0 +1,260 @@
+/// A new authority is issued for the exact bytes passed to the interpreter. It follows
+/// the instance, not the slug, so reapproving an update cannot authorize a stale guest.
+namespace switchblade
+
+priv struct PluginAuthority {
+    pack: ExtPackSummary
+    review: ExtApproval
+    command: str
+    instance_id: u64
+    inline: bool
+    can_pick: bool = false
+    choice: Option<PluginChoice> = .None
+    /// The person's own home, for the folders of [needs]; empty refuses them all.
+    user_home: str = ""
+    /// It may ask nothing of folders and apps now: the person left (plugin_later.blood).
+    away: bool = false
+}
+
+priv struct PluginRequestedAction {
+    authority: PluginAuthority
+    request: plugin.Request
+}
+
+priv struct PluginMessages {
+    snippets: Option<SnippetStore> = .None
+    publication: Option<plugin.InlineView> = .None
+    requested: Option<PluginRequestedAction> = .None
+    /// What the turn wants to tell through the system: it may say "Saved", so it goes after the save (plugin_say).
+    notes: Vec<str> = []
+    /// Folder work of this turn: how many calls. The bytes are counted in plugin_later.blood.
+    folder_calls: u64 = 0
+    folder_listed: bool = false
+    app_calls: u64 = 0
+}
+
+priv const APP_TURN_CALLS: u64 = 4
+
+/// A turn is synchronous. Accumulate launcher state changes here rather than borrowing
+/// LauncherState across the interpreter or re-entering the command dispatcher from it.
+priv service PluginMailbox {
+    fn take() -> PluginMessages
+    fn put(messages: PluginMessages)
+}
+
+priv layer TurnMailbox(state: std.sync.Shared<std.sync.Mutex<PluginMessages>>): PluginMailbox {
+    fn take() -> PluginMessages {
+        std.sync.Shared.with_mutex<PluginMessages, PluginMessages>(state, { mut messages: PluginMessages =>
+            std.mem.replace(mut messages, PluginMessages {})
+        })
+    }
+    fn put(messages: PluginMessages) {
+        std.sync.Shared.with_mutex<PluginMessages, ()>(state, { mut slot: PluginMessages => slot = messages.clone() })
+    }
+}
+
+priv fn plugin_refusal(kind: plugin.ErrorKind) -> plugin.HostReply { .Err(plugin.Error { kind }) }
+
+priv fn plugin_issue_authority(st: LauncherState, instance_id: u64, bytes: [u8], grants: plugin.Grants, ctx: plugin.InitContext) -> Option<PluginAuthority> needs { Extensions } {
+    if !st.is_live() || instance_id == 0 { return .None }
+    let command = plugin.input_scope(ctx.trigger)
+    for pack in st.catalog.exts.packs {
+        if pack.slug != ctx.plugin.slug || pack.wasm_grants != grants { continue }
+        if !OverrideStore.ext_allows(st.overrides, "ext:${pack.slug}/$command") { return .None }
+        let review = ext_review_bytes(st.home, pack, bytes) ?? return .None
+        if !review.approved { return .None }
+        return .Some(PluginAuthority { pack: pack.clone(), review: move review, command, instance_id, inline: ctx.trigger is .Inline,
+            can_pick: ctx.trigger is .Command && !st.live.plugin.no_view && plugin_bg_index(st.live.plugin_root, instance_id) is .None, user_home: st_user_home(st) })
+    }
+    .None
+}
+
+priv const PLUGIN_NEEDS_APPROVAL: str = "Needs approval. Review this version in Settings, Extensions, then allow it."
+
+/// The one gate before any guest code runs: this exact manifest and module were approved.
+/// Packages shipped with the app stay trusted. Demo and test launchers have no live profile.
+/// The approval gate holds in every session that may load his real extensions, the headless daemon
+/// too; only a made-up --demo session is free of it.
+@budget(max_heap_allocs: 0)
+priv fn ext_gate_on(st: LauncherState) -> bool { !st.demo }
+
+priv fn plugin_start_allowed(st: LauncherState, slug: str, bytes: [u8], grants: plugin.Grants) -> bool needs { Extensions } {
+    if !ext_gate_on(st) { return true }
+    for pack in st.catalog.exts.packs {
+        // A panel hook starts with the package's rights narrowed by plugin_hook_grants: the same approval holds.
+        if pack.slug != slug || (pack.wasm_grants != grants && plugin_hook_grants(pack.wasm_grants) != grants) { continue }
+        return plugin_pack_allowed(st, pack, bytes)
+    }
+    false
+}
+
+/// The same answer for a package not yet in the catalog, such as a reload candidate.
+priv fn plugin_pack_allowed(st: LauncherState, pack: ExtPackSummary, bytes: [u8]) -> bool needs { Extensions } {
+    if !ext_gate_on(st) || pack.source is .Bundled | .AppBundle | .Demo { return true }
+    ext_review_bytes(st.home, pack, bytes) is .Some(review) && review.approved
+}
+
+priv fn plugin_attach_authority(mut st: LauncherState, instance_id: u64, auth: Option<PluginAuthority>) {
+    if plugin_copy_find(st, instance_id) is .Some(c) { plugin_copy_set_authority(mut st, c, auth) }
+}
+
+priv fn plugin_current_authority(st: LauncherState, id: u64) -> Option<PluginAuthority> {
+    if !st.is_live() || id == 0 { return .None }
+    let copy = plugin_copy_find(st, id) ?? return .None
+    let auth = plugin_copy_authority(st, copy) ?? return .None
+    auth.away = later_refuses(st, copy)
+    .Some(move auth)
+}
+
+priv fn plugin_authorized(home: str, authority: PluginAuthority, right: plugin.Right) -> bool needs { Extensions } {
+    if !authority.review.approved || !authority.pack.wasm_grants.allows(right) { return false }
+    plugin_snapshot_current(home, authority)
+}
+
+/// Program pins stay in the exact approved record, but are checked only at Run.
+priv fn plugin_snapshot_current(home: str, authority: PluginAuthority) -> bool needs { Extensions } {
+    let review = authority.review
+    if !review.approved || review.id != authority.pack.slug { return false }
+    let manifest = std.bytes.of_str(Extensions.read_manifest(authority.pack.manifest_path))
+    !manifest.is_empty() && ext_digest(manifest.view_of()) == review.manifest_digest
+        && Extensions.module_digest(authority.pack.wasm_path) == review.module_digest
+        && Extensions.approval_matches(ext_approval_path(home, review.id), ext_approval_record(review))
+}
+
+priv fn plugin_snippet_call(home: str, request: plugin.Request, mut messages: PluginMessages) -> plugin.HostReply needs { Store, Extensions } {
+    let source = Store.read_private_checked(host_config_path(home, "snippets.tsv"))
+    let store = match source {
+        .Missing => SnippetStore.demo(),
+        .Failed => return plugin_refusal(.Io),
+        .Text { text } => SnippetStore.decode_tsv(text),
+    }
+    let kw = match request {
+        .SnippetRead { keyword } => mig_trim_ws(keyword),
+        .SnippetAdd { keyword, .. } => mig_trim_ws(keyword),
+        _ => return plugin_refusal(.Denied),
+    }
+    if kw.is_empty() { return plugin_refusal(.InvalidInput) }
+    if snippet_keyword_owner(store, .None, kw) is .Some(i) {
+        if request is .SnippetAdd { return plugin_refusal(.Conflict) }
+        return .OptText(.Some(store.items[i].content.clone()))
+    }
+    let .SnippetAdd { name, content, .. } = request else { return .OptText(.None) }
+    let ed = SnippetEditorState { keyword: SnipEdField { text: kw }, name: SnipEdField { text: name.clone() },
+        content: SnipEdField { text: content.clone() } }
+    let .Save { keyword, name, symbol, content } = snippet_edit_verdict(store, ed) else { return plugin_refusal(.InvalidInput) }
+    let _ = SnippetStore.add(mut store, SnippetInput { keyword, name, symbol, content })
+    let text = SnippetStore.changed_tsv(store, .Append) ?? return plugin_refusal(.Io)
+    if text.len() > STORE_PRIVATE_MAX_BYTES { return plugin_refusal(.Quota) }
+    let change = PluginPublication { name: "snippets.tsv", snippets: true, expected: move source, text: text.clone() }
+    match Extensions.publish(home, change) {
+        .Saved => {
+            store.source = .Some(move text)
+            messages.snippets = .Some(move store)
+            .Ok
+        },
+        .Conflict => plugin_refusal(.Conflict),
+        .Busy | .Failed => plugin_refusal(.Io),
+    }
+}
+
+priv fn plugin_native_call(home: str, host: HostHandle, parts: PartStates, authority: PluginAuthority, gesture: bool, request: plugin.Request,
+    mut messages: PluginMessages) -> plugin.HostReply needs { Extensions, Store } {
+    if (request is .SnippetRead | .SnippetAdd) && screen_off(parts, .Snippets) { return plugin_refusal(.Denied) }
+    if !gesture && (request is .Run | .AskAi | .StartCommand | .Pick | .SnippetAdd | .FolderSave | .FolderChange | .AppScript) { return plugin_refusal(.Denied) }
+    if !plugin_authorized(home, authority, request.right()) { return plugin_refusal(.Denied) }
+    if authority.away && (request.right() is .Folders | .Apps) { return shared_error(.RateLimited, "not while the person is away: ask again when the extension is shown") }
+    match request {
+        .SnippetRead { .. } | .SnippetAdd { .. } => plugin_snippet_call(home, request, mut messages),
+        .Run { program, args } => plugin_run_approved(host, authority.review, authority.pack.wasm_grants, program, args),
+        .Notification { message } => {
+            let clean = plugin.sanitize_text(message, false)
+            if clean.is_empty() { return plugin_refusal(.InvalidInput) }
+            messages.notes.push(move clean)
+            .Ok
+        },
+        .Ranked { items } | .Fallback { items } => {
+            if !authority.inline || items.len() > PLUGIN_INLINE_MAX_PER_PROVIDER { return plugin_refusal(.Denied) }
+            messages.publication = .Some(plugin.InlineView { items: items.clone(), fallback_only: request is .Fallback })
+            .Ok
+        },
+        .AskAi { .. } | .StartCommand { .. } | .Pick { .. } => {
+            if request is .Pick && !authority.can_pick { return plugin_refusal(.Denied) }
+            if messages.requested is .Some { return plugin_refusal(.RateLimited) }
+            messages.requested = .Some(PluginRequestedAction { authority: authority.clone(), request: request.clone() })
+            .Ok
+        },
+        .ReadChoice { handle } => plugin_choice_reply(authority.choice, handle),
+        .AppScript { app, script } => {
+            if plugin.app_refusal(authority.pack.wasm_grants, app, script) is .Some(err) { return .Err(err.clone()) }
+            if plugin_app_job(authority.review, authority.pack.wasm_grants, app, script) is .None { return plugin_app_missing(authority.review, authority.pack.wasm_grants, app) }
+            if messages.app_calls >= APP_TURN_CALLS { return shared_error(.RateLimited, "too many scripts at once") }
+            messages.app_calls += 1
+            plugin.host.later_reply()
+        },
+        .FolderList { .. } | .FolderRead { .. } | .FolderSave { .. } | .FolderChange { .. } => {
+            if plugin.folder_refusal(authority.pack.wasm_grants, request) is .Some(err) { return .Err(err.clone()) }
+            plugin_folder_counted(request, mut messages)
+        },
+    }
+}
+
+priv layer LauncherBroker(home: str, host: HostHandle, parts: PartStates, authority: PluginAuthority, gesture: bool, follows: bool): plugin.host.Broker needs { PluginMailbox, Store, Extensions, Notify } {
+    fn call(request: plugin.Request) -> plugin.HostReply {
+        let messages = PluginMailbox.take()
+        // An answer that came in follows its key press only for writing a file (libs/plugin-host/later.blood).
+        let by_key = gesture || (follows && plugin.host.writes_file(request))
+        let reply = plugin_native_call(home, host, parts, authority, by_key, request, mut messages)
+        PluginMailbox.put(messages)
+        reply
+    }
+}
+
+/// Takes over what the turn changed in the launcher. Its notifications become effects of the turn: they wait for its save.
+priv fn plugin_apply_messages(mut st: LauncherState, host: HostHandle, instance_id: u64, ok: bool, mut effects: Vec<plugin.host.Effect>) needs { PluginMailbox, Input } {
+    let messages = PluginMailbox.take()
+    if messages.snippets is .Some(store) {
+        st.catalog.snippets = move store
+        app_sync_snippet_expander(st, host)
+        st.dirty = true
+    }
+    if !ok { return () }
+    for message in messages.notes { effects.push(.Notification { message: message.clone() }) }
+    if messages.requested is .Some(action) && st.live.plugin_root.requested is .None {
+        st.live.plugin_root.requested = .Some(move action)
+    }
+    if messages.publication is .Some(batch) {
+        for i in 0..st.live.plugin_root.inline_providers.len() {
+            if st.live.plugin_root.inline_providers[i].instance_id == instance_id {
+                st.live.plugin_root.inline_providers[i].publication = .Some(move batch)
+                break
+            }
+        }
+    }
+}
+
+/// Dispatch only after the original turn has ended, through the normal command paths. Limit
+/// start-command to built-ins: an extension cannot use it to recursively launch another guest.
+priv fn app_plugin_requested_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    plugin_accept_picker(mut st, host, now_ns)
+    let action = std.mem.replace(mut st.live.plugin_root.requested, .None) ?? return ()
+    let auth = action.authority
+    if !st.is_live() || !OverrideStore.ext_allows(st.overrides, "ext:${auth.pack.slug}/${auth.command}") { return () }
+    if !plugin_authorized(st.home, auth, action.request.right()) {
+        return plugin_used_refused(mut st, auth.pack.slug, plugin.host.use_name(.Extension(action.request.clone()), auth.pack.wasm_grants))
+    }
+    match action.request {
+        .Pick { setting } => plugin_open_picker(mut st, auth, setting),
+        .AskAi { question } => {
+            app_enter_mode(mut st, mut vs, host, ViewMode.Chat)
+            app_chat_submit(mut st, host, question, now_ns)
+        },
+        .StartCommand { name } => {
+            let (id, _) = ctl_find_exact_cmd(st.catalog.cmds, name) ?? return ()
+            let cmd = st.catalog.cmds[id.raw.to_u64()]
+            if OverrideStore.is_hidden(st.overrides, cmd.slug) { return () }
+            let row = row_from_cmd_rc(st.catalog.cmds, id, false, RankReceipt {})
+            app_exec_ctl_root_row(mut st, mut vs, host, move row, "", now_ns)
+        },
+        _ => (),
+    }
+}

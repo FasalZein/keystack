@@ -1,0 +1,312 @@
+/// Only the immutable snapshot displayed on this page may authorize a guest.
+/// No password is loaded into a display field, including manifest defaults.
+namespace switchblade
+
+pub struct KsExtField {
+    pub spec: plugin.InputSpec
+    pub value: str = ""
+    /// A password row says only whether one is saved.
+    pub set: bool = false
+    /// Set for a setting of the type account (ks_ext_account.blood).
+    priv account: Option<KsAccount> = .None
+    /// The menu of an app or browser setting, and the app chosen: `value` is only its name.
+    apps: Vec<MenuChoice> = []
+    app: str = ""
+}
+
+pub struct KsReview {
+    pub row: KsExtRow
+    pub shown: Option<ExtApproval> = .None
+    pub version: str = ""
+    pub error: str = ""
+    pub fields: Vec<KsExtField> = []
+    part_settings: bool = false
+}
+
+priv fn ks_load_review(st: LauncherState, row: KsExtRow) -> KsReview needs { Store, Extensions } {
+    let page = KsReview { row: row.clone() }
+    if row.native { return page }
+    for pack in st.catalog.exts.packs {
+        if ext_pack_key(pack.slug) != row.key { continue }
+        if st.demo && pack.manifest_path == "demo:workspace" { return ks_worst_review(row, pack) }
+        page.version = pack.version.clone()
+        if !ext_reviewable(pack) { return page }
+        page.row.rights = []
+        let changed = "Package changed or could not be verified. Reload extensions and review it again."
+        if row.title != pack.title || row.version != pack.version { return KsReview { error: changed, ..page } }
+        let shown = ext_approval_review(st.home, pack) ?? return KsReview { error: changed, ..page }
+        page.row.rights = shown.rights.clone()
+        for r in pack.replaces {
+            if screen_choice(st.settings_file.screens, r.part) == pack.slug { page.error = screen_choice(st.settings_file.screen_errors, r.part) }
+        }
+        if page.error.is_empty() { page.error = place_error(st.catalog.exts, pack.slug) }
+        let visible = !ext_waits(pack) || (shown.approved && st.overrides.ext_allows(row.key))
+        page.shown = .Some(move shown)
+        if !visible { return page }
+        page.part_settings = !pack.wasm_grants.places.is_empty() && !pack.wasm_grants.settings.is_empty()
+        let manifest = if pack.wasm_grants.settings.any(|s: plugin.InputSpec| -> bool { s.kind is .Password }) { parse_ext_manifest(Extensions.read_manifest(pack.manifest_path), true).manifest } else { ExtManifest {} }
+        for spec in pack.wasm_grants.settings {
+            let set = spec.kind is .Password && plugin_settings_set(st, pack.slug, pack.wasm_grants, spec.command).any(|id: str| -> bool { id == spec.name })
+            let .Ok(entries) = app_extension_settings(st, pack.slug, spec.command) else {
+                page.error = "Couldn’t read extension settings. Check the settings folder."
+                break
+            }
+            let safe = spec.clone()
+            safe.initial = ""
+            for entry in entries {
+                if entry.id != spec.name { continue }
+                let value = if spec.kind is .Password { "" } else { entry.value.clone() }
+                let apps: Vec<MenuChoice> = []
+                let app = ""
+                if spec.kind is .App | .Browser {
+                    // Chosen from a menu of names, like any other choice; each row saves its own app.
+                    safe.kind = .Dropdown
+                    app = value.clone()
+                    apps = app_choices(app_names(st), spec.kind is .Browser, value)
+                    for a in apps { if a.value == app { value = menu_choice_name(a) } }
+                }
+                page.fields.push(KsExtField { spec: safe.clone(), value, set, apps: move apps, app: move app, account: ks_account_read(st, pack, manifest, spec) })
+                break
+            }
+        }
+        return page
+    }
+    KsReview { error: "Extension not found. Go back to Extensions.", ..page }
+}
+
+/// Only mirror registry visibility. Never replace the approval snapshot or
+/// its identity with fresh manifest data behind an open confirmation.
+priv fn ks_review_sync_switch(mut m: KsModel) {
+    let .Package { page } = m.pages.settings.ext.page else { return }
+    let i = m.sidebar.packages.lookup(page.row.key) ?? return
+    let on = m.pages.settings.ext.all[i].on
+    if on == page.row.on { return }
+    let updated = page.clone()
+    updated.row.on = on
+    m.pages.settings.ext.page = .Package { page: move updated }
+}
+
+priv fn ks_review_open(mut m: KsModel, st: LauncherState, row: KsExtRow) needs { Store, Extensions } {
+    let page = ks_load_review(st, row)
+    m.pages.settings.ext.page = .Package { page: move page }
+    m.focus_next = .Arrive
+    ks_account_arrive(mut m)
+}
+
+priv fn ks_review_current(st: LauncherState, shown: ExtApproval) -> bool needs { Extensions } {
+    for pack in st.catalog.exts.packs {
+        if pack.slug != shown.id { continue }
+        let fresh = ext_approval_review(st.home, pack) ?? return false
+        if (ext_waits(pack) || shown.approved) && !fresh.approved { return false }
+        return ext_approval_record(fresh) == ext_approval_record(shown)
+    }
+    false
+}
+
+priv fn ks_review_change(mut m: KsModel, mut st: LauncherState, host: HostHandle, approve: bool, now: u64) needs { AppServices, std.sys.Clock } {
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    let shown = page.shown ?? return ()
+    if approve == shown.approved { return () }
+    let ok = if approve {
+        for pack in st.catalog.exts.packs {
+            if pack.slug == shown.id { break ext_approval_approve(st.home, pack, shown) }
+        } else { false }
+    } else { app_extension_revoke(mut st, host, shown.id) }
+    if !ok {
+        let failed = page.clone()
+        failed.error = if approve { "Couldn’t approve this version. Check the files, then refresh and review the permissions again." } else { "Couldn’t remove approval. Check the settings folder and try again." }
+        app_set_toast(mut st, failed.error, now)
+        if approve { failed.shown = .None; failed.fields = [] }
+        m.pages.settings.ext.page = .Package { page: move failed }
+        m.focus_next = .First { zone: .Page }
+        return ()
+    }
+    let row = page.row.clone()
+    ks_review_open(mut m, st, row)
+    m.focus_next = .First { zone: .Page }
+    app_set_toast(mut st, if approve { "Approved this version. Reopen the command to use it." } else { "Approval removed" }, now)
+}
+
+priv fn ks_review_save(mut m: KsModel, mut st: LauncherState, host: HostHandle, index: u64, draft: str) -> str needs { AppServices, std.sys.Clock } {
+    let .Package { page } = m.pages.settings.ext.page else { return "Reopen the extension." }
+    let shown = page.shown ?? return "Refresh details first."
+    if index >= page.fields.len() || !ks_review_current(st, shown) { return "The extension changed. Cancel, then refresh details." }
+    if page.part_settings && (!shown.approved || !st.overrides.ext_allows(page.row.key)) { return "Reopen the extension." }
+    let spec = page.fields[index].spec
+    let entry = plugin.SettingEntry { id: spec.name.clone(), value: draft.clone() }
+    if app_extension_setting_edit(mut st, host, shown.id, spec.command, entry) is .Err(e) { return e }
+    let row = page.row.clone()
+    let fresh = ks_load_review(st, row)
+    m.pages.settings.ext.page = .Package { page: move fresh }
+    ""
+}
+
+priv fn ks_review_forget(mut m: KsModel, mut st: LauncherState, index: u64, now: u64) needs { AppServices } {
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    let shown = page.shown ?? return ()
+    if index >= page.fields.len() || !(page.fields[index].spec.kind is .Password) { return () }
+    if !ks_review_current(st, shown) { return app_set_toast(mut st, "The extension changed. Refresh details and try again.", now) }
+    let spec = page.fields[index].spec
+    if app_extension_password_forget(mut st, shown.id, spec) is .Err(e) { return app_set_toast(mut st, e, now) }
+    let done = "Forgot ${spec.title}"
+    let row = page.row.clone()
+    let fresh = ks_load_review(st, row)
+    m.pages.settings.ext.page = .Package { page: move fresh }
+    app_set_toast(mut st, done, now)
+}
+
+priv fn ks_review_edit(mut m: KsModel, mut st: LauncherState, host: HostHandle, index: u64, now: u64) needs { AppServices, std.sys.Clock } {
+    let .Package { page } = m.pages.settings.ext.page else { return () }
+    if index >= page.fields.len() { return () }
+    let field = page.fields[index]
+    let spec = field.spec
+    let secret = spec.kind is .Password
+    let site = plugin_site_missing([f.spec.clone() for f in page.fields], spec)
+    if !site.is_empty() { return app_set_toast(mut st, plugin_site_first_words(site), now) }
+    if spec.kind is .Dropdown { ks_choose(mut m, .Preference { index }, m.focus); return () }
+    if spec.kind is .Checkbox {
+        let next = jbool(field.value != "true")
+        let error = ks_review_save(mut m, mut st, host, index, next)
+        if !error.is_empty() { app_set_toast(mut st, error, now) }
+        return ()
+    }
+    let editor = KsEditor { title: spec.title.clone(), value: field.value.clone(), target: .Preference { index, secret }, hint: if secret { "Enter a new password. The current one stays hidden." } else { spec.name.clone() } }
+    ks_edit_open(mut m, move editor)
+}
+
+priv fn ks_ext_switch(mut m: KsModel, mut st: LauncherState, host: HostHandle, key: str, now: u64) needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    let it = ks_ext_row(m, key) ?? return ()
+    if ks_disk_row(it) { return () }
+    if it.native {
+        let prior = st.overrides.clone()
+        for cmd in m.pages.settings.ext.all {
+            if !cmd.native || cmd.parent.is_empty() || cmd.key != key && cmd.parent != key { continue }
+            if it.on { let _ = OverrideStore.hide(mut st.overrides, cmd.key) }
+            else { let _ = OverrideStore.unhide(mut st.overrides, cmd.key) }
+        }
+        if !app_save_bindings(mut st) {
+            st.overrides = prior
+            app_fail_toast(mut st, "Couldn’t save search visibility", now)
+            return ()
+        }
+    } else {
+        let next = st.overrides.clone()
+        if !next.set_ext_on(key, !it.on) { return () }
+        let json = std.json.encode<Vec<str>>(next.ext_off)
+        let error = ks_save_setting(mut st, host, .ExtensionsDisabled, json, now)
+        if !error.is_empty() { app_set_toast(mut st, error, now); return () }
+        if it.on && it.parent.is_empty() && key.starts_with("ext:") {
+            return app_extension_deactivate(mut st, host, key[4..key.len()])
+        }
+    }
+    app_refresh_catalog_targets(mut st, host, now)
+}
+
+/// The normal approval and the pack switch *are* the saved choice. Keep
+/// acknowledges that choice; it must never grant, install or re-enable code.
+priv fn ks_review_trial(mut m: KsModel, mut st: LauncherState, host: HostHandle, undo: bool, now: u64) needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    let .Package { page } = m.pages.settings.ext.page else { return }
+    let shown = page.shown ?? return
+    let key = page.row.key.clone()
+    if !shown.approved || !page.row.installed || key != ext_pack_key(shown.id) { return }
+    if !st.overrides.ext_allows(key) || !ks_review_current(st, shown) {
+        let failed = page.clone()
+        failed.error = "The extension changed. Refresh details and review it again."
+        m.pages.settings.ext.page = .Package { page: move failed }
+        return ()
+    }
+    if undo {
+        let row = ks_ext_row(m, key) ?? return
+        if !row.on { return }
+        ks_ext_switch(mut m, mut st, host, key, now)
+        if st.overrides.ext_allows(key) { return }
+        app_set_toast(mut st, "Extension turned off", now)
+    } else { app_say(mut st, "Kept this version", now) }
+    ks_ext_back(mut m)
+}
+
+priv fn ks_ext_apply(mut m: KsModel, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: KsExtMsg, now: u64) needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    if !ks_ext_answered(mut m, action, now) { return () }
+    if action is .Switch { .. } | .Approve | .Revoke | .Undo | .Refresh { m.pages.settings.ext.inventory = .Pending }
+    match action {
+        .Back => if ks_ext_work_inside(m) { ks_ext_work_pass(mut m, mut st, .Decline, now) } else { ks_ext_back(mut m) }
+        .Work { act } => ks_ext_work_pass(mut m, mut st, act, now)
+        .File { key, op } => ks_file_apply(m, mut st, host, key, op, now)
+        .Reload => {
+            if !st.is_live() { return () }
+            app_reload_extensions(mut st, host)
+            app_refresh_catalog_targets(mut st, host, now)
+            m.pages.settings.ext.inventory = .Pending
+        }
+        .Page { first } => { m.pages.settings.ext.first = first; m.focus_next = .Arrive }
+        .Find | .Create => ks_ext_apply(mut m, mut st, mut vs, host, .Tab { tab: if action is .Find { .Find } else { .Create } }, now)
+        .Logs { key } => ks_pack_open(m, mut st, key, now)
+        .Remove { key, data } => ks_ext_work_remove(mut m, mut st, key, data, now)
+        .Exact => m.pages.settings.ext.exact = !m.pages.settings.ext.exact
+        .Start { key } => ks_native_open(mut st, mut vs, host, key, now)
+        .Tab { tab } => {
+            if tab != m.pages.settings.ext.tab { m.find.set("") }
+            // What Find installed, allowed or removed meanwhile.
+            if tab == .Installed { m.pages.settings.ext.inventory = .Pending }
+            m.pages.settings.ext.tab = tab
+            m.pages.settings.ext.page = .List
+            ks_ext_work_pass(mut m, mut st, if tab == .Installed { .Leave } else { .Enter }, now)
+        }
+        .Show { show } => m.pages.settings.ext.show = show
+        .Expand { key } => {
+            if std.text.trim(m.find.value).is_empty() { ks_ext_flip(mut m.pages.settings.ext.expanded, key) }
+            else { ks_ext_flip(mut m.pages.settings.ext.folded_results, key) }
+        }
+        .Switch { key } => if key.starts_with("part:") {
+            let item = ks_ext_row(m, key) ?? return ()
+            if ks_part_way(item) is .Some(way) { return ks_ext_apply(mut m, mut st, mut vs, host, way, now) }
+            let named = if item.next == KS_LOOK_OWN { "built-in" } else { item.next_pick }
+            part_press(mut st, mut vs, host, key, item.on, named, ks_pick_mark(item, named), now)
+        } else {
+            ks_ext_switch(mut m, mut st, host, key, now)
+            let _ = ks_account_reread(mut m, st)
+        }
+        .Pick { key, choice } => {
+            let mark = if ks_ext_row(m, key) is .Some(item) { ks_pick_mark(item, choice) } else { "" }
+            part_pick(mut st, mut vs, host, key, choice, mark, now)
+        }
+        .Open { key } => {
+            let item = ks_ext_row(m, key) ?? return ()
+            if key.starts_with("part:") { return ks_ext_apply(mut m, mut st, mut vs, host, .Switch { key: key.clone() }, now) }
+            if ks_disk_row(item) { return ks_file_apply(m, mut st, host, key, .Show, now) }
+            let group = ks_ext_row(m, ks_ext_target(item)) ?? return ()
+            // From the menu of a part, Back leads to the part.
+            m.pages.settings.ext.back = if ks_ext_selected(m) is .Some(from) && from.waits.any(|s: str| -> bool { ext_pack_key(s) == key }) { from.key.clone() } else { key.clone() }
+            if ks_ext_list(m) { m.pages.settings.ext.list_y = m.scroll.y }
+            m.pages.settings.ext.filter = m.find.value.clone()
+            m.find.set("")
+            if group.key == "tool:snippets" {
+                m.pages.settings.ext.page = .Expansion
+                m.focus_next = .Arrive
+            } else { ks_review_open(mut m, st, group) }
+        }
+        .Refresh => if m.pages.settings.ext.page is .Package { page } {
+            let row = page.row.clone()
+            ks_review_open(mut m, st, row)
+        }
+        .Keep | .Undo => ks_review_trial(mut m, mut st, host, action is .Undo, now)
+        .Approve => ks_review_change(mut m, mut st, host, true, now)
+        .Revoke => ks_review_change(mut m, mut st, host, false, now)
+        .ExpandOption { key, forward } => {
+            let error = ks_expansion_change(mut m, key, forward)
+            if !error.is_empty() { app_set_toast(mut st, error, now) }
+        }
+        .Delay { ms } => if m.platform.is_macos() && !m.pages.settings.expansion.unavailable && ms <= KS_EXPAND_DELAY_MAX_MS { m.pages.settings.expansion.delay = ms }
+        .ChooseOption { index, value } => {
+            let error = ks_review_save(mut m, mut st, host, index, value)
+            if !error.is_empty() { app_set_toast(mut st, error, now) }
+        }
+        .Edit { index } => ks_review_edit(mut m, mut st, host, index, now)
+        .Forget { index } => ks_review_forget(mut m, mut st, index, now)
+        .Account { index, act } => ks_account_apply(mut m, mut st, host, index, act, now)
+        .Help { index } => if m.pages.settings.ext.page is .Package { page } && index < page.fields.len() {
+            let url = page.fields[index].spec.help_url.clone()
+            if !plugin_help_site(url).is_empty() && !Extensions.open_url(url) { app_set_toast(mut st, "Couldn’t open link", now) }
+        }
+    }
+}

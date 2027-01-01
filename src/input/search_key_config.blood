@@ -1,0 +1,135 @@
+/// Configuration, local recorder and persistence share a single chord validator.
+namespace switchblade
+
+priv fn search_action_name(action: SearchAction) -> str {
+    for spec in CONFIG_SPECS {
+        if spec.id is .KeysMap { action: a } && a == action { return spec.key[9..spec.key.len()].clone() }
+    }
+    ""
+}
+
+/// Restrict diagnostics to short single chord tokens. Never log arbitrary file text.
+priv fn search_safe_token(raw: str) -> str {
+    if raw.len() > 32 || raw.len() == 0 { return "(invalid)" }
+    for i: u64 in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '+' && b != '-' && b != '_' { return "(invalid)" }
+    }
+    raw.clone()
+}
+
+priv fn search_parse_stroke(raw: str, platform: Platform) -> Option<SearchStroke> {
+    if raw.len() == 0 || raw.len() > 32 { return .None }
+    let parts = std.text.split(std.text.lower(std.text.trim(raw)), "+")
+    if parts.len() == 0 { return .None }
+    let bits: u32 = 0
+    let start: u64 = 0
+    if platform.is_linux() && parts.len() >= 3 && parts[0] == "super" && parts[1] == "ctrl" {
+        start = 2
+        bits = MOD_CTRL
+    }
+    for i: u64 in start..(parts.len() - 1) {
+        let bit = match parts[i] {
+            "ctrl" | "control" => if platform.is_macos() { MOD_CTRL } else { MOD_CMD }
+            "cmd" | "command" => MOD_CMD
+            "alt" | "opt" | "option" => MOD_ALT
+            "shift" => MOD_SHIFT
+            _ => return .None
+        }
+        if (bits & bit) != 0 { return .None }
+        bits = bits | bit
+    }
+    let token = parts[parts.len() - 1]
+    let key = if token == "esc" || token == "escape" { KEY_ESCAPE }
+        else if token == "menu" { KEY_CONTEXT_MENU }
+        else {
+            let (k, _) = summon_parse_key_token(token) ?? return .None
+            k
+        }
+    .Some(SearchStroke { key, bits })
+}
+
+/// The actions that hold ⌘P and ⌘J on a result; no launcher key may take them.
+priv const SEARCH_FIXED_OWNERS: [str; 2] = ["Pin to Favorites", "Open in OpenCode"]
+
+/// Preserve built-in shortcuts in either preset so switching or resetting never
+/// silently steals a chord. Keep text-producing keys and context actions reserved.
+priv fn search_record_key(keys: SearchKeys, action: SearchAction, platform: Platform, key: u32, mods: u32) -> Result<SearchStroke, str> {
+    let bits = mods & (MOD_CMD | MOD_CTRL | MOD_SHIFT | MOD_ALT)
+    let c = SearchStroke { key, bits }
+    let name = search_key_name(c, platform)
+    let target = search_action_name(action)
+    for own in keys.own {
+        if own.action != action && own.chords.contains(c) {
+            return .Err("$name: $target conflicts with ${search_action_name(own.action)}")
+        }
+    }
+    for b in SEARCH_BINDINGS {
+        if b.key != key || b.bits != bits || !search_binding_active(b, true, platform, .Search) { continue }
+        if action == b.action { return .Ok(c) }
+        return .Err("$name: $target conflicts with ${search_action_name(b.action)}")
+    }
+    if bits == MOD_CMD && key == 'p' { return .Err("$name: $target conflicts with ${SEARCH_FIXED_OWNERS[0]}") }
+    if bits == MOD_CMD && key == 'j' { return .Err("$name: $target conflicts with ${SEARCH_FIXED_OWNERS[1]}") }
+    let function_key = key >= KEY_F1 && key <= KEY_F20 && (platform.is_macos() || (bits & MOD_CTRL) == 0)
+    let letter = key >= 'a' && key <= 'z'
+    let ctrl_only = bits == MOD_CTRL && !platform.is_windows()
+    let alt_pc = !platform.is_macos() && (bits == MOD_ALT || bits == (MOD_ALT | MOD_SHIFT))
+    let primary = bits == MOD_CMD && (key == 'b' || key == 'd' || key == 'g' || key == 'i' || key == 'l' || key == 'n' || key == 'u' || key == 'w')
+    let ctrl_free = ctrl_only && key != 'a' && key != 'e' && key != 'b' && key != 'f' && key != 'h' && key != 'x'
+    if function_key && !(key == KEY_F4 && (bits & MOD_ALT) != 0) { return .Ok(c) }
+    if letter && (ctrl_free || alt_pc || primary) { return .Ok(c) }
+    .Err("$target: $name is reserved for typing or another launcher shortcut")
+}
+
+priv fn search_reset_keys(mut keys: SearchKeys, action: SearchAction) {
+    keys.own.retain(|row: SearchOverride| -> bool { row.action != action })
+}
+
+priv fn search_set_keys(mut keys: SearchKeys, action: SearchAction, platform: Platform, names: Vec<str>) -> Result<(), str> {
+    if names.len() > 8 { return .Err("At most 8 shortcuts per search action") }
+    let chords: Vec<SearchStroke> = []
+    for name in names {
+        let stroke = search_parse_stroke(name, platform) ?? return .Err("unknown key: ${search_safe_token(name)}")
+        let c = search_record_key(keys, action, platform, stroke.key, stroke.bits)?
+        if chords.contains(c) { return .Err("duplicate key: ${search_key_name(c, platform)}") }
+        chords.push(c)
+    }
+    search_reset_keys(mut keys, action)
+    if chords.len() > 0 { keys.own.push(SearchOverride { action, chords }) }
+    .Ok(())
+}
+
+/// One optional, atomic row. Older readers skip the unknown tag. Only validated
+/// canonical chord names are encoded; no user-supplied tabs or newlines.
+priv fn search_keys_encode(mut buf: std.bytes.Bytes, keys: SearchKeys) {
+    if !keys.neovim && keys.own.len() == 0 { return }
+    let parts: Vec<str> = [if keys.neovim { "neovim" } else { "default" }]
+    for spec in CONFIG_SPECS {
+        if spec.id is .KeysMap { action } {
+            let names = search_own_names(keys, action, Platform.detect())
+            if names.len() > 0 {
+                parts.push(spec.key.clone())
+                parts.push(std.text.join(names, ","))
+            }
+        }
+    }
+    buf.push_str("KM\t${std.json.encode<Vec<str>>(parts)}\n")
+}
+
+priv fn search_keys_decode(raw: str) -> Option<SearchKeys> {
+    if raw.len() > 8192 { return .None }
+    let parts = (try std.json.decode<Vec<str>>(raw)).ok() ?? return .None
+    if parts.len() % 2 == 0 || (parts[0] != "neovim" && parts[0] != "default") { return .None }
+    let keys = SearchKeys { neovim: parts[0] == "neovim" }
+    let i: u64 = 1
+    while i < parts.len() {
+        let idx = config_find_idx(parts[i]) ?? return .None
+        if CONFIG_SPECS[idx].id is .KeysMap { action } {
+            if parts[i + 1].len() == 0 || search_own_names(keys, action, Platform.detect()).len() > 0 { return .None }
+            if search_set_keys(mut keys, action, Platform.detect(), std.text.split(parts[i + 1], ",")) is .Err { return .None }
+        } else { return .None }
+        i = i + 2
+    }
+    .Some(keys)
+}

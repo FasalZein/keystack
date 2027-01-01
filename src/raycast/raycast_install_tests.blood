@@ -1,0 +1,78 @@
+namespace switchblade
+
+test "an HTTP completion and rapid input share one frame in either order" {
+    for first in [true, false] {
+        let ps = PluginState { wasm_path: "main.raycast" }
+        let reply = plugin.Event.HttpDone { id: plugin.ReqId { raw: 7 }, result: .Ok(plugin.HttpResponse { status: 200 }) }
+        script_step(mut ps, .Open)
+        script_step(mut ps, .Begin)
+        if first { script_step(mut ps, .Event(reply.clone())) }
+        script_step(mut ps, .Event(.Query { text: "a", composing: false }))
+        if !first { script_step(mut ps, .Event(reply.clone())) }
+        script_step(mut ps, .Event(.Query { text: "ab", composing: false }))
+        assert ps.script is .QueuedReply { input: .Query { text, .. }, .. } && text == "ab"
+        script_step(mut ps, .Begin)
+        assert ps.script is .Reply(result) && result == reply
+        script_step(mut ps, .Close)
+        script_step(mut ps, .Event(reply.clone()))
+        assert !script_active(ps)
+    }
+}
+
+test "one Escape stops a busy Raycast command before clearing its nonempty search" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Plugin, true)
+        st.visible = true
+        st.query = "demo"
+        st.live.plugin.wasm_path = "main.raycast"
+        st.live.plugin.instance_id = 42
+        script_step(mut st.live.plugin, .Open)
+        script_step(mut st.live.plugin, .Begin)
+        let vs = LauncherViewState.new()
+        app_handle_key(mut st, mut vs, HostHandle { raw: 0 }, KEY_ESCAPE, 0, 5)
+        assert st.mode is .Root && !script_active(st.live.plugin) && st.live.plugin.instance_id == 0
+    }
+}
+
+test "Raycast install rejects native grants and removal purges only its own private records" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-raycast-install")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let text = std.text.replace(ext_script_manifest("demo"), "main.ts", "main.raycast")
+            for forbidden in ["programs=['/usr/bin/printf']", "selection=true", "secrets=true", "open=['file']", "read_choice=true"] {
+                let raw = std.text.replace(text, "[[commands]]", "[capabilities]\n$forbidden\n[[commands]]")
+                assert !parse_ext_manifest(raw, true).ok
+            }
+            let no_view = std.text.replace(text, "'view'", "'no-view'")
+            let typed = parse_ext_manifest("$no_view\n[[commands.arguments]]\nname='rows'\n", true)
+            assert typed.ok && typed.manifest.wasm_grants.arguments.len() == 1
+            assert !parse_ext_manifest(std.text.replace(no_view, "main.raycast", "main.js"), true).ok
+            let source = std.bytes.of_str("// github.com/raycast/extensions/0123456789abcdef0123456789abcdef01234567\nthrow 1")
+            let manifest = parse_ext_manifest(text, true).manifest
+            assert ext_cli_finish_install(home, text, manifest, source, true) == 0
+            let dest = "${host_extensions_dir(home)}/demo"
+            let reg = ExtRegistry.new()
+            let seen: Map<str, bool> = Map.new()
+            let path = "$dest/switchblade.toml"
+            let installed = parse_ext_manifest(std.sys.Fs.read_text(path)?, true)
+            assert reg.register_manifest(mut seen, installed.manifest, .UserExt, path, "", "")
+            let .Some(review) = ext_approval_review(home, reg.packs[0]) else { assert false; return }
+            assert std.text.join(review.permissions, " ").contains("claimed, not checked")
+            let records = [plugin_kv_path(home, "demo"), plugin_log_path(home, "demo"),
+                plugin_preferences_path(home, "demo"), ext_approval_path(home, "demo")]
+            for path in records { assert Store.write_private(path, "sample") }
+            let own = ray_store_dir(home, "demo")
+            assert agent_private_dir(own)
+            assert Store.write_private("$own/values.kv", "sample")
+            let other = plugin_kv_path(home, "other")
+            assert Store.write_private(other, "keep")
+            assert ext_cli_remove(["ext", "remove", "demo"], home) == 0
+            assert !(try std.sys.Fs.stat(dest)).is_ok()
+            for path in records { assert Store.read_private_checked(path) is .Missing }
+            assert Store.read_private(other) == "keep" && !(try std.sys.Fs.stat(own)).is_ok()
+        }
+    }
+}

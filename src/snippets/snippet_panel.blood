@@ -1,0 +1,290 @@
+/// Ticket-bound undo: the old records, including stable ids and their original source bytes,
+/// are private to one delete and are released when another action takes the footer slot.
+namespace switchblade
+
+pub struct SnipRemoval {
+    pub before: SnippetStore
+    pub id: SnippetId
+    pub key: str
+    pub aliases: Vec<str>
+    pub hotkey: Option<UserHotkey>
+    /// Its line in the Trash, taken out again by Undo.
+    pub trashed: str = ""
+    pub at_s: i64 = 0
+}
+
+pub enum SnipReview {
+    Import { plan: ImportPlan },
+    Export { count: u64 },
+}
+
+pub struct SnippetPanel {
+    pub removed: Option<SnipRemoval> = .None
+    pub ticket: Option<ControlToast> = .None
+    pub filter: ControlChoice = ControlChoice { kind: .Dropdown }
+    pub review: Option<SnipReview> = .None
+    pub parked: Option<SnippetEditorState> = .None
+    pub suspended: Option<SnippetEditorState> = .None
+    /// The last quicklink delete and its Undo toast (link_trash.blood).
+    pub link_removed: Option<LinkRemoval> = .None
+    pub link_ticket: Option<ControlToast> = .None
+    /// Recently Deleted, open over the list (trash_view.blood).
+    pub trash: TrashPage = TrashPage {}
+}
+
+priv fn snip_feedback_clear(mut st: LauncherState) {
+    if st.overlay.snip_panel.ticket is .Some(t) { control_toast_dismiss(mut st, t) }
+    st.overlay.snip_panel.ticket = .None
+    st.overlay.snip_panel.removed = .None
+}
+
+priv fn snip_restore(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs } {
+    let old = std.mem.replace(mut st.overlay.snip_panel.removed, .None) ?? return ()
+    let before = old.before.clone()
+    if st.is_live() {
+        let raw = before.source.clone() ?? SnippetStore.encode_tsv(before)
+        if !snip_save_pair(st.home, mut st.catalog.snippets, mut before, raw, .None) {
+            // Kept for another try; it also stays in Recently Deleted.
+            st.overlay.snip_panel.removed = .Some(old)
+            st.overlay.snip_panel.ticket = .Some(control_toast_show(mut st, .Undo, "Couldn't undo. Try again, or bring it back from Recently Deleted.", now_ns))
+            return ()
+        }
+        before.source = .Some(raw)
+        if before.tags_source is .None && st.catalog.snippets.tags_source is .Some { before.tags_source = .Some(SNIP_TAG_EMPTY) }
+    }
+    st.catalog.snippets = before
+    if st.is_live() && !old.trashed.is_empty() { let _ = trash_take(st.home, .Snippet, old.trashed, old.at_s) }
+    app_sync_snippet_expander(st, host)
+    app_refilter_snippets(mut st, .Some(old.id))
+    // Never take a shortcut or alias that was reassigned after deletion.
+    let restored = false
+    let disk = if old.aliases.is_empty() && old.hotkey is .None { OverrideStore.new() } else { bindings_on_disk(st) }
+    for alias in old.aliases {
+        if !alias_taken_there(disk, alias, old.key) && !st.overrides.aliases.any(|a: UserAlias| -> bool { alias_identity(a.alias) == alias_identity(alias) }) {
+            OverrideStore.add_alias(mut st.overrides, alias, old.key)
+            restored = true
+        }
+    }
+    if old.hotkey is .Some(hk) && OverrideStore.get_hotkey(st.overrides, old.key) is .None
+        && OverrideStore.find_hotkey_key(st.overrides, st.platform, hk.mac_keycode, hk.mods) is .None
+        && !hotkey_taken_there(disk, st.platform, hk, old.key) {
+        OverrideStore.set_hotkey(mut st.overrides, old.key, hk.mac_keycode, hk.mods, hk.label)
+        restored = true
+        if !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+    }
+    if restored && st.is_live() && !try_save_override_store(st.home, mut st.overrides) {
+        return app_set_toast(mut st, "Restored snippet but couldn’t save its shortcuts", now_ns)
+    }
+    app_set_toast(mut st, "Restored snippet", now_ns)
+}
+
+priv fn snip_tag_option(name: str) -> TagOption {
+    TagOption { name: name.clone(), tint: .TokenText }
+}
+
+priv fn snip_tag_catalog(store: SnippetStore) -> Vec<TagOption> {
+    let tags: Vec<TagOption> = []
+    let index: Map<str, u64> = Map.new()
+    for s in store.items {
+        for name in s.tags {
+            let key = name.clone()
+            if (try index.get(key)).ok() is .Some(i) { tags[i].count += 1 }
+            else {
+                index.insert(key, tags.len())
+                let tag = snip_tag_option(name)
+                tag.count = 1
+                tags.push(tag)
+            }
+        }
+    }
+    tags
+}
+
+priv fn snip_filter_labels(store: SnippetStore) -> Vec<str> {
+    let labels: Vec<str> = ["All tags"]
+    for tag in snip_tag_catalog(store) { labels.push(tag.name.clone()) }
+    labels
+}
+
+priv fn snip_filter_event(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent) needs { Panel } {
+    let labels = snip_filter_labels(st.catalog.snippets)
+    let (tag, words) = snip_query_parts(st.query)
+    let filter = st.overlay.snip_panel.filter
+    if filter.preview is .None {
+        filter.value = 0
+        for i in 1..labels.len() { if tag == labels[i] { filter.value = i } }
+        filter.preview = .Some(filter.value)
+    } else {
+        let was_open = filter.preview is .Some
+        let _ = filter.key(ev, .Focus, labels.len())
+        if was_open && filter.preview is .None && ev.a.to_u32() == KEY_RETURN {
+            let name = labels[filter.value]
+            let prefix = if name.contains(" ") { "#\"$name\"" } else { "#$name" }
+            let query = if filter.value == 0 { words.clone() } else { "$prefix $words" }
+            app_set_query_plain(mut st, query)
+            app_sync_query_metrics(mut st, host)
+            st.selected = 0
+            st.scroll_y = 0.0
+            app_refilter_snippets(mut st, .None)
+        }
+    }
+    st.overlay.snip_panel.filter = filter
+    st.dirty = true
+}
+
+/// The native file picker exists on macOS only. Elsewhere review the same JSON exports
+/// from the clipboard, with no write until a second, explicit strong action.
+priv fn snip_import_begin(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && st.platform.is_macos() { return app_import(mut st, mut vs, host, false, now_ns) }
+    let raw = app_read_clipboard_context(st, host)
+    let batch = import_items(raw)
+    let plan = import_plan(batch.items, true, st.catalog.snippets.source ?? SnippetStore.encode_tsv(st.catalog.snippets))
+    if batch.issue.len() > 0 || plan.ready == 0 || st.catalog.snippets.read_failed {
+        st.overlay.snip_panel.ticket = .Some(control_toast_show(mut st, .Error, "Copy a Raycast or Alfred JSON export first.", now_ns))
+        return ()
+    }
+    plan.skipped += batch.rejected
+    st.overlay.snip_panel.review = .Some(.Import { plan: move plan })
+    st.dirty = true
+}
+
+priv fn snip_import_accept(mut st: LauncherState, host: HostHandle, plan: ImportPlan, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let after = plan.after.clone()
+    if st.is_live() {
+        let before = st.catalog.snippets.source.clone() ?? SnippetStore.encode_tsv(st.catalog.snippets)
+        let entry = ImportUndoEntry { file: "snippets.tsv", before, after: after.clone(), time_s: std.num.max(now_epoch_s(), 0).to_u64() }
+        let why = import_undo_record(st.home, entry)
+        if why.len() > 0 {
+            st.overlay.snip_panel.ticket = .Some(control_toast_show(mut st, .Error, "$why, so nothing was imported.", now_ns))
+            return ()
+        }
+        if !save_snippets_tsv_raw(st.home, after, st.catalog.snippets.source) {
+            let _ = import_undo_forget(st.home, entry)
+            st.overlay.snip_panel.ticket = .Some(control_toast_show(mut st, .Error, "Couldn't import. Check snippets.tsv.", now_ns))
+            return ()
+        }
+    }
+    st.catalog.snippets = SnippetStore.decode_tsv(after)
+    if st.is_live() { snippet_load_tags(st.home, mut st.catalog.snippets) }
+    app_set_query_plain(mut st, "")
+    app_sync_query_metrics(mut st, host)
+    app_sync_snippet_expander(st, host)
+    app_refilter_snippets(mut st, .None)
+    app_say_count(mut st, "Imported 1 snippet", "Imported $$n snippets", plan.ready, now_ns)
+}
+
+priv fn snip_panel_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.mode is .Snippets) || st.overlay.actions.open || snip_editor_open(st) || template_form_open(st) { return false }
+    if st.overlay.snip_panel.trash.open { return trash_page_key(mut st, mut vs, host, key, mods, now_ns) }
+    let ev = ui.HostEvent { kind: ui.EV_KEY, mods, a: key.to_i32(), b: 0, t_ns: now_ns }
+    if st.overlay.snip_panel.review is .Some {
+        let d = ControlDialog.CancelFocused
+        let decision = d.key(key, mods)
+        if decision is .Pending { return true }
+        let review = std.mem.replace(mut st.overlay.snip_panel.review, .None) ?? return true
+        if decision is .Confirm {
+            match review {
+                .Import { plan } => snip_import_accept(mut st, host, plan, now_ns)
+                .Export { count } => snip_export_accept(mut st, count, now_ns)
+            }
+        }
+        st.dirty = true
+        return true
+    }
+    if st.overlay.snip_panel.ticket is .Some(t) && !(t.kind is .Undo && ((mods & MOD_REPEAT) != 0 || key == KEY_BACKSPACE && st.query.len() > 0 || (mods == MOD_CMD && (key == 'a' || key == 'v' || key == 't')))) {
+        let action = control_toast_key(mut st, t, ev)
+        if action is .Undo { snip_restore(mut st, host, now_ns) }
+        if !(st.overlay.snip_panel.ticket is .Some(cur) && cur.current(st)) { st.overlay.snip_panel.removed = .None }
+        if !(action is .Pass) { return true }
+    }
+    if st.catalog.snippets.read_failed && ((key == KEY_RETURN && mods == 0) || (key == 'r' && mods == MOD_CMD)) {
+        if st.is_live() { app_reload_user_config(mut st, host) }
+        st.dirty = true
+        if st.catalog.snippets.read_failed { app_set_toast(mut st, "Still unable to read snippets.tsv. Check file permissions.", now_ns) }
+        return true
+    }
+    if st.overlay.snip_panel.filter.preview is .Some || (mods == MOD_CMD && key == 't' && st.catalog.snippets.items.len() > 0) {
+        snip_filter_event(mut st, host, ev)
+        return true
+    }
+    if (mods == MOD_CMD && key == 'd') || (mods == (MOD_CMD | MOD_SHIFT) && key == 'c') {
+        app_exec_snippet_action(mut st, host, if key == 'd' { RowActionKind.DuplicateSnippet } else { RowActionKind.CopySnippetTemplate }, now_ns)
+        return true
+    }
+    if mods == (MOD_CMD | MOD_SHIFT) && key == 'e' {
+        snip_export_begin(mut st, now_ns)
+        return true
+    }
+    if mods == MOD_CMD && key == 'i' {
+        snip_import_begin(mut st, mut vs, host, now_ns)
+        return true
+    }
+    if st.catalog.snippet_indices.len() == 0 && st.query.len() > 0 && key == 'n' && mods == MOD_CMD {
+        app_open_snippet_editor(mut st, .None)
+        if !st.query.starts_with("#") { st.overlay.snip_ed.name = snip_field_at_end(st.query, true) }
+        return true
+    }
+    if st.catalog.snippets.items.len() == 0 && st.query.len() == 0 && mods == 0 {
+        if key == KEY_UP || key == KEY_DOWN { st.selected = if st.selected == 0 { 1 } else { 0 }; st.dirty = true; return true }
+        if key == KEY_RETURN {
+            if st.selected == 0 { app_open_snippet_editor(mut st, .None) }
+            else { snip_import_begin(mut st, mut vs, host, now_ns) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn snip_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.mode is .Snippets) || snip_editor_open(st) || template_form_open(st) { return false }
+    if st.overlay.snip_panel.trash.open { return trash_page_click(mut st, mut vs, host, px, py, now_ns) }
+    if st.overlay.snip_panel.review is .Some(plan) {
+        let layout = control_dialog_layout(snip_review_copy(plan), ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H), vs.linux_keys)
+        if hit_test_rect(layout.cancel, 0.0, px, py) || hit_test_rect(layout.action, 0.0, px, py) {
+            let m = if hit_test_rect(layout.action, 0.0, px, py) { MOD_CMD } else { 0 }
+            let _ = snip_panel_key(mut st, mut vs, host, KEY_RETURN, m, now_ns)
+        }
+        return true
+    }
+    if hit_test_footer_hint(vs, px, py) is .Some("Undo") { return snip_panel_key(mut st, mut vs, host, 'z', MOD_CMD, now_ns) }
+    snip_feedback_clear(mut st)
+    if st.overlay.snip_panel.filter.preview is .Some(pos) {
+        let r = snip_filter_rect(true)
+        let labels = snip_filter_labels(st.catalog.snippets)
+        let count = std.num.min(FORM_MENU_ROWS, labels.len())
+        let first = if pos >= count { pos - count + 1 } else { 0 }
+        for i in 0..count {
+            let item = ui.Rect.new(r.x + 5.0, r.bottom() + 11.0 + i.to_f32() * EMBER_MENU_ITEM_H, r.w - 10.0, EMBER_MENU_ITEM_H)
+            if hit_test_rect(item, 0.0, px, py) {
+                st.overlay.snip_panel.filter.preview = .Some(first + i)
+                snip_filter_event(mut st, host, snip_event(KEY_RETURN, KeyMods {}))
+                return true
+            }
+        }
+        st.overlay.snip_panel.filter.preview = .None
+        st.dirty = true
+        return true
+    }
+    if st.catalog.snippets.items.len() > 0 && hit_test_rect(snip_filter_rect(false), 0.0, px, py) {
+        snip_filter_event(mut st, host, snip_event(KEY_RETURN, KeyMods {}))
+        return true
+    }
+    if st.catalog.snippets.items.len() == 0 && st.query.len() == 0 && hit_test_rect(snip_empty_create_rect().offset(0.0, ROOT_ROW_H), 0.0, px, py) {
+        snip_import_begin(mut st, mut vs, host, now_ns)
+        return true
+    }
+    false
+}
+
+/// Frecency stores decayed scores, not raw timestamps. Keep honest session counts in memory.
+@derive(Copy)
+pub struct SnipUsage {
+    pub count: u64 = 0
+    pub last_s: i64 = 0
+}
+
+priv fn snip_used(mut st: LauncherState, key: str, learn_query: str, now_s: i64) {
+    let prev = st.catalog.snip_uses.get(key) ?? SnipUsage {}
+    st.catalog.snip_uses.insert(key.clone(), SnipUsage { count: prev.count + 1, last_s: now_s })
+    UsageStore.record_launch(mut st.catalog.usage, key, learn_query, now_s)
+}

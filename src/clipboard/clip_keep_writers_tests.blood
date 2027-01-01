@@ -1,0 +1,300 @@
+/// Every writer of clipboard.tsv follows the keep choice, a change of choice writes at
+/// once, quit leaves only what the choice allows, undo of an import takes back only that import, and a
+/// Delete From the Last N reaches every running copy. Each disk test runs plain and with a test key.
+namespace switchblade
+
+priv fn rk_set(home: str, keep: ClipKeep) needs { Store, std.sys.Fs } {
+    let ov = load_override_store(home)
+    ov.clip_keep = keep
+    assert try_save_override_store(home, mut ov)
+}
+
+/// The texts clipboard.tsv holds now (decrypted with the test key when `enc`).
+priv fn rk_disk(home: str, enc: bool) -> Vec<str> needs { std.sys.Fs, KeyStore, crypto.Crypto } {
+    let (h, _) = load_clipboard_history_with_key(home, enc)
+    let out: Vec<str> = []
+    for e in h.items { out.push(e.text.clone()) }
+    out
+}
+
+priv fn rk_mem(h: ClipboardHistory) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.items { out.push(e.text.clone()) }
+    out
+}
+
+/// A running copy on `home` with an empty history; with `enc` the history is encrypted with a test key.
+priv fn rk_first(home: str, enc: bool) -> LauncherState needs { Store, KeyStore, crypto.Crypto, std.sys.Fs } {
+    let a = test_launcher(ViewMode.Clipboard, false)
+    a.home = home.clone()
+    a.overrides = load_override_store(home)
+    a.clipboard = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut a.clipboard, true)
+    if enc { assert app_set_clip_encrypt(mut a, true) is .Ok(true) }
+    a
+}
+
+/// A second running copy that loads what `home` holds now.
+priv fn rk_second(home: str, enc: bool) -> LauncherState needs { KeyStore, crypto.Crypto, std.sys.Fs } {
+    let b = test_launcher(ViewMode.Clipboard, false)
+    b.home = home.clone()
+    b.overrides = load_override_store(home)
+    let (hb, key) = load_clipboard_history_with_key(home, enc)
+    b.clipboard = hb
+    if enc { b.rt.clip_enc_key = key }
+    ClipboardHistory.set_recording(mut b.clipboard, true)
+    b
+}
+
+test "a change to Pinned writes at once and an edit and the quit leave no unpinned text on disk" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("rk-pin")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let a = rk_first(home, enc)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic loose", 1000)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned", 1100)
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                assert app_save_clipboard(mut a)
+                assert rk_disk(home, enc).contains("synthetic loose")
+                rk_set(home, .Pinned)
+                clip_keep_apply(mut a)
+                assert rk_disk(home, enc) == ["synthetic pinned"]
+                assert rk_mem(a.clipboard).contains("synthetic loose")
+                let err = clip_edit_store(mut a, a.clipboard.items[0].id, "synthetic pinned edited")
+                assert err.is_empty()
+                assert rk_disk(home, enc) == ["synthetic pinned edited"]
+                let _ = clip_keep_quit(mut a)
+                assert rk_disk(home, enc) == ["synthetic pinned edited"]
+            }
+        }
+    }
+}
+
+test "a change back to Everything saves the rows held in memory at once, also when quit follows" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            for keep in [ClipKeep.Nothing, ClipKeep.Pinned] {
+                let td = std.r#test.TempDir.with_prefix("rk-back")?
+                let home = resolve_store_home("/unused", td.path().clone())
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                    let a = rk_first(home, enc)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic before", 1000)
+                    assert app_save_clipboard(mut a)
+                    rk_set(home, keep)
+                    clip_keep_apply(mut a)
+                    assert !rk_disk(home, enc).contains("synthetic before")
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic during", 2000)
+                    assert app_save_clipboard(mut a)
+                    assert !rk_disk(home, enc).contains("synthetic during")
+                    rk_set(home, .Everything)
+                    clip_keep_apply(mut a)
+                    assert rk_disk(home, enc) == ["synthetic during", "synthetic before"]
+                    let _ = clip_keep_quit(mut a)
+                    assert rk_disk(home, enc) == ["synthetic during", "synthetic before"]
+                }
+            }
+        }
+    }
+}
+
+test "Nothing removes the pictures of unpinned rows at quit with no file at start, and keeps pinned pictures" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("rk-pics")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                rk_set(home, .Nothing)
+                let a = rk_first(home, enc)
+                let dir = host_data_path(home, "clip-images")
+                let loose = "$dir/clip-00aa00aa00aa00aa.png"
+                let pinned = "$dir/clip-00bb00bb00bb00bb.png"
+                let png = cc_fake_png(0x42)
+                assert Store.write_private_bytes(loose, png.view_of())
+                assert Store.write_private_bytes(pinned, png.view_of())
+                assert clip_record_image(mut a.clipboard, pinned, 4, 4, png.len(), 800)
+                assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                assert clip_record_image(mut a.clipboard, loose, 4, 4, png.len(), 900)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic text", 1000)
+                assert app_save_clipboard(mut a)
+                assert !rk_disk(home, enc).contains("synthetic text")
+                assert clip_keep_quit(mut a)
+                assert !(Store.read_private_bytes(host_data_path(home, "clipboard.tsv")) is BytesRead.Data { .. })
+                assert !(Store.read_private_bytes(loose) is BytesRead.Data { .. })
+                assert Store.read_private_bytes(pinned) is BytesRead.Data { .. }
+                assert rk_mem(a.clipboard).contains("synthetic text")
+            }
+        }
+    }
+}
+
+test "turning encryption on or off with no file on disk writes only what Pinned allows" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("rk-enc")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            rk_set(home, .Pinned)
+            let a = rk_first(home, false)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic loose", 1000)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned", 1100)
+            assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+            assert app_set_clip_encrypt(mut a, true) is .Ok(true)
+            assert rk_disk(home, true) == ["synthetic pinned"]
+            host_unlink_file(host_data_path(home, "clipboard.tsv"))
+            assert app_set_clip_encrypt(mut a, false) is .Ok(true)
+            assert rk_disk(home, false) == ["synthetic pinned"]
+            assert rk_mem(a.clipboard).contains("synthetic loose")
+        }
+    }
+}
+
+test "a CRLF or spaced settings file reads Nothing both at load and at save" {
+    provide { std.sys.Host, AppTest } {
+        for raw in ["CK\tnothing\r\n", "CK\tnothing \n", "R\t2\r\nCK\tnothing\r\n"] {
+            let td = std.r#test.TempDir.with_prefix("rk-crlf")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                assert Store.write_private_bytes(host_config_path(home, "overrides.tsv"), std.bytes.of_str(raw).view_of())
+                assert load_override_store(home).clip_keep == ClipKeep.Nothing
+                let a = test_launcher(ViewMode.Clipboard, false)
+                a.home = home.clone()
+                a.overrides = load_override_store(home)
+                a.clipboard = ClipboardHistory.new()
+                ClipboardHistory.set_recording(mut a.clipboard, true)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic secret", 1000)
+                assert app_save_clipboard(mut a)
+                assert a.overrides.clip_keep == ClipKeep.Nothing
+                assert !rk_disk(home, false).contains("synthetic secret")
+            }
+        }
+    }
+}
+
+test "Delete From the Last N reaches the other running copy for every choice, and a later copy stays" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            for keep in [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing] {
+                let td = std.r#test.TempDir.with_prefix("rk-since")?
+                let home = resolve_store_home("/unused", td.path().clone())
+                defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+                provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                    let now: i64 = 1_000_000
+                    let a = rk_first(home, enc)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic old", now - 90_000)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned", now - 80_000)
+                    assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+                    assert app_save_clipboard(mut a)
+                    let b = rk_second(home, enc)
+                    rk_set(home, keep)
+                    assert ClipboardHistory.record(mut a.clipboard, "synthetic secret", now - 60)
+                    assert app_save_clipboard(mut a)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic secret", now - 60)
+                    assert app_save_clipboard(mut b)
+                    assert ClipboardHistory.delete_since(mut a.clipboard, now, 300) == 1
+                    assert app_save_clipboard(mut a)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic later", now + 10)
+                    assert app_save_clipboard(mut b)
+                    assert !rk_mem(b.clipboard).contains("synthetic secret")
+                    assert rk_mem(b.clipboard).contains("synthetic later")
+                    assert rk_mem(b.clipboard).contains("synthetic old")
+                    rk_set(home, .Everything)
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic later2", now + 20)
+                    assert app_save_clipboard(mut b)
+                    let disk = rk_disk(home, enc)
+                    assert !disk.contains("synthetic secret")
+                    assert disk.contains("synthetic later")
+                    assert disk.contains("synthetic pinned")
+                }
+            }
+        }
+    }
+}
+
+test "a cleared span is stored without text, read back, kept within its bound, and spares pinned rows" {
+    let h = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut h, true)
+    assert ClipboardHistory.record(mut h, "synthetic a", 100)
+    assert ClipboardHistory.record(mut h, "synthetic b", 200)
+    assert ClipboardHistory.toggle_pin(mut h, h.items[0].id)
+    assert ClipboardHistory.delete_since(mut h, 250, 100) == 0
+    let raw = ClipboardHistory.encode_tsv(h)
+    assert raw.contains("#cleared\t151\t250")
+    let back = ClipboardHistory.decode_tsv(raw)
+    assert back.cleared == ["#cleared\t151\t250"] && back.skipped_rows == 0 && back.items.len() == 2
+    let other = ClipboardHistory.new()
+    ClipboardHistory.set_recording(mut other, true)
+    assert ClipboardHistory.record(mut other, "synthetic d", 210)
+    assert ClipboardHistory.record(mut other, "synthetic c", 251)
+    assert ClipboardHistory.apply_cleared(mut other, back) == 1
+    assert ClipboardHistory.record(mut other, "synthetic e", 220)
+    assert ClipboardHistory.apply_cleared(mut other, back) == 0
+    let left = rk_mem(other)
+    assert left.len() == 2 && left.contains("synthetic c") && left.contains("synthetic e")
+    for i: i64 in 0..40 { assert ClipboardHistory.delete_since(mut h, 1000 + i * 10, 5) == 0 }
+    assert h.cleared.len() == 16
+}
+
+test "Undo Last Import takes back only that import for every choice; clips copied before and after stay" {
+    provide { std.sys.Host, AppTest } {
+        for keep in [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing] {
+            provide { switchblade_host.DesktopHost, Store.Live, Shell.KeepAcceptImport } {
+                let tmp = "${std.sys.temp_dir()}/rk-undo-${keep.slug()}-${std.sys.Process.pid()}"
+                let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(ViewMode.Clipboard, false)
+                st.platform = Platform.MacOS
+                st.home = resolve_store_home("/fixture", tmp)
+                st.overrides.clip_retention = ClipRetention.Forever
+                ClipboardHistory.set_recording(mut st.clipboard, true)
+                let then: i64 = 1_790_000_000
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic saved", then - 10)
+                assert app_save_clipboard(mut st)
+                rk_set(st.home, keep)
+                st.overrides.clip_keep = keep
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic pinned", then)
+                assert ClipboardHistory.toggle_pin(mut st.clipboard, st.clipboard.items[0].id)
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic loose", then + 10)
+                assert app_save_clipboard(mut st)
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                app_import_clipboard(mut st, mut vs, host, rcc_t_one_text_clip("from raycast 1", "2026-12-01T10:00:00Z"), 1)
+                assert clip_find_text(st.clipboard.items, "from raycast 1") is .Some
+                let after_import = host_read_data_text(st.home, "clipboard.tsv")
+                assert after_import.contains("synthetic loose") == (keep is .Everything)
+                assert after_import.contains("from raycast 1") == (keep is .Everything)
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic after", then + 20)
+                assert app_save_clipboard(mut st)
+                app_import(mut st, mut vs, host, true, 1)
+                assert clip_find_text(st.clipboard.items, "from raycast 1") is .None
+                assert rk_mem(st.clipboard) == ["synthetic after", "synthetic loose", "synthetic pinned", "synthetic saved"]
+                let disk = host_read_data_text(st.home, "clipboard.tsv")
+                assert !disk.contains("from raycast 1")
+                assert disk.contains("synthetic after") == (keep is .Everything)
+                assert disk.contains("synthetic pinned")
+            }
+        }
+    }
+}
+
+/// Accepts the import review without a window (same as import_clipboard_tests.blood; layers stay file-private).
+priv layer Shell.KeepAcceptImport: Shell {
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = prog; let _ = proc_args.len(); false }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; true }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+}

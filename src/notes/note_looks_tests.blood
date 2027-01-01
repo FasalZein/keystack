@@ -1,0 +1,110 @@
+namespace switchblade
+
+test "note display keeps the revision, omits missing dates and counts tasks beyond the preview" {
+    let today = days_from_civil(2026, 12, 30)
+    assert note_changed(.None, today) == ""
+    assert note_changed(.Some(today), today) == "Today"
+    assert note_changed(.Some(today - 1), today) == "Yesterday"
+    assert note_changed(.Some(today - 2), today) == "28 Dec"
+    let doc = "# Field book 🌱\r\n\r\n## Outdoors\r\n- Lunch\n```\n- [x] Example\n```"
+    let p = quick_note("notes.md", doc)
+    assert p.text == doc && p.title == "# Field book 🌱"
+    assert p.preview.lines[0].text == "Field book 🌱" && p.preview.summary == "Outdoors"
+    assert p.preview.lines[1].style is .Heading && p.preview.lines[2].style is .Bullet
+    assert p.preview.lines[3].style is .Code && p.preview.lines[3].text == "- [x] Example"
+    assert note_prepare("Only a title").summary.is_empty()
+    let body = std.text.with_capacity(2048)
+    body.push(doc)
+    for i: u64 in 0..100 {
+        if i % 2 == 0 { body.push("\n* [X] Finished") } else { body.push("\n+ [ ] Later") }
+    }
+    let preview = note_prepare(body)
+    assert preview.lines.len() == 16 && preview.summary == "50 of 100 done"
+}
+
+priv layer ProseMetrics: TextMeasure {
+    fn width_pt(text: str, size_x16: u64, weight: u64) -> f32 {
+        if weight != 0 || size_x16 != (TYPE_ROW * 16.0).to_u64() { return text.len().to_f32() * 7.0 }
+        let w: f32 = 0.0
+        for c in text.chars() { w += if c == 'W' { 12.0 } else { 3.0 } }
+        w
+    }
+}
+
+test "prose click caret and reverse selection agree with proportional glyph advances" {
+    provide { ProseMetrics } {
+        let r = note_editor_rect()
+        let e = ControlEditor.new("Wi{date}\niWW")
+        let x = r.x + EDITOR_PAD_X
+        let y = r.y + EDITOR_PAD_Y + 8.0
+        assert editor_prose_hit(r, e, x + 5.0, y) == 0
+        assert editor_prose_hit(r, e, x + 12.0, y) == 1
+        assert editor_prose_hit(r, e, x + 15.0, y) == 2
+        assert editor_prose_hit(r, e, x + 33.0, y) == 8
+        assert editor_prose_hit(r, e, x + 15.0, y + EDITOR_LINE_H) == 11
+        for anchor in [1u64, 2u64] {
+            e.select(anchor, 1)
+            let vs = LauncherViewState.new()
+            editor_with_face(mut vs, r, vt_full(), e, .Focus, .Prose)
+            assert vs.buffers.runs.len() == 2 && vs.buffers.runs[0].face == 0
+            // The field draws its well first, then the selection or the caret.
+            let mark = ma_rect4(vs.buffers.quads[1].rect)
+            assert mark.x == x + 12.0 && mark.w == (if anchor == 1 { 2.0 } else { 3.0 })
+        }
+    }
+}
+
+test "editor pointer never commits notes or accepts a pending decision" {
+    provide { std.sys.Host, Arena, AppTest } {
+        let st = test_launcher(.Notes, true)
+        let vs = LauncherViewState.new()
+        let r = note_editor_rect()
+        st.visible = true
+        let base = quick_note("Draft.md", "Draft")
+        for card in ["notes-editor", "notes-editor-conflict", "notes-editor-reload", "notes-editor-quit"] {
+            note_edit(mut st, base, "Draft\nUnsaved", false)
+            note_review_proof(mut st, card)
+            app_handle_mouse_down(mut st, mut vs, HostHandle { raw: 0 }, r.x + EDITOR_PAD_X, r.y + EDITOR_PAD_Y, 0, 100)
+            assert st.visible && !st.should_quit
+            let page = st.catalog.notes.page
+            assert match card {
+                "notes-editor" => page is .Edit
+                "notes-editor-conflict" => page is .Conflict
+                "notes-editor-reload" => page is .ReloadReview
+                _ => page is .QuitReview
+            }
+            assert st.catalog.notes.editor is .Some(e) && e.doc.text() == "Draft\nUnsaved"
+            if page is .Edit | .Conflict { assert st.catalog.notes.editor is .Some(e) && e.selection.caret == 0 }
+        }
+    }
+}
+
+test "note list and preview use the cached excerpt, change dates and task marks, never the leaf name" {
+    let st = test_launcher(.Notes, true)
+    st.catalog.notes.book = demo_notes()
+    note_filter(mut st.catalog.notes, "")
+    let vs = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        render_notes(mut vs, st, 0.0, FrameOptions { mode: .Notes }, vt_full())
+    }
+    let shown = bytes_into_str(vs.text)
+    assert shown.contains("1 of 3 done") && shown.contains("Coffee beans") && shown.contains("checkmark")
+    assert shown.contains("Today") && shown.contains("Yesterday") && shown.contains("28 Dec")
+    assert !shown.contains(".md") && !shown.contains("- [")
+    assert ember_for_row(note_row(.Browse)) == ember_for_symbol("note.text")
+    assert ember_for_row(rit_row(.Command, "bookmark.fill", "cmd:bookmarks", "")) == ember_for_symbol("bookmark.fill")
+}
+
+test "the library labels the actual file day without putting it in the revision" {
+    provide { std.sys.Host, Arena, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-note-day")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/Users/demo", tmp)
+        assert commit_note(home, quick_note("", ""), .Save("Shopping")) is .Saved
+        let loaded = load_notes(home)
+        assert loaded.items.len() == 1 && !loaded.failed
+        let date = loaded.dates.get(loaded.items[0].file) ?? ""
+        assert date == "Today" || date == "Yesterday"
+        assert loaded.items[0].text == "Shopping"
+    }
+}

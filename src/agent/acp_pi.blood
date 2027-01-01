@@ -1,0 +1,263 @@
+/// Pi's own RPC mode (pi --mode rpc), translated into the same AcpPhase, AcpInput and AcpOutput as
+/// ACP, so the panel sees one interface. Docs: pi-coding-agent docs/rpc.md, rpc-commands.md,
+/// json.md, rpc-extension-ui.md and extensions.md (Pi 1.12.0).
+///
+/// Safety: Pi runs tools without asking. Keystack starts it with --no-extensions (-ne: no
+/// discovered, configured or built-in extension, so no other tool_call handler and no added tools)
+/// and -e with its own approval extension (ACP_PI_GUARD_TS). That extension reports
+/// "ready <nonce>" through setStatus at session_start; until then no prompt is sent, and without it
+/// the start times out and fails. Only local read-only calls skip the
+/// extension confirm, which becomes PermissionAsked. A handler error (extension_error) stops the
+/// session. Dialogs Keystack did not expect are refused.
+namespace switchblade
+
+pub const ACP_PI_GUARD_KEY: str = "keystack-guard"
+pub const ACP_PI_GUARD_NONCE_ENV: str = "KEYSTACK_GUARD_NONCE"
+
+/// The approval extension Keystack writes to its own folder and passes with -e.
+pub const ACP_PI_GUARD_TS: str = "// Keystack approval guard for Pi in RPC mode. Written by Keystack; do not edit.
+// Ask unless a read-only call has an existing target in the working tree.
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+function localRead({ toolName, input }: any, cwd: string) {
+  try {
+    if (!['read', 'grep', 'find', 'ls'].includes(toolName) || !isAbsolute(cwd)) return false;
+    const pattern = toolName === 'find' ? input.pattern : toolName === 'grep' ? input.glob : undefined;
+    // fd and rg don't follow links during traversal. Reject non-local glob syntax.
+    if (pattern !== undefined && (typeof pattern !== 'string' || pattern.includes('..') ||
+        pattern.includes('\\\\') || pattern.startsWith('/') || pattern.startsWith('~') || pattern.includes(':'))) return false;
+    let path = input.path;
+    if (path === undefined && toolName !== 'read') path = '.';
+    if (!path || typeof path !== 'string') return false;
+    // Pi resolves the supplied spelling first. Ask on lookup failure rather than
+    // guessing which alternate Unicode spelling Pi might try next.
+    if (path.startsWith('file://')) path = fileURLToPath(path);
+    else if (path === '~') path = homedir();
+    else if (path.startsWith('~/') || (sep === '\\\\' && path.startsWith('~\\\\'))) path = join(homedir(), path.slice(2));
+    else if (sep === '\\\\' && path.startsWith('/')) return false; // Pi also accepts MSYS drive paths
+    const rel = relative(realpathSync.native(cwd), realpathSync.native(resolve(cwd, path)));
+    return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep);
+  } catch { return false; }
+}
+export default function (pi: any) {
+  const nonce = process.env.KEYSTACK_GUARD_NONCE ?? \"\";
+  pi.on(\"session_start\", async (_event: any, ctx: any) => {
+    ctx.ui.setStatus(\"keystack-guard\", \"ready \" + nonce);
+  });
+  pi.on(\"tool_call\", async (event: any, ctx: any) => {
+    try {
+      if (localRead(event, ctx.cwd)) return undefined;
+      let detail = \"\";
+      try { detail = JSON.stringify(event.input ?? {}).slice(0, 4000); } catch { detail = \"\"; }
+      const ok = await ctx.ui.confirm(\"keystack-guard \" + event.toolName + \" \" + event.toolCallId, detail);
+      if (ok === true) return undefined;
+      return { block: true, reason: \"Refused in Keystack\" };
+    } catch {
+      return { block: true, reason: \"Keystack could not ask, so the tool was refused\" };
+    }
+  });
+}
+"
+
+/// Launch arguments for pi itself; guard_path is where Keystack wrote ACP_PI_GUARD_TS.
+pub fn acp_pi_args(guard_path: str) -> Vec<str> {
+    ["--mode", "rpc", "--no-extensions", "-e", guard_path.clone()]
+}
+
+/// One string field as a JSON object body fragment.
+pub fn acp_pi_field(key: str, value: str) -> str {
+    let k = std.json.encode<str>(key)
+    let v = std.json.encode<str>(value)
+    "$k:$v"
+}
+
+priv fn acp_pi_request(mut c: AcpConn, mut out: Vec<AcpOutput>, kind: AcpPendingKind, command: str, fields: str) {
+    let id = c.next_id
+    c.next_id += 1
+    c.pending.push(AcpPending { id, kind })
+    let rest = if fields.len() > 0 { ",$fields" } else { "" }
+    let cmd = std.json.encode<str>(command)
+    out.push(AcpOutput.Send { line: "{\"id\":\"$id\",\"type\":$cmd$rest}" })
+}
+
+/// Answer to an extension confirm: "allow" confirms, any other option refuses, "" cancels.
+pub fn acp_pi_answer_line(ask: AcpPermAsk, option_id: str) -> str {
+    let id = std.json.encode<str>(ask.ask_id)
+    if option_id.len() == 0 { return "{\"type\":\"extension_ui_response\",\"id\":$id,\"cancelled\":true}" }
+    let yes = if option_id == "allow" { "true" } else { "false" }
+    "{\"type\":\"extension_ui_response\",\"id\":$id,\"confirmed\":$yes}"
+}
+
+priv fn acp_pi_set_config(mut c: AcpConn, mut out: Vec<AcpOutput>, config_id: str, value: str) {
+    if config_id == "model" {
+        // value is "provider/modelId".
+        match std.text.find_sub_in(value, 0, value.len(), "/") {
+            .Some(at) => {
+                let fields = acp_pi_field("provider", value[0..at])
+                fields.push(",")
+                fields.push(acp_pi_field("modelId", value[at + 1..value.len()]))
+                acp_pi_request(mut c, mut out, AcpPendingKind.SetConfig, "set_model", fields)
+            }
+            .None => out.push(AcpOutput.Notice { text: "Pi needs a model as provider/model." })
+        }
+    } else if config_id == "thinking" {
+        acp_pi_request(mut c, mut out, AcpPendingKind.SetConfig, "set_thinking_level", acp_pi_field("level", value))
+    } else {
+        out.push(AcpOutput.Notice { text: "Pi has no option named $config_id." })
+    }
+}
+
+/// True for errors that mean Pi has no usable sign-in or model.
+pub fn acp_pi_is_sign_in_error(msg: str) -> bool {
+    let low = std.text.lower(msg)
+    for needle in ["api key", "no model", "login", "not authenticated", "unauthorized", "authentication"] {
+        if std.text.find_sub_in(low, 0, low.len(), needle) is .Some { return true }
+    }
+    false
+}
+
+priv fn acp_pi_tool_kind(tool: str) -> str {
+    if tool == "bash" { "execute" } else if tool == "edit" || tool == "write" { "edit" } else if tool == "read" || tool == "ls" { "read" } else if tool == "grep" || tool == "find" { "search" } else { "other" }
+}
+
+priv fn acp_pi_turn_end(mut c: AcpConn, mut out: Vec<AcpOutput>, reason: str) {
+    if !acp_phase_is_turn(c.phase) { return () }
+    acp_refuse_all(mut c, mut out, c.phase == AcpPhase.Cancelling)
+    acp_set_phase(mut c, AcpPhase.Ready)
+    out.push(AcpOutput.TurnEnded { stop_reason: reason.clone() })
+}
+
+priv fn acp_pi_on_line(mut c: AcpConn, mut out: Vec<AcpOutput>, text: str, now_ns: u64) {
+    let v = (try std.json.decode<std.json.Value>(text)).ok() ?? std.json.Value.Null
+    let kind = acp_get_str(v, "type")
+    if kind.len() == 0 {
+        out.push(AcpOutput.ProtocolError)
+        return ()
+    }
+    if kind == "extension_ui_request" { return acp_pi_on_ui(mut c, mut out, v, now_ns) }
+    if kind == "extension_error" {
+        let ev = acp_get_str(v, "event")
+        let err = acp_get_str(v, "error")
+        return acp_fail(mut c, mut out, "Keystack's approval extension failed in Pi ($ev: $err), so the session was stopped.")
+    }
+    if kind == "response" { return acp_pi_on_response(mut c, mut out, v) }
+    if kind == "message_update" {
+        let e = acp_get(v, "assistantMessageEvent")
+        let et = acp_get_str(e, "type")
+        if et == "text_delta" { out.push(AcpOutput.Text { kind: "agent", text: acp_get_str(e, "delta") }) }
+        if et == "thinking_delta" { out.push(AcpOutput.Text { kind: "thought", text: acp_get_str(e, "delta") }) }
+        return ()
+    }
+    if kind == "message_end" {
+        let m = acp_get(v, "message")
+        if acp_get_str(m, "stopReason") == "error" {
+            let err = acp_get_str(m, "errorMessage")
+            if acp_pi_is_sign_in_error(err) { out.push(AcpOutput.SignInNeeded) }
+            out.push(AcpOutput.Notice { text: "Pi reported an error: $err" })
+        }
+        return ()
+    }
+    if kind == "tool_execution_start" || kind == "tool_execution_end" {
+        acp_retire_changed_ask(mut c, mut out, acp_get_str(v, "toolCallId"))
+        let tool = acp_get_str(v, "toolName")
+        let failed = acp_get(v, "isError") is std.json.Value.Bool { value: true }
+        let status = if kind == "tool_execution_start" { "in_progress" } else if failed { "failed" } else { "completed" }
+        out.push(AcpOutput.Tool { tool_call_id: acp_get_str(v, "toolCallId"), title: tool.clone(), tool_kind: acp_pi_tool_kind(tool), status })
+        return ()
+    }
+    if kind == "agent_settled" {
+        let aborted = acp_get(v, "aborted") is std.json.Value.Bool { value: true }
+        let reason = if aborted || c.phase == AcpPhase.Cancelling { "cancelled" } else { "end_turn" }
+        return acp_pi_turn_end(mut c, mut out, reason)
+    }
+    // agent_start, turn_*, queue_update, compaction_*, auto_retry_* and unknown records.
+    out.push(AcpOutput.Update { kind, update: v.clone() })
+}
+
+priv fn acp_pi_on_ui(mut c: AcpConn, mut out: Vec<AcpOutput>, v: std.json.Value, now_ns: u64) {
+    let method = acp_get_str(v, "method")
+    let rid = acp_get_str(v, "id")
+    if method == "setStatus" {
+        if acp_get_str(v, "statusKey") == ACP_PI_GUARD_KEY && c.phase == AcpPhase.Starting {
+            let nonce = c.guard_nonce.clone()
+            if nonce.len() > 0 && acp_get_str(v, "statusText") == "ready $nonce" {
+                acp_pi_open_session(mut c, mut out)
+            }
+        }
+        return ()
+    }
+    if method == "notify" {
+        out.push(AcpOutput.Notice { text: acp_get_str(v, "message") })
+        return ()
+    }
+    if method != "confirm" && method != "select" && method != "input" && method != "editor" { return () }
+    let ask = AcpPermAsk { ask_id: rid.clone(), rpc_id: jsonrpc.Id.str(rid.clone()), tool_call_id: "", title: "", tool_kind: "other", options: [], asked_ns: now_ns }
+    let title = acp_get_str(v, "title")
+    let parts = std.text.split(title, " ")
+    let ours = method == "confirm" && parts.len() >= 3 && parts[0] == ACP_PI_GUARD_KEY
+    if !ours || !acp_phase_is_turn(c.phase) || c.phase == AcpPhase.Cancelling {
+        // Not our approval question, or no turn to approve for: refuse without asking.
+        let answer = if method == "confirm" { "reject" } else { "" }
+        out.push(AcpOutput.Send { line: acp_pi_answer_line(ask, answer) })
+        return ()
+    }
+    let tool = parts[1].clone()
+    ask.tool_call_id = parts[2].clone()
+    ask.tool_kind = acp_pi_tool_kind(tool)
+    let detail = acp_get_str(v, "message")
+    ask.title = if detail.len() > 0 { "$tool: $detail" } else { "" }
+    ask.options = [AcpPermOption { id: "allow", name: "Allow", kind: "allow_once" }, AcpPermOption { id: "reject", name: "Reject", kind: "reject_once" }]
+    acp_present_ask(mut c, mut out, ask)
+}
+
+priv fn acp_pi_open_session(mut c: AcpConn, mut out: Vec<AcpOutput>) {
+    let path = match c.open {
+        AcpOpen.New => ""
+        AcpOpen.Load { session_id } => session_id.clone()
+        AcpOpen.Resume { session_id } => session_id.clone()
+    }
+    if path.len() > 0 {
+        acp_pi_request(mut c, mut out, AcpPendingKind.SessionLoad, "switch_session", acp_pi_field("sessionPath", path))
+    } else {
+        acp_pi_request(mut c, mut out, AcpPendingKind.SessionNew, "get_state", "")
+    }
+}
+
+priv fn acp_pi_on_response(mut c: AcpConn, mut out: Vec<AcpOutput>, v: std.json.Value) {
+    let id = parse_u64(acp_get_str(v, "id")) ?? return ()
+    let kind = acp_take_pending(mut c, id) ?? return ()
+    let ok = acp_get(v, "success") is std.json.Value.Bool { value: true }
+    let err = acp_get_str(v, "error")
+    let data = acp_get(v, "data")
+    match kind {
+        AcpPendingKind.SessionNew | AcpPendingKind.SessionLoad => {
+            if !ok {
+                if acp_pi_is_sign_in_error(err) { out.push(AcpOutput.SignInNeeded) }
+                return acp_fail(mut c, mut out, "Pi could not open the session: $err")
+            }
+            if kind == AcpPendingKind.SessionLoad {
+                // switch_session answers without the id; ask for it.
+                return acp_pi_request(mut c, mut out, AcpPendingKind.SessionNew, "get_state", "")
+            }
+            c.session_id = acp_get_str(data, "sessionId")
+            acp_set_phase(mut c, AcpPhase.Ready)
+            out.push(AcpOutput.Ready { session_id: c.session_id.clone(), can_load: true, can_resume: true, modes: std.json.Value.Null, config: data.clone() })
+        }
+        AcpPendingKind.Prompt => {
+            if !ok {
+                if acp_pi_is_sign_in_error(err) { out.push(AcpOutput.SignInNeeded) }
+                out.push(AcpOutput.Notice { text: "Pi refused the message: $err" })
+                return acp_pi_turn_end(mut c, mut out, "error")
+            }
+            // "handled": an extension command consumed it and no run starts.
+            if acp_get_str(data, "disposition") == "handled" { acp_pi_turn_end(mut c, mut out, "end_turn") }
+        }
+        AcpPendingKind.SetConfig => {
+            if ok { out.push(AcpOutput.Update { kind: "config_applied", update: data.clone() }) } else { out.push(AcpOutput.Notice { text: "Pi refused the option: $err" }) }
+        }
+        _ => ()
+    }
+}

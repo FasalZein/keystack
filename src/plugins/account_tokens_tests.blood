@@ -1,0 +1,67 @@
+namespace switchblade
+
+test "the code goes to the tokens address with the verifier, public only and without redirects" {
+    let call = account_code_call(acct_spec(), "the-code", "http://127.0.0.1:50000/back", "the-verifier")
+    assert call.http.method == "POST" && call.http.url == "https://auth.example.test/token"
+    assert (call.http.flags & HTTP_PUBLIC_ONLY) != 0 && (call.http.flags & HTTP_NO_REDIRECT) != 0
+    assert call.body == "grant_type=authorization_code&code=the-code&redirect_uri=http%3A%2F%2F127.0.0.1%3A50000%2Fback&code_verifier=the-verifier&client_id=demo-client"
+    let basic = acct_spec()
+    basic.client_secret = "s3cret"
+    basic.basic = true
+    let r = account_refresh_call(basic, "old-refresh")
+    assert r.body == "grant_type=refresh_token&refresh_token=old-refresh" && !r.body.contains("s3cret")
+    // base64("demo-client:s3cret")
+    assert r.http.headers.any(|h: HttpHeader| -> bool { h.name == "Authorization" && h.value == "Basic ZGVtby1jbGllbnQ6czNjcmV0" })
+    let inbody = acct_spec()
+    inbody.client_secret = "s3cret"
+    assert account_refresh_call(inbody, "r").body.ends_with("&client_id=demo-client&client_secret=s3cret")
+}
+
+test "a token reply is read and a refusal never repeats the reply" {
+    let got = (account_token_reply(200, "{\"access_token\":\"access-0001\",\"token_type\":\"Bearer\",\"refresh_token\":\"refresh-0001\",\"expires_in\":120}")).ok() ?? { assert false; return }
+    assert got.access == "access-0001" && got.refresh == "refresh-0001" && got.life_ms == 120_000
+    let plain = (account_token_reply(200, "{\"access_token\":\"access-0002\"}")).ok() ?? { assert false; return }
+    assert plain.refresh.is_empty() && plain.life_ms == 0
+    for bad in [account_token_reply(400, "{\"error\":\"invalid_grant\",\"access_token\":\"leaked-token-1\"}"), account_token_reply(200, "not json leaked-token-1"), account_token_reply(200, "{\"access_token\":\"short\"}")] {
+        assert bad is .Err(why) && !why.contains("leaked") && !why.contains("short")
+    }
+}
+
+test "tokens are saved before the sign-in counts, renew once for two callers, and sign out deletes them" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-acct")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let sites: Vec<str> = ["auth.example.test"]
+            let place = AccountPlace { home: home.clone(), slug: "demo", command: "open", name: "login", manifest: PluginPackage { manifest: "demo" } }
+            let spec = account_secret_spec("open", "login", sites)
+            let t = AccountTokens { signed_in: false, access_ends: 0, renewing: false }
+            // A crash (a save that cannot happen) leaves it signed out and stores nothing.
+            assert account_save_tokens(AccountPlace { home: "", slug: "demo", command: "open", name: "login", manifest: PluginPackage { manifest: "demo" } }, sites, AccountGot { access: "access-0001", refresh: "refresh-0001", life_ms: 60_000 }, true, mut t, 1000, 0) is .Refused
+            assert !t.signed_in && t.access_ends == 0
+            assert account_save_tokens(place, sites, AccountGot { access: "access-0001", refresh: "refresh-0001", life_ms: 120_000 }, true, mut t, 1000, 0) is .Written
+            assert t.signed_in && t.access_ends == 121_000
+            let kv = plugin_load_kv(plugin_secrets_path(home, "demo"))
+            assert plugin.host.sited_value(spec, kv) == .Some("access-0001") && account_kept_refresh(kv, "open", "login") == "refresh-0001"
+            // Two requests near the end: one renews, the other waits.
+            assert account_before_request(mut t, 100_000) is .Go
+            assert account_before_request(mut t, 100_000) is .Wait
+            // The renewal's save fails: the old end stays and it is no longer renewing.
+            assert account_save_tokens(AccountPlace { home: "", slug: "demo", command: "open", name: "login", manifest: PluginPackage { manifest: "demo" } }, sites, AccountGot { access: "access-0002", refresh: "", life_ms: 120_000 }, false, mut t, 100_000, 0) is .Refused
+            assert t.signed_in && t.access_ends == 121_000 && !t.renewing
+            assert account_before_request(mut t, 100_000) is .Go
+            assert account_save_tokens(place, sites, AccountGot { access: "access-0002", refresh: "", life_ms: 120_000 }, false, mut t, 100_000, 0) is .Written
+            assert t.access_ends == 220_000 && !t.renewing
+            let kv2 = plugin_load_kv(plugin_secrets_path(home, "demo"))
+            // A reply without a refresh token keeps the old one.
+            assert plugin.host.sited_value(spec, kv2) == .Some("access-0002") && account_kept_refresh(kv2, "open", "login") == "refresh-0001"
+            assert account_sign_out(place, mut t) is .Written
+            assert !t.signed_in && account_before_request(mut t, 0) is .SignedOut
+            let kv3 = plugin_load_kv(plugin_secrets_path(home, "demo"))
+            assert plugin.host.sited_value(spec, kv3) is .None && account_kept_refresh(kv3, "open", "login").is_empty()
+            assert kv3.scan("setting/", "", 100).is_empty()
+            assert account_sign_out_note("auth.example.test").contains("may still list")
+        }
+    }
+}

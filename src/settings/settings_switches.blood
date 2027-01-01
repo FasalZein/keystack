@@ -1,0 +1,76 @@
+/// System answers, never desired values. Windows and Linux can acknowledge tray work
+/// later on a worker thread; do not persist a new choice until it took effect.
+namespace switchblade
+
+@derive(Copy, Eq)
+pub enum IconAnswer { Unavailable, Off, On, Waiting }
+
+@derive(Copy, Eq)
+pub enum IconState {
+    Observed(IconAnswer)
+    Checking { until: u64 }
+    Changing { want: bool, until: u64 }
+}
+
+/// How long a request to show or hide the icon may go unconfirmed.
+priv const ICON_SWITCH_WAIT_NS: u64 = 3_000_000_000
+
+priv fn icon_answer(s: IconState) -> IconAnswer {
+    match s { .Observed(a) => a, .Checking { .. } | .Changing { .. } => .Waiting }
+}
+
+priv fn settings_login_read(mut st: LauncherState, status: LoginItemStatus) {
+    st.panel.settings.login = status
+    if status != .Unsupported { st.panel.login_item_enabled = status == .On }
+}
+
+/// Reading an existing startup request must not acquire a new preference, nor poll forever.
+priv fn settings_icon_observe(mut st: LauncherState, answer: IconAnswer, now: u64) {
+    if st.panel.settings.icon is .Changing { .. } { return }
+    if answer != .Waiting { st.panel.settings.icon = .Observed(answer); return }
+    if st.panel.settings.icon is .Checking { until } {
+        if now >= until { st.panel.settings.icon = .Observed(.Unavailable) }
+    } else { st.panel.settings.icon = .Checking { until: now + ICON_SWITCH_WAIT_NS } }
+}
+
+priv fn settings_switches_read(mut st: LauncherState, host: HostHandle, now: u64) needs { System } {
+    if !st.is_live() { return }
+    settings_login_read(mut st, if st.platform.is_linux() { .Unsupported } else { System.login_item_status() })
+    settings_icon_observe(mut st, System.menu_bar_status(host), now)
+}
+
+priv fn settings_icon_answer(mut st: LauncherState, host: HostHandle, answer: IconAnswer, now: u64) needs { AppServices, std.sys.Clock } {
+    let .Changing { want, until } = st.panel.settings.icon else { return }
+    if answer == .Waiting && now < until { return }
+    st.dirty = true
+    let actual = if answer == .Waiting { IconAnswer.Unavailable } else { answer }
+    st.panel.settings.icon = .Observed(actual)
+    let name = if st.platform.is_macos() { "Menu bar icon" } else { "Tray icon" }
+    if actual == .Unavailable || (actual == .On) != want {
+        if st.is_live() { host_set_menu_bar_visible(host, !want) }
+        app_set_toast(mut st, if actual == .Unavailable { "$name unavailable. The system didn’t confirm the change." } else { "$name unchanged. The system refused the change." }, now)
+        return
+    }
+    st.overrides.show_menu_bar_icon = want
+    st.overrides.show_menu_bar_icon_set = true
+    app_sync_menu_bar_meeting(mut st, host, now_epoch_s())
+    if want { app_prefetch_live_widgets(mut st, host) }
+    let shown = if st.platform.is_linux() && !st.is_live() { "Tray icon enabled when available" } else { "$name shown" }
+    app_save_overrides_toast(mut st, if want { shown } else { "$name hidden" }, now)
+}
+
+priv fn app_toggle_menu_bar_icon(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.panel.settings.icon is .Changing { .. } { return }
+    let before = if st.is_live() { System.menu_bar_status(host) } else if st.overrides.show_menu_bar_icon { IconAnswer.On } else { IconAnswer.Off }
+    if before is .Waiting | .Unavailable {
+        settings_icon_observe(mut st, before, now_ns)
+        app_set_toast(mut st, if before == .Waiting { "Waiting for the tray" } else { "The system can’t report the icon status." }, now_ns)
+        return
+    }
+    let want = before == .Off
+    st.panel.settings.icon = .Changing { want, until: now_ns + ICON_SWITCH_WAIT_NS }
+    st.dirty = true
+    host_set_menu_bar_visible(host, want)
+    let answer = if st.is_live() { System.menu_bar_status(host) } else if want { IconAnswer.On } else { IconAnswer.Off }
+    settings_icon_answer(mut st, host, answer, now_ns)
+}

@@ -1,0 +1,340 @@
+/// A-6–A-9: the two launcher tools use one search field, footer, selection and
+/// modal. All rows, including those opened from Actions, read the same order.
+namespace switchblade
+
+priv const PROC_DETAIL_X: f32 = PROC_SPLIT + ROOT_SPINE_X
+priv const PROC_DETAIL_W: f32 = PANEL_W - PROC_DETAIL_X - ROOT_SPINE_X
+
+priv fn proc_choice_labels(t: InterfaceTexts, page: ProcPage) -> Vec<str> {
+    let labels: Vec<str> = if page == .Ports { ["Sort: Port", "Sort: Name", "Sort: Process"] } else { ["All processes", "Mine", "With ports"] }
+    [text_for(t, l) for l in labels]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_filter_rect() -> ui.Rect {
+    control_choice_rect(.Segments, PANEL_W - ROOT_SPINE_X - 148.0 - ROOT_GAP, ROOT_HEADER_H * 0.5, 264.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_choice_rect(p: ProcPanel) -> ui.Rect {
+    let w: f32 = if p.page == .Ports || p.choice.preview is .Some { 148.0 } else { 128.0 }
+    control_choice_rect(.Dropdown, PANEL_W - ROOT_SPINE_X, ROOT_HEADER_H * 0.5, w)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_hidden_rect(p: ProcPanel) -> ui.Rect {
+    let lv = proc_panel_viewport(p)
+    let y = std.num.min(lv.top + lv.h, lv.top + lv.count.to_f32() * lv.row_h + 6.0)
+    ui.Rect.new(ROOT_ICON_X, y, PROC_SPLIT - ROOT_ICON_X * 2.0, 32.0)
+}
+
+priv fn proc_hidden_text(t: InterfaceTexts, p: ProcPanel) -> str {
+    if p.show_system { text_for(t, "Hide system ports") } else { texts_count(t, "1 system port hidden", "$$n system ports hidden", p.hidden) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_row_rect(lv: ListViewport, ports: bool, sy: f32, index: u64) -> ui.Rect {
+    let w = (if ports { PROC_SPLIT } else { PANEL_W }) - ROW_PILL_X * 2.0
+    ui.Rect.new(ROW_PILL_X, lv.row_y(sy, index), w, lv.row_h)
+}
+
+priv fn proc_icon(mut vs: LauncherViewState, r: ui.Rect, clip: ui.Rect, name: str, layer: u32) {
+    if ember_draw(mut vs, name, r, clip, layer) { return }
+    view_emit_icon(mut vs, r, clip, ember_fallback(name), ICON_SF_SYMBOL, 1, r.h - 2.0, IconTint.Role { ink: .Quiet, state: .Rest })
+}
+
+priv fn proc_started(f: ProcFacts, offset: i64, now_s: i64, fmt: LocaleFormat) -> str {
+    let stamp = f.start_us ?? return "Unknown"
+    let date = (stamp / 1_000_000 + offset) / 86_400
+    let day = if date == (now_s + offset) / 86_400 { "Today" } else { dt_short_date_in(date, fmt) }
+    let time = proc_start_clock(stamp, offset)
+    "$day $time · ${proc_age(stamp, now_s)}"
+}
+
+priv fn proc_age(stamp: i64, now_s: i64) -> str {
+    let mins = std.num.max(0, now_s - stamp / 1_000_000) / 60
+    if mins < 1 { "<1 min" } else if mins < 60 { "$mins min" } else if mins < 1440 { "${mins / 60} h ${mins % 60} min" } else { "${mins / 1440} d" }
+}
+
+priv fn proc_meta(mut vs: LauncherViewState, clip: ui.Rect, r: ui.Rect, label: str, value: str) needs { TextMeasure } {
+    let line = control_line(r)
+    let (lhs, rhs) = line.split_left(104.0, 10.0)
+    let weight: u8 = if label == "Program" && value != "—" { ui.FACE_MONO } else { WEIGHT_TABULAR }
+    let size = if weight == ui.FACE_MONO { TYPE_BODY } else { TYPE_LABEL }
+    let text = if value.len() > 0 { view_fit_text(value, rhs.w, size, weight.to_u64()) } else { "—" }
+    if (label == "Project" || label == "Program") && text != value {
+        let tail = proc_base_name(value)
+        let suffix = "…/$tail"
+        let available = rhs.w - view_text_w(suffix, size, weight.to_u64()) - 2.0
+        let cut = lc_fit_cut(value, std.num.max(0.0, available), size, weight.to_u64())
+        text = if available > 0.0 { "${value[0..cut]}$suffix" } else { view_fit_text(suffix, rhs.w, size, weight.to_u64()) }
+    }
+    view_text(mut vs, lhs, clip, label, size: TYPE_BODY, ink: .Faint)
+    if (label == "Process" || label == "Owner" || label == "Ports" || label == "Also listens") && text != value {
+        proc_two_lines(mut vs, rhs, clip, value, .Text)
+    } else { view_text(mut vs, rhs, clip, text, size: size, weight: weight) }
+    view_rule(mut vs, r.offset(0.0, r.h - RULE_W).with_h(RULE_W), clip, vs.th.ember(.Hairline, vs.more_contrast))
+}
+
+/// Long names use two compact lines inside the same fact slot, so Stop's
+/// explanation stays visible even when the process and owner both wrap.
+priv fn proc_two_lines(mut vs: LauncherViewState, line: ui.Rect, clip: ui.Rect, text: str, ink: Ink) needs { TextMeasure } {
+    let cut = lc_fit_cut(text, line.w, TYPE_BODY, 0)
+    let first = text[0..cut].clone()
+    let rest = text[cut..text.len()].clone()
+    view_text(mut vs, line.offset(0.0, -7.0), clip, first, size: TYPE_BODY, ink: ink)
+    view_text(mut vs, line.offset(0.0, 7.0), clip, view_fit_text(rest, line.w, TYPE_BODY, 0), size: TYPE_BODY, ink: ink)
+}
+
+priv fn proc_detail(mut vs: LauncherViewState, st: LauncherState, t: ProcTarget, clip: ui.Rect, now: i64) needs { TextMeasure } {
+    let p = st.live.inspector
+    let port = t.port
+    let name = if p.page == .Activity && p.editing == 0 { "PID ${p.scan.procs[t.source].pid}" } else { p.names.get_cloned(port) ?? "" }
+    let editing = p.editing > 0
+    let title = ui.Rect.new(PROC_DETAIL_X, ROOT_HEADER_H + 14.0, PROC_DETAIL_W, EMBER_FIELD_H)
+    let heading = view_fit_text(proc_detail_title(p, t), PROC_DETAIL_W - 120.0, EMBER_PAGE_TITLE, 2)
+    let width = view_text_w(heading, EMBER_PAGE_TITLE, 2).ceil() + 1.0
+    let (num, rest) = title.split_left(width, 10.0)
+    view_text(mut vs, num, clip, heading, size: EMBER_PAGE_TITLE, weight: 2, ink: .Title)
+    if editing {
+        view_control_field(mut vs, rest, clip, p.field, "Port name", FieldStyle { state: .Focus, invalid: p.save_error.len() > 0 })
+    } else if view_text_w(name, TYPE_LABEL, 0) > rest.w {
+        proc_two_lines(mut vs, control_line(rest), clip, name, .Quiet)
+    } else if name.len() > 0 {
+        view_text(mut vs, control_line(rest), clip, view_fit_text(name, rest.w, TYPE_LABEL, 0), size: TYPE_LABEL, ink: .Quiet)
+    }
+    let values = proc_values(st, t, now)
+    for i in 0..values.len() {
+        let r = proc_fact_rect(title, editing, values.len(), i)
+        if i == 0 { view_rule(mut vs, r.with_h(RULE_W), clip, vs.th.ember(.Hairline, vs.more_contrast)) }
+        proc_meta(mut vs, clip, r, proc_fact_label(i, p), values[i])
+    }
+    if editing {
+        let hint = proc_name_hint(p)
+        let line = rest.offset(0.0, rest.h + FORM_NOTE_GAP).with_h(FORM_NOTE_H).inset_xy(FORM_FIELD_PAD, 0.0)
+        view_text(mut vs, line, clip, hint, size: TYPE_BODY, ink: if p.save_error.is_empty() { Ink.Quiet } else { Ink.Danger })
+    }
+}
+
+priv fn proc_ports_draw(mut vs: LauncherViewState, st: LauncherState, sy: f32, full: ui.Rect, now: i64) needs { TextMeasure } {
+    let p = st.live.inspector
+    let lv = proc_panel_viewport(p)
+    let divider = ui.Rect.new(PROC_SPLIT - RULE_W, ROOT_HEADER_H, RULE_W, ROOT_FOOTER_TOP - ROOT_HEADER_H)
+    view_rule(mut vs, divider, full, vs.th.ember(.Hairline, vs.more_contrast))
+    let section = if p.page == .Ports { "Listening" } else { "Processes" }
+    view_text(mut vs, ui.Rect.new(ROOT_ICON_X, ROOT_LIST_TOP + 6.0, 224.0, 20.0), full, "$section · ${format_u64_commas(lv.count)}", size: TYPE_CHIP, weight: 2, ink: .Faint)
+    let clip = lv.clip(sy, 0.0, PROC_SPLIT)
+    for i in lv.first_row(sy)..lv.end_row(sy) {
+        let row = proc_row_rect(lv, true, sy, i)
+        if i == st.selected { view_emit_selection_surface(mut vs, st.panel.glass, row, RADIUS_INNER, clip) }
+        else if view_hovered(vs, row) { view_emit_hover_surface(mut vs, row, RADIUS_INNER, clip) }
+        let cells = p.table.rows[p.table.order[i]].cells
+        if p.page == .Activity {
+            let f = p.scan.procs[p.targets[p.table.order[i]].source]
+            proc_activity_icon(mut vs, f, st.demo, ui.Rect.new(ROOT_ICON_X, row.y + 8.0, 24.0, 24.0), clip)
+            let line = ui.Rect.new(ROW_TEXT_X, row.y + 10.0, row.right() - PAD_INNER - ROW_TEXT_X, 20.0)
+            let (label, pid) = line.split_left(line.w - 80.0 - ROOT_GAP, ROOT_GAP)
+            let fit = if st.overlay.screen is .Shown { body: .Rows, .. } {
+                view_fit_text(screen_activity_title(st.overlay.screen, f), label.w, TYPE_ROW, 1)
+            } else { view_fit_text(f.name, label.w, TYPE_ROW, 1) }
+            view_text(mut vs, label, clip, fit, size: TYPE_ROW, weight: 1, ink: .Title)
+            view_text(mut vs, pid, clip, cells[4].label, size: TYPE_BODY, weight: WEIGHT_TABULAR, align: 2, ink: .Quiet)
+            continue
+        }
+        let number = cells[0].label
+        let text = cells[1].label
+        let icon = ui.Rect.new(ROOT_ICON_X, row.y + 8.0, 24.0, 24.0)
+        let f = p.scan.procs[p.targets[p.table.order[i]].source]
+        proc_icon(mut vs, icon, clip, if proc_is_database(f) { "ember.database" } else { "ember.ports" }, LAYER_BASE)
+        let x = icon.right() + ROOT_GAP
+        let line = ui.Rect.new(x, row.y + 10.0, row.right() - 10.0 - x, 20.0)
+        let digits = view_text_w("00000", TYPE_ROW, WEIGHT_TABULAR_MEDIUM.to_u64()).ceil()
+        let (num, rest) = line.split_left(digits, INSET_OUTER)
+        let state_w = view_text_w(proc_connection_state(f), TYPE_CHIP, 0).ceil() + 1.0
+        let (label, status) = rest.split_left(rest.w - state_w - INSET_OUTER, INSET_OUTER)
+        view_text(mut vs, status, clip, proc_connection_state(f), size: TYPE_CHIP, align: 2, ink: if i == st.selected { Ink.Quiet } else { Ink.Faint })
+        view_text(mut vs, num, clip, number, size: TYPE_ROW, weight: WEIGHT_TABULAR_MEDIUM, align: 2, ink: .Title)
+        let fit = if st.overlay.screen is .Shown { body: .Rows, .. } {
+            let key = screen_process_key(f.pid, f.start_us, p.targets[p.table.order[i]].port)
+            view_fit_text(screen_title(st.overlay.screen, "ports.screen", key, text), label.w, TYPE_LABEL, 0)
+        } else { view_fit_text(text, label.w, TYPE_LABEL, 0) }
+        view_text(mut vs, label, clip, fit, size: TYPE_LABEL, ink: .Quiet)
+    }
+    if p.hidden > 0 || p.show_system {
+        let note = proc_hidden_rect(p)
+        let x = view_emit_root_keys(mut vs, note.right(), note.y + 6.0, "⌘⇧H", full, LAYER_BASE)
+        let label = control_line(note).with_w(x - note.x - 4.0)
+        view_text(mut vs, label, full, proc_hidden_text(vs.texts, p), size: TYPE_BODY, ink: .Faint)
+    }
+    if proc_target(p, st.selected) is .Some(t) { proc_detail(mut vs, st, t, full, now) }
+    if lv.overflows() { view_emit_list_scrollbar(mut vs, lv, PROC_SPLIT - SCROLLBAR_X_INSET, sy, std.num.max(0.55, vs.sb_alpha), clip) }
+}
+
+/// Under the header line; the headings of the table start as far below the hint.
+priv const PROC_HINT_DROP: f32 = 4.0
+
+priv fn proc_table_header_rect(p: ProcPanel, index: u64) -> ui.Rect {
+    let bounds = proc_table_bounds()
+    let left = bounds.x
+    for c in 0..index { left += p.table.columns[c].width }
+    table_cell_rect(bounds.with_h(TABLE_HEAD_H), left, p.table.columns[index].width)
+}
+
+priv fn proc_is_database(f: ProcFacts) -> bool {
+    let prog = pg_prog(f)
+    for pair in PG_DATABASES { if prog == pair.0 { return true } }
+    false
+}
+
+priv fn proc_activity_icon(mut vs: LauncherViewState, f: ProcFacts, demo: bool, slot: ui.Rect, clip: ui.Rect) {
+    let path = f.exe ?? ""
+    let app = proc_app_bundle_path(path)
+    if proc_is_database(f) { proc_icon(mut vs, slot, clip, "ember.database", LAYER_BASE) }
+    else if (!demo || f.name == "Safari") && (app.len() > 0 || path.ends_with(".exe")) {
+        view_emit_icon(mut vs, slot, clip, if app.len() > 0 { app } else { path }, ICON_FILE_PATH, 0, 0.0, IconTint.Native)
+    } else {
+        let shell = pg_in(pg_prog(f), PG_RUNTIMES) || pg_in(pg_prog(f), ["bash", "zsh", "fish", "sh", "vite", "next-server"])
+        proc_icon(mut vs, slot, clip, if shell { "ember.terminal" } else { "ember.app" }, LAYER_BASE)
+    }
+}
+
+priv fn proc_scrollbar(mut vs: LauncherViewState, lv: ListViewport, x: f32, sy: f32, alpha: f32, clip: ui.Rect) {
+    view_scroll_ink(mut vs, lv.clip(sy, 0.0, PANEL_W), sy, lv.max_scroll())
+    if lv.overflows() { view_emit_overlay_scrollbar(mut vs, x, lv.top + 4.0, lv.h - 8.0, sy, lv.max_scroll(), lv.h / lv.content_h(), alpha, clip) }
+}
+
+priv fn proc_activity_draw(mut vs: LauncherViewState, st: LauncherState, sy: f32, full: ui.Rect) needs { TextMeasure } {
+    let p = st.live.inspector
+    let (cpu, memory) = proc_summary(st.live.sysmon)
+    let line = ui.Rect.new(ROOT_SPINE_X, LIST_TOP, PANEL_W - ROOT_SPINE_X * 2.0, 20.0)
+    // The sort hint stands over its column, in the place of the totals while it shows.
+    let hinted = p.table.focus is .Some && !st.overlay.actions.open && !proc_review_open(st)
+    if !hinted { for part in [("CPU", cpu), ("Memory", memory)] {
+        let (label, rest) = line.split_left(view_text_w(part.0, TYPE_BODY, 0).ceil() + 1.0, 6.0)
+        // Room for 100%, so the next word stands still while the number grows.
+        let widest = std.num.max(view_text_w(part.1, TYPE_BODY, WEIGHT_TABULAR.to_u64()), if part.0 == "CPU" { view_text_w("100%", TYPE_BODY, WEIGHT_TABULAR.to_u64()) } else { 0.0 })
+        let (value, next) = rest.split_left(widest.ceil() + 1.0, 18.0)
+        view_text(mut vs, label, full, part.0, size: TYPE_BODY, ink: .Quiet)
+        view_text(mut vs, value, full, part.1, size: TYPE_BODY, weight: WEIGHT_TABULAR, ink: .Title)
+        line = next
+    } }
+    let bounds = proc_table_bounds()
+    let t = p.table
+    for c in 0..t.columns.len() {
+        let cell = proc_table_header_rect(p, c)
+        if c == 3 { cell = cell.offset(14.0, 0.0).with_w(cell.w - 14.0) }
+        let focus = t.focus == Option.Some(c)
+        table_header(mut vs, cell.inset_xy(0.0, 2.0), full, t.columns[c].title, t.sort_state(c), focus, c != 3 && t.columns[c].numeric)
+    }
+    view_rule(mut vs, bounds.inset_xy(TABLE_PAD, 0.0).offset(0.0, TABLE_HEAD_H - RULE_W).with_h(RULE_W), full, vs.th.ember(.Hairline, vs.more_contrast))
+    let lv = proc_panel_viewport(p)
+    let clip = lv.clip(sy, 0.0, PANEL_W)
+    for i in lv.first_row(sy)..lv.end_row(sy) {
+        let row = proc_row_rect(lv, false, sy, i)
+        let selected = i == st.selected
+        if selected { view_emit_selection_surface(mut vs, st.panel.glass, row, RADIUS_HEADER, clip) }
+        else if view_hovered(vs, row) { view_emit_hover_surface(mut vs, row, RADIUS_HEADER, clip) }
+        let source = t.order[i]
+        let f = p.scan.procs[p.targets[source].source]
+        let icon = ui.Rect.new(ICON_CENTER_X - 8.0, row.y + (row.h - 16.0) * 0.5, 16.0, 16.0)
+        proc_activity_icon(mut vs, f, st.demo, icon, clip)
+        let left = bounds.x
+        for c in 0..t.columns.len() {
+            let cell = table_cell_rect(row, left, t.columns[c].width)
+            left += cell.w
+            let label = control_line(cell.inset_xy(TABLE_PAD, 0.0))
+            if c == 0 { let dx = ROW_TEXT_X - label.x; label = label.offset(dx, 0.0).with_w(label.w - dx) }
+            if c == 3 { label = label.offset(14.0, 0.0).with_w(label.w - 14.0) }
+            let weight: u8 = if c == 0 { 1 } else { WEIGHT_TABULAR }
+            let high = (c == 1 && (f.cpu_x10 ?? 0) >= 800) || (c == 2 && st.live.sysmon.mem_total > 0 && (f.rss_bytes ?? 0) >= st.live.sysmon.mem_total / 2)
+            let ink = if high { Ink.Warn } else if c == 0 || c == t.column { Ink.Title } else if selected { Ink.Quiet } else { Ink.Faint }
+            let fit = if c == 0 && st.overlay.screen is .Shown { body: .Rows, .. } {
+                view_fit_text(screen_activity_title(st.overlay.screen, f), label.w, TYPE_LABEL, weight.to_u64())
+            } else { view_fit_text(t.rows[source].cells[c].label, label.w, TYPE_LABEL, weight.to_u64()) }
+            view_text(mut vs, label, clip, fit, size: TYPE_LABEL, weight: weight, align: if c != 3 && t.columns[c].numeric { 2 } else { 0 }, ink: ink)
+        }
+    }
+    proc_scrollbar(mut vs, lv, PANEL_W - SCROLLBAR_X_INSET, sy, 1.0, full)
+    if hinted && t.focus is .Some(c) {
+        let title = if c == 1 || c == 4 { t.columns[c].title.clone() } else { std.text.lower(t.columns[c].title) }
+        let hint = "Sort by $title"
+        let keys = "⌘⌥${c + 1}"
+        let w = tooltip_width(hint, TYPE_BODY, mini_keycaps_w_for(keys, vs.linux_keys))
+        let over = proc_table_header_rect(p, c)
+        // Over the edge its column is read from: the start of words, the end of numbers.
+        let x = std.num.clamp(if c != 3 && t.columns[c].numeric { over.right() - w } else { over.x + if c == 3 { 14.0 } else { 0.0 } }, ROOT_SPINE_X - TABLE_PAD, PANEL_W - ROOT_SPINE_X - w)
+        let caps = mini_keycaps(keys, vs.linux_keys)
+        let tip = ui.Rect.new(x, ROOT_HEADER_H + PROC_HINT_DROP, w, TIP_H)
+        let at = tooltip_content(mut vs, tip, full, hint, TYPE_BODY, caps.w)
+        if at.w > 0.0 { let _ = view_draw_mini_keycaps(mut vs, at.right(), at.y + 1.0, caps, tip, LAYER_OV, true) }
+    }
+}
+
+priv fn proc_panel_footer(mut vs: LauncherViewState, st: LauncherState, full: ui.Rect) needs { TextMeasure } {
+    view_root_footer_bar(mut vs, full)
+    if proc_review_open(st) { return }
+    if st.live.inspector.fixture is .Some(index) { return proc_fixture_draw(mut vs, index, full) }
+    let p = st.live.inspector
+    let ports = p.page == .Ports
+    let hints: Vec<FooterHint> = []
+    if p.editing > 0 {
+        hints.push(FooterHint { label: "Save name", keys: [if vs.linux_keys { "Enter" } else { "↵" }], primary: true, main: true })
+        hints.push(FooterHint { label: "Cancel", keys: ["Esc"] })
+    } else {
+        if proc_target(p, st.selected) is .Some(t) {
+            if !ports && (t.group > 1 || t.closes) {
+                hints.push(FooterHint { label: if t.closes { "Hide processes" } else { "Show processes" }, keys: [if vs.linux_keys { "Enter" } else { "↵" }], primary: true })
+            } else if t.port > 0 && part_state(st.overrides.parts, .Ports) != .Off {
+                let label = if ports { "Open localhost:${t.port}" } else { "Show in Ports" }
+                hints.push(FooterHint { label, keys: [if vs.linux_keys { "Enter" } else { "↵" }], primary: true })
+            }
+            if ports && !vs.linux_keys && !row_actions_off(st) { hints.push(FooterHint { label: "Name", keys: ["⌘", "R"] }) }
+            if !ports && (!row_actions_off(st) || row_action_kept(st, .ProcessShowActivity)) { hints.push(FooterHint { label: if p.details { "Hide details" } else { "Details" }, keys: ["⌘", "I"], primary: t.port == 0 && t.group < 2 && !t.closes }) }
+            if !row_actions_off(st) && proc_stop_refusal(p.scan.procs[t.source], p.scan.me) is .None {
+                // Ending a process is no stop of an answer: this word stays ours in every language.
+                hints.push(FooterHint { label: "Stop", caption: "Stop", keys: ["⌘", if vs.linux_keys { "Backspace" } else { "⌫" }] })
+            }
+        }
+        hints.push(footer_actions_hint())
+    }
+    if st.overlay.toast.len() > 0 && view_text_w(st.overlay.toast, TYPE_LABEL, 0) > 200.0 { hints = [footer_actions_hint()] }
+    let left = view_emit_footer_hints(mut vs, hints, full)
+    let label = if p.names_error { "Can’t read port names" } else if ports { screen_footer(st.overlay.screen, "ports.screen", texts_page(vs, "Ports")) } else { screen_footer(st.overlay.screen, "activity.screen", texts_page(vs, "Activity")) }
+    let toast = st.overlay.toast
+    let has = toast.len() > 0
+    if !has { proc_icon(mut vs, FOOTER_TILE_RECT, full, if ports { "ember.ports" } else { "ember.activity" }, LAYER_OV) }
+    let x = if has { FOOTER_TEXT_X } else { FOOTER_TILE_LABEL_X }
+    let rect = ui.Rect.new(x, ROOT_CAP_Y, std.num.max(0.0, left - x - PAD_INNER - GAP_PART), 20.0)
+    let text = if has { toast } else { label }
+    let status = if p.read == .Requested { texts_page(vs, "Refreshing…") } else if vs.asks { p.updated.clone() } else { words_said(vs.texts, p.updated) }
+    if !has && !p.names_error && status.len() > 0 {
+        let w = view_text_w(label, TYPE_LABEL, 0).ceil() + ROOT_GAP
+        if w + view_text_w(status, TYPE_BODY, 0) <= rect.w {
+            view_text(mut vs, rect.offset(w, 0.0).with_w(rect.w - w), full, status, size: TYPE_BODY, ink: .Faint, align: RUN_OV)
+            rect = rect.with_w(w)
+        }
+    }
+    view_text(mut vs, rect, full, view_fit_text(text, rect.w, TYPE_LABEL, 0), size: TYPE_LABEL, ink: if has { Ink.Title } else { Ink.Quiet }, align: RUN_OV)
+}
+
+priv fn render_proc_panel(mut vs: LauncherViewState, st: LauncherState, sy: f32, opts: FrameOptions, clip: ui.Rect, now: i64) needs { TextMeasure } {
+    let p = st.live.inspector
+    let ports = p.page == .Ports
+    let placeholder = proc_filter_label(p.page)
+    let choice = proc_choice_rect(p)
+    let reserved = if ports { choice.right() - proc_filter_rect().x } else { choice.w }
+    let busy = p.filter_focus || p.choice_focus || p.editing > 0 || p.choice.preview is .Some || st.overlay.actions.open || p.table.focus is .Some || proc_review_open(st)
+    view_emit_mode_header(mut vs, st.query, st.input.query_w, placeholder, reserved, SearchInputOptions { sel_all: opts.query_sel_all, hide_caret: busy || (st.headless && st.query.len() == 0) }, clip)
+    if p.table.order.len() == 0 {
+        view_emit_empty_state(mut vs, proc_empty(st, false), clip)
+    } else if ports || p.details { proc_ports_draw(mut vs, st, sy, clip, if st.demo { PROC_DEMO_NOW } else { now }) }
+    else { proc_activity_draw(mut vs, st, sy, clip) }
+    if ports { view_control_choice(mut vs, proc_filter_rect(), clip, p.filter, [view_fit_text(text_for(vs.texts, l), proc_filter_rect().w / 3.0 - 12.0, TYPE_BODY, 1) for l in p.filter_labels], if p.filter_focus { .Focus } else { .Rest }) }
+    view_control_choice(mut vs, choice, clip, p.choice, proc_choice_labels(vs.texts, p.page), if p.choice_focus || p.choice.preview is .Some { .Focus } else { .Rest })
+    proc_panel_footer(mut vs, st, clip)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proc_filter_label(page: ProcPage) -> str {
+    if page == .Ports { "Filter ports" } else { "Filter processes" }
+}

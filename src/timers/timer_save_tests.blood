@@ -1,0 +1,108 @@
+/// Regression tests for surfacing failed timer and reminder saves (#1463).
+namespace switchblade
+
+
+test "a reminder reports when timers.tsv is unreadable and leaves the file untouched (#1463)" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let host = HostHandle { raw: 0 }
+            let bad: Vec<u8> = [0xff, 0xfe]
+            for broken in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_tm_save")?
+                defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+                let home = resolve_store_home("/Users/demo", tmp)
+                let path = host_data_path(home, "timers.tsv")
+                assert host_write_private_data(home, "timers.tsv", "")
+                if broken { std.sys.Fs.write(path, bad)? }
+
+                let vs = LauncherViewState.new()
+                let st = test_launcher(ViewMode.Timers, false)
+                st.visible = true
+                st.home = home.clone()
+                st.live.timers = timers_load_from_disk(home, now_epoch_s())
+                app_enter_mode(mut st, mut vs, host, ViewMode.Timers)
+                if broken {
+                    assert st.overlay.toast == TIMERS_UNREADABLE_TOAST
+                } else {
+                    assert st.overlay.toast == ""
+                }
+
+                app_set_query_plain(mut st, "remind me in 2h to call Ada")
+                app_refresh_results(mut st, mut vs, host)
+                rec_key(mut st, mut vs, host, 13, 36, 0, 100)
+
+                let again = timers_load_from_disk(home, now_epoch_s())
+                if broken {
+                    assert st.overlay.toast == TIMERS_UNREADABLE_TOAST
+                    assert !st.overlay.toast.contains("Reminder set")
+                    assert again.read_failed && again.items.len() == 0
+                    assert std.sys.Fs.read(path)? == bad
+                } else {
+                    assert st.overlay.toast.contains("Reminder set")
+                    assert again.items.len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "starting or modifying a timer reports a write failure instead of success (#1463)" {
+    provide { std.sys.Host, AppTest } {
+        provide { Store.Refusing } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = "/tmp/sb-timers-nowrite"
+            st.visible = true
+            let now_s: i64 = 1_764_590_400
+            let rem = TimerEntrySpec { kind: TimerKind.Reminder, secs: 7200, ends_s: now_s + 7200, label: "call Ada" }
+            app_start_timer_entry(mut st, host, rem, now_s, 100)
+            assert st.overlay.toast == TIMERS_SAVE_FAILED_TOAST
+            assert !st.overlay.toast.contains("Reminder set")
+
+            app_clear_toast(mut st)
+            app_start_timer_spec(mut st, host, TimerSpec { secs: 60, label: "Tea" }, now_s, 200)
+            assert st.overlay.toast == TIMERS_SAVE_FAILED_TOAST
+
+            app_clear_toast(mut st)
+            app_exec_timer_action(mut st, host, RowActionKind.TimerRemove, 0, 300)
+            assert st.overlay.toast == TIMERS_SAVE_FAILED_TOAST
+        }
+    }
+}
+
+test "timers.tsv keeps a repeating alarm in an 11th column that old readers never look at" {
+    let now: i64 = days_from_civil(2027, 3, 15) * DT_DAY_S + 10 * 3600
+    let ring = now + 21 * 3600 + 1800
+    let rep = AlarmRepeat { days: 62, at_min: 450, tz_s: 0 }
+    let st = TimersState.new()
+    let _ = TimersState.start_entry(mut st, TimerEntrySpec { kind: TimerKind.Alarm, secs: ring - now, ends_s: ring, label: "wake", wall_clock: true, repeat: rep }, now)
+    let plain = TimersState.new()
+    let _ = TimersState.start_entry(mut plain, TimerEntrySpec { kind: TimerKind.Alarm, secs: ring - now, ends_s: ring, label: "wake", wall_clock: true }, now)
+    let new_lines = std.text.split(TimersState.encode_tsv(st), "\n")
+    let old_lines = std.text.split(TimersState.encode_tsv(plain), "\n")
+    let new_fields = std.text.split(new_lines[2], "\t")
+    let old_fields = std.text.split(old_lines[2], "\t")
+    // The old version reads fields 0..9 only: they are the same as a one-time alarm's.
+    assert old_fields.len() == 10 && new_fields.len() == 11
+    for i: u64 in 0..10 { assert new_fields[i] == old_fields[i] }
+    assert new_fields[10] == "62@450@0"
+
+    let back = TimersState.decode_tsv(TimersState.encode_tsv(st), now)
+    assert back.items.len() == 1 && back.items[0].repeat == rep && back.items[0].ends_s == ring
+
+    // A file from before the column loads unchanged and rings once.
+    let old = TimersState.decode_tsv(TimersState.encode_tsv(plain), now)
+    assert old.items.len() == 1 && !old.items[0].repeat.repeats() && old.items[0].ends_s == ring
+
+    // A damaged column rings once instead of failing the file.
+    for bad in ["abc", "200@450@0", "62@1440@0", "62@450", "0@450@0"] {
+        let raw = TimersState.encode_tsv(plain).replace("\t\n", "\t\t$bad\n")
+        let got = TimersState.decode_tsv(raw, now)
+        assert got.items.len() == 1 && !got.items[0].repeat.repeats()
+    }
+
+    // A ring missed while closed is reported once and the alarm moves on to its next day.
+    let later = TimersState.decode_tsv(TimersState.encode_tsv(st), ring + 3600)
+    assert later.missed.len() == 1
+    assert later.items[0].run == TimerRun.Running && later.items[0].ends_s == ring + DT_DAY_S
+}

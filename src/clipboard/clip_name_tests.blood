@@ -1,0 +1,117 @@
+/// Rename Clip: the name rides in its row, older readers still load the row, and two copies keep each other's names.
+namespace switchblade
+
+priv fn cn_history(texts: Vec<str>) -> ClipboardHistory {
+    let h = ClipboardHistory.new()
+    h.recording = true
+    for i: u64 in 0..texts.len() { assert ClipboardHistory.record(mut h, texts[i], 1000 + i.to_i64()) }
+    h
+}
+
+priv fn cn_run_text(vs: LauncherViewState, run: ui.TextRun) -> str {
+    let txt = bytes_into_str(vs.text)
+    let lo = run.byte_off.to_u64()
+    txt[lo..(lo + run.byte_len.to_u64())].clone()
+}
+
+test "a named link clip shows its name on screen with the page title below it" {
+    let h = ClipboardHistory.demo(1000)
+    let li: u64 = 999
+    for i: u64 in 0..h.items.len() { if li == 999 && h.items[i].kind is ClipKind.Link && h.items[i].link_meta().title.len() > 0 { li = i } }
+    assert li < h.items.len()
+    h.items[li].name = "Release notes"
+    let page = h.items[li].link_meta().title.clone()
+    let full = ui.Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+    provide { TextMeasure.Fixed } {
+        let vs = LauncherViewState.new()
+        vm_emit_clip_link_row(mut vs, h.items[li], ClipLinkRowOptions { ry: CLIP_LIST_TOP, selected: true, allow_favicon: false }, full)
+        assert cn_run_text(vs, vs.buffers.runs[0]) == "Release notes"
+        let sub = cn_run_text(vs, vs.buffers.runs[1])
+        // The subtitle is the page title, cut to the row with an ellipsis.
+        let head = if sub.ends_with("…") { sub[0..(sub.len() - "…".len())].clone() } else { sub.clone() }
+        assert head.len() > 0 && page.starts_with(head)
+    }
+}
+
+priv fn cn_name(h: ClipboardHistory, text: str) -> str {
+    for e in h.items { if e.text == text { return e.name.clone() } }
+    "<missing>"
+}
+
+test "a clip's name is saved in its row and read back; rows without one load unnamed" {
+    let h = cn_history(["plain", "rich", "named\twith tab"])
+    h.items[0].name = "Deploy key ✓"
+    h.items[1].name = "Styled"
+    h.items[1].rtf = "{\\rtf1 x}"
+    let raw = ClipboardHistory.encode_tsv(h)
+    let back = ClipboardHistory.decode_tsv(raw)
+    assert back.skipped_rows == 0 && back.items.len() == 3
+    assert cn_name(back, "named\twith tab") == "Deploy key ✓"
+    assert cn_name(back, "rich") == "Styled" && back.items[1].rtf == "{\\rtf1 x}"
+    assert cn_name(back, "plain") == ""
+    // A named row has 13 columns and an empty image-size column, which every reader since
+    // image sizes (10 columns) accepts and then ignores the rest of.
+    let rows = std.text.split(raw, "\n")
+    let f = std.text.split(rows[1], "\t")
+    assert f.len() == 13 && f[9] == "" && f[12] == "Deploy key ✓"
+    // An old 7- or 12-column file loads; a later 14th column is ignored, the name still read.
+    let old = ClipboardHistory.decode_tsv("SWITCHBLADE_CLIP_V2\n0\t5\t0\t0\t0\t\told one\n0\t6\t0\t0\t0\t\tolder\tapp\tA\t\t\t\n0\t7\t0\t0\t0\t\tnew\t\t\t\t\t\tNm\tfuture\n")
+    assert old.items.len() == 3 && old.skipped_rows == 0
+    assert cn_name(old, "old one") == "" && cn_name(old, "new") == "Nm"
+}
+
+test "names are one trimmed line of at most 200 bytes, cut on a character" {
+    assert clip_name_clean("  a\nb\tc\r  ") == "a b c"
+    let long = ""
+    for _ in 0..150 { long.push("é") }
+    let cut = clip_name_clean(long)
+    assert cut.len() == 200 && std.text.is_char_boundary(cut, cut.len())
+}
+
+test "search finds a clip by its name or its text" {
+    let h = cn_history(["ssh-ed25519 AAAA"])
+    h.items[0].name = "Work Laptop"
+    assert clip_entry_matches_non_date(h.items[0], clip_parse_search_query("laptop"))
+    assert clip_entry_matches_non_date(h.items[0], clip_parse_search_query("ssh"))
+    assert !clip_entry_matches_non_date(h.items[0], clip_parse_search_query("desktop"))
+    assert clip_row_title(h.items[0]) == ("Work Laptop", h.items[0].preview.clone())
+}
+
+test "two running copies keep each other's names: a rename in one copy is taken, one made here stays" {
+    let base = cn_history(["a", "b", "c"])
+    let theirs = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(base))
+    let ours = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(base))
+    for i: u64 in 0..theirs.items.len() {
+        if theirs.items[i].text == "a" { theirs.items[i].name = "Theirs A" }
+        if theirs.items[i].text == "c" { theirs.items[i].name = "Theirs C" }
+    }
+    for i: u64 in 0..ours.items.len() {
+        if ours.items[i].text == "b" { ours.items[i].name = "Ours B" }
+        if ours.items[i].text == "c" { ours.items[i].name = "Ours C" }
+    }
+    clip_join_merge(mut ours, base, theirs, false)
+    assert cn_name(ours, "a") == "Theirs A"
+    assert cn_name(ours, "b") == "Ours B"
+    assert cn_name(ours, "c") == "Ours C"
+}
+
+test "Rename Clip names the clip, Return saves, an empty name removes it, Escape keeps the old one" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        st.clipboard = cn_history(["token 123"])
+        assert build_clipboard_actions_full(st.clipboard.items[0], 0).any(|a: RowAction| -> bool { a.kind is .RenameClip })
+        app_clip_rename_open(mut st, 0, 1)
+        for ch in ["P", "a", "y"] { assert clip_edit_text(mut st, ch.byte(0).to_i32()) }
+        clip_edit_key(mut st, host, KEY_RETURN, KeyMods {}, 2)
+        assert st.clipboard.edit is .None && st.clipboard.items[0].name == "Pay" && st.clipboard.items[0].text == "token 123"
+        assert st.overlay.toast == "Name saved"
+        app_clip_rename_open(mut st, 0, 3)
+        assert clip_edit_text(mut st, 'x')
+        clip_edit_key(mut st, host, KEY_ESCAPE, KeyMods {}, 4)
+        assert st.clipboard.items[0].name == "Pay"
+        st.clipboard.edit = .Some(ClipEdit { id: st.clipboard.items[0].id, editor: ControlEditor.new(""), rename: true })
+        clip_edit_key(mut st, host, KEY_RETURN, KeyMods {}, 5)
+        assert st.clipboard.items[0].name == ""
+    }
+}

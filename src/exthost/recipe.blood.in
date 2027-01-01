@@ -1,0 +1,110 @@
+/// recipe.txt in the helper: libs/recipe decides, and every request it names goes out as host("http", ...) does,
+/// through the same wire, broker, site list and approval. The recipe gets no other way to a right.
+namespace exthost
+
+/// The first block `[name]` is the command of a one-command recipe; an action naming another block runs that one.
+priv fn recipe_command(source: str, event: plugin.Event) -> Option<str> {
+    let lines = recipe.lines_of(source)
+    if event is .Action { id, .. } {
+        for l in lines { if !id.contains(":") && l.word == "[" && l.said == id { return .Some(id.clone()) } }
+    }
+    for l in lines { if l.word == "[" { return .Some(l.said.clone()) } }
+    .None
+}
+
+/// What a row's action asks the launcher to do. `more:` and blocks are handled by running the recipe again.
+priv fn recipe_effect(id: str) -> Option<plugin.HostCall> {
+    if id.starts_with("open:") { return .Some(.ShellOpenUrl { url: id[5..].clone() }) }
+    if id.starts_with("copy:") { return .Some(.ClipWrite { clip: plugin.Clip { text: id[5..].clone() }, ttl_ms: 0 }) }
+    if id.starts_with("paste:") { return .Some(.ClipPaste { clip: plugin.Clip { text: id[6..].clone() }, hide: true }) }
+    .None
+}
+
+priv fn recipe_call(call: plugin.HostCall) -> Result<plugin.HostReply, str> needs { Wire } {
+    if Wire.send(plugin.host_call_op(call), plugin.encode_host_call(call)) == 0 { return .Err("Write failed") }
+    let data = Vec.zeroed_u8(MAX_REPLY_BYTES)
+    let n = Wire.receive(mut data, 0).to_u64()
+    data.truncate(n)
+    let .Ok(reply) = plugin.decode_host_reply(data) else { return .Err("Host call not granted") }
+    if reply is .Err(err) { return .Err(if err.detail.is_empty() { "Host call not granted" } else { err.detail.clone() }) }
+    .Ok(move reply)
+}
+
+/// One request of the recipe, asked through the broker. A refusal (a site not listed, approval gone) ends the run.
+priv fn recipe_answer(r: recipe.Request) -> Result<recipe.Answer, str> needs { Wire } {
+    let headers: Vec<plugin.Header> = []
+    for h in r.headers { headers.push(plugin.Header { name: lower_ascii(h.name), value: h.value.clone() }) }
+    let call: plugin.HostCall = .HttpSend(plugin.HttpRequest {
+        method: r.method.clone(), url: r.url.clone(), query: [], headers, body: std.bytes.of_str(r.body), timeout_ms: 5000,
+    })
+    let reply = match recipe_call(call) {
+        .Ok(reply) => reply
+        .Err(why) => return .Err("Line ${r.line}: ${why}")
+    }
+    let .Bytes(bytes) = reply else { return .Err("Line ${r.line}: Invalid answer") }
+    let .Ok(.Array(parts)) = plugin.cbor_decode(bytes) else { return .Err("Line ${r.line}: Invalid answer") }
+    if parts.len() != 3 { return .Err("Line ${r.line}: Invalid answer") }
+    let .Uint(status) = parts[0] else { return .Err("Line ${r.line}: Invalid answer") }
+    let .Bytes(raw) = parts[2] else { return .Err("Line ${r.line}: Invalid answer") }
+    let body = (try std.text.from_utf8(raw)).ok() ?? return .Err("Line ${r.line}: the answer is not text")
+    .Ok(recipe.Answer { status, body })
+}
+
+/// Run the recipe: ask, add the answers, run again, until it shows a view. Errors name the line and the word.
+/// The launcher takes at most this many host calls from one run (src/jsext/process.blood).
+priv const RECIPE_MAX_CALLS: u64 = 32
+
+/// Words of Bloodcast recipes Keystack does not run yet: refused with line and word, never ignored.
+priv fn recipe_refused(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in recipe.lines_of(source) {
+        if l.word == "go" || l.word == "do" || l.word == "ask" {
+            out.push("Line ${l.nr}, \"${l.word}\": Keystack does not run go, do or ask yet; use open, copy or paste")
+        }
+    }
+    out
+}
+
+priv fn recipe_run(file: str, query: str, source: str, event: plugin.Event, now_s: i64) -> u8 needs { std.sys.Stdio, Wire } {
+    let refused = recipe_refused(source)
+    if refused.len() > 0 { return reject("$file: ${refused[0]}") }
+    let command = recipe_command(source, event) ?? return reject("$file:1: no block [name]")
+    let more = ""
+    if event is .Action { id, .. } {
+        if id.starts_with("more:") { more = id[5..].clone() }
+        // open, copy and paste act on the row as shown: no new run, no new request.
+        if recipe_effect(id) is .Some(call) {
+            if recipe_call(call) is .Err(why) { return reject(why) }
+            if Wire.send(0, plugin.encode_view(plugin.list())) == 0 { return reject("Write failed") }
+            return 0
+        }
+    }
+    let calls: u64 = 0
+    let answers: Vec<recipe.Answer> = []
+    for _ in 0..recipe.MAX_ROUNDS + 1 {
+        let ask = recipe.Ask { recipe: source.clone(), command: command.clone(), typed: query.clone(), more: more.clone(), now_s, answers: answers.clone() }
+        match recipe.cook(ask) {
+            .Fetch(requests) => {
+                for r in requests {
+                    if calls >= RECIPE_MAX_CALLS { return reject("$file: Line ${r.line}: this recipe asked sites more than 32 times in one run; Keystack stops there") }
+                    calls += 1
+                    match recipe_answer(r) {
+                        .Ok(a) => answers.push(a)
+                        .Err(why) => return reject("$file: $why")
+                    }
+                }
+            }
+            .Show(view) => {
+                if Wire.send(0, plugin.encode_view(plugin.sanitize_view(view))) == 0 { return reject("Write failed") }
+                return 0
+            }
+            .Broken(problems) => {
+                let lines: Vec<str> = []
+                for p in problems { if lines.len() < 8 { lines.push("$file: ${recipe.problem_text(p)}") } }
+                return reject(std.text.join(lines, "\n"))
+            }
+            .Stopped(why) => return reject("$file: $why")
+        }
+    }
+    reject("$file: This recipe asked sites more than 8 times in a row; it stops there")
+}

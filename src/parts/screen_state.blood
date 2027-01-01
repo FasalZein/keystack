@@ -1,0 +1,125 @@
+/// The states of a replaced screen, and how each step moves between them.
+namespace switchblade
+
+/// One active part. A turn owns no session or host callbacks. A late completion
+/// cannot re-enter Shown after leaving Starting, even on a round trip via Root.
+priv enum ScreenPhase {
+    BuiltIn
+    Off
+    Starting
+    Shown { id: str, slug: str, approval: str, input: str, body: ScreenBody }
+    Failed { id: str, slug: str, reason: str }
+}
+
+priv enum ScreenStep {
+    Reset
+    Disable
+    Begin
+    Finish { id: str, slug: str, approval: str, input: str, body: ScreenBody }
+    Fail { id: str, slug: str, reason: str }
+}
+
+priv fn screen_step(mut phase: ScreenPhase, move event: ScreenStep) {
+    match move event {
+        .Reset => phase = .BuiltIn
+        .Disable => phase = .Off
+        .Begin => if phase is .BuiltIn | .Off { phase = .Starting }
+        .Finish { id, slug, approval, input, body } => if phase is .Starting {
+            phase = .Shown { id, slug, approval, input, body: move body }
+        }
+        .Fail { id, slug, reason } => phase = .Failed { id, slug, reason }
+    }
+}
+
+priv fn screen_id(mode: ViewMode, page: ProcPage) -> str {
+    if page != .Closed {
+        for part in OTHER_PARTS { if part.inspector == page { return part.id.clone() } }
+        return ""
+    }
+    screen_part(mode).id
+}
+
+priv fn screen_selected(st: LauncherState) -> bool {
+    if st.settings_file.screens.entries.is_empty() || !st.visible || st.should_quit || !st.settings_file.enabled { return false }
+    if part_off(st.overrides.parts, PART_EXTENSIONS) || screen_off(st.overrides.parts, .Plugin) { return false }
+    let page = st.live.inspector.page
+    if page == .Closed && screen_off(st.overrides.parts, st.mode) || part_state(st.overrides.parts, page) == .Off { return false }
+    let id = screen_id(st.mode, page)
+    let slug = screen_choice(st.settings_file.screens, id)
+    if slug.is_empty() || design_only(st.catalog.exts, id, slug) { return false }
+    let spec = screen_spec(id) ?? return false
+    screen_eligible(spec, st)
+}
+
+/// Keep failed packages quiet until the person leaves or picks a different one.
+priv fn screen_failure(mut st: LauncherState, id: str, slug: str, why: str) needs { Store, std.sys.Clock } {
+    screen_step(mut st.overlay.screen, .Fail { id: id.clone(), slug: slug.clone(), reason: why.clone() })
+    screen_set_choice(mut st.settings_file.screen_errors, id, why)
+    let message = "$slug: $why · Using built-in"
+    app_show_from(mut st, slug, message, std.sys.Clock.now())
+    host_log(mut st.logs, message)
+    if st.is_live() { let _ = plugin_write_log(st, slug, "${now_epoch_s() * 1000} [ERROR] $id: $why\n") }
+    st.dirty = true
+}
+
+/// The pump checks only host-owned state. Defer presentation until the worker's
+/// short grace period expires; while Starting, nested frames draw the original.
+priv fn screen_defer(mut st: LauncherState) -> bool {
+    if !screen_selected(st) {
+        if !(st.overlay.screen is .BuiltIn) { screen_step(mut st.overlay.screen, .Reset) }
+        return false
+    }
+    if st.overlay.screen is .Starting { return false }
+    let id = screen_id(st.mode, st.live.inspector.page)
+    let slug = screen_choice(st.settings_file.screens, id)
+    if st.overlay.screen is .Failed { id: previous, slug: old, .. } && id == previous && slug == old { return false }
+    if st.overlay.screen is .Shown { id: previous, slug: old, input, .. } && id == previous && slug == old
+        && screen_package(st.catalog.exts, id, slug, st.overrides) is .Ok && input == screen_record(st) { return false }
+    screen_step(mut st.overlay.screen, .Reset)
+    true
+}
+
+priv fn screen_forget(mut st: LauncherState, slug: str) {
+    st.catalog.exts.designs.clear()
+    if st.chat.source_call is .Some(call) && (slug.is_empty() || slug == call.pick.slug) { source_step(mut st, .None) }
+    for i in 0..st.catalog.exts.places.len() {
+        if slug.is_empty() || slug == st.catalog.exts.places[i].slug { screen_step(mut st.catalog.exts.places[i].phase, .Reset) }
+    }
+    if st.overlay.screen is .BuiltIn | .Off { return }
+    if slug.is_empty() || slug == screen_choice(st.settings_file.screens, screen_id(st.mode, st.live.inspector.page)) {
+        screen_step(mut st.overlay.screen, .Reset)
+        st.dirty = true
+    }
+}
+
+/// Called on the settings clock, not in paint, layout, or hit testing. An
+/// external change can invalidate a cached view even on a motionless panel.
+priv fn screen_watch(mut st: LauncherState) needs { Extensions, Store, std.sys.Clock } {
+    if st.catalog.exts.safe_start { return }
+    for i in 0..st.settings_file.screens.entries.len() {
+        let id = st.settings_file.screens.entries[i].id.clone()
+        let slug = st.settings_file.screens.entries[i].slug.clone()
+        // A private demo daemon, or one picture of it, has only synthetic catalog entries. Admit just
+        // the requested parts package from its explicit isolated root.
+        if st.demo && (st.rt.headless_daemon || st.headless) && store_custom_root(st.home) is .Some
+            && !st.catalog.exts.packs.any(|p: ExtPackSummary| -> bool { p.slug == slug }) {
+            let path = "${host_extensions_dir(st.home)}/$slug/switchblade.toml"
+            let parsed = parse_ext_manifest(Extensions.read_manifest(path), true)
+            if parsed.ok && parsed.manifest.slug == slug && (!parsed.manifest.replaces.is_empty() || !parsed.manifest.designs.is_empty() || !parsed.manifest.texts.drawings.is_empty()) {
+                let seen: Map<str, bool> = Map.new()
+                let _ = st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+            }
+        }
+        if !screen_supported(id) || design_only(st.catalog.exts, id, slug) { continue }
+        let checked = screen_check(st.home, st.catalog.exts, id, slug, st.overrides)
+        if st.overlay.screen is .Shown { id: shown, approval, .. } && shown == id {
+            if checked is .Ok(current) && current == approval { continue }
+            let reason = match checked { .Err(why) => why.clone(), _ => "Package changed" }
+            screen_failure(mut st, id, slug, reason)
+        } else if checked is .Err(why) && screen_choice(st.settings_file.screen_errors, id) != why {
+            screen_set_choice(mut st.settings_file.screen_errors, id, why)
+            st.dirty = true
+        }
+    }
+    design_watch(mut st)
+}

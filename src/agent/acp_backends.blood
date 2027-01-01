@@ -1,0 +1,143 @@
+/// The agents Keystack can drive over ACP, how to find them, and what to say when one is missing.
+/// Every backend uses the user's own sign-in inside the agent; Keystack never installs or
+/// downloads an adapter, never reads credential files and never offers a sign-in.
+/// No launch passes a flag that skips permissions (acp_backends_tests pins this).
+namespace switchblade
+
+@derive(Copy, std.Eq)
+pub enum AcpBackendId { OpenCode, ClaudeCode, Codex, Pi }
+
+/// The plain opencode setting remains the HTTP server, not this ACP backend.
+priv fn agent_backend(name: str) -> Option<AcpBackendId> {
+    match name {
+        "pi" => .Some(AcpBackendId.Pi)
+        "claude" => .Some(AcpBackendId.ClaudeCode)
+        "codex" => .Some(AcpBackendId.Codex)
+        "opencode-acp" => .Some(AcpBackendId.OpenCode)
+        _ => .None
+    }
+}
+
+pub struct AcpBackend {
+    pub id: AcpBackendId,
+    pub label: str,
+    /// The ACP program: native for OpenCode, an adapter for the others.
+    pub program: str,
+    pub args: Vec<str>,
+    /// The user's own CLI that the adapter drives ("" when the program is the CLI).
+    pub cli: str,
+    /// Environment variable that points the adapter at the user's CLI ("" when none).
+    pub cli_env: str,
+    pub missing: str,
+    /// The program's own sign-in command, shown on SignInNeeded. Keystack never signs in itself.
+    pub sign_in: str,
+    /// ACP, or Pi's RPC with Keystack's approval extension (acp_pi.blood).
+    pub proto: AcpProto,
+}
+
+pub fn acp_backends() -> Vec<AcpBackend> {
+    [
+        AcpBackend { id: AcpBackendId.OpenCode, label: "OpenCode", program: "opencode", args: ["acp"], cli: "", cli_env: "", proto: AcpProto.Acp, sign_in: "opencode auth login",
+            missing: "OpenCode is not installed. Install it from opencode.ai and sign in there; Keystack runs it as \"opencode acp\"." },
+        AcpBackend { id: AcpBackendId.ClaudeCode, label: "Claude Code", program: "claude-agent-acp", args: [], cli: "claude", cli_env: "CLAUDE_CODE_EXECUTABLE", proto: AcpProto.Acp, sign_in: "claude, then /login",
+            missing: "Claude Code needs the claude-agent-acp adapter (github.com/agentclientprotocol/claude-agent-acp) on your PATH. Sign in with the claude command itself." },
+        AcpBackend { id: AcpBackendId.Codex, label: "Codex", program: "codex-acp", args: [], cli: "codex", cli_env: "CODEX_PATH", proto: AcpProto.Acp, sign_in: "codex login",
+            missing: "Codex needs the codex-acp adapter (github.com/agentclientprotocol/codex-acp) on your PATH. Sign in with the codex command itself." },
+        // Pi directly: "pi --mode rpc --no-extensions -e <guard>" (acp_pi_args), no adapter.
+        AcpBackend { id: AcpBackendId.Pi, label: "Pi", program: "pi", args: [], cli: "", cli_env: "", proto: AcpProto.PiRpc, sign_in: "pi, then /login",
+            missing: "Pi is not installed. Install it from pi.dev and sign in with the pi command itself." },
+    ]
+}
+
+pub fn acp_backend(id: AcpBackendId) -> AcpBackend {
+    for b in acp_backends() {
+        if b.id == id { return b.clone() }
+    }
+    acp_backends()[0].clone()
+}
+
+/// What starting a backend would do.
+pub enum AcpResolved {
+    /// via_cmd: a Windows .cmd or .bat shim, started through cmd.exe (acp_win_cmd_raw).
+    Found { program: str, args: Vec<str>, env_extra: Vec<(str, str)>, via_cmd: bool },
+    Missing { message: str },
+    /// Installed but refused: the reason is shown to the user as is.
+    Unavailable { message: str },
+}
+
+/// The name looked up on PATH. On Windows only real executables are accepted (std refuses
+/// .cmd and .bat shims, which npm creates for codex-acp and pi-acp).
+pub fn acp_program_name(base: str, os: std.os.Os) -> str {
+    if os is .Windows { "$base.exe" } else { base.clone() }
+}
+
+/// Pure decision from the lookup results; acp_resolve does the lookups.
+pub fn acp_decide(b: AcpBackend, program_path: Option<str>, cli_path: Option<str>) -> AcpResolved {
+    let path = program_path ?? return AcpResolved.Missing { message: b.missing.clone() }
+    let extra: Vec<(str, str)> = []
+    if b.cli.len() > 0 {
+        let cli = cli_path ?? return AcpResolved.Missing { message: "${b.label} needs ${b.cli} on your PATH. Install it and run ${b.sign_in}." }
+        if b.cli_env.len() > 0 { extra.push((b.cli_env.clone(), cli.clone())) }
+    }
+    let low = std.text.lower(path)
+    let via_cmd = std.text.ends_with(low, ".cmd") || std.text.ends_with(low, ".bat")
+    if via_cmd && acp_win_cmd_raw(path, b.args) is .None {
+        let label = b.label.clone()
+        return AcpResolved.Unavailable { message: "$label is installed in a folder whose name Keystack cannot pass safely to cmd.exe ($path). Move it to a folder without quotes, %, ! or ^." }
+    }
+    AcpResolved.Found { program: path.clone(), args: b.args.clone(), env_extra: extra, via_cmd }
+}
+
+/// One fixed argument we pass: plain characters only, so quoting cannot change its meaning.
+/// Inside double quotes cmd.exe still expands %, ! and ^, and a quote ends the quoting.
+priv fn acp_win_quotable(a: str) -> bool {
+    if a.len() == 0 { return false }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        if c < 0x20 || c == 0x7f || c == '"' || c == '%' || c == '!' || c == '^' { return false }
+    }
+    true
+}
+
+/// The text after "cmd.exe /d /s /c" for a .cmd or .bat shim: the quoted program path and our own
+/// fixed arguments (never prompt text), nothing else. None when the path or an argument holds a
+/// character cmd.exe would expand or that would end the quotes (", %, !, ^, control characters).
+pub fn acp_win_cmd_raw(path: str, args: Vec<str>) -> Option<str> {
+    let low = std.text.lower(path)
+    if !(std.text.ends_with(low, ".cmd") || std.text.ends_with(low, ".bat")) { return .None }
+    if path.len() < 4 || !acp_win_quotable(path) { return .None }
+    let raw = "\"$path\""
+    for a in args {
+        if !acp_win_quotable(a) { return .None }
+        raw.push(" \"")
+        raw.push(a)
+        raw.push("\"")
+    }
+    .Some(raw)
+}
+
+/// cmd.exe from the Windows folder, not from %ComSpec%.
+pub fn acp_win_cmd_exe() -> str needs { std.sys.Env } {
+    let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    "$root\\System32\\cmd.exe"
+}
+
+pub fn acp_resolve(id: AcpBackendId) -> AcpResolved needs { std.sys.Env, std.sys.Fs } {
+    let b = acp_backend(id)
+    let os = std.os.target()
+    let exe = std.sys.which(acp_program_name(b.program, os), std.sys.WhichMode.BinaryOnly)
+    // npm installs adapters as .cmd shims on Windows: accept those, started through cmd.exe.
+    let prog = if exe is .None && os is .Windows { acp_which_shim(b.program) } else { exe }
+    let cli: Option<str> = if b.cli.len() > 0 { std.sys.which(acp_program_name(b.cli, os), std.sys.WhichMode.BinaryOnly) } else { .None }
+    acp_decide(b, prog, cli)
+}
+
+priv fn acp_which_shim(base: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for ext in [".cmd", ".bat"] {
+        match std.sys.which("$base$ext", std.sys.WhichMode.AllowScripts) {
+            .Some(p) => return .Some(p.clone())
+            .None => ()
+        }
+    }
+    .None
+}

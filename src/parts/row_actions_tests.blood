@@ -1,0 +1,159 @@
+namespace switchblade
+
+test "row records expose only the documented version-one fields" {
+    let st = sw_demo_state()
+    st.query = "demo"
+    st.selected = 0
+    st.rows = [row_from_app(st.catalog.cat.apps[0], 0, false, RankReceipt {})]
+    let cases: Vec<(Option<RowSubject>, str)> = [(row_subject(st), "name,id")]
+    st.mode = .Quicklinks
+    cases.push((row_subject(st), "title,address"))
+    st.mode = .Snippets
+    st.catalog.snippets.items[0].content = "hidden-body"
+    cases.push((row_subject(st), "keyword,name"))
+    st.mode = .Processes
+    cases.push((row_subject(st), "pid,name"))
+    st.mode = .Clipboard
+    cases.push((row_subject(st), "text"))
+    cases.push((row_file("/demo/one\"two"), "path"))
+    cases.push((row_process(st.overrides.parts, "srv", 42, 3333, .Some(123)), "number,process"))
+    for (possible, fields) in cases {
+        let .Some(s) = possible else { assert false; return }
+        let add = RowAdd { part: s.part.clone() }
+        let .Some(record) = row_record(s, add) else { assert false; return }
+        let .Some(.Object { keys, .. }) = json_parse(record) else { assert false; return }
+        let expected = std.text.split("version,part,$fields", ",")
+        assert keys.len() == expected.len()
+        for i in 0..keys.len() { assert keys[i] == expected[i] }
+        assert !record.contains("hidden-body") && record.contains("\"version\":1")
+        let with_body = row_record(s, RowAdd { snippet_text: true, ..add }) ?? ""
+        assert with_body.contains("hidden-body") == (s.part == "snippets.row.actions")
+        assert row_record(s, RowAdd { part: "root" }) is .None
+    }
+}
+
+test "equal Quicklink records keep distinct host bindings and a refilter cancels running work" {
+    let st = sw_demo_state()
+    st.query = "docs"
+    st.catalog.quicklinks = [quicklink_make(0, QuicklinkInput { keyword: "a", name: "Docs", url: "https://example.org" }),
+        quicklink_make(1, QuicklinkInput { keyword: "b", name: "Docs", url: "https://example.org" })]
+    st.rows = []
+    for link in st.catalog.quicklinks { st.rows.push(row_from_quicklink_rc(link, false, RankReceipt {})) }
+    for mode in [ViewMode.Root, ViewMode.Quicklinks] {
+        st.mode = mode
+        app_refilter_quicklinks(mut st, "a")
+        let .Some(a) = row_subject(st) else { assert false; return }
+        let add = RowAdd { part: a.part.clone() }
+        st.overlay.actions.open = true
+        let pick = RowPick { slug: "demo", add: add.clone(), target: row_stamp(a), approval: "approved" }
+        let _ = row_step(mut st.overlay.actions, .Choose(move pick))
+        let _ = row_step(mut st.overlay.actions, .Begin)
+        assert st.overlay.actions.row_run is .Running
+        app_refilter_quicklinks(mut st, "b")
+        let .Some(b) = row_subject(st) else { assert false; return }
+        assert row_record(a, add) == row_record(b, add)
+        assert row_stamp(a) != row_stamp(b)
+        if mode is .Quicklinks {
+            assert !st.overlay.actions.open && st.overlay.actions.row_run is .Idle
+            provide { std.sys.Host, ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Proportional } {
+                plugin_demo_proof(st, "quicklink-changed")
+            }
+        }
+        ActionsMenuState.close(mut st.overlay.actions)
+    }
+}
+
+test "clipboard row never exports ignored or secret content, even with ignore_secrets disabled" {
+    let st = sw_demo_state()
+    st.mode = .Clipboard
+    st.overrides.ignore_secrets = false
+    let id = ClipId { raw: 3 }
+    let c = ClipEntry { id, text: "plain", preview: "plain", lower: "plain", char_count: 5, line_count: 1, copied_at_s: 1 }
+    st.clipboard.items = [c.clone()]
+    assert row_clip(st, id) is .Some
+    st.clipboard.items[0].text = "-----BEGIN PRIVATE KEY-----"
+    assert row_clip(st, id) is .None
+    st.clipboard.items[0] = c.clone()
+    st.clipboard.items[0].src_name = "Vault"
+    let _ = st.overrides.ignore_clip_source("Vault")
+    assert row_clip(st, id) is .None
+    st.overrides.parts = test_parts_off([screen_part(.Clipboard).slot])
+    st.clipboard.items[0] = c.clone()
+    assert row_clip(st, id) is .None
+}
+
+test "approved row groups follow built-ins; confirm, stale selection, off, revoke and trap are fail closed" {
+    provide { std.os.Libc, std.sys.Host, AppTest, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-row")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let st = sw_live_state()
+            st.home = resolve_store_home("/demo", tmp)
+            st.catalog.exts = ExtRegistry.new()
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let r = DisplayRow { kind: .Entry, title: "demo.txt", subtitle: "Demo", kind_label: "File", copy_text: "/demo/demo.txt", uri_key: "file:demo.txt" }
+            st.rows = [r.clone()]
+            st.selected = 0
+            st.query = "demo"
+            let seen: Map<str, bool> = Map.new()
+            for slug in ["one", "two"] {
+                let raw = row_test_manifest("file.row.actions", slug)
+                raw.push("dangerous=true\n")
+                let parsed = parse_ext_manifest(raw, true)
+                assert parsed.ok
+                let path = "$tmp/$slug.toml"
+                std.sys.Fs.write(path, std.bytes.of_str(raw))?
+                // It asks for the clipboard without the right, then traps.
+                std.sys.Fs.write("$tmp/main.wasm", pt_checked_call(.ClipRead { max_bytes: 10 }, .Ok))?
+                assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+            }
+            let acts: Vec<RowAction> = [act_make(.Open, "Open", "doc", "↵")]
+            row_actions(st, mut acts)
+            assert acts.len() == 1
+            for p in st.catalog.exts.packs {
+                let .Some(review) = ext_approval_review(st.home, p) else { assert false; return }
+                assert ext_approval_approve(st.home, p, review)
+            }
+            row_actions(st, mut acts)
+            assert acts.len() == 3 && acts[0].shortcut == "↵" && acts[1].divider_before && acts[2].divider_before
+            assert action_danger(acts[1]) && acts[1].shortcut.is_empty()
+            st.overlay.actions.open_with(acts)
+            st.overlay.actions.selected = 1
+            app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 1)
+            assert st.overlay.actions.row_run is .Idle && st.overlay.actions.all_items.len() == 1
+            app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 2)
+            assert st.overlay.actions.row_run is .Idle
+            app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods { cmd: true }, false, 3)
+            let .Queued(pick) = st.overlay.actions.row_run.clone() else { assert false; return }
+            let .Some(pack) = row_approved(st, pick) else { assert false; return }
+            let code = Extensions.read_wasm(pack.wasm_path)
+            let .Some(record) = row_input(st, pick, pack, code.view_of()) else { assert false; return }
+            assert record.contains("/demo/demo.txt")
+            part_set(mut st.overrides.parts, PART_FILE_ACTIONS, true)
+            assert row_approved(st, pick) is .None && row_input(st, pick, pack, code.view_of()) is .None
+            part_set(mut st.overrides.parts, PART_FILE_ACTIONS, false)
+            // The row is made up: a frame drawn meanwhile would search again and close its menu.
+            st.rt.turn_grace_ns = 5_000_000_000
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            row_run(host, mut st, mut vs, mut events, mut clip)
+            assert st.overlay.actions.open && st.overlay.actions.all_items.len() > 2
+            assert st.overlay.actions.all_items[0].kind is .Open
+            assert st.overlay.actions.all_items.any(|a: RowAction| -> bool { a.title.contains("Invalid module") })
+            assert pub_unsaved(st) == ["${pick.slug}: refused clipboard 1"]
+            st.rows[0].copy_text = "/demo/changed.txt"
+            assert row_input(st, pick, pack, code.view_of()) is .None
+            st.rows[0] = r.clone()
+            let _ = st.overrides.set_ext_on("ext:one", false)
+            assert row_approved(st, pick) is .None
+            let _ = st.overrides.set_ext_on("ext:one", true)
+            assert ext_approval_revoke(st.home, "one")
+            assert row_input(st, pick, pack, code.view_of()) is .None
+            let next: Vec<RowAction> = [acts[0].clone()]
+            row_actions(st, mut next)
+            assert next.len() == 2 && next[1].addition is .Some(other) && other.slug == "two"
+        }
+    }
+}

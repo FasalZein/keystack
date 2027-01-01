@@ -1,0 +1,126 @@
+namespace switchblade
+
+priv fn gi(text: str, rel: str, is_dir: bool) -> Option<bool> {
+    git_ignore_verdict(git_ignore_rules(text), rel, is_dir, Platform.Linux)
+}
+
+test "gitignore lines: comments, escapes, negation, folders only and anchors" {
+    let rules = git_ignore_rules("# build output\n\nbuild/\n*.log\n!keep.log\n/top.txt\ndocs/*.tmp\n\\#hash\n  \r\n")
+    assert rules.len() == 6
+    assert rules[0].pat == "build" && rules[0].dir_only && !rules[0].anchored
+    assert rules[2].neg && rules[2].pat == "keep.log"
+    assert rules[3].anchored && rules[3].pat == "top.txt"
+    assert rules[5].pat == "#hash"
+    let t = "build/\n*.log\n!keep.log\n/top.txt\ndocs/*.tmp\na/**/z\n"
+    // Folder-only lines leave a file of that name alone.
+    assert gi(t, "build", true) == .Some(true)
+    assert gi(t, "src/build", true) == .Some(true)
+    assert gi(t, "build", false) is .None
+    // A name without a slash matches at any depth; a later ! puts it back.
+    assert gi(t, "x/y/err.log", false) == .Some(true)
+    assert gi(t, "x/keep.log", false) == .Some(false)
+    // A slash anchors the line to the folder holding the file.
+    assert gi(t, "top.txt", false) == .Some(true)
+    assert gi(t, "sub/top.txt", false) is .None
+    assert gi(t, "docs/a.tmp", false) == .Some(true)
+    assert gi(t, "more/docs/a.tmp", false) is .None
+    assert gi(t, "a/z", false) == .Some(true) && gi(t, "a/b/c/z", false) == .Some(true)
+    assert gi(t, "notes.md", false) is .None
+}
+
+test "deeper ignore files override outer ones, and only below their own folder" {
+    let outer = GitIgnoreLayer { base: "/w/proj", rules: git_ignore_rules("*.csv\nvendor/\n") }
+    let inner = GitIgnoreLayer { base: "/w/proj/data", rules: git_ignore_rules("!keep.csv\n") }
+    let layers: Vec<GitIgnoreLayer> = [outer, inner]
+    assert git_ignore_excludes(layers, "/w/proj/a.csv", false, Platform.Linux)
+    assert git_ignore_excludes(layers, "/w/proj/data/b.csv", false, Platform.Linux)
+    assert !git_ignore_excludes(layers, "/w/proj/data/keep.csv", false, Platform.Linux)
+    assert git_ignore_excludes(layers, "/w/proj/x/vendor", true, Platform.Linux)
+    assert !git_ignore_excludes(layers, "/w/project/a.csv", false, Platform.Linux)
+    assert !git_ignore_excludes(layers, "/w/proj", true, Platform.Linux)
+    // macOS and Windows match without case, as their file systems do.
+    assert git_ignore_excludes(layers, "/w/proj/A.CSV", false, Platform.MacOS)
+    assert !git_ignore_excludes(layers, "/w/proj/A.CSV", false, Platform.Linux)
+}
+
+test "the full index walk leaves out what .gitignore and .ignore leave out, and nothing else" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "ks_gitignore_walk")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files([
+            "$home/Projects/app/.gitignore",
+            "$home/Projects/app/src/main.txt",
+            "$home/Projects/app/cache/out.bin",
+            "$home/Projects/app/debug.log",
+            "$home/Projects/app/keep.log",
+            "$home/Projects/app/data/.ignore",
+            "$home/Projects/app/data/big.csv",
+            "$home/Projects/app/data/small.txt",
+            "$home/Projects/other/cache/out.bin",
+        ])
+        std.sys.Fs.write("$home/Projects/app/.gitignore", std.bytes.of_str("cache/\n*.log\n!keep.log\n"))?
+        std.sys.Fs.write("$home/Projects/app/data/.ignore", std.bytes.of_str("*.csv\n"))?
+        let idx = provide { IdxDirGuardNone } {
+            idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {}, IndexRules {})
+        }
+        assert idxt_has(idx, "$home/Projects/app/src/main.txt")
+        assert idxt_has(idx, "$home/Projects/app/keep.log")
+        assert idxt_has(idx, "$home/Projects/app/data/small.txt")
+        assert !idxt_has(idx, "$home/Projects/app/cache")
+        assert !idxt_has(idx, "$home/Projects/app/cache/out.bin")
+        assert !idxt_has(idx, "$home/Projects/app/debug.log")
+        assert !idxt_has(idx, "$home/Projects/app/data/big.csv")
+        // A sibling folder without an ignore file keeps its cache folder.
+        assert idxt_has(idx, "$home/Projects/other/cache/out.bin")
+    }
+}
+
+test "watcher upserts and new folders follow the same ignore files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "ks_gitignore_delta")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files(["$home/Projects/app/.gitignore", "$home/Projects/app/src/main.txt"])
+        std.sys.Fs.write("$home/Projects/app/.gitignore", std.bytes.of_str("cache/\n*.log\n"))?
+        let idx = provide { IdxDirGuardNone } {
+            idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter {}, [], XdgDirsEnv {}, IndexRules {})
+        }
+        idxt_write_files(["$home/Projects/app/src/cache/a.bin", "$home/Projects/app/src/new.log", "$home/Projects/app/fresh/ok.txt", "$home/Projects/app/fresh/cache/b.bin"])
+        assert !SearchIndex.upsert_path(mut idx, "$home/Projects/app/src/cache", home, home, 7)
+        assert !SearchIndex.upsert_path(mut idx, "$home/Projects/app/src/new.log", home, home, 7)
+        assert SearchIndex.upsert_path(mut idx, "$home/Projects/app/fresh", home, home, 7)
+        assert idxt_has(idx, "$home/Projects/app/fresh/ok.txt")
+        assert !idxt_has(idx, "$home/Projects/app/fresh/cache")
+        assert !idxt_has(idx, "$home/Projects/app/fresh/cache/b.bin")
+        assert !idxt_has(idx, "$home/Projects/app/src/cache/a.bin")
+    }
+}
+
+test "with the switch off, the walk finds the files the ignore files leave out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "ks_gitignore_off")?
+        defer { let _ = std.sys.Fs.remove_tree(home) ?? () }
+        idxt_write_files(["$home/Projects/app/.gitignore", "$home/Projects/app/debug.log"])
+        let _ = (try std.sys.write_text("$home/Projects/app/.gitignore", "*.log")).is_ok()
+        let ov = OverrideStore.new()
+        assert ov.file_ignore_files
+        ov.file_ignore_files = false
+        let filter = FileIgnoreFilter.from_overrides(ov, Platform.MacOS)
+        assert filter.is_empty() && !filter.ignore_files
+        let idx = provide { IdxDirGuardNone } {
+            idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, filter, [], XdgDirsEnv {}, IndexRules {})
+        }
+        assert idxt_has(idx, "$home/Projects/app/debug.log")
+        let on = provide { IdxDirGuardNone } {
+            idx_files_soa_impl(home, [], 7, 40000, WinEnv {}, FileIgnoreFilter.from_overrides(OverrideStore.new(), Platform.MacOS), [], XdgDirsEnv {}, IndexRules {})
+        }
+        assert !idxt_has(on, "$home/Projects/app/debug.log")
+    }
+}
+
+test "ctl config search.file_ignore_files is a saved switch, on by default" {
+    assert config_default_json(ConfigKey.SearchFileIgnoreFiles, Platform.MacOS) == "true"
+    let ov = OverrideStore.new()
+    ov.file_ignore_files = false
+    let back = OverrideStore.decode_tsv(OverrideStore.encode_tsv(ov))
+    assert !back.file_ignore_files && OverrideStore.decode_tsv(OverrideStore.encode_tsv(OverrideStore.new())).file_ignore_files
+}

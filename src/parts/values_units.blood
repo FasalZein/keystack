@@ -1,0 +1,110 @@
+/// Units that extensions add to the converter.
+namespace switchblade
+
+priv const PART_UNITS: u64 = 79
+
+/// Sorted once on registration. Disabled packages are skipped at lookup, so a
+/// switch never requires rebuilding the registry or reading a manifest.
+pub struct UnitPackage {
+    key: str
+    units: Vec<UnitSpec>
+}
+
+priv fn units_register(mut packages: Vec<UnitPackage>, m: ExtManifest) {
+    if m.units.is_empty() { return () }
+    packages.push(UnitPackage { key: ext_pack_key(m.slug), units: m.units.clone() })
+    packages.sort_by(|a: UnitPackage, b: UnitPackage| -> std.Ordering { std.Ord.cmp(a.key, b.key) })
+}
+
+priv fn unit_base(kind: str) -> Option<ConvKind> {
+    match kind {
+        "length" => .Some(.Length)
+        "mass" => .Some(.Mass)
+        "data" => .Some(.Data)
+        "time" => .Some(.Time)
+        "speed" => .Some(.Speed)
+        "volume" => .Some(.Volume)
+        "css" => .Some(.Css)
+        _ => .None
+    }
+}
+
+priv struct UnitMatch {
+    label: str
+    scale: f64
+    kind: Option<ConvKind>
+    family: str = ""
+    added: bool = false
+}
+
+priv fn unit_find(word: str, rates: RateTable, packages: Vec<UnitPackage>, ov: OverrideStore) -> Option<UnitMatch> {
+    if conv_lookup_with(word, rates) is .Some(b) {
+        return .Some(UnitMatch { label: b.label.clone(), scale: b.scale, kind: .Some(b.kind) })
+    }
+    for p in packages {
+        if !ov.ext_allows(p.key) { continue }
+        for u in p.units {
+            if u.name == word || u.aliases.any(|alias: str| -> bool { alias == word }) {
+                let kind = unit_base(u.kind)
+                let family = if kind is .None { "${p.key}/${u.kind}" } else { "" }
+                return .Some(UnitMatch { label: u.name.clone(), scale: u.scale, kind, family, added: true })
+            }
+        }
+    }
+    .None
+}
+
+/// An explicit exact spelling wins over a built-in partial-target suggestion.
+/// Never cross-convert two unrelated new kinds, even if their names coincide.
+priv fn units_answer(lower: str, rates: RateTable, packages: Vec<UnitPackage>, ov: OverrideStore) -> Option<ConvertAnswer> {
+    units_answer_in(lower, rates, packages, ov, NumberStyle.CommaDot)
+}
+
+priv fn units_answer_in(lower: str, rates: RateTable, packages: Vec<UnitPackage>, ov: OverrideStore, style: NumberStyle) -> Option<ConvertAnswer> {
+    let num = conv_parse_number_in(lower, 0, style) ?? return .None
+    let src = conv_parse_token(lower, skip_spaces(lower, num.end)) ?? return .None
+    let sep = conv_sep_end(lower, skip_spaces(lower, src.end)) ?? return .None
+    let dst = conv_parse_token(lower, skip_spaces(lower, sep)) ?? return .None
+    if skip_spaces(lower, dst.end) != lower.len() { return .None }
+    let a = unit_find(src.text, rates, packages, ov) ?? return .None
+    let b = unit_find(dst.text, rates, packages, ov) ?? return .None
+    if (!a.added && !b.added) || a.kind != b.kind || a.family != b.family { return .None }
+    let result = num.value * a.scale / b.scale
+    if result != result || result.abs() == 1.0 / 0.0 { return .None }
+    let copy_text = conv_format(result)
+    let title = "$copy_text ${b.label}"
+    let subtitle = "${conv_format(num.value)} ${a.label}"
+    .Some(ConvertAnswer { title, subtitle, copy_text, category: "Convert" })
+}
+
+priv fn units_convert_in(query: str, lower: str, rates: RateTable, packages: Vec<UnitPackage>, ov: OverrideStore, locale: LocaleFormat) -> Option<ConvertAnswer> {
+    // Only money and crypto still use this entry point when physical units
+    // are off. Do not consult package scales or evaluate compound units.
+    if part_off(ov.parts, PART_UNITS) {
+        if !part_rates_on(ov.parts) || part_off(ov.parts, PART_CALC) { return .None }
+        let text = std.text.trim(query)
+        if text.is_empty() || !conv_number_start(text, 0) { return .None }
+        let parsed = conv_parse_query(text, lower, rates, ov.default_currency, locale.numbers) ?? return .None
+        if !(parsed.to.kind is .Money | .Crypto) { return .None }
+        return conv_answer_for(parsed, text, lower, rates, locale, true)
+    }
+    if !packages.is_empty() && !part_off(ov.parts, PART_EXTENSIONS) && !part_off(ov.parts, PART_CALC) {
+        if units_answer_in(lower, rates, packages, ov, locale.numbers) is .Some(answer) { return .Some(answer) }
+    }
+    eval_convert_in(query, rates, ov.default_currency, locale)
+}
+
+priv fn units_exercise(m: ExtManifest, json: bool) -> u8 needs { std.os.Libc } {
+    let packages: Vec<UnitPackage> = []
+    units_register(mut packages, m)
+    let lines: Vec<str> = []
+    for u in m.units {
+        let q = "3 ${u.name} in ${u.name}"
+        let result = units_answer(q, RateTable.offline(), packages, OverrideStore.new()) ?? return ext_test_error("cannot convert ${u.name}", json)
+        if result.copy_text != "3" { return ext_test_error("incorrect conversion for ${u.name}", json) }
+        lines.push("PASS calculator.units: ${u.name}")
+    }
+    let report = if json { "{\"ok\":true,\"units\":${std.json.encode<Vec<str>>(lines)}}" } else { std.text.join(lines, "\n") }
+    let _ = std.os.print("$report\n") ?? ()
+    0
+}

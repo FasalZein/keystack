@@ -1,0 +1,164 @@
+/// The next page of a list that names an action `more:VALUE`. A recipe or script gets that action and answers with
+/// the next rows only; a WebAssembly extension gets EndReached and draws its whole, longer list. No page is a gesture.
+namespace switchblade
+
+/// How close to the end of the list the selection comes before the next page is asked for.
+priv const RECIPE_MORE_ROWS: u64 = 5
+/// A list grows by pages up to this many rows.
+priv const RECIPE_MAX_ROWS: u64 = 512
+/// The one row that says a next page failed; choosing it asks again.
+priv const RECIPE_MORE_FAILED: str = "more-failed"
+
+/// An action that names a next page and may run by itself: one that warns or asks waits for the person, as any other.
+@budget(max_heap_allocs: 0)
+priv fn recipe_more_action(a: plugin.Action) -> bool { a.id.starts_with("more:") && !a.destructive && a.confirm.is_empty() && a.ask.is_empty() }
+
+/// The page this event asks for: the list's own page action, or the second try of one that failed. Any other action,
+/// also one that is named as a page and warns or asks, is a press of the person with an answer of its own.
+priv fn recipe_page_asked(view: plugin.View, event: plugin.Event) -> Option<str> {
+    let .Action { id, item_id } = event else { return .None }
+    let .List(list) = view else { return .None }
+    let own = item_id.is_empty() || item_id == RECIPE_MORE_FAILED
+    if own && list.actions.any(|a: plugin.Action| -> bool { a.id == id && recipe_more_action(a) }) { .Some(id.clone()) } else { .None }
+}
+
+/// The place of the view's `more:` action. No heap work: it runs in every frame.
+@budget(max_heap_allocs: 0)
+priv fn recipe_more_at(view: plugin.View) -> Option<u64> {
+    match view {
+        .List(list) => {
+            for i in 0..list.actions.len() { if recipe_more_action(list.actions[i]) { return .Some(i) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn recipe_more_id(view: plugin.View) -> Option<str> {
+    let at = recipe_more_at(view) ?? return .None
+    match view { .List(list) => .Some(list.actions[at].id.clone()), _ => .None }
+}
+
+/// Whether to ask for the next page now: a recipe list, nothing running, the selection near the end, this page
+/// not asked yet, and after an earlier page: new rows shown and the selection moved since. No heap work.
+@budget(max_heap_allocs: 0)
+priv fn recipe_more_due(st: LauncherState) -> bool {
+    let ps = st.live.plugin
+    if !(st.mode is .Plugin) || ext_raycast(ps.wasm_path) || !(ps.script is .Idle || (ps.script is .Off && ps.inst is .Some)) { return false }
+    let cnt = plugin_row_count(ps)
+    if cnt == 0 || cnt >= RECIPE_MAX_ROWS || st.selected + RECIPE_MORE_ROWS < cnt { return false }
+    let at = recipe_more_at(ps.view) ?? return false
+    if !ps.more_sent.is_empty() && (cnt <= ps.more_at || st.selected == ps.more_sel) { return false }
+    match ps.view { .List(list) => list.actions[at].id != ps.more_sent, _ => false }
+}
+
+/// A page was asked for and has not come: the footer says so, the rows stay where they are.
+@budget(max_heap_allocs: 0)
+priv fn plugin_page_waits(ps: PluginState) -> bool {
+    if ps.more_sent.is_empty() || plugin_row_count(ps) != ps.more_at { return false }
+    if script_active(ps) { return !(ps.script is .Idle) }
+    match ps.view { .List(list) => list.loading, _ => false }
+}
+
+/// Another search or another filter is another list: its pages start again.
+priv fn plugin_pages_forget(mut ps: PluginState) {
+    ps.more_sent = ""
+    ps.more_at = 0
+    ps.more_sel = 0
+}
+
+/// The WebAssembly side of recipe_end_reached, asked in every frame of the open extension.
+priv fn plugin_end_reached(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if script_active(st.live.plugin) || !recipe_more_due(st) { return () }
+    let id = recipe_more_id(st.live.plugin.view) ?? return ()
+    st.live.plugin.more_sent = move id
+    st.live.plugin.more_at = plugin_row_count(st.live.plugin)
+    st.live.plugin.more_sel = st.selected
+    app_plugin_send_event(mut st, host, .EndReached, now_ns)
+}
+
+/// One EndReached asks for one page.
+priv fn recipe_end_reached(mut st: LauncherState) {
+    if !script_active(st.live.plugin) || !recipe_more_due(st) { return () }
+    let id = recipe_more_id(st.live.plugin.view) ?? return ()
+    st.live.plugin.more_sent = id.clone()
+    st.live.plugin.more_at = plugin_row_count(st.live.plugin)
+    st.live.plugin.more_sel = st.selected
+    script_step(mut st.live.plugin, .Event(.Action { id, item_id: "" }))
+}
+
+/// A short, stable key for a page: the same `more:` value gives the same row ids when that page comes again.
+priv fn recipe_page_key(more_id: str) -> str {
+    // Two small polynomial sums, never overflowing.
+    let a: u64 = 7
+    let b: u64 = 11
+    for i in 0..more_id.len() {
+        let c = more_id.byte(i).to_u64()
+        a = (a * 131 + c) % 1_000_000_007
+        b = (b * 257 + c) % 998_244_353
+    }
+    let out = "p"
+    std.text.push_hex_u64(mut out, a * 1_000_000_000 + b, 16)
+    out
+}
+
+priv fn recipe_drop_failed(mut list: plugin.ListView) {
+    for s in mut list.sections { s.items.retain(|it: plugin.ListItem| -> bool { it.id != RECIPE_MORE_FAILED }) }
+    list.sections.retain(|s: plugin.Section| -> bool { s.items.len() > 0 })
+}
+
+/// The next page goes behind the rows already there, its row ids keyed by the page. A row shown already is left
+/// out; a page that adds no row ends the list (its `more:` is dropped).
+priv fn recipe_append(old: plugin.View, next: plugin.View, more_id: str) -> plugin.View {
+    let .List(was) = old else { return next.clone() }
+    let .List(page) = next else { return next.clone() }
+    let key = recipe_page_key(more_id)
+    let merged = was.clone()
+    recipe_drop_failed(mut merged)
+    let seen: Vec<str> = []
+    for s in merged.sections { for it in s.items { seen.push(it.id.clone()) } }
+    let added: u64 = 0
+    for s in page.sections {
+        for it in s.items {
+            let id = "$key-${it.id}"
+            if seen.len() >= RECIPE_MAX_ROWS || seen.any(|x: str| -> bool { x == id }) { continue }
+            seen.push(id.clone())
+            added += 1
+            let row = it.clone()
+            row.id = id
+            let n = merged.sections.len()
+            if n > 0 && merged.sections[n - 1].title == s.title {
+                merged.sections[n - 1].items.push(row)
+            } else {
+                let fresh = s.clone()
+                fresh.items = [row]
+                merged.sections.push(fresh)
+            }
+        }
+    }
+    merged.actions = [a.clone() for a in page.actions if added > 0 || !recipe_more_action(a)]
+    .List(merged)
+}
+
+/// A next page that failed: the list and the chosen row stay; one row at the end says so and asks again.
+/// Its action is the list's own, so it goes the way of every action, with its warning and its questions.
+priv fn recipe_more_failed(old: plugin.View, more_id: str) -> plugin.View {
+    let .List(was) = old else { return old.clone() }
+    let list = was.clone()
+    recipe_drop_failed(mut list)
+    let again = [a.clone() for a in list.actions if a.id == more_id]
+    for a in mut again { a.title = "Try Again" }
+    let row = plugin.item(RECIPE_MORE_FAILED, "More rows could not be loaded", subtitle: "Choose this row to try again", actions: again)
+    list.sections.push(plugin.section("", [row]))
+    .List(list)
+}
+
+/// A next page is there, or failed (None). The rows it belongs to are the extension's own, also under a question.
+priv fn plugin_page_lands(mut st: LauncherState, page_id: str, page: Option<plugin.View>) {
+    let selected = plugin_selected_id(st.live.plugin, st.selected)
+    let shown = match page {
+        .Some(view) => recipe_append(plugin_own_view(st.live.plugin), view, page_id)
+        .None => recipe_more_failed(plugin_own_view(st.live.plugin), page_id)
+    }
+    plugin_present_view(mut st, move shown, selected)
+}

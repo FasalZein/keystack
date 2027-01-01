@@ -1,0 +1,149 @@
+/// Only the launcher search field consumes these bindings. Changes go through
+/// the live config commands, never the global hotkey registration path.
+namespace switchblade
+
+priv enum KsMapChange {
+    Choice { option: LauncherOption }
+    Preset { id: str }
+    Bind { action: SearchAction, name: str }
+    Reset { action: SearchAction }
+    ResetAll
+}
+
+priv fn ks_map_same(a: SearchKeys, b: SearchKeys) -> bool {
+    if a.choices != b.choices || a.neovim != b.neovim || a.package_id != b.package_id || a.preset_ids != b.preset_ids || a.provided != b.provided || a.own.len() != b.own.len() { return false }
+    for i: u64 in 0..a.own.len() {
+        if a.own[i].action != b.own[i].action || a.own[i].chords != b.own[i].chords { return false }
+    }
+    true
+}
+
+priv fn ks_map_title(action: SearchAction) -> str {
+    match action {
+        .Down => "Move down", .Up => "Move up"
+        .PageDown => "Page down", .PageUp => "Page up"
+        .HalfDown => "Half page down", .HalfUp => "Half page up"
+        .First => "First result", .Last => "Last result"
+        .Open => "Open result", .Actions => "Show actions", .Back => "Go back"
+        .DeleteWord => "Delete previous word", .Clear => "Clear search"
+        _ => search_action_name(action)
+    }
+}
+
+priv fn ks_map_message(m: KsModel, move change: KsMapChange) -> KsMsg {
+    ks_set_msg(.Map { change: move change, shown: m.pages.settings.keys.local.clone() })
+}
+
+priv fn ks_map_reset_all(m: KsModel) -> KsMsg {
+    let count: u64 = 0
+    for row in m.pages.settings.keys.local.own { count += row.chords.len() }
+    let loss = if count == 0 { "Switch back to Default." } else if count == 1 { "Use Default and remove 1 custom key." } else { "Use Default and remove $count custom keys." }
+    .Ask { ask: KsAsk {
+        title: "Reset all launcher keys?", body: "$loss Command hotkeys stay the same."
+        yes: "Reset all keys", danger: true, symbol: "arrow.counterclockwise", msg: ks_map_message(m, .ResetAll)
+    } }
+}
+
+/// Local keys use the same review state. The draft carries the config name,
+/// not a global hotkey label: a local stroke has its own grammar.
+priv fn ks_map_chord(mut m: KsModel, action: SearchAction, key: u32, hardware: u32, bits: u32) {
+    let keys = m.pages.settings.keys.local
+    let stroke = SearchStroke { key, bits }
+    let name = search_key_name(stroke, m.platform)
+    let cap = if key == KEY_TAB { "Tab" } else { ks_map_cap(name, m.platform) }
+    let draft = UserHotkey { key: "", mac_keycode: hardware, mods: bits, label: name.clone() }
+    let error = if bits == 0 && !hotkey_keycode_allows_bare(hardware) { "" } else { ks_record_conflict(m, draft) }
+    if error.is_empty() && search_record_key(keys, action, m.platform, key, bits) is .Err(reason) {
+        error = if cap.is_empty() { "That key is reserved. Press another key." } else { "$cap is reserved. Press another key." }
+        for spec in CONFIG_SPECS {
+            if spec.id is .KeysMap { action: owner } && reason.ends_with("conflicts with ${search_action_name(owner)}") {
+                error = "Used by ${ks_map_title(owner)}. Press other keys."
+                break
+            }
+        }
+        for owner in SEARCH_FIXED_OWNERS {
+            if reason.ends_with("conflicts with $owner") { error = "Used by $owner. Press other keys." }
+        }
+    }
+    recorder_step(mut m.pages.settings.keys.rec, .Review { draft, label: cap })
+    if !error.is_empty() { recorder_step(mut m.pages.settings.keys.rec, .Refuse { reason: error }); return () }
+    let next = m.pages.settings.keys.local.clone()
+    if search_set_keys(mut next, action, m.platform, [name.clone()]) is .Err(reason) {
+        recorder_step(mut m.pages.settings.keys.rec, .Refuse { reason: reason.clone() })
+        return ()
+    }
+    m.pages.settings.keys.rec.consequence = "After saving: ${ks_map_values(next, action, m.platform)}"
+}
+
+priv enum KsUndoChange {
+    Global { undo: ShortcutUndo }
+    Local { action: SearchAction, names: Vec<str>, expected: SearchKeys }
+}
+
+pub struct KsShortcutUndo { pub label: str, pub message: str, pub change: KsUndoChange }
+
+priv fn ks_undo_keys(mut m: KsModel, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let u = std.mem.replace(mut m.pages.settings.keys.undo, .None) ?? return ()
+    match u.change {
+        .Global { undo } => app_undo_shortcut(mut st, mut vs, host, undo, now)
+        .Local { action, names, expected } => {
+            if st.is_live() && st.settings_file.enabled { let _ = settings_file_poll(mut st, host, now) }
+            if !ks_map_same(st.overrides.search_keys, expected) { shortcut_failure(mut st, "Launcher keys changed. Check Keyboard settings.", now); return () }
+            let json = if names.is_empty() { "" } else { std.json.encode<Vec<str>>(names) }
+            let error = ks_map_write(mut st, host, "keys.map.${search_action_name(action)}", json, now)
+            if error.is_empty() { app_say_name(mut st, "Restored keys for $$name", ks_map_title(action), now) }
+            else { shortcut_failure(mut st, error, now) }
+        }
+    }
+}
+
+priv fn ks_map_commit(mut m: KsModel, mut st: LauncherState, host: HostHandle, action: SearchAction, shown: SearchKeys, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let rec = m.pages.settings.keys.rec.clone()
+    let change = if rec.stage is .Review { draft } { KsMapChange.Bind { action, name: draft.label.clone() } } else { KsMapChange.Reset { action } }
+    if rec.before != st.overrides.hotkeys || rec.preference != st.overrides.summon_hotkey {
+        ks_record_step(mut m, .Refuse { reason: "Shortcuts changed. Cancel and try again." })
+        return ()
+    }
+    ks_map_apply(mut st, host, change, shown, now)
+    if !st.overlay.toast.is_empty() { ks_record_step(mut m, .Refuse { reason: st.overlay.toast.clone() }); return () }
+    let names = search_own_names(shown, action, m.platform)
+    let message = if rec.stage is .Removing { "Restored default for ${rec.title}" } else { "now runs ${rec.title}" }
+    m.pages.settings.keys.undo = .Some(KsShortcutUndo { label: rec.proposed.clone(), message, change: .Local { action, names, expected: st.overrides.search_keys.clone() } })
+    ks_record_step(mut m, .Cancel)
+    m.focus_next = .Id { id: ks_map_id(rec.key) }
+}
+
+priv fn ks_map_write(mut st: LauncherState, host: HostHandle, key: str, json: str, now: u64) -> str needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let op = if json.is_empty() { ControlOp.ConfigReset } else { ControlOp.ConfigSet }
+    let value = if json.is_empty() { "null" } else { json.clone() }
+    let req = json_parse("{\"key\":${jstr(key)},\"value\":$value}") ?? return "Invalid launcher key."
+    let reply = ctl_config_dispatch_live(mut st, host, op, req, now)
+    if ctl_response_is_ok(reply) { return "" }
+    let err = json_parse(reply) ?? return "Check settings.toml."
+    json_str(err, "error")
+}
+
+priv fn ks_map_apply(mut st: LauncherState, host: HostHandle, change: KsMapChange, shown: SearchKeys, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && st.settings_file.enabled { let _ = settings_file_poll(mut st, host, now) }
+    if !ks_map_same(st.overrides.search_keys, shown) {
+        app_set_toast(mut st, "Launcher keys changed. Review the new keys and try again.", now)
+        return ()
+    }
+    let error = match change {
+        .Choice { option } => launcher_choice_save(mut st, option)
+        .Preset { id } => ks_map_write(mut st, host, "keys.preset", if id == "default" { "" } else { jstr(id) }, now)
+        .Bind { action, name } => ks_map_write(mut st, host, "keys.map.${search_action_name(action)}", std.json.encode<Vec<str>>([name.clone()]), now)
+        .Reset { action } => ks_map_write(mut st, host, "keys.map.${search_action_name(action)}", "", now)
+        .ResetAll => {
+            // Never use config reset --all here: it also resets unrelated preferences.
+            for spec in CONFIG_SPECS {
+                if spec.id is .KeysMap { action } && !search_own_names(shown, action, st.platform).is_empty() || spec.id is .KeysPreset && (shown.neovim || !shown.package_id.is_empty()) {
+                    let e = ks_map_write(mut st, host, spec.key, "", now)
+                    if !e.is_empty() { break e }
+                }
+            } else { "" }
+        }
+    }
+    if !error.is_empty() { app_fail_toast(mut st, "Couldn’t save all launcher keys. $error", now) }
+    else { app_clear_toast(mut st) }
+}

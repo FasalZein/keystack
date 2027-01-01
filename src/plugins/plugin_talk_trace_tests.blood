@@ -1,0 +1,146 @@
+/// Records what the launcher notes about a talk, step by step, for the model of the model check extension-talk-verify:
+/// one JSON line per step in .build/talk-trace/ of the checkout. `trace.sh` of that skill checks the lines against it.
+///
+/// Read from the real state: the notes of the loop (talks under way, waiting and ended, req_map, the router), the requests the
+/// extension still waits for, and whether it is hidden. The number of the opening is counted here. Not recorded: what
+/// the thread of the line does between two steps (the model fills it in), and what an answer says.
+namespace switchblade
+
+priv fn tt_nums(all: Vec<u64>) -> str {
+    let out = ""
+    for n in all { out.push(if out.is_empty() { "$n" } else { ", $n" }) }
+    "[$out]"
+}
+
+/// `action` is the name in TalkTrace.tla, or empty for the beginning.
+priv fn tt_step(mut lines: str, action: str, inst: u64, st: LauncherState, uncounted: bool) {
+    let ps = st.live.plugin
+    let asked: Vec<u64> = []
+    let held: Vec<u64> = []
+    let ended: Vec<u64> = []
+    for t in ps.talk.talks { match t.life { .UnderWay { .. } => asked.push(t.req), .Waiting => held.push(t.req), .Ended => ended.push(t.req) } }
+    let mapped: Vec<u64> = []
+    for (_, n) in ps.req_map { mapped.push(n) }
+    // A script's requests are counted by its broker, which lives in script_run_at.
+    let flight = if uncounted { "\"...\": 0" } else { "\"flight\": ${app_plugin_in_flight(st)}" }
+    let step: u64 = if action.is_empty() { 0 } else { std.text.count(lines, "\"action\"") + 1 }
+    let named = if action.is_empty() { "" } else { "\"action\": \"$action\", " }
+    lines.push("{$named\"state\": {\"step\": $step, \"see\": {\"inst\": $inst, \"asked\": ${tt_nums(asked)}, \"reqmap\": ${tt_nums(mapped)}, \"router\": ${st.live.http.active.len()}, \"ended\": ${tt_nums(ended)}, \"held\": ${tt_nums(held)}, \"hidden\": ${ps.suspended}, $flight}}}\n")
+}
+
+priv fn tt_save(lines: str, name: str) needs { std.sys.Fs } {
+    let dir = ".build/talk-trace"
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    assert (try std.sys.write_text("$dir/$name.jsonl", lines)).is_ok()
+}
+
+/// The answers that lie ready, through app_plugin_on_http as app_http_on_ready hands them over.
+priv fn tt_take(mut st: LauncherState) -> u64 needs { AppServices, std.sys.Clock } {
+    let taken: u64 = 0
+    for ev in host_http_drain(TKF_HOST) {
+        let .Some(.Plugin { instance_id, plugin_req_id }) = HttpRouter.take(mut st.live.http, ev.req_id) else { continue }
+        taken += 1
+        app_plugin_on_http(mut st, TKF_HOST, instance_id, plugin_req_id, HttpEvent { kind: ev.kind, status: ev.status, req_id: ev.req_id,
+            meta: ev.meta.clone(), body: std.bytes.Bytes.from_vec(plugin_bytes_to_vec(ev.body)) }, 2)
+    }
+    taken
+}
+
+test "trace wasm: answered, hidden while it waits, hidden with the answer ready, taken back, revoked" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let p = tk_peer()
+            let lines = ""
+            // An older recording must not pass for this run when the test stops on the way.
+            tt_save("", "wasm")
+            tkx_open(mut st, mut vs, tmp, "tcp://127.0.0.1:${p.port}")?
+            let cmd = st.catalog.exts.items[0].clone()
+            let pack = st.catalog.exts.packs[0].clone()
+            let inst: u64 = 0
+            for way in ["answered", "hidden", "ready", "back", "held", "revoked"] {
+                inst += 1
+                // Taken back by the test and not by the guest, so the guest's own count is not part of that round.
+                let uncounted = way == "back"
+                if inst > 1 { app_launch_ext_cmd(mut st, mut vs, TKF_HOST, cmd, "", inst) }
+                tt_step(mut lines, "Asks", inst, st, uncounted)
+                let c = tk_accept(p)
+                if way == "answered" || way == "ready" || way == "held" { tk_say(c, "private\r\n"); assert tkr_queued(TKF_HOST) }
+                if way == "held" { st.live.plugin_root.pw_busy = true }
+                if way == "answered" || way == "held" {
+                    assert tt_take(mut st) == 1
+                    tt_step(mut lines, "Takes", inst, st, uncounted)
+                }
+                if way == "back" {
+                    app_plugin_cancel_http(mut st, TKF_HOST, plugin.ReqId { raw: st.live.plugin.talk.talks[0].req })
+                    tt_step(mut lines, "TakesBack", inst, st, uncounted)
+                }
+                if way == "revoked" {
+                    assert ext_approval_revoke(st.home, pack.slug)
+                    tt_step(mut lines, "Revokes", inst, st, uncounted)
+                    // plugin_talk_tick ends the talk and tells it in one call.
+                    plugin_talk_tick(mut st, TKF_HOST, 100_000_000_000)
+                    tt_step(mut lines, "Tells", inst, st, uncounted)
+                } else {
+                    app_plugin_suspend(mut st, TKF_HOST, 3)
+                    tt_step(mut lines, "Hides", inst, st, uncounted)
+                    // Nothing may be left to take; if there is, the next recorded step shows it.
+                    let _ = tt_take(mut st)
+                    if way == "held" {
+                        // The answer ended with the talk: nothing lands. What it would do shows in the next recorded step.
+                        let reads = read_mailboxes_new()
+                        app_plugin_pw_mail_frame(TKF_HOST, mut st, mut reads, std.sys.Clock.now())
+                        st.rt.quit_exit = .Record
+                        assert quit_close_readers(mut st, move reads) == 0
+                    }
+                    let told = talk_ended(st.live.plugin.talk)
+                    app_plugin_resume(mut st, TKF_HOST, 4)
+                    if told { tt_step(mut lines, "Tells", inst, st, uncounted) }
+                }
+                tk_end(c)
+            }
+            tt_save(lines, "wasm")
+            app_plugin_close(mut st, TKF_HOST)
+            tk_end(p.fd)
+        }
+    }
+}
+
+test "trace script: a key ends the first run, the second run asks with the same number and is answered" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, Http.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-talk")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = tkf_state(tmp)
+            let vs = LauncherViewState.new()
+            let p = tk_peer()
+            let to = "tcp://127.0.0.1:${p.port}"
+            let _pack = tkf_open(mut st, mut vs, tmp, to)?
+            let lines = ""
+            tt_save("", "script")
+            tt_step(mut lines, "", 1, st, true)
+            assert tkf_talk(mut st, 1, to, "[{\"hear\":\"\"}]") is .None
+            tt_step(mut lines, "Asks", 1, st, true)
+            let first = tk_accept(p)
+            // The last lines of script_run_at for a run that a key ended.
+            script_step(mut st.live.plugin, .Event(.Query { text: "a", composing: false }))
+            app_plugin_cancel_all_http(mut st, TKF_HOST)
+            tt_step(mut lines, "NextRuns", 1, st, true)
+            script_step(mut st.live.plugin, .Begin)
+            assert tkf_talk(mut st, 1, to, "[{\"hear\":\"\"}]") is .None
+            tt_step(mut lines, "Asks", 1, st, true)
+            let second = tk_accept(p)
+            tk_say(second, "private\r\n")
+            assert tkr_queued(TKF_HOST) && tt_take(mut st) == 1
+            tt_step(mut lines, "Takes", 1, st, true)
+            app_plugin_close(mut st, TKF_HOST)
+            tt_save(lines, "script")
+            tk_end(first)
+            tk_end(second)
+            tk_end(p.fd)
+        }
+    }
+}

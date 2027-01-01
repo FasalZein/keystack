@@ -1,0 +1,117 @@
+/// The approval of a link that sends the person's own text.
+namespace switchblade
+
+/// Never persist a context value. Each approval file holds only a digest of the
+/// complete saved definition, scoped to this keyword, destination and format.
+priv fn ql_permission_key(link: Quicklink) -> str {
+    let key = std.bytes.of_str(quicklink_key(link))
+    ext_digest(key.view_of())
+}
+
+priv fn ql_permission_value(link: Quicklink) -> str needs { Tools } {
+    let scheme = ql_app_scheme(link.url)
+    let handler = if scheme.is_empty() { "" } else { Tools.link_handler(scheme) }
+    if !scheme.is_empty() && handler.is_empty() { return "" }
+    let target = if handler.is_empty() { "" } else { "\n${jstr(handler)}" }
+    let key = std.bytes.of_str("review1\n${jstr(link.keyword)}\n${jstr(link.name)}\n${jstr(link.url)}\n${jstr(link.app)}\n${jstr(link.symbol)}$target")
+    ext_digest(key.view_of())
+}
+
+priv fn ql_approved(st: LauncherState, link: Quicklink) -> bool needs { Store, Tools } {
+    let key = ql_permission_key(link)
+    let value = ql_permission_value(link)
+    if value.is_empty() { return false }
+    if !st.is_live() { return st.catalog.demo_link_grants.contains("$key:$value") }
+    if st.home.is_empty() { return false }
+    Store.read_private(host_data_path(st.home, "quicklink-$key.grant")) == value
+}
+
+priv fn ql_set_approval(mut st: LauncherState, link: Quicklink, remember: bool) -> bool needs { Store, Tools } {
+    let key = ql_permission_key(link)
+    let value = if remember { ql_permission_value(link) } else { "" }
+    if remember && value.is_empty() { return false }
+    if !st.is_live() {
+        st.catalog.demo_link_grants.retain(|v: str| -> bool { !v.starts_with(key) })
+        if remember { st.catalog.demo_link_grants.push("$key:$value") }
+        return true
+    }
+    if st.home.is_empty() { return false }
+    let path = host_data_path(st.home, "quicklink-$key.grant")
+    match Store.read_private_checked(path) {
+        .Missing => !remember || Store.create_private(path, value)
+        .Text { text } => text == value || Store.replace_private_if_equal(path, value, text)
+        .Failed => false
+    }
+}
+
+pub struct LinkReview {
+    pub selection: str = ""
+    pub clip: str = ""
+    pub local_s: i64 = 0
+    pub secret: bool = false
+    pub preview: str = ""
+}
+
+priv fn ql_review_line(label: str, value: str) -> str {
+    let count = value.grapheme_count()
+    if clip_contains_secret(value) { return "$label: Hidden secret ($count characters)" }
+    let end = utf8_floor(value, std.num.min(68, value.len()))
+    let suffix = if end < value.len() { "…" } else { "" }
+    "$label: ${value[0..end]}$suffix"
+}
+
+priv fn ql_review_capture(st: LauncherState, host: HostHandle, ql: Quicklink) -> Option<LinkReview> needs { Clipboard, std.sys.Clock } {
+    if ql_context_origin(ql.url).is_empty() || screen_off(st.overrides.parts, .Quicklinks) { return .None }
+    let review = LinkReview { local_s: now_epoch_s() + st.rt.tz_offset_s }
+    let lines: Vec<str> = []
+    if ql.url.contains("{selection}") {
+        if part_off(st.overrides.parts, PART_SELECTION) { return .None }
+        let value = st.input.context_sel.clone()
+        if std.text.trim(value).is_empty() || value.len() > 4096 || clip_should_ignore_text(value, st.overrides.ignored_patterns) { return .None }
+        review.secret = clip_contains_secret(value)
+        lines.push(ql_review_line("Selection", value))
+        review.selection = value
+    }
+    if ql.url.contains("{clipboard}") {
+        if screen_off(st.overrides.parts, .Clipboard) { return .None }
+        let value = if st.is_live() {
+            let (bundle, name) = host_clipboard_source(host)
+            if clip_should_skip_source(st.overrides, bundle, name) { return .None }
+            let (text, truncated) = Clipboard.read_context_checked(host)
+            if truncated { return .None }
+            text
+        } else { app_demo_clip_text(st) }
+        if std.text.trim(value).is_empty() || value.len() > 4096 || clip_should_ignore_text(value, st.overrides.ignored_patterns) { return .None }
+        review.secret = review.secret || clip_contains_secret(value)
+        lines.push(ql_review_line("Clipboard", value))
+        review.clip = value
+    }
+    if ql.url.contains("{date}") { lines.push(snippet_format_datetime(review.local_s, "yyyy-MM-dd")) }
+    review.preview = std.text.join(lines, "\n")
+    .Some(review)
+}
+
+priv fn ql_can_remember(form: TemplateFormState) -> bool {
+    if form.target is .Quicklink { copy_only, .. } && !copy_only && form.review is .Some(review) { return !review.secret }
+    false
+}
+
+priv fn ql_review_url(st: LauncherState, ql: Quicklink, url: str, review: LinkReview) -> Option<str> {
+    let origin = ql_context_origin(ql.url)
+    if origin.is_empty() || origin != ql_context_origin(url) || screen_off(st.overrides.parts, .Quicklinks) { return .None }
+    if !review.selection.is_empty() && part_off(st.overrides.parts, PART_SELECTION) { return .None }
+    if !review.clip.is_empty() && screen_off(st.overrides.parts, .Clipboard) { return .None }
+    let result = ql_context_expand(url, review.selection, review.clip, review.local_s)
+    if result.len() >= 4096 || ql_context_origin(result) != origin { return .None }
+    .Some(result)
+}
+
+priv fn app_ql_prompt(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ql: Quicklink, query: str, copy_only: bool) needs { AppServices, std.sys.Clock } {
+    app_open_quicklink_template(mut st, host, ql, query, copy_only)
+    ql_open_if_approved(mut st, mut vs, host, ql, copy_only)
+}
+
+priv fn ql_open_if_approved(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ql: Quicklink, copy_only: bool) needs { AppServices, std.sys.Clock } {
+    if copy_only || !st.overlay.tpl_form.fields.is_empty() || !ql_can_remember(st.overlay.tpl_form) { return }
+    if ql_approved(st, ql) { app_template_form_submit(mut st, mut vs, host, std.sys.Clock.now(), false) }
+}

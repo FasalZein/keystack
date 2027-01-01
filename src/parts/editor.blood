@@ -1,0 +1,141 @@
+/// Keep comments, spellings, whitespace and unrelated values byte-for-byte.
+namespace switchblade
+
+priv struct PartLine { id: str, start: u64, end: u64 }
+
+priv fn part_edit_value(src: str, part: PartDef, choice: str) -> Result<str, str> {
+    let doc = settings_parse(src)?
+    if !doc.part_error.is_empty() { return .Err(doc.part_error.clone()) }
+    if !part_pickable(part) || (part.slot == 0 && choice == "off") { return .Err(part_limit(part)) }
+    let value = jstr(choice)
+    let found: Option<PartLine> = .None
+    for row in doc.part_lines {
+        if row.id != part.id && row.id != part.canonical { continue }
+        if found is .Some { return .Err("Remove the duplicate part setting before changing it.") }
+        found = .Some(row.clone())
+    }
+    if found is .Some(row) { return .Ok("${src[0..row.start]}$value${src[row.end..src.len()]}") }
+    let eol = if src.contains("\r\n") { "\r\n" } else { "\n" }
+    let pos = doc.root_end
+    let name = "parts.${part.id}"
+    if doc.sections.lookup("parts") is .Some(at) {
+        pos = at
+        name = jstr(part.id)
+    } else if doc.part_lines.len() == 0 {
+        pos = src.len()
+        name = "[parts]$eol${jstr(part.id)}"
+    }
+    let sep = if pos > 0 && src.byte(pos - 1) != '\n' { eol.clone() } else { "" }
+    .Ok("${src[0..pos]}$sep$name = $value$eol${src[pos..src.len()]}")
+}
+
+priv fn part_publish(st: LauncherState, part: PartDef, choice: str) -> Result<(), str> needs { Store, std.sys.Fs } {
+    let before = settings_read(st.home)?
+    let next = part_edit_value(before.clone() ?? "", part, choice)?
+    let doc = settings_parse(next)?
+    if !doc.part_error.is_empty() { return .Err(doc.part_error.clone()) }
+    let snap = ctl_config_live_snapshot(st)
+    let error = settings_overlay(mut snap, doc)
+    if !error.is_empty() { return .Err(error) }
+    if !save_config_if_unchanged(st.home, SETTINGS_FILE, before, next) {
+        return .Err("Could not save settings.toml. Check for changes and try again.")
+    }
+    .Ok(())
+}
+
+/// A part with something to choose: a switch, or a look that a package can draw.
+priv fn part_pickable(part: PartDef) -> bool {
+    (part.slot != 0 && part.locked.is_empty()) || screen_supported(part.id) || design_supported(part.id)
+}
+
+priv fn part_of_key(key: str) -> Option<PartDef> {
+    for part in parts_catalog() { if key == "part:${part.id}" { return .Some(part.clone()) } }
+    .None
+}
+
+/// What is chosen for a part, as settings.toml writes it: off, built-in or a package's slug.
+priv fn part_choice(st: LauncherState, part: PartDef) -> str {
+    if part_off(st.overrides.parts, part.slot) { return "off" }
+    let slug = screen_choice(st.settings_file.screens, part.id)
+    if slug.is_empty() { "built-in" } else { slug }
+}
+
+/// How a try to take a choice back ended.
+@derive(Eq)
+priv enum PartBack {
+    Done
+    /// The switch refused; its message says why.
+    Refused
+    /// Something else is chosen since.
+    Changed
+    /// The package is gone, off or not approved any more.
+    Gone { title: str }
+}
+
+/// Go back to the exact earlier choice, and only from the one that was made. A package needs its approval again.
+priv fn part_take_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, made: str, back: str, now: u64) -> PartBack needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let part = part_of_key(key) ?? return .Changed
+    if part_choice(st, part) != made { return .Changed }
+    if part_package(back) && !part_offers(st, part.id).any(|p: PartOffer| -> bool { p.slug == back }) {
+        return .Gone { title: part_pack_title(st, back) }
+    }
+    part_choose(mut st, mut vs, host, part, back, now)
+    if part_choice(st, part) == back { .Done } else { .Refused }
+}
+
+/// A press on a button of the settings window or the launcher's list of parts. It takes what the button named, or
+/// nothing: `named` is the package with `mark`, its digest then. Without a package the button turns the part off or on.
+priv fn part_press(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, shown_on: bool, named: str, mark: str, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let part = part_of_key(key) ?? return
+    if (!part_off(st.overrides.parts, part.slot)) != shown_on { return app_set_toast(mut st, "Part changed. Try again.", now) }
+    if part.slot == 0 && named.is_empty() {
+        return app_set_toast(mut st, if part_listed(st, part.id).is_empty() { part_limit(part) } else { "Choose the look of ${part.title} in Settings, Extensions." }, now)
+    }
+    part_pick(mut st, mut vs, host, key, if !named.is_empty() { named } else if shown_on { "off" } else { "built-in" }, mark, now)
+}
+
+/// A choice by name. A package is taken only while it is approved and still has the digest `mark`, where one is known.
+priv fn part_pick(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: str, choice: str, mark: str, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let part = part_of_key(key) ?? return
+    if part_package(choice) {
+        let offers = part_offers(st, part.id)
+        let found: Option<str> = .None
+        for p in offers { if p.slug == choice { found = .Some(p.mark.clone()) } }
+        let digest = found ?? return app_set_toast(mut st, "Approve ${part_pack_title(st, choice)} in Settings, Extensions first.", now)
+        if !mark.is_empty() && digest != mark {
+            design_watch(mut st)
+            return app_set_toast(mut st, "${part_pack_title(st, choice)} changed. Press again to use it as it is now.", now)
+        }
+    }
+    part_choose(mut st, mut vs, host, part, choice, now)
+}
+
+/// The one way to change a part. Normal demos never have a settings file; a private daemon may opt in.
+priv fn part_choose(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, part: PartDef, choice: str, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !part_pickable(part) || (part.slot == 0 && choice == "off") { return app_set_toast(mut st, part_limit(part), now) }
+    let was = part_choice(st, part)
+    let old = st.overrides.parts
+    let next = old
+    part_set(mut next, part.slot, choice == "off")
+    let reason = parts_validate(st, mut next)
+    if !reason.is_empty() { return app_set_toast(mut st, reason, now) }
+    let stores = part_stores(st.home, !st.is_live(), old, mut next)
+    if !stores.error.is_empty() { return app_set_toast(mut st, stores.error, now) }
+    if st.settings_file.enabled {
+        if part_publish(st, part, choice) is .Err(error) { return app_set_toast(mut st, error, now) }
+    } else if st.is_live() {
+        return app_set_toast(mut st, "No settings file location is available.", now)
+    }
+    if screen_supported(part.id) { screen_step(mut st.overlay.screen, if choice == "off" { .Disable } else { .Reset }) }
+    screen_set_choice(mut st.settings_file.screens, part.id, if part_package(choice) { choice } else { "" })
+    screen_set_choice(mut st.settings_file.screen_errors, part.id, "")
+    parts_switch(mut st, host, next, stores)
+    parts_refresh(mut st, mut vs, host)
+    // The look follows at once, not at the next look at the file.
+    design_watch(mut st)
+    st.dirty = true
+    if part_choice(st, part) != choice { return app_set_toast(mut st, "Part unchanged. Check settings.toml.", now) }
+    app_set_toast(mut st, if choice == "off" { "${part.title} off" }
+        else if part_package(choice) { "${part.title} · ${part_pack_title(st, choice)}" }
+        else if part_package(was) { "${part.title} · Built-in" } else { "${part.title} on" }, now)
+}

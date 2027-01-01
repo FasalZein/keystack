@@ -1,0 +1,240 @@
+/// One watch per launcher; never open the user's file in a normal demo or screenshot.
+namespace switchblade
+
+/// The shortest time between two looks at the file, while the launcher shows and while it hides.
+priv const SETTINGS_LOOK_NS: u64 = 200_000_000
+priv const SETTINGS_LOOK_HIDDEN_NS: u64 = 1_000_000_000
+/// Out of sight the loop sleeps this much longer before it wakes only to look.
+priv const SETTINGS_SLEEP_HIDDEN_NS: u64 = 4_000_000_000
+
+pub struct SettingsWatch {
+    enabled: bool = false
+    screens: ScreenChoices = ScreenChoices {}
+    screen_errors: ScreenChoices = ScreenChoices {}
+    next_ns: u64 = 0
+    stat: Option<std.sys.Stat> = .None
+    digest: Option<u64> = .None
+    values: Vec<str> = []
+    overrides_stat: Option<std.sys.Stat> = .None
+    glass_stat: Option<std.sys.Stat> = .None
+    login: bool = false
+    error: str = ""
+    // A document that turns a part back on, and when it was first seen.
+    reopen: Option<(u64, u64)> = .None
+    // The parts the person asked for while unfinished work still refuses one of them.
+    refused: Option<PartStates> = .None
+    // The parts the open view and the registered hotkeys already follow.
+    followed: PartStates = PartStates {}
+    // Files taken in, and mass changes from outside (a reset of all, a file that moved more than
+    // one setting): the Settings undo list ends when the second moves.
+    loads: u64 = 0
+    outside: u64 = 0
+}
+
+/// Editors empty, cut or rename the file for a moment while they save. A part that is off comes
+/// back only when the same text is still there one poll later.
+priv fn settings_reopen_wait(mut st: LauncherState, src: str, now_ns: u64, gap: u64) -> bool {
+    let parts = st.overrides.parts
+    if !parts_any(parts) { return false }
+    let next = settings_parse_with_parts(src, st.overrides.parts)
+    if !(next is .Ok(doc) && parts_any(parts_except(parts, doc.parts))) {
+        st.settings_file.reopen = .None
+        return false
+    }
+    let digest = std.hash.fnv1a(src)
+    if st.settings_file.reopen is .Some((seen, since)) && seen == digest { return now_ns < since + gap }
+    st.settings_file.reopen = .Some((digest, now_ns))
+    true
+}
+
+priv fn settings_file_last_error(st: LauncherState) -> str { st.settings_file.error.clone() }
+
+priv fn settings_file_report(mut st: LauncherState, message: str) {
+    if st.settings_file.error == message { return () }
+    st.settings_file.error = message.clone()
+    if message.len() > 0 { host_log(mut st.logs, message) }
+    st.dirty = true
+}
+
+priv fn settings_file_values(st: LauncherState) -> Vec<str> needs { std.sys.Fs } {
+    let snap = ctl_config_live_snapshot(st)
+    let values: Vec<str> = []
+    for spec in CONFIG_SPECS {
+        values.push(if spec.store is ConfigStoreKind.ReadOnly || settings_secret(spec.key) { "" } else { config_value_json(spec.id, snap) })
+    }
+    values
+}
+
+/// When the app saves a setting, compare registry values, not TSV rows (which also carry
+/// aliases, hotkeys, etc.). Idle frames need neither a clone nor JSON serialization.
+priv fn settings_file_flush(mut st: LauncherState, force: bool) -> Result<(), str> needs { Store, std.sys.Fs } {
+    if st.settings_file.values.len() == 0 { return .Ok(()) }
+    let ov = file_stat(host_config_path(st.home, "overrides.tsv"))
+    let glass = file_stat(host_config_path(st.home, "glass.tsv"))
+    let login = st.panel.login_item_enabled
+    if !force && st.is_live() && ov == st.settings_file.overrides_stat && glass == st.settings_file.glass_stat && login == st.settings_file.login {
+        return .Ok(())
+    }
+    let values = settings_file_values(st)
+    let changes: Vec<SettingsChange> = []
+    for i: u64 in 0..CONFIG_SPEC_COUNT {
+        if values[i] != st.settings_file.values[i] { changes.push(SettingsChange { idx: i, value: values[i].clone() }) }
+    }
+    if changes.len() > 0 && settings_read(st.home)? is .Some(source) {
+        let (before, after) = settings_publish(st.home, source, changes, st.platform)?
+        // A concurrent editor's other keys must still go through the next reload.
+        if st.settings_file.digest == .Some(before) && st.settings_file.error.len() == 0 {
+            st.settings_file.digest = .Some(after)
+        }
+    }
+    st.settings_file.values = values
+    st.settings_file.overrides_stat = ov
+    st.settings_file.glass_stat = glass
+    st.settings_file.login = login
+    .Ok(())
+}
+
+/// All syntax is checked before the first effect. A rejected registry entry keeps its last
+/// good value, while other valid entries use the same persistence and effects as config set.
+priv fn settings_file_apply(mut st: LauncherState, host: HostHandle, src: str, now_ns: u64) -> Result<(), str> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let doc = settings_parse_with_parts(src, st.overrides.parts)?
+    let before = ctl_config_live_snapshot(st)
+    let next = ctl_config_live_snapshot(st)
+    let error = settings_overlay(mut next, doc)
+    if error.is_empty() { error = doc.part_error.clone() }
+    let wanted = doc.parts
+    let reason = parts_validate(st, mut doc.parts)
+    st.settings_file.refused = if reason.is_empty() { Option<PartStates>.None } else { .Some(wanted) }
+    if !reason.is_empty() { error = reason }
+    let stores = part_stores(st.home, !st.is_live(), st.overrides.parts, mut doc.parts)
+    if !stores.error.is_empty() { error = stores.error.clone() }
+    if st.settings_file.screens != doc.screens {
+        let current = screen_id(st.mode, st.live.inspector.page)
+        if screen_choice(st.settings_file.screens, current) != screen_choice(doc.screens, current) {
+            screen_step(mut st.overlay.screen, if screen_off(doc.parts, st.mode) { .Disable } else { .Reset })
+        }
+        let errors = ScreenChoices {}
+        for entry in st.settings_file.screen_errors.entries {
+            if screen_choice(st.settings_file.screens, entry.id) == screen_choice(doc.screens, entry.id) {
+                errors.entries.push(entry.clone())
+            }
+        }
+        st.settings_file.screens = doc.screens
+        st.settings_file.screen_errors = move errors
+        st.dirty = true
+    }
+    parts_switch(mut st, host, doc.parts, stores)
+    let keys_applied = false
+    for row in doc.rows {
+        let spec = CONFIG_SPECS[row.idx]
+        if config_value_json(spec.id, before) == config_value_json(spec.id, next) && !(spec.id is .DefaultCurrency && !before.ov.default_currency_set) { continue }
+        if spec.id is .KeysMap { .. } {
+            if keys_applied { continue }
+            keys_applied = true
+            // Persist the validated map once, never a transient half of a swap.
+            let ov = st.overrides.clone()
+            ov.search_keys.own = next.ov.search_keys.own.clone()
+            if st.is_live() && !try_save_override_store(st.home, mut ov) {
+                if error.len() == 0 { error = settings_error(row.line, "failed to persist search keys") }
+            } else {
+                st.overrides = ov
+                ctl_config_apply_live_effect(mut st, host, spec.id, now_ns)
+            }
+            continue
+        }
+        let value = json_parse(row.value) ?? std.json.Value.Null
+        let reset = spec.id is ConfigKey.OpenCodeAiModel && row.value == "\"\""
+        let reply = ctl_config_mutate_one_live(mut st, host, row.idx, if reset { .None } else { .Some(value) }, now_ns)
+        if !ctl_response_is_ok(reply) && error.len() == 0 {
+            let reason = json_str(json_parse(reply) ?? std.json.Value.Null, "error")
+            error = settings_error(row.line, "${spec.key}: $reason")
+        }
+    }
+    if error.len() > 0 { .Err(error) } else { .Ok(()) }
+}
+
+priv fn settings_file_read_error(mut st: LauncherState, e: str) {
+    // Revalidate even if an editor restores an earlier inode with the exact same contents.
+    settings_file_forget(mut st)
+    settings_file_report(mut st, e)
+}
+
+priv fn settings_file_forget(mut st: LauncherState) {
+    st.settings_file.stat = .None
+    st.settings_file.digest = .None
+}
+
+/// Compare full metadata (including device, file ID, size and nanosecond timestamps) before
+/// opening the file. Remember the pre-read stat, so a rename during the read is seen next time.
+priv fn settings_file_poll(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !st.settings_file.enabled { return false }
+    let gap = if st.visible { SETTINGS_LOOK_NS } else { SETTINGS_LOOK_HIDDEN_NS }
+    st.settings_file.next_ns = now_ns + gap
+    let stat = match settings_file_stat(st.home) {
+        .Ok(s) => s
+        .Err(e) => { settings_file_read_error(mut st, e); return false }
+    }
+    if stat is .None {
+        // Not the empty file of a moment ago: an editor can pass through both.
+        if settings_reopen_wait(mut st, "\n", now_ns, gap) { return false }
+        let next = PartStates {}
+        let stores = part_stores(st.home, !st.is_live(), st.overrides.parts, mut next)
+        settings_file_report(mut st, stores.error)
+        if !(st.overlay.screen is .BuiltIn) { screen_step(mut st.overlay.screen, .Reset); st.dirty = true }
+        st.settings_file = SettingsWatch {
+            error: stores.error.clone(), enabled: true, next_ns: now_ns + gap, followed: st.settings_file.followed,
+            loads: st.settings_file.loads + 1, outside: st.settings_file.outside + 1
+        }
+        parts_switch(mut st, host, next, stores)
+        return false
+    }
+    // Finished work lets a refused part go off without another save.
+    if st.settings_file.refused is .Some(wanted) {
+        let next = wanted
+        let _ = parts_validate(st, mut next)
+        if next != st.overrides.parts { settings_file_forget(mut st) }
+    }
+    if stat == st.settings_file.stat {
+        st.settings_file.reopen = .None
+        return false
+    }
+    let src = match settings_read(st.home) {
+        .Ok(.Some(text)) => text
+        .Ok(.None) => return false
+        .Err(e) => { settings_file_read_error(mut st, e); return false }
+    }
+    if settings_reopen_wait(mut st, src, now_ns, gap) { return false }
+    st.settings_file.stat = stat
+    let digest = std.hash.fnv1a(src)
+    if st.settings_file.digest == .Some(digest) { return false }
+    st.settings_file.digest = .Some(digest)
+    let applied = settings_file_apply(mut st, host, src, now_ns)
+    let was = std.mem.replace(mut st.settings_file.values, settings_file_values(st))
+    st.settings_file.loads += 1
+    let moved: u64 = 0
+    for i: u64 in 0..std.num.min(was.len(), st.settings_file.values.len()) { if was[i] != st.settings_file.values[i] { moved += 1 } }
+    if moved > 1 { st.settings_file.outside += 1 }
+    match applied {
+        .Ok(()) => settings_file_report(mut st, "")
+        .Err(e) => settings_file_report(mut st, e)
+    }
+    true
+}
+
+priv fn settings_file_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let isolated = st.demo && (st.rt.headless_daemon || st.headless) && std.text.trim(std.os.env("SWITCHBLADE_HOME") ?? "").len() > 0
+    st.settings_file.enabled = st.home.len() > 0 && (st.is_live() || isolated)
+    st.settings_file.followed = st.overrides.parts
+    parts_poll(mut st, mut vs, host, now_ns)
+}
+
+/// How long the loop may sleep. `watched`: the launcher or the Settings window shows, so an edit
+/// must appear at once. Out of sight a turn that comes anyway looks at the file too, and only
+/// after five seconds without one does the loop wake for it. A part on its way back waits for
+/// its second look, never for that sleep.
+priv fn settings_file_wait(st: LauncherState, watched: bool, wait_ms: u64, now_ns: u64) -> u64 {
+    if !st.settings_file.enabled { return wait_ms }
+    let sleeps = !watched && st.settings_file.next_ns > 0 && st.settings_file.reopen is .None
+    let due = st.settings_file.next_ns + if sleeps { SETTINGS_SLEEP_HIDDEN_NS } else { 0 }
+    if due <= now_ns { 1 } else { std.num.min(wait_ms, (due - now_ns + 999_999) / 1_000_000) }
+}

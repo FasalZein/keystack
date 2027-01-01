@@ -1,0 +1,315 @@
+/// One single-use mailbox per query. The scoped worker owns the child for its
+/// entire life. Only the launcher thread takes calls, cancels or publishes.
+namespace switchblade
+
+priv enum JsPhase {
+    New
+    Running
+    Call(plugin.HostCall)
+    Dispatch
+    Http(plugin.ReqId)
+    Reply(Vec<u8>)
+    Painted { view: plugin.View, tick: bool }
+    Idle
+    Sending { event: plugin.Event, query: str }
+    Done { result: Result<plugin.View, str>, pending: Option<plugin.ReqId> }
+    Cancelled
+}
+
+pub struct JsRun {
+    priv binary: str
+    priv file: str
+    priv source: str
+    priv query: str
+    priv event: plugin.Event
+    priv gesture: bool
+    /// How long this run may wait for devices on top of its own time; only a script with the right to talk has any.
+    priv talk_ns: u64 = 0
+    priv phase: std.sync.Shared<std.sync.Mutex<JsPhase>>
+}
+
+/// One script and the query it starts with. binary is resolved from the launcher
+/// executable, never a guest-controlled path.
+pub struct JsScript {
+    pub binary: str
+    pub file: str
+    pub source: str
+    pub query: str
+    /// The command it runs as, when its package has more than one; the script reads it in `action`.
+    pub command: str = ""
+}
+
+pub fn JsRun.new(script: JsScript, event: plugin.Event) -> JsRun {
+    JsRun {
+        binary: script.binary.clone(), file: script.file.clone(), source: script.source.clone(), query: script.query.clone(),
+        // A compromised child must not see settings or a clipboard/selection
+        // snapshot just because the trusted event also contains those fields.
+        event: match event {
+            .Action { .. } | .Answer { .. } | .Submit { .. } => event.clone()
+            .Query { .. } if script.file == "session.ray.js" => event.clone()
+            .Launch { trigger, .. } if script.file == "session.ray.js" => .Launch { trigger: trigger.clone(), selection: .None, now_ms: 0 }
+            // Starting, typing and going back carry no action of their own. The gesture is still judged by the real event.
+            _ => if script.command.is_empty() { .Back } else { .Action { id: script.command.clone(), item_id: "" } }
+        },
+        gesture: plugin.event_is_user_gesture(event), phase: std.sync.Shared.new_mutex<JsPhase>(.New),
+    }
+}
+
+priv enum JsStep {
+    Start
+    Request(plugin.HostCall)
+    Dispatch
+    Wait(plugin.ReqId)
+    Answer(Vec<u8>)
+    Resume
+    Paint { view: plugin.View, tick: bool }
+    Show
+    Send { event: plugin.Event, query: str }
+    Receive
+    Complete(Result<plugin.View, str>)
+    Cancel
+}
+
+/// The only mailbox writer. Return the previous phase on a valid step; a
+/// late reply or a child exiting after cancellation cannot reopen the slot.
+priv fn js_step(run: JsRun, step: JsStep) -> Option<JsPhase> {
+    std.sync.Shared.with_mutex<JsPhase, Option<JsPhase>>(run.phase, |mut p: JsPhase| -> Option<JsPhase> {
+        let next: JsPhase = match step {
+            .Start => { if !(p is .New) { return .None }; .Running }
+            .Request(call) => { if !(p is .Running) { return .None }; .Call(call.clone()) }
+            .Dispatch => { if !(p is .Call(_)) { return .None }; .Dispatch }
+            .Wait(id) => { if !(p is .Dispatch) { return .None }; .Http(id) }
+            .Answer(data) => {
+                if !(p is .Dispatch || p is .Http(_)) { return .None }
+                .Reply(data.clone())
+            }
+            .Resume => { if !(p is .Reply(_)) { return .None }; .Running }
+            .Paint { view, tick } => {
+                if !(p is .Running) { return .None }
+                .Painted { view: view.clone(), tick }
+            }
+            .Show => { if !(p is .Painted { .. }) { return .None }; .Idle }
+            .Send { event, query } => {
+                if !(p is .Idle) { return .None }
+                .Sending { event: event.clone(), query: query.clone() }
+            }
+            .Receive => { if !(p is .Sending { .. }) { return .None }; .Running }
+            .Complete(result) => {
+                if p is .Cancelled || p is .Done { .. } { return .None }
+                let pending: Option<plugin.ReqId> = match p { .Http(id) => .Some(id), _ => .None }
+                .Done { result: result.clone(), pending }
+            }
+            .Cancel => .Cancelled
+        }
+        .Some(std.mem.replace(mut p, move next))
+    })
+}
+
+pub fn js_finished(run: JsRun) -> bool {
+    std.sync.Shared.with_mutex<JsPhase, bool>(run.phase, |mut p: JsPhase| -> bool {
+        p is .Cancelled || p is .Done { .. }
+    })
+}
+
+pub fn js_finish(move run: JsRun, mut broker: JsBroker, mut out: plugin.host.TurnOutcome) -> Result<plugin.View, str> {
+    js_retire_http(run, mut broker, mut out)
+    let previous = js_step(run, .Cancel)
+    std.sync.Shared.release_mutex<JsPhase>(move run.phase)
+    match move previous {
+        .Some(.Done { result, .. }) => move result
+        _ => .Err("Script cancelled")
+    }
+}
+
+priv fn js_take_reply(run: JsRun) -> Option<Vec<u8>> {
+    let previous = js_step(run, .Resume)
+    match move previous { .Some(.Reply(data)) => .Some(move data), _ => .None }
+}
+
+priv const RAY_IDLE: u64 = 120_000_000_000
+/// How often a Raycast command that runs looks whether its approval still holds.
+priv const RAY_APPROVAL_CHECK_NS: u64 = 1_000_000_000
+/// Between two pictures of a Raycast command that animates.
+priv const RAY_TICK_NS: u64 = 32_000_000
+priv const RAY_LIFETIME: u64 = 900_000_000_000
+priv const JS_DEADLINE_NS: u64 = 8_000_000_000
+/// All talks of one run together. The run's own 8 seconds stand still meanwhile.
+priv const JS_TALK_NS: u64 = 60_000_000_000
+
+/// The time a run used itself: what it waited for a device is taken off, up to what it may wait.
+priv fn js_spent(now: u64, started: u64, talked: u64, talking: Option<u64>, may: u64) -> u64 {
+    let waited = talked + (if talking is .Some(since) { now - since } else { 0 })
+    now - started - std.num.min(waited, may)
+}
+
+priv fn js_flush(mut pipe: ChildPipe, mut buf: std.bytes.Bytes) -> Option<std.sys.IoKind> {
+    if buf.len() == 0 { return .None }
+    try {
+        let child = pipe.slot.pop_linear()?
+        let failure: Option<std.sys.IoKind> = .None
+        while buf.len() > 0 {
+            let n: u64 = try { std.sys.IoChild.write_some(mut child, buf.view_of())? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != std.sys.IoKind.WouldBlock { failure = .Some(kind) }
+                    0
+                }
+            }
+            if n == 0 { break }
+            buf.consume(n)
+        }
+        pipe.slot.push_linear(move child)
+        failure
+    } catch { NotFound {} => .Some(.BrokenPipe) }
+}
+
+/// What one exchange with the worker may hold; the worker has the same limits.
+priv const JS_OFFLINE_DEADLINE_NS: u64 = 1_000_000_000
+priv const JS_MAX_SOURCE_BYTES: u64 = 65_536
+priv const JS_MAX_QUERY_BYTES: u64 = 4096
+/// A part gets a whole screen as its query.
+priv const JS_MAX_OFFLINE_QUERY_BYTES: u64 = 32_768
+priv const JS_MAX_FILE_NAME: u64 = 256
+priv const JS_MAX_REQUEST_BYTES: u64 = 131_072
+priv const JS_MAX_FRAME_BYTES: u64 = 65_536
+/// A frame, its kind and length, and the handshake.
+priv const JS_MAX_RECEIVED_BYTES: u64 = JS_MAX_FRAME_BYTES + 6
+priv const JS_MAX_STDERR_BYTES: u64 = 4096
+priv const JS_MAX_CALLS: u64 = 32
+
+/// The next event of a Raycast session, as the request the worker gets. Waits while the person does nothing.
+priv fn js_session_next(run: JsRun, opened: u64) -> Result<Vec<u8>, str> needs { std.sys.Clock } {
+    let idle = std.sys.Clock.now()
+    loop {
+        if js_finished(run) { return .Err("Session cancelled") }
+        let now = std.sys.Clock.now()
+        if now - idle > RAY_IDLE || now - opened > RAY_LIFETIME { return .Err("Extension expired. Reopen to continue.") }
+        if js_step(run, .Receive) is .Some(.Sending { event, query }) {
+            if query.len() > JS_MAX_QUERY_BYTES { return .Err("Query too long") }
+            let next = plugin.cbor_encode(.Array([.Text(query.clone()), .Bytes(plugin.encode_event(event))]))
+            return if next.len() > JS_MAX_REQUEST_BYTES { .Err("Script input too large") } else { .Ok(move next) }
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+}
+
+priv fn js_exchange(run: JsRun, mut pipe: ChildPipe, mut offline: Option<JsBroker>, mut out: plugin.host.TurnOutcome) -> Result<plugin.View, str> needs { std.sys.Process, std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let cmd = std.sys.command(run.binary)
+    cmd.env = .Some([])
+    let deadline: u64 = if offline.is_some() { JS_OFFLINE_DEADLINE_NS } else { JS_DEADLINE_NS }
+    let session = run.file == "session.ray.js" && offline is .None
+    let opened = started
+    let may = if session || offline.is_some() { 0u64 } else { run.talk_ns }
+    let talked: u64 = 0
+    let talking: Option<u64> = .None
+    cmd.timeout_ns = if session { RAY_LIFETIME } else { deadline + may }
+    if child_pipe_spawn(mut pipe, cmd, std.sys.SpawnOptions.piped()) is .None { return .Err("Cannot start script worker") }
+    let parts: Vec<plugin.Cbor> = [.Text(run.file.clone()), .Text(run.query.clone()), .Text(run.source.clone()), .Bytes(plugin.encode_event(run.event))]
+    // A recipe's `ago` reads the launcher's clock, in seconds; the helper has none.
+    if run.file == "recipe.txt" { parts.push(.Uint((std.sys.Clock.wall().ns / 1_000_000_000).to_u64())) }
+    let request = plugin.cbor_encode(.Array(move parts))
+    if request.len() > JS_MAX_REQUEST_BYTES { return .Err("Script input too large") }
+    let send = std.bytes.Bytes.new()
+    send.push_byte('#')
+    send.push_u32_le(request.len().to_u32())
+    send.push_bytes(request)
+    let recv = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let ready = false
+    let calls: u64 = 0
+    let waiting = false
+    while !js_finished(run) {
+        if js_spent(std.sys.Clock.now(), started, talked, talking, may) >= deadline { return .Err("Script deadline exceeded") }
+        if waiting && js_take_reply(run) is .Some(data) {
+            send.push_u32_le(data.len().to_u32())
+            send.push_bytes(data)
+            waiting = false
+            if talking is .Some(since) { talked += std.sys.Clock.now() - since; talking = .None }
+        }
+        let failure = js_flush(mut pipe, mut send)
+        if failure is .Some(.TimedOut) || js_spent(std.sys.Clock.now(), started, talked, talking, may) >= deadline { return .Err("Script deadline exceeded") }
+        if failure is .Some { return .Err("Broken script pipe") }
+        let chunk = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let (exit, eof) = child_pipe_read(mut pipe, 1_000_000, mut chunk, mut err)
+        if js_spent(std.sys.Clock.now(), started, talked, talking, may) >= deadline { return .Err("Script deadline exceeded") }
+        stderr.push_bytes(err.view_of())
+        recv.push_bytes(chunk.view_of())
+        if stderr.len() > JS_MAX_STDERR_BYTES || recv.len() > JS_MAX_RECEIVED_BYTES { return .Err("Script output too large") }
+        if !ready && recv.len() > 0 {
+            if recv.byte(0) != '+' { return .Err("Invalid script handshake") }
+            ready = true
+            recv.consume(1)
+        }
+        if recv.len() >= 5 {
+            let op = recv.byte(0).to_u32()
+            let n = std.bytes.load_u32_le(recv.view_of(), 1).to_u64()
+            if n > JS_MAX_FRAME_BYTES || recv.len() > n + 5 || waiting { return .Err("Invalid script frame") }
+            if session && recv.len() == n + 5 && (op == 0 || op == 254) {
+                if !ready || send.len() > 0 { return .Err("Unexpected view") }
+                let view = js_decode_view(recv.view_range(5, n + 5))?
+                if js_step(run, .Paint { view: move view, tick: op == 254 }) is .None { return .Err("Session cancelled") }
+                recv.consume(n + 5)
+                calls = 0
+                let next = js_session_next(run, opened)?
+                send.push_u32_le(next.len().to_u32())
+                send.push_bytes(next)
+                started = std.sys.Clock.now()
+                continue
+            }
+            if recv.len() == n + 5 && op != 0 {
+                if calls >= JS_MAX_CALLS || send.len() != 0 { return .Err("Too many script calls") }
+                let .Ok(call) = plugin.decode_host_call(op, recv.view_range(5, n + 5)) else { return .Err("Malformed script call") }
+                if call is .HttpSend(r) && r.method == plugin.TALK { talking = .Some(std.sys.Clock.now()) }
+                if js_step(run, .Request(move call)) is .None { return .Err("Script cancelled") }
+                // A one-turn worker has no UI mailbox consumer. Use the same call
+                // validator and broker, buffering effects instead of executing them.
+                if std.mem.replace(mut offline, .None) is .Some(broker) {
+                    let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }
+                    let consumed = provide { plugin.host.Entropy.Deterministic, plugin.host.Broker.Offline, plugin.host.Persistence.Deferred } {
+                        js_poll_connected(run, mut broker, turn, mut out)
+                    }
+                    offline = .Some(move broker)
+                    if !consumed { return .Err("Invalid offline call") }
+                }
+                recv.consume(n + 5)
+                calls += 1
+                waiting = true
+            }
+        }
+        if exit is .Some(status) {
+            if status != 0 {
+                let message = (try stderr.to_str_range(0, stderr.len())).ok() ?? ""
+                return .Err(if message == "" { "Script worker crashed" } else { plugin.sanitize_text(message, false) })
+            }
+            if !ready || waiting || recv.len() < 5 || recv.byte(0) != 0 || std.bytes.load_u32_le(recv.view_of(), 1).to_u64() != recv.len() - 5 {
+                return .Err("Incomplete script result")
+            }
+            return js_decode_view(recv.view_range(5, recv.len()))
+        }
+        if eof { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    .Err("Script cancelled")
+}
+
+/// Run inside a scoped fork (see process_tests). Never block a frame or leave
+/// cleanup to the frame pump: the worker owns timeout, abort and reap.
+pub fn js_execute(run: JsRun) needs { std.sys.Process, std.sys.Clock } {
+    let offline: Option<JsBroker> = .None
+    let out = plugin.host.TurnOutcome { dirty: false, effects: [], pending_events: [] }
+    js_execute_turn(run, mut offline, mut out)
+}
+
+priv fn js_execute_turn(run: JsRun, mut offline: Option<JsBroker>, mut out: plugin.host.TurnOutcome) needs { std.sys.Process, std.sys.Clock } {
+    if js_step(run, .Start) is .None { return () }
+    let max_query: u64 = if offline.is_some() { JS_MAX_OFFLINE_QUERY_BYTES } else { JS_MAX_QUERY_BYTES }
+    let pipe = ChildPipe.new()
+    let result: Result<plugin.View, str> = if run.source.len() > JS_MAX_SOURCE_BYTES || run.query.len() > max_query || run.file.len() > JS_MAX_FILE_NAME ||
+        !(run.file.ends_with(".ts") || run.file.ends_with(".js") || run.file == "recipe.txt") || plugin.sanitize_text(run.file, false) != run.file {
+        .Err("Invalid script input")
+    } else {
+        js_exchange(run, mut pipe, mut offline, mut out)
+    }
+    child_pipe_close(move pipe)
+    let _ = js_step(run, .Complete(move result))
+}

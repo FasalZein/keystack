@@ -1,0 +1,53 @@
+/// Drives the reviewed stop against the System service: the only code that turns a `StopEffect`
+/// into a backend call. A `SendTerm` or `SendKill` from `stop_step` is the only way to a stop signal here.
+namespace switchblade
+
+/// Demo reading: synthetic processes only, for `--demo` and screenshots.
+priv const PROC_DEMO_FACTS: str = "facts\t9000\t501\n612\t1\t501\tdemo\t1767002520000000\t41\t1331691520\t0\t0\t/Applications/Safari.app/Contents/MacOS/Safari\t?\tSafari\t\n433\t1\t501\tdemo\t1767002520000000\t30\t1094713344\t0\t0\t/Applications/Docker.app/Contents/MacOS/Docker\t?\tDocker\t\n2210\t1\t501\tdemo\t1767002520000000\t68\t723517440\t0\t0\t/Applications/Visual Studio Code.app/Contents/MacOS/Electron\t?\tCode Helper\t\n640\t1\t501\tdemo\t1767002520000000\t12\t536870912\t0\t0\t/Applications/Slack.app/Contents/MacOS/Slack\t?\tSlack\t\n4821\t1\t501\tdemo\t1767002520000000\t23\t429916160\t2\t0\t/opt/demo/bin/node\t~/dev/storefront\tnode\t4|127.0.0.1|3000\n5104\t1\t501\tdemo\t1767002520000000\t4\t190840832\t1\t0\t~/dev/docs-site/node_modules/.bin/vite\t~/dev/docs-site\tvite\t4|127.0.0.1|5173,4|127.0.0.1|24678\n41388\t1\t501\tdemo\t1767002520000000\t1\t100663296\t0\t0\t/opt/demo/bin/postgres\t?\tpostgres\t4|127.0.0.1|5432,6|::1|5432\n6211\t1\t501\tdemo\t1767008280000000\t8\t77594624\t0\t0\t/opt/homebrew/bin/bun\t~/dev/api-server\tbun\t4|127.0.0.1|8080\n388\t1\t0\troot\t1767002520000000\t0\t12582912\t?\t1\t/usr/libexec/demo-helperd\t?\tdemo-helperd\t?\n389\t1\t0\troot\t1767002520000000\t0\t8388608\t0\t1\t/usr/libexec/demo-system\t?\tsystemd\t4|127.0.0.1|53,4|127.0.0.1|123,4|127.0.0.1|5353\n"
+
+/// A fresh reading, or `.None` when the backend could not read the process table.
+priv fn proc_scan() -> Option<ProcScan> needs { System } {
+    proc_wire_parse(System.proc_facts_raw() ?? return .None)
+}
+
+/// Carries out one effect and gives the event it produced, if any. A failed scan during
+/// `ReadAgain` refuses: the flow gets `Fresh(.None)` only for a pid that is truly gone.
+priv fn proc_stop_effect(eff: StopEffect, snapshot: Option<ProcFacts>) -> Option<StopEvent> needs { System } {
+    match eff {
+        StopEffect.Nothing => .None,
+        StopEffect.ReadAgain(pid) => match proc_scan() {
+            .Some(s) => .Some(StopEvent.Fresh(proc_scan_find(s, pid))),
+            .None => .Some(StopEvent.ReadFailed),
+        },
+        StopEffect.SendTerm(pid, start) => {
+            if snapshot is .Some(p) && p.pid == pid && p.start_us == .Some(start) {
+                .Some(StopEvent.SendDone(proc_stop_code(System.proc_stop_reviewed(p))))
+            } else { .Some(StopEvent.SendDone(.Denied)) }
+        },
+        // The host checks pid and start once more at the signal, as for the graceful request.
+        StopEffect.SendKill(pid, start) => {
+            if snapshot is .Some(p) && p.pid == pid && p.start_us == .Some(start) {
+                .Some(StopEvent.SendDone(proc_stop_code(System.proc_signal_checked(pid, start, true))))
+            } else { .Some(StopEvent.SendDone(.Denied)) }
+        },
+        StopEffect.Watch(pid) => match proc_scan() {
+            .Some(s) => .Some(StopEvent.Fresh(proc_scan_find(s, pid))),
+            .None => .None,
+        },
+    }
+}
+
+/// Steps the flow with `ev` and runs the effects that follow, until one needs the user again.
+priv fn proc_stop_drive(f: StopFlow, ev: StopEvent, me: ProcSelf) -> StopFlow needs { System } {
+    let (next, eff) = stop_step(f, ev, me)
+    let flow: StopFlow = next
+    let effect: StopEffect = eff
+    for _ in 0..4 {
+        if effect is StopEffect.Watch { break }
+        let more: StopEvent = proc_stop_effect(effect, flow.snapshot) ?? break
+        let (n2, e2) = stop_step(flow, more, me)
+        flow = n2
+        effect = e2
+    }
+    flow
+}

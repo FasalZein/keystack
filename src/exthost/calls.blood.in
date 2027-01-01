@@ -1,0 +1,212 @@
+namespace exthost
+
+// @ts declare const query: string, action: string, itemId: string, submitted: boolean;
+// @ts declare const fields: Readonly<Record<string, string | boolean | undefined>>;
+// @ts type ExtensionRequest = { kind: "notification"; message: string } | { kind: "askAi"; question: string } | { kind: "startCommand"; name: string } | { kind: "run"; program: string; args: string[] } | { kind: "snippetRead"; keyword: string } | { kind: "snippetAdd"; keyword: string; name: string; content: string } | { kind: "folderRead"; folder: string; path: string } | { kind: "folderSave" | "folderChange"; folder: string; path: string; text: string } | { kind: "appScript"; app: string; script: string };
+// @ts /** folder: the path as written under [needs], such as "~/Notes" or "{notes}"; path is inside it, empty for the folder itself. */
+// @ts type FolderList = { kind: "folderList"; folder: string; path: string };
+// @ts type FolderEntry = { name: string; folder: boolean; size: number };
+// @ts type HttpCall = { url: string; method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "TALK"; headers?: Record<string, string>; query?: Record<string, string>; body?: string };
+// @ts type HttpAnswer = { status: number; headers: Record<string, string>; body: string };
+// @ts interface KeystackOps {
+// @ts   1: { name: "http"; args: [url: string]; answer: string };
+// @ts   10: { name: "clipboard"; args: []; answer: string };
+// @ts   11: { name: "copy"; args: [text: string]; answer: void };
+// @ts   12: { name: "paste"; args: [text: string]; answer: void };
+// @ts   20: { name: "get"; args: [key: string]; answer: string | null };
+// @ts   21: { name: "set"; args: [key: string, value: string]; answer: void };
+// @ts   30: { name: "toast"; args: [message: string]; answer: void };
+// @ts   40: { name: "open"; args: [url: string]; answer: void };
+// @ts   /** @deprecated Old way: the script reads the password. Name it in a request instead: { headers: { authorization: "Bearer {secret:NAME}" } }. */
+// @ts   80: { name: "secretGet"; args: [key: string]; answer: string | null };
+// @ts   /** @deprecated Old way: let a password field with sites keep it (see README, "Passwords"). */
+// @ts   81: { name: "secretSet"; args: [key: string, value: string]; answer: void };
+// @ts   82: { name: "secretDelete"; args: [key: string]; answer: void };
+// @ts   90: { name: "extension"; args: [request: ExtensionRequest]; answer: string | null | void };
+// @ts }
+// @ts type NamedOps = { [K in keyof KeystackOps as KeystackOps[K]["name"]]: KeystackOps[K] };
+// @ts type HostOps = KeystackOps & NamedOps;
+// @ts /** The request form: method, headers (a value may hold {secret:NAME}), query and body; answers status, headers and body. */
+// @ts declare function host(op: "http" | 1, request: HttpCall): HttpAnswer;
+// @ts declare function host(op: "extension" | 90, request: FolderList): FolderEntry[];
+// @ts declare function host<K extends keyof HostOps>(op: K, ...args: HostOps[K]["args"]): HostOps[K]["answer"];
+
+/// 1 MiB of answer body plus room for its status and headers; src/jsext/broker.blood sends no more.
+priv const MAX_REPLY_BYTES: u64 = 1_114_112
+
+priv fn op_name(value: ps.Value) -> Option<str> {
+    if value is ps.Value.Number { value: n } {
+        if !(n >= 1.0 && n <= 255.0) || n.to_u64().to_f64() != n { return .None }
+        return numeric_name(n.to_u64())
+    }
+    value.text()
+}
+
+priv fn extension_request(obj: ps.Value) -> Option<plugin.Request> {
+    match string_prop(obj, "kind") {
+        "notification" => .Some(.Notification { message: string_prop(obj, "message") })
+        "askAi" => .Some(.AskAi { question: string_prop(obj, "question") })
+        "startCommand" => .Some(.StartCommand { name: string_prop(obj, "name") })
+        "snippetRead" => .Some(.SnippetRead { keyword: string_prop(obj, "keyword") })
+        "snippetAdd" => .Some(.SnippetAdd { keyword: string_prop(obj, "keyword"), name: string_prop(obj, "name"), content: string_prop(obj, "content") })
+        "folderList" => .Some(.FolderList { folder: string_prop(obj, "folder"), path: string_prop(obj, "path") })
+        "folderRead" => .Some(.FolderRead { folder: string_prop(obj, "folder"), path: string_prop(obj, "path") })
+        "folderSave" => .Some(.FolderSave { folder: string_prop(obj, "folder"), path: string_prop(obj, "path"), data: std.bytes.of_str(string_prop(obj, "text")) })
+        "folderChange" => .Some(.FolderChange { folder: string_prop(obj, "folder"), path: string_prop(obj, "path"), data: std.bytes.of_str(string_prop(obj, "text")) })
+        "appScript" => .Some(.AppScript { app: string_prop(obj, "app"), script: string_prop(obj, "script") })
+        "run" => {
+            let values = array_prop(obj, "args") ?? return .None
+            let args: Vec<str> = []
+            for arg in values { args.push(arg.text() ?? return .None) }
+            .Some(.Run { program: string_prop(obj, "program"), args })
+        }
+        _ => .None
+    }
+}
+
+/// Header names go lower case: the host takes only lower-case names.
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if std.text.is_ascii_upper(c) { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn text_pairs(value: ps.Value, lower: bool) -> Option<Vec<(str, str)>> {
+    if value is .Undefined { return .Some([]) }
+    let .Object { keys, values } = value else { return .None }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let text = values[i].text() ?? return .None
+        pairs.push((if lower { lower_ascii(keys[i]) } else { keys[i].clone() }, text))
+    }
+    .Some(pairs)
+}
+
+/// The request form of host("http", { url, method, headers, query, body }). The host checks the shape.
+priv fn http_request(obj: ps.Value) -> Option<plugin.HttpRequest> {
+    let url = prop(obj, "url").text() ?? return .None
+    let method = match prop(obj, "method") { .Undefined => "GET", m => m.text() ?? return .None }
+    let headers: Vec<plugin.Header> = []
+    let hs = text_pairs(prop(obj, "headers"), true) ?? return .None
+    for i in 0..hs.len() { headers.push(plugin.Header { name: hs[i].0.clone(), value: hs[i].1.clone() }) }
+    let query: Vec<plugin.QueryParam> = []
+    let qs = text_pairs(prop(obj, "query"), false) ?? return .None
+    for i in 0..qs.len() { query.push(plugin.QueryParam { name: qs[i].0.clone(), value: qs[i].1.clone() }) }
+    let body = match prop(obj, "body") { .Undefined => "", b => b.text() ?? return .None }
+    // A device may be slow to answer; the launcher ends the talk, and the run, after a minute.
+    let timeout_ms: u32 = if method == plugin.TALK { 60_000 } else { 5000 }
+    .Some(plugin.HttpRequest { method, url, query, headers, body: std.bytes.of_str(body), timeout_ms })
+}
+
+/// The host answers every script request with [status, [[name, value]...], body].
+priv fn http_answer(bytes: Vec<u8>, full: bool) -> Option<ps.Value> {
+    let .Ok(.Array(parts)) = plugin.cbor_decode(bytes) else { return .None }
+    if parts.len() != 3 { return .None }
+    let .Uint(status) = parts[0] else { return .None }
+    let .Bytes(raw) = parts[2] else { return .None }
+    let body = (try std.text.from_utf8(raw)).ok() ?? return .None
+    if !full { return .Some(ps.str(body)) }
+    let .Array(pairs) = parts[1] else { return .None }
+    let keys: Vec<str> = []
+    let values: Vec<ps.Value> = []
+    for pair in pairs {
+        let .Array(two) = pair else { return .None }
+        if two.len() != 2 { return .None }
+        let .Text(name) = two[0] else { return .None }
+        let .Text(value) = two[1] else { return .None }
+        keys.push(name.clone())
+        values.push(ps.str(value))
+    }
+    .Some(.Object { keys: ["status", "headers", "body"], values: [ps.num(status.to_f64()), .Object { keys: move keys, values: move values }, ps.str(body)] })
+}
+
+priv fn request_of(args: Vec<ps.Value>) -> Option<plugin.HostCall> {
+    if args.len() < 1 || args.len() > 3 { return .None }
+    let op = op_name(args[0]) ?? return .None
+    if op == "http" && args.len() == 2 && args[1] is .Object { .. } { return .Some(.HttpSend(http_request(args[1])?)) }
+    if args.len() == 1 {
+        if op == "clipboard" { return .Some(.ClipRead { max_bytes: 32_768 }) }
+        return .None
+    }
+    if op == "extension" && args.len() == 2 { return .Some(.Extension(extension_request(args[1]) ?? return .None)) }
+    let key = args[1].text() ?? return .None
+    if args.len() == 3 {
+        let value = args[2].text() ?? return .None
+        if op == "set" {
+            let write = plugin.StoreOp { key, value: .Some(std.bytes.of_str(value)) }
+            return .Some(.StoreCommit { ops: [move write], expect_rev: .None })
+        }
+        if op == "secretSet" { return .Some(.SecretSet { key, value }) }
+        return .None
+    }
+    match op {
+        "http" => .Some(.HttpSend(plugin.HttpRequest { url: key, timeout_ms: 5000 }))
+        "get" => .Some(.StoreGet { key })
+        "secretGet" => .Some(.SecretGet { key })
+        "secretDelete" => .Some(.SecretDelete { key })
+        "copy" => .Some(.ClipWrite { clip: plugin.Clip { text: key }, ttl_ms: 0 })
+        "paste" => .Some(.ClipPaste { clip: plugin.Clip { text: key }, hide: true })
+        "toast" => .Some(.NotifyToast { message: key })
+        "open" => .Some(.ShellOpenUrl { url: key })
+        _ => .None
+    }
+}
+
+/// A listed folder: name, whether it is a folder, and the size of a file.
+priv fn entries_of(entries: Vec<plugin.StoreEntry>) -> ps.Value {
+    let items: Vec<ps.Value> = []
+    for e in entries {
+        let said = std.text.from_utf8(e.value) ?? ""
+        let size = std.num.parse_u64(said) ?? 0
+        items.push(.Object { keys: ["name", "folder", "size"], values: [ps.str(e.key), ps.Value.Bool { value: said == "folder" }, ps.num(size.to_f64())] })
+    }
+    .Array { items: move items }
+}
+
+priv fn reply_of(reply: plugin.HostReply) -> Option<ps.Value> {
+    match reply {
+        .Ok | .Rev(_) | .Req(_) => .Some(.Undefined)
+        .Clip(clip) => .Some(ps.str(clip.text))
+        .Entries(entries) => .Some(entries_of(entries))
+        .OptText(.Some(s)) => .Some(ps.str(s))
+        .OptText(.None) | .OptBytes(.None) => .Some(.Null)
+        .OptBytes(.Some(bytes)) | .Bytes(bytes) => {
+            let s = (try std.text.from_utf8(bytes)).ok() ?? return .None
+            .Some(ps.str(s))
+        }
+        _ => .None
+    }
+}
+
+priv fn broker_call(args: Vec<ps.Value>) -> ps.Return needs { Wire } {
+    let op = request_of(args) ?? return .Fail { failure: denied() }
+    if Wire.send(plugin.host_call_op(op), plugin.encode_host_call(op)) == 0 { return .Fail { failure: denied() } }
+    // An answer to a request holds up to 1 MiB of body; every other reply stays small.
+    let data = Vec.zeroed_u8(MAX_REPLY_BYTES)
+    let n = Wire.receive(mut data, 0).to_u64()
+    data.truncate(n)
+    let .Ok(reply) = plugin.decode_host_reply(data) else { return .Fail { failure: denied() } }
+    if reply is .Err(err) { return .Fail { failure: ps.failure("HostError", err.detail) } }
+    let value = if op is .HttpSend(_) && reply is .Bytes(bytes) { http_answer(bytes, args[1] is .Object { .. }) } else { reply_of(reply) }
+    let value = value ?? return .Fail { failure: denied() }
+    .Value { value: move value }
+}
+
+priv fn bind_event(mut spec: ps.RunSpec, event: plugin.Event) {
+    let keys: Vec<str> = []
+    let values: Vec<ps.Value> = []
+    if event is .Submit { fields } | .Answer { fields, .. } {
+        for field in fields {
+            keys.push(field.id.clone())
+            values.push(match field.value {
+                .Text(s) | .Choice(s) => ps.str(s)
+                .Bool(b) => ps.Value.Bool { value: b }
+            })
+        }
+    }
+    spec.bindings.push(ps.Global.Value { name: "submitted", value: ps.Value.Bool { value: event is .Submit { .. } } })
+    spec.bindings.push(ps.Global.Value { name: "fields", value: ps.Value.Object { keys: move keys, values: move values } })
+}

@@ -1,0 +1,103 @@
+/// Pictures are decrypted for the view by a worker, not while drawing.
+namespace switchblade
+
+test "a visible encrypted picture waits with its place holder until the worker decrypted it" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-stage")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let pic = "${host_data_path(home, "clip-images")}/clip-stage.png"
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            assert Store.write_private_bytes(pic, cc_fake_png(0x33).view_of())
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record_image(mut st.clipboard, pic, 8, 8, now_epoch_s())
+            assert app_save_clipboard(mut st)
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            KeyStore.blob_clear()
+            st.clipboard.items[0].staged = false
+            st.input.clip_indices = [0]
+            st.selected = 0
+
+            let paths = clip_stage_collect(mut st)
+            assert paths.len() == 1 && paths[0] == pic
+            // Collecting on the drawing thread decrypts nothing.
+            assert !KeyStore.blob_has(pic) && !st.clipboard.items[0].staged
+
+            let plain = clip_stage_decrypt(st.rt.clip_enc_key.view_of(), paths)
+            assert plain.len() == 1 && plain[0] == cc_fake_png(0x33)
+            // A batch ends at its limit, after one picture at least; the rest waits for the next frame.
+            assert clip_stage_decrypt_to(st.rt.clip_enc_key.view_of(), [pic.clone(), pic.clone(), pic.clone()], 1).len() == 1
+            assert clip_stage_decrypt_to(st.rt.clip_enc_key.view_of(), [pic.clone(), pic.clone()], 1_000_000).len() == 2
+            clip_stage_finish(mut st, paths, move plain)
+            assert KeyStore.blob_has(pic) && st.clipboard.items[0].staged
+            assert clip_stage_collect(mut st).is_empty()
+
+            // Scrolled away, dropped from memory, then shown again: it is decrypted again.
+            st.input.clip_indices = []
+            assert clip_stage_collect(mut st).is_empty() && !st.clipboard.items[0].staged
+            KeyStore.blob_clear()
+            st.input.clip_indices = [0]
+            assert clip_stage_collect(mut st).len() == 1
+
+            // Hiding the panel releases drawn previews. What the memory dropped meanwhile is asked for on the next summon.
+            clip_stage_finish(mut st, [pic.clone()], [cc_fake_png(0x33)])
+            assert clip_stage_collect(mut st).is_empty()
+            st.visible = false
+            KeyStore.blob_clear()
+            let vs = LauncherViewState.new()
+            app_summon_mode(mut st, mut vs, HostHandle { raw: 0 }, ViewMode.Clipboard, std.sys.Clock.now())
+            st.input.clip_indices = [0]
+            st.selected = 0
+            assert clip_stage_collect(mut st).len() == 1
+        }
+    }
+}
+
+test "an encrypted picture stands in the first frame after hide and summon" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-stage-summon")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let pic = "${host_data_path(home, "clip-images")}/clip-stage.png"
+        provide { std.sim.SimClockStore, std.sim.SimClock, switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            std.sim.ClockCtrl.set_mono(100_000_000_000)
+            assert Store.write_private_bytes(pic, cc_fake_png(0x33).view_of())
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.platform = Platform.MacOS
+            st.home = home.clone()
+            st.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record_image(mut st.clipboard, pic, 8, 8, now_epoch_s())
+            ClipboardHistory.set_recording(mut st.clipboard, false)
+            assert app_save_clipboard(mut st)
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            st.visible = true
+            app_refresh_clip_keep(mut st, .None)
+            assert st.input.clip_indices.len() == 1 && st.selected == 0
+            // Open: decrypted by the worker, then drawn.
+            let paths = clip_stage_collect(mut st)
+            let plain = provide { std.sys.SystemFs } { clip_stage_decrypt(st.rt.clip_enc_key.view_of(), paths) }
+            clip_stage_finish(mut st, paths, move plain)
+            assert KeyStore.blob_has(pic) && st.clipboard.items[0].staged
+            st.dirty = true
+            app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
+            assert cc_bytes_contain(vs.text.view_of(), pic)
+
+            for _round: u64 in 0..4 {
+                app_hide(mut st, host)
+                std.sim.ClockCtrl.advance(5_000_000_000)
+                app_summon(mut st, mut vs, host, std.sys.Clock.now())
+                assert st.visible && st.mode is .Clipboard && KeyStore.blob_has(pic)
+                app_pump_frame(host, mut st, mut vs, 0, mut events, mut clip)
+                assert cc_bytes_contain(vs.text.view_of(), pic)
+            }
+        }
+    }
+}

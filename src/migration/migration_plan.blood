@@ -1,0 +1,367 @@
+/// An export is reviewed against one destination. Only accepted rows are appended;
+/// the user's comments, line endings and disabled built-ins survive byte for byte.
+namespace switchblade
+
+/// What happens to one row of the file. Leave keeps yours and adds nothing.
+@derive(Eq, Copy)
+pub enum ImportChoice {
+    Leave,
+    Add,
+    Replace,
+    Both,
+}
+
+/// The page groups rows by what is already there.
+@derive(Eq, Copy)
+pub enum ImportSection {
+    Conflict,
+    New,
+    Present,
+    LeftOut,
+}
+
+pub struct ImportRow {
+    pub section: ImportSection
+    pub choice: ImportChoice
+    pub name: str
+    pub detail: str
+    /// The row has a copy of yours: it takes Keep Mine, Use the File's or Keep Both even
+    /// when the chosen one was refused and the row shows under "Left out".
+    pub conflict: bool = false
+}
+
+pub struct ImportPlan {
+    pub rows: Vec<ImportRow> = []
+    pub replaced: u64 = 0
+    pub ready: u64 = 0
+    pub triggers: u64 = 0
+    pub skipped: u64 = 0
+    pub review: str = ""
+    pub after: str = ""
+}
+
+pub struct ImportUndo {
+    pub file: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    /// Cached clip image/preview paths evicted by a clipboard import, kept until undo runs or expires.
+    pub deferred_unlinks: Vec<str> = []
+}
+
+priv fn import_items(raw: str) -> MigrationBatch {
+    if raw.starts_with(LAUNCHER_IMPORT_ERR_TAG) {
+        return MigrationBatch { issue: raw[LAUNCHER_IMPORT_ERR_TAG.len()..raw.len()].clone() }
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_RAY_TAG) {
+        return import_rayconfig_decode_json(raw[LAUNCHER_IMPORT_RAY_TAG.len()..raw.len()])
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_CSV_TAG) {
+        return import_decode_text(raw[LAUNCHER_IMPORT_CSV_TAG.len()..raw.len()], "import.csv", ImportFormat.Csv).1
+    }
+    if raw.starts_with(LAUNCHER_IMPORT_TSV_TAG) {
+        return import_decode_text(raw[LAUNCHER_IMPORT_TSV_TAG.len()..raw.len()], "import.tsv", ImportFormat.Csv).1
+    }
+    import_decode_text(raw, "", ImportFormat.Auto).1
+}
+
+priv fn import_unique_link_kw(base: str, links: Vec<Quicklink>) -> str {
+    if !quicklink_taken(links, base) { return base.clone() }
+    let n: u64 = 2
+    loop {
+        let cand = "$base$n"
+        if !quicklink_taken(links, cand) { return cand }
+        n += 1
+    }
+}
+
+priv fn import_line(s: str) -> str {
+    let flat = std.text.replace(std.text.replace(std.text.replace(s, "\t", " "), "\r", " "), "\n", " ")
+    if flat.len() > 160 { "${flat[0..utf8_floor(flat, 156)]}…" } else { flat }
+}
+
+/// Matches `SNIP_MAX_TEMPLATE_UTF8` in `libs/switchblade_host/mac/snippets_mac.m`.
+priv const IMPORT_MAX_TEMPLATE_UTF8: u64 = 16_384
+
+priv fn import_trigger(keyword: str, content: str) -> bool {
+    let units: u32 = 0
+    for c: u32 in mig_trim_ws(keyword).chars() { units += if c > 0xffff { 2 } else { 1 } }
+    units >= 2 && units.to_u64() <= SNIPPET_MAX_KEYWORD_UTF16
+        && content.len() > 0 && content.len() <= IMPORT_MAX_TEMPLATE_UTF8 && !tpl_has_args(content)
+}
+
+priv fn import_snippet(mut store: SnippetStore, item: MigrationItem, mut buf: std.bytes.Bytes) -> str {
+    let clean_name = mig_trim_ws(item.name)
+    for s in store.items {
+        if mig_trim_ws(s.name) == clean_name && s.content == item.value { return "Already saved" }
+    }
+    let ed = SnippetEditorState {
+        name: SnipEdField { text: item.name.clone() },
+        keyword: SnipEdField { text: item.keyword.clone() },
+        content: SnipEdField { text: item.value.clone() },
+    }
+    match snippet_edit_verdict(store, ed) {
+        SnippetEditVerdict.Refused { note, .. } => return note
+        SnippetEditVerdict.Save { keyword, name, symbol, content } => {
+            let _ = SnippetStore.add(mut store, SnippetInput { keyword: keyword.clone(), name: name.clone(), symbol: symbol.clone(), content: content.clone() })
+            snippet_push_record(mut buf, store.items[store.items.len() - 1])
+        }
+    }
+    ""
+}
+
+priv fn import_link(mut links: Vec<Quicklink>, item: MigrationItem, kw: str, mut buf: std.bytes.Bytes) -> str {
+    let low = std.text.lower(kw)
+    for link in links {
+        if link.url == item.value && link.name == item.name && link.app == item.app { return "Already saved" }
+    }
+    if quicklink_taken(links, kw) { return "Keyword already in use" }
+    if mig_url_safe(item.value) is .None { return "Invalid web address" }
+    let issue = quicklink_validate(QuicklinkInput { keyword: kw.clone(), name: item.name.clone(), url: item.value.clone(), app: item.app.clone() })
+    if issue.len() > 0 { return issue }
+    if import_line(kw) != kw || mig_has_ctrl(item.name) || mig_has_ctrl(item.app) ||
+        item.value.contains("\n") || item.value.contains("\t") || item.value.contains("\r") {
+        return "Invalid link fields"
+    }
+    links.push(Quicklink {
+        id: QuicklinkId { raw: links.len().to_u32() }, keyword: kw.clone(), keyword_lower: low,
+        name: item.name.clone(), name_lower: idx_lower(item.name), symbol: item.symbol.clone(), url: item.value.clone(), app: item.app.clone(),
+    })
+    buf.push_str("$kw\t${item.name}\t${item.value}\t${item.symbol}")
+    if item.app.len() > 0 { buf.push_str("\t${item.app}") }
+    ""
+}
+
+/// The index of your row that the file's row would collide with: same name or same keyword.
+priv fn import_snippet_conflict(store: SnippetStore, item: MigrationItem, kw: str, own: u64) -> Option<u64> {
+    for s in store.items {
+        if s.name == item.name && s.content == item.value { return .None }
+    }
+    let holder = snippet_keyword_owner(store, .None, kw)
+    for i in 0..std.num.min(own, store.items.len()) {
+        if store.items[i].name == item.name || holder == .Some(i) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn import_link_conflict(links: Vec<Quicklink>, item: MigrationItem, kw: str, own: u64) -> Option<u64> {
+    for l in links {
+        if l.url == item.value && l.name == item.name && l.app == item.app { return .None }
+    }
+    let i = quicklink_clash_idx(links, "", kw) ?? return .None
+    if i < own { .Some(i) } else { .None }
+}
+
+priv fn import_unique_name(base: str, taken: Vec<str>) -> str {
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    loop {
+        let cand = "$base $n"
+        if !taken.contains(cand) { return cand }
+        n += 1
+    }
+}
+
+priv fn import_unique_snip_kw(base: str, store: SnippetStore) -> str {
+    if base.len() == 0 { return "" }
+    let n: u64 = 2
+    loop {
+        let cand = "$base$n"
+        if snippet_keyword_owner(store, .None, cand) is .None { return cand }
+        n += 1
+    }
+}
+
+/// The original text without the rows that "Use the File's" replaces; every other byte stays.
+/// `drop_snips` holds the record numbers (as the store counts them) of the snippet rows to drop.
+priv fn import_drop_lines(original: str, drop_snips: Vec<u32>, drop_kws: Vec<str>) -> str {
+    if drop_snips.len() == 0 && drop_kws.len() == 0 { return original.clone() }
+    let kept: Vec<str> = []
+    // Records count from 1, as SnippetStore.decode_tsv numbers them.
+    let record: u32 = 1
+    for line in std.text.split(original, "\n") {
+        let bare = strip_cr(line)
+        if drop_snips.len() > 0 && snippet_parse_record(bare, 0) is .Some {
+            let hit = drop_snips.contains(record)
+            record += 1
+            if hit { continue }
+        }
+        if drop_kws.len() > 0 && quicklink_parse_line(bare) is .Some(row) && !row.remove
+            && drop_kws.contains(std.text.lower(row.keyword)) { continue }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+/// The plan for ctl, MCP and the snippet panel: no choices, a clash is skipped with its reason.
+priv fn import_plan(items: Vec<MigrationItem>, snippets: bool, original: str) -> ImportPlan {
+    import_plan_run(items, snippets, original, [], false)
+}
+
+/// `choices` holds one choice per item; a missing one is the default: Add for a new row,
+/// Leave for a row that collides with yours. Leave and Replace never touch other rows.
+priv fn import_plan_choose(items: Vec<MigrationItem>, snippets: bool, original: str, choices: Vec<ImportChoice>) -> ImportPlan {
+    let plan = import_plan_run(items, snippets, original, choices, true)
+    if import_plan_whole(original, plan, snippets) { return plan }
+    // The written text must lose only the rows shown as replaced; anything else writes nothing.
+    plan.ready = 0
+    plan.replaced = 0
+    plan.after = original.clone()
+    plan.review = "Couldn't work out the import safely, so nothing will change."
+    plan
+}
+
+/// One row as the store reads it, to compare the file before and after as wholes.
+priv fn import_identities(text: str, snippets: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if snippets {
+        for s in SnippetStore.decode_tsv(text).items { out.push("${s.keyword}\t${s.name}\t${s.symbol}\t${s.content}") }
+    } else {
+        for l in merge_quicklinks_tsv(text) { out.push("${l.keyword_lower}\t${l.name}\t${l.url}\t${l.app}") }
+    }
+    out
+}
+
+/// Rows of yours missing afterwards are exactly the replaced ones, and the rest of the
+/// rows afterwards are the ones counted as ready.
+priv fn import_plan_whole(original: str, plan: ImportPlan, snippets: bool) -> bool {
+    let before = import_identities(original, snippets)
+    let after = import_identities(plan.after, snippets)
+    let missing: u64 = 0
+    for row in before {
+        let at: Option<u64> = for i in 0..after.len() { if after[i] == row { break Option<u64>.Some(i) } } else { Option<u64>.None }
+        if at is .Some(i) { let _ = (try after.remove(i)).ok() } else { missing += 1 }
+    }
+    missing == plan.replaced && after.len() == plan.ready
+}
+
+priv fn import_plan_run(items: Vec<MigrationItem>, snippets: bool, original: str, choices: Vec<ImportChoice>, offer: bool) -> ImportPlan {
+    let store = if snippets { SnippetStore.decode_tsv(original) } else { SnippetStore.new() }
+    let links: Vec<Quicklink> = if snippets { [] } else { merge_quicklinks_tsv(original) }
+    let buf = std.bytes.Bytes.with_capacity(128)
+    let eol = if original.contains("\r\n") { "\r\n" } else { "\n" }
+    let drop_snips: Vec<u32> = []
+    let drop_kws: Vec<str> = []
+    // Rows before `own` are yours; a clash between two rows of the file is no choice to offer.
+    let own = if snippets { store.items.len() } else { links.len() }
+    let plan = ImportPlan {}
+    let lines: Vec<str> = []
+    let existing: u64 = 0
+    for snip in store.items {
+        if import_trigger(snip.keyword, snip.content) { existing += 1 }
+    }
+    for at in 0..items.len() {
+        let item = items[at].clone()
+        let kw = std.text.trim(item.keyword)
+        let renamed = false
+        let conflict = false
+        let chosen = if at < choices.len() { choices[at] } else { ImportChoice.Add }
+        let issue = if (item.kind is MigrationKind.Snippet) != snippets {
+            if snippets { "Import this in Quicklinks" } else { "Import this in Snippets" }
+        } else if item.warning.len() > 0 {
+            item.warning.clone()
+        } else if item.name.len() == 0 || item.value.len() == 0 || import_line(kw) != kw {
+            "Missing or invalid fields"
+        } else if tpl_collect_fields(item.value).overflow {
+            "More than three input fields"
+        } else if snippets {
+            let hit = if offer { import_snippet_conflict(store, item, kw, own) } else { Option<u64>.None }
+            let tried = ""
+            if hit is .Some(i) {
+                conflict = true
+                if at >= choices.len() { chosen = ImportChoice.Leave }
+                if chosen is ImportChoice.Replace {
+                    // Your row goes only when the file's row is accepted in its place.
+                    let trial = store.clone()
+                    let _ = (try trial.items.remove(i)).ok()
+                    let rec = std.bytes.Bytes.with_capacity(64)
+                    tried = import_snippet(mut trial, item, mut rec)
+                    if tried.len() == 0 {
+                        drop_snips.push(store.items[i].id.raw)
+                        store = trial
+                        buf.push_str(bytes_into_str(rec))
+                        own -= 1
+                    }
+                } else if chosen is ImportChoice.Both {
+                    let names: Vec<str> = []
+                    for s in store.items { names.push(s.name.clone()) }
+                    item.name = import_unique_name(item.name, names)
+                    kw = import_unique_snip_kw(kw, store)
+                    item.keyword = kw.clone()
+                }
+            }
+            if conflict && chosen is ImportChoice.Replace { tried }
+            else if !(chosen is ImportChoice.Leave) { import_snippet(mut store, item, mut buf) }
+            else if store.items.any(|s: Snippet| -> bool { s.name == item.name && s.content == item.value }) { "Already saved" } else { "" }
+        } else {
+            if kw.len() == 0 {
+                let (suggested, _, _, _) = quicklink_suggest_from_page(item.value, item.name, links)
+                kw = import_unique_link_kw(suggested, links)
+                let (plain, _, _, _) = quicklink_suggest_from_page(item.value, item.name, [])
+                renamed = kw != plain
+            }
+            let hit = if offer { import_link_conflict(links, item, kw, own) } else { Option<u64>.None }
+            let tried = ""
+            if hit is .Some(i) {
+                conflict = true
+                if at >= choices.len() { chosen = ImportChoice.Leave }
+                if chosen is ImportChoice.Replace {
+                    // Your link goes only when the file's link is accepted in its place.
+                    let trial = links.clone()
+                    let _ = (try trial.remove(i)).ok()
+                    let rec = std.bytes.Bytes.with_capacity(64)
+                    tried = import_link(mut trial, item, kw, mut rec)
+                    if tried.len() == 0 {
+                        // The line of your link, which may spell the keyword another way.
+                        drop_kws.push(links[i].keyword_lower.clone())
+                        links = trial
+                        buf.push_str(bytes_into_str(rec))
+                        own -= 1
+                    }
+                } else if chosen is ImportChoice.Both {
+                    let names: Vec<str> = []
+                    for l in links { names.push(l.name.clone()) }
+                    item.name = import_unique_name(item.name, names)
+                    kw = import_unique_link_kw(kw, links)
+                }
+            }
+            if conflict && chosen is ImportChoice.Replace { tried }
+            else if !(chosen is ImportChoice.Leave) { import_link(mut links, item, kw, mut buf) }
+            else if links.any(|l: Quicklink| -> bool { l.url == item.value && l.name == item.name && l.app == item.app }) { "Already saved" } else { "" }
+        }
+        let name = import_line(item.name)
+        let section = if issue == "Already saved" { ImportSection.Present }
+            else if issue.len() > 0 { ImportSection.LeftOut }
+            else if conflict { ImportSection.Conflict } else { ImportSection.New }
+        plan.rows.push(ImportRow { section, choice: if issue.len() > 0 { ImportChoice.Leave } else { chosen }, name: name.clone(), detail: if issue.len() > 0 { import_line(issue) } else { import_line(item.value) }, conflict })
+        if issue.len() == 0 && chosen is ImportChoice.Leave {
+            lines.push("Keep   $name   ·   yours stays as it is")
+        } else if issue.len() > 0 {
+            plan.skipped = plan.skipped + 1
+            lines.push("Skip   $name   ·   ${import_line(issue)}")
+        } else {
+            plan.ready = plan.ready + 1
+            if chosen is ImportChoice.Replace { plan.replaced += 1 }
+            if snippets && import_trigger(kw, item.value) { plan.triggers += 1 }
+            buf.push_str(eol)
+            let trigger = if renamed { "   ·   $kw (renamed to fit)" } else if kw.len() > 0 { "   ·   $kw" } else { "   ·   Manual" }
+            let app = if item.app.len() > 0 { "   ·   Open in ${import_line(item.app)}" } else { "" }
+            let verb = if chosen is ImportChoice.Replace { "Replace" } else { "Add" }
+            lines.push("$verb   $name$trigger$app\n          ${import_line(item.value)}")
+        }
+    }
+    plan.review = std.text.join(lines, "\n\n")
+    if plan.triggers > 0 && existing + plan.triggers > 512 {
+        plan.review = "Only the first 512 eligible keywords can expand automatically. All snippets remain available by name.\n\n${plan.review}"
+    }
+    if plan.ready == 0 {
+        plan.after = original.clone()
+        return plan
+    }
+    let base = import_drop_lines(original, drop_snips, drop_kws)
+    let out = std.bytes.Bytes.with_capacity(base.len() + buf.len() + 2)
+    out.push_str(base)
+    if base.len() > 0 && !base.ends_with("\n") { out.push_str(eol) }
+    out.push_str(bytes_into_str(buf))
+    plan.after = bytes_into_str(out)
+    plan
+}

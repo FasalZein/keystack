@@ -1,0 +1,240 @@
+/// One explicit import per file. Snippet and quicklink imports can be undone from the private
+/// import log after a restart, newest first; clipboard imports keep an in-memory undo.
+namespace switchblade
+
+priv fn import_actions(st: LauncherState, mut acts: Vec<RowAction>) {
+    if !st.platform.is_macos() || st.overlay.ql_editor.editing { return () }
+    if st.mode is ViewMode.Clipboard {
+        if st.overlay.paste_deck.open { return () }
+        acts.push(act_make_kw(RowActionKind.ImportExport, ActionSpec { title: "Import Clipboard History…", symbol: "square.and.arrow.down", shortcut: "", keywords: "raycast rayconfig backup clipboard migrate" }))
+        if st.catalog.last_import.file == "clipboard.tsv" {
+            acts.push(act_make(RowActionKind.UndoImport, "Undo Last Import", "arrow.uturn.backward", ""))
+        }
+        return ()
+    }
+    let snippets = st.mode is ViewMode.Snippets
+    let label = if snippets { "Import Snippets…" } else { "Import Quicklinks…" }
+    acts.push(act_make_kw(RowActionKind.ImportExport, ActionSpec { title: label.clone(), symbol: "square.and.arrow.down", shortcut: "", keywords: "raycast alfred espanso csv tsv plist textexpander json migrate" }))
+    let file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    if st.catalog.last_import.file == file || (st.is_live() && st.catalog.undo_hint.files.contains(file)) {
+        acts.push(act_make(RowActionKind.UndoImport, "Undo Last Import", "arrow.uturn.backward", ""))
+    }
+}
+
+/// Replace `st.catalog.last_import`, unlinking cached clip files held only for the superseded
+/// clipboard import's undo (unless still referenced or retained by `next`).
+priv fn app_set_last_import(mut st: LauncherState, move next: ImportUndo) needs { Store } {
+    let prev = std.mem.take(mut st.catalog.last_import.deferred_unlinks)
+    st.catalog.last_import = next
+    if clip_sweep_allowed(st.clipboard) {
+        app_unlink_clip_paths(st, prev)
+    }
+}
+
+priv fn app_import_clipboard(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    clips: Vec<MigrationClip>,
+    now_ns: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if screen_refused(mut st, .Clipboard) { return () }
+    if st.clipboard.read_failed || st.clipboard.beside.len() > 0 || !clip_unlock_allows_write(st.clipboard.unlock) {
+        return app_fail_toast(mut st, "Couldn't read clipboard.tsv", std.sys.Clock.now())
+    }
+    let (expected_raw, before, need_enc, imp_key) = match clip_read_for_import(st.home, clip_encrypt_active(st), st.rt.clip_enc_key.view_of()) {
+        .Ok(v) => v
+        .Err(msg) => return app_set_toast(mut st, msg, std.sys.Clock.now())
+    }
+    if clip_persisted(st.clipboard) is .Some(known) && clip_text_mark(before) != known {
+        std.crypto.Wipe.wipe_in_place(mut imp_key)
+        return app_fail_toast(mut st, "Couldn't save. Check for changes to clipboard.tsv", std.sys.Clock.now())
+    }
+    let base = st.clipboard.clone()
+    clip_set_limits(mut base, st.overrides)
+    let now_s = now_epoch_s()
+    let cplan = import_clipboard_plan(clips, base, now_s)
+    let review_plan = ImportPlan {
+        ready: cplan.ready,
+        skipped: cplan.total_skipped(),
+        review: cplan.review,
+    }
+    if !host_review_import(host, review_plan, false) || cplan.ready == 0 {
+        std.crypto.Wipe.wipe_in_place(mut imp_key)
+        return ()
+    }
+    let after_tsv = clip_keep_tsv(cplan.after, clip_keep_now(mut st))
+    let saved = clip_save_for_import_if_unchanged(st.home, expected_raw, after_tsv, need_enc, imp_key.view_of())
+    std.crypto.Wipe.wipe_in_place(mut imp_key)
+    if !saved {
+        return app_fail_toast(mut st, "Couldn't save. Check for changes to clipboard.tsv", std.sys.Clock.now())
+    }
+    let count = cplan.ready
+    let keep_sel = app_selected_clip_id(st)
+    st.clipboard = cplan.after
+    clip_mark_persisted(mut st.clipboard, after_tsv)
+    st.clipboard.encrypted_on_disk = need_enc
+    let deferred = ClipboardHistory.drain_evicted_images(mut st.clipboard)
+    paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    if !need_enc {
+        // Memory before and after, not the file: undo takes back what the import added, whatever was kept on disk.
+        app_set_last_import(mut st, ImportUndo { file: "clipboard.tsv", before: ClipboardHistory.encode_tsv(base), after: ClipboardHistory.encode_tsv(st.clipboard), deferred_unlinks: deferred })
+        ocr_auto_read_skipped(mut st, host)
+    } else {
+        app_unlink_clip_paths(st, deferred)
+    }
+    let stayed = st.mode is ViewMode.Settings | ViewMode.Onboarding
+    if st.mode is ViewMode.Root {
+        app_enter_mode(mut st, mut vs, host, ViewMode.Clipboard)
+    }
+    if !stayed {
+        app_set_query_plain(mut st, "")
+        clip_rows_replaced(mut st, keep_sel)
+    }
+    st.dirty = true
+    let noun = if count == 1 { "clip" } else { "clips" }
+    let toast = if stayed || need_enc { "Imported $count $noun" } else { "Imported $count $noun · ⌘K to undo" }
+    app_set_toast(mut st, toast, if now_ns > 0 { std.sys.Clock.now() } else { now_ns })
+}
+
+priv fn app_import(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, undo: bool, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let any_kind = st.mode is ViewMode.Root | ViewMode.Settings | ViewMode.Onboarding
+    let clip_mode = st.mode is ViewMode.Clipboard
+    if !st.is_live() || !st.platform.is_macos() || st.home.len() == 0 ||
+        (!any_kind && !clip_mode && !(st.mode is ViewMode.Snippets | ViewMode.Quicklinks)) ||
+        st.overlay.ql_editor.editing || snip_editor_open(st) || (clip_mode && st.overlay.paste_deck.open) {
+        return ()
+    }
+    if undo && clip_mode {
+        if screen_refused(mut st, .Clipboard) { return () }
+        if st.catalog.last_import.file != "clipboard.tsv" { return () }
+        if clip_encrypt_active(st) { return app_set_toast(mut st, "Undo is unavailable while clipboard encryption is on", now_ns) }
+        // Take back only the rows that import added; clips copied before or after it stay.
+        if !clip_keep_undo_import(mut st, now_ns) {
+            return app_fail_toast(mut st, "Couldn't save. Check for changes to clipboard.tsv", now_ns)
+        }
+        let now_s = now_epoch_s()
+        paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+        app_set_last_import(mut st, ImportUndo {})
+        app_refresh_clip_keep_local(mut st, Option<ClipId>.None, now_s)
+        st.dirty = true
+        return app_set_toast(mut st, "Import undone", now_ns)
+    }
+    let snippets = st.mode is ViewMode.Snippets
+    let file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    if undo {
+        if screen_refused(mut st, if snippets { .Snippets } else { .Quicklinks }) { return () }
+        let run = import_undo_run(st.home, file)
+        if !run.done {
+            if run.text == "No import to undo" { return app_set_toast(mut st, run.text, now_ns) }
+            return app_fail_toast(mut st, run.text, now_ns)
+        }
+        if st.catalog.last_import.file == file { st.catalog.last_import = ImportUndo {} }
+        app_reload_user_config(mut st, host)
+        return app_set_toast(mut st, run.text, now_ns)
+    }
+    let raw = host_pick_import(host)
+    if raw.len() == 0 { return () }
+    // An encrypted export asks for its password on the page, not in a system dialog.
+    let locked = import_lock_open(raw)
+    if locked is .Some {
+        let lock = locked ?? return ()
+        app_import_page_reset(mut st)
+        st.overlay.import_page = .Some(ImportPage { lock: .Some(lock) })
+        st.dirty = true
+        return ()
+    }
+    app_import_text(mut st, mut vs, host, raw, now_ns)
+}
+
+/// The export's text, picked or opened with its password, goes to the page or to the clipboard.
+priv fn app_import_text(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, raw: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let any_kind = st.mode is ViewMode.Root | ViewMode.Settings | ViewMode.Onboarding
+    let clip_mode = st.mode is ViewMode.Clipboard
+    let snippets = st.mode is ViewMode.Snippets
+    let file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    if raw == "ERROR" { return app_fail_toast(mut st, "Couldn't read this export. Check its format and size.", std.sys.Clock.now()) }
+    let batch = import_items(raw)
+    if batch.issue.len() > 0 { return app_set_toast(mut st, batch.issue, std.sys.Clock.now()) }
+    if clip_mode {
+        if batch.clips.len() == 0 {
+            return app_set_toast(mut st, "No clipboard history found in this export", std.sys.Clock.now())
+        }
+        return app_import_clipboard(mut st, mut vs, host, batch.clips, now_ns)
+    }
+    if any_kind && batch.items.len() == 0 && batch.rejected == 0 && batch.clips.len() > 0 {
+        return app_import_clipboard(mut st, mut vs, host, batch.clips, now_ns)
+    }
+    if batch.items.len() == 0 && batch.rejected == 0 {
+        let hint = if any_kind { "Choose a Raycast export or an Alfred collection" }
+            else if snippets { "Choose a Raycast snippet JSON or an Alfred collection" }
+            else { "Choose a Raycast Quicklinks JSON export" }
+        return app_set_toast(mut st, hint, std.sys.Clock.now())
+    }
+    if any_kind && batch.items.len() > 0 {
+        snippets = batch.items[0].kind is MigrationKind.Snippet
+        file = if snippets { "snippets.tsv" } else { "quicklinks.tsv" }
+    }
+    if screen_refused(mut st, if snippets { .Snippets } else { .Quicklinks }) { return () }
+    let expected = match host_read_config(st.home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return app_fail_toast(mut st, "Couldn't read $file", std.sys.Clock.now())
+    }
+    let before = expected.clone() ?? if snippets && st.catalog.snippets.source is .None && !st.catalog.snippets.read_failed {
+        SnippetStore.encode_tsv(st.catalog.snippets)
+    } else { "" }
+    // Notes about the whole file go above the rows; the rows come from the page's own plan.
+    let notes: Vec<str> = []
+    let plan = import_plan_choose(batch.items, snippets, before, [])
+    let entry = ImportUndoEntry { file: file.clone(), before: before.clone(), after: plan.after.clone(), time_s: 0 }
+    if import_undo_too_big(entry) { notes.push(IMPORT_UNDO_TOO_BIG.clone()) }
+    for w in batch.warnings { notes.push(w.clone()) }
+    if batch.clips.len() > 0 {
+        notes.push("This backup also contains ${rc_clip_plural(batch.clips.len(), "clipboard entry", "clipboard entries")}. Open Clipboard (⌘K → Import Clipboard History…) to import them.")
+    }
+    if batch.rejected > 0 {
+        let first = if batch.skips.len() > 0 { ": ${batch.skips[0]}" } else { "" }
+        notes.push("${batch.rejected} left out before the list${first}")
+    }
+    let page = import_page_open(batch.items, snippets, before)
+    page.file = file.clone()
+    page.expected = expected
+    page.notes = std.text.join(notes, "\n")
+    if page.plan.rows.len() == 0 { return app_set_toast(mut st, "Nothing in this file can be imported", std.sys.Clock.now()) }
+    st.overlay.import_page = .Some(page)
+    st.dirty = true
+}
+
+/// The page's plan is what is logged and saved: record first, then save, and forget on failure.
+priv fn app_import_page_commit(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, page: ImportPage) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let snippets = page.snippets
+    let file = page.file.clone()
+    let before = page.before.clone()
+    let plan = page.plan
+    if plan.ready == 0 { return () }
+    let entry = ImportUndoEntry { file: file.clone(), before: before.clone(), after: plan.after.clone(), time_s: std.num.max(now_epoch_s(), 0).to_u64() }
+    let undoable = !import_undo_too_big(entry)
+    // The undo record is written first, so a quit right after the import can still take it back.
+    let why = import_undo_record(st.home, entry)
+    if why.len() > 0 { return app_fail_toast(mut st, "${why}, so nothing was imported", std.sys.Clock.now()) }
+    if !save_config_if_unchanged(st.home, file, page.expected, plan.after) {
+        let _ = import_undo_forget(st.home, entry)
+        return app_set_toast(mut st, "Couldn't save. Check for changes to ${file}", std.sys.Clock.now())
+    }
+    let count = plan.ready
+    app_set_last_import(mut st, if undoable { ImportUndo { file, before, after: plan.after.clone() } } else { ImportUndo {} })
+    let stayed = st.mode is ViewMode.Settings | ViewMode.Onboarding
+    if st.mode is ViewMode.Root {
+        app_enter_mode(mut st, mut vs, host, if snippets { ViewMode.Snippets } else { ViewMode.Quicklinks })
+    }
+    if !stayed { app_set_query_plain(mut st, "") }
+    app_reload_user_config(mut st, host)
+    let toast = if stayed || !undoable {
+        let noun = if snippets { if count == 1 { "snippet" } else { "snippets" } } else if count == 1 { "quicklink" } else { "quicklinks" }
+        "Imported ${count} ${noun}"
+    } else {
+        "Imported ${count} · ⌘K to undo"
+    }
+    app_set_toast(mut st, toast, std.sys.Clock.now())
+}

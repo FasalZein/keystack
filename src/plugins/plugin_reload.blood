@@ -1,0 +1,190 @@
+/// Probe the candidate with no external broker and no durable writes. Do not tear down
+/// the running module, change the registry or cancel any HTTP until startup succeeds.
+namespace switchblade
+
+priv fn plugin_reload_candidate(st: LauncherState, old: ExtPackSummary) -> Result<ExtRegistry, str> needs { Extensions, Store } {
+    let local = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    if !ext_try_load_manifest_file(mut local, mut seen, st.catalog.cat, old.manifest_path, old.source,
+        old.app_bundle_id, old.app_path, !st.platform.is_macos()) || local.packs.len() != 1 {
+        return .Err("Manifest unavailable or invalid. Kept the previous extension.")
+    }
+    if local.packs[0].slug != old.slug || local.packs[0].wasm_path.is_empty() {
+        return .Err("Extension ID or module changed unexpectedly. Kept the previous extension.")
+    }
+    site_fill_pack(mut local.packs[0], plugin_load_kv(plugin_preferences_path(st.home, old.slug)))
+    .Ok(move local)
+}
+
+priv fn plugin_replace_pack(mut registry: ExtRegistry, slot: u64, local: ExtRegistry) {
+    let installed = registry.packs[slot].installed.clone()
+    registry.packs[slot] = local.packs[0].clone()
+    registry.packs[slot].installed = installed
+    registry.places.retain(|p: Place| -> bool { p.slug != local.packs[0].slug })
+    place_register(mut registry.places, local.packs[0].slug, local.packs[0].adds)
+    registry.items.retain(|cmd: ExtCmd| -> bool { cmd.pack_id.to_u64() != slot })
+    for item in local.items {
+        let next = item.clone()
+        next.pack_id = slot.to_u16()
+        registry.items.push(move next)
+    }
+    for i in 0..registry.items.len() { registry.items[i].id = ExtCmdId { raw: i.to_u32() } }
+}
+
+priv fn plugin_drop_providers(mut st: LauncherState, host: HostHandle, id: str) needs { AppServices, std.sys.Clock } {
+    plugin_background_stop(mut st, host, id)
+    plugin_bg_stop(mut st, host, id)
+    let h = st.live.plugin_root.hook_plugins.len()
+    while h > 0 {
+        h -= 1
+        if st.live.plugin_root.hook_plugins[h].slug == id {
+            let entry = (try st.live.plugin_root.hook_plugins.remove(h)).ok() ?? continue
+            plugin_hook_close_entry(mut st, host, mut entry)
+        }
+    }
+    let i = st.live.plugin_root.inline_providers.len()
+    while i > 0 {
+        i -= 1
+        if st.live.plugin_root.inline_providers[i].slug == id {
+            let p = (try st.live.plugin_root.inline_providers.remove(i)).ok() ?? continue
+            plugin_root_close_inline_entry(mut st, host, mut p)
+        }
+    }
+    i = st.live.plugin_root.plugin_widgets.len()
+    while i > 0 {
+        i -= 1
+        if st.live.plugin_root.plugin_widgets[i].slug == id {
+            let w = (try st.live.plugin_root.plugin_widgets.remove(i)).ok() ?? continue
+            plugin_root_close_widget_entry(mut st, host, mut w)
+        }
+    }
+    st.live.plugin_root.inline_pending_query = ""
+    st.live.plugin_root.inline_confirm = .None
+    st.live.plugin_root.inline_menu_actions.clear()
+}
+
+priv fn plugin_reload_trigger(local: ExtRegistry, active: str) -> Option<(plugin.Trigger, bool)> {
+    for cmd in local.items {
+        if cmd.exec is .Wasm { command, inline, no_view } {
+            if !active.is_empty() && (command != active || inline) { continue }
+            if inline { return .Some((.Inline { name: command.clone() }, false)) }
+            return .Some((.Command { name: command.clone(), arg: "" }, no_view))
+        }
+    }
+    if active.is_empty() && !local.packs[0].widgets.is_empty() {
+        return .Some((.Widget { name: local.packs[0].widgets[0].name.clone() }, false))
+    }
+    .None
+}
+
+/// A changed package with parts: no code runs here, the parts wait for the approval of this version.
+priv fn plugin_reload_parts(mut st: LauncherState, host: HostHandle, index: u64, old: ExtPackSummary, local: ExtRegistry) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    let pack = local.packs[0]
+    if old.adds.is_empty() && old.replaces.is_empty() { return .Err("Reopen the launcher to change package type.") }
+    let code = Extensions.read_wasm(pack.wasm_path)
+    let valid = if ext_script_path(pack.wasm_path) { ext_script_source(code.view_of()).is_some() }
+        else { plugin.host.validate_wasm(code.view_of(), pack.wasm_grants.memory_mb) is .Ok }
+    if !valid { return .Err("Invalid module. Kept the previous extension.") }
+    screen_forget(mut st, old.slug)
+    // A package can have ordinary commands beside its places: a running one stops with the old version.
+    if local.items.is_empty() && !st.catalog.exts.items.any(|cmd: ExtCmd| -> bool { cmd.pack_id.to_u64() == index }) { plugin_replace_pack(mut st.catalog.exts, index, local) }
+    else {
+        plugin_reload_replace(mut st, host, index, old.slug, local)
+        app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+    }
+    app_close_stale_actions(mut st, host)
+    if root_is_empty(st) { app_rebuild_rows(mut st, host) }
+    .Ok("Reloaded ${old.slug}. Review this version before using its parts.")
+}
+
+/// Put the new version in the catalog in place of the old one, which stops.
+priv fn plugin_reload_replace(mut st: LauncherState, host: HostHandle, index: u64, id: str, local: ExtRegistry) needs { AppServices, std.sys.Clock } {
+    let next = st.catalog.exts.clone()
+    plugin_replace_pack(mut next, index, local)
+    plugin_drop_providers(mut st, host, id)
+    app_replace_extensions(mut st, host, move next)
+    if st.live.plugin.slug == id { app_plugin_close(mut st, host) }
+}
+
+/// One of these commands needs the view, and the person switched the view off.
+priv fn plugin_view_off(parts: PartStates, items: Vec<ExtCmd>) -> bool {
+    screen_off(parts, .Plugin) && items.any(|cmd: ExtCmd| -> bool { part_ext_off(parts, cmd) })
+}
+
+pub fn app_extension_reload(mut st: LauncherState, host: HostHandle, id: str) -> Result<str, str> needs { AppServices, std.sys.Clock } {
+    if !ext_slug_valid(id) { return .Err("Invalid extension ID") }
+    let index = for i in 0..st.catalog.exts.packs.len() { if st.catalog.exts.packs[i].slug == id { break i } } else { return .Err("Extension not found") }
+    let old = st.catalog.exts.packs[index].clone()
+    // Widgets, answers in the search and parts use no view: they can be read again while it is off.
+    if plugin_view_off(st.overrides.parts, [cmd.clone() for cmd in st.catalog.exts.items if cmd.pack_id.to_u64() == index]) { return .Err("Extension view is turned off") }
+    if old.wasm_path.is_empty() { return .Err("Reload requires an extension module") }
+    if plugin_pending_save(st, id, false) is .Some || plugin_pending_save(st, id, true) is .Some { return .Err("Save pending. Kept the previous extension.") }
+    let local = plugin_reload_candidate(st, old)?
+    if plugin_view_off(st.overrides.parts, local.items) { return .Err("Extension view is turned off") }
+    let pack = local.packs[0].clone()
+    if !pack.adds.is_empty() || !pack.replaces.is_empty() { return plugin_reload_parts(mut st, host, index, old, local) }
+    if ext_script_path(pack.wasm_path) { return script_reload(mut st, host, index, local) }
+    let active = st.live.plugin.slug == id && st.live.plugin.inst is .Some && st.mode is .Plugin
+    let command = if active { st.live.plugin.command.clone() } else { "" }
+    let (trigger, no_view) = plugin_reload_trigger(local, command) ?? return .Err("No matching entry point. Kept the previous extension.")
+    if active && no_view { return .Err("The active command no longer has a view. Kept the previous extension.") }
+    let title = pack.title.clone()
+    let symbol = pack.symbol.clone()
+    let tint = pack.tint
+    if active && local.find_uri("ext:$id/$command") is .Some(cmd) {
+        if !cmd.title.is_empty() { title = cmd.title.clone() }
+        symbol = cmd.symbol.clone()
+        tint = cmd.tint
+    }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    if bytes.is_empty() { return .Err("Cannot read the new module. Kept the previous extension.") }
+    let grants = pack.wasm_grants
+    // Check the new module without running it; a version nobody allowed yet waits for review.
+    if plugin.host.validate_wasm(bytes.view_of(), grants.memory_mb) is .Err { return .Err("Invalid module. Kept the previous extension.") }
+    if !plugin_pack_allowed(st, pack, bytes.view_of()) {
+        plugin_reload_replace(mut st, host, index, id, local)
+        app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+        st.dirty = true
+        return .Ok("Reloaded $id. Review this version in Settings, Extensions before it runs.")
+    }
+    // What the person switched off is not started, not even to look whether it starts.
+    if !OverrideStore.ext_allows(st.overrides, "ext:$id/${plugin.input_scope(trigger)}") {
+        plugin_reload_replace(mut st, host, index, id, local)
+        app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+        st.dirty = true
+        return .Ok("Reloaded $id. It is switched off and was not started.")
+    }
+    let kv = if grants.store { plugin_load_kv(plugin_kv_path(st.home, id)) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_load_kv(plugin_secrets_path(st.home, id)) } else { plugin.host.PluginKv.new() }
+    let now_ns = std.sys.Clock.now()
+    let turn = plugin.host.TurnInput { now_ms: now_epoch_ms(), mono_ms: now_ns / 1_000_000,
+        preferences: plugin_load_kv(plugin_preferences_path(st.home, id)), command_scope: plugin.input_scope(trigger) }
+    let ctx = plugin.InitContext { trigger, plugin: plugin.Info { slug: id.clone(), version: pack.version.clone() },
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms, mono_ms: turn.mono_ms }
+    if !plugin.valid_arguments(grants, ctx) { return .Err("Reopen this command to enter arguments. Kept the previous extension.") }
+    let result = plugin.host.PluginInstance.spawn(bytes.view_of(), grants, plugin.host.Config {}, kv, secrets, ctx, turn)
+    plugin_used_turn(mut st, id, match result { .Ok((_, out)) => out.used.clone(), .Err(trap) => trap.used.clone() })
+    let .Ok((inst, outcome)) = move result
+        else { return .Err("New WebAssembly module failed to load or trapped at startup. Kept the previous extension.") }
+    if !no_view && inst.render_view(plugin.SLOT_MAIN, turn.now_ms) is .Err(trap) {
+        plugin_used_turn(mut st, id, trap.used)
+        inst.close()
+        return .Err("New module failed to draw. Kept the previous extension.")
+    }
+    plugin_reload_replace(mut st, host, index, id, local)
+    if active {
+        let instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        let auth = plugin_issue_authority(st, instance_id, bytes.view_of(), grants, ctx)
+        inst.keep_sent(plugin_typed_sent(st.live.plugin_root, id))
+        st.live.plugin = PluginState { slug: id.clone(), command, instance_id, title,
+            version: pack.version.clone(), wasm_path: pack.wasm_path.clone(), grants: grants.clone(), symbol,
+            tint, authority: auth, next_timer_ms: inst.next_timer_ms(), inst: .Some(move inst) }
+        app_plugin_apply_outcome(mut st, host, outcome, now_ns, 0)
+        app_plugin_refresh_view(mut st, host, now_ns)
+    } else { inst.close() }
+    if st.input.active_arg is .Some(.Ext { .. }) { app_clear_staged_root_args(mut st) }
+    app_refresh_catalog_targets(mut st, host, now_ns)
+    st.dirty = true
+    .Ok("Reloaded $id")
+}

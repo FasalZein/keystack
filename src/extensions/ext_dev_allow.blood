@@ -1,0 +1,91 @@
+/// `ext dev`, run by the person in a terminal, carries the approval of the version it replaced to the
+/// version it built from his folder, only while the rights did not grow, compared as data.
+/// The replaced version must itself have been put there by ext dev from the same folder;
+/// a package installed from somewhere else is never taken over.
+namespace switchblade
+
+/// One installed build as ext dev sees it: what was reviewed and every right it asks for.
+priv struct ExtDevBuild {
+    review: ExtApproval
+    grants: plugin.Grants = plugin.Grants {}
+    hooks: ExtHooks = ExtHooks {}
+    /// Names of its widgets: code that runs by itself when the panel shows, like a hook.
+    widgets: Vec<str> = []
+    /// True when ext dev from this same folder put this exact version there.
+    ours: bool = false
+}
+
+priv fn ext_clipboard_rank(grant: plugin.ClipboardGrant) -> u8 {
+    match grant { .None => 0, .Write => 1, .ReadWrite => 2 }
+}
+
+priv fn ext_password_within(old: Vec<plugin.InputSpec>, spec: plugin.InputSpec) -> bool {
+    old.any(|prior: plugin.InputSpec| -> bool {
+        prior.kind is .Password && prior.name == spec.name
+            && (prior.sites.is_empty() || (!spec.sites.is_empty() && !spec.sites.any(|site: str| -> bool { !prior.sites.contains(site) })))
+    })
+}
+
+/// Every right of `new` is also in `old`: sites, clipboard, selection, storage, secrets, programs, folders,
+/// background, password sites, links it may open and memory.
+priv fn ext_grants_within(old: plugin.Grants, new: plugin.Grants) -> bool {
+    !new.rights.any(|right: plugin.Right| -> bool { !old.rights.contains(right) })
+        && ext_folders_within(old, new) && ext_talk_within(old, new)
+        && !new.tools.any(|name: str| -> bool { !old.tools.contains(name) })
+        && !new.apps.any(|name: str| -> bool { !old.apps.contains(name) })
+        && !new.programs.any(|path: str| -> bool { !old.programs.contains(path) })
+        && !new.background.any(|sub: plugin.Subscription| -> bool { !old.background.contains(sub) })
+        && !new.http.any(|host: str| -> bool { !old.http.contains(host) })
+        && !new.open_schemes.any(|scheme: str| -> bool { !old.open_schemes.contains(scheme) })
+        && !new.settings.any(|spec: plugin.InputSpec| -> bool { spec.kind is .Password && !ext_password_within(old.settings, spec) })
+        && ext_clipboard_rank(new.clipboard) <= ext_clipboard_rank(old.clipboard)
+        && (!new.store || old.store) && (!new.secrets || old.secrets) && (!new.notify || old.notify)
+        && (!new.selection || old.selection) && new.memory_mb <= old.memory_mb
+}
+
+priv fn ext_dev_carry(before: Option<ExtDevBuild>, after: ExtDevBuild) -> bool {
+    let old = before ?? return false
+    if !old.ours || !old.review.approved || after.review.approved || old.review.id != after.review.id { return false }
+    ext_grants_within(old.grants, after.grants)
+        && (!after.hooks.on_show || old.hooks.on_show) && (!after.hooks.on_hide || old.hooks.on_hide)
+        && !after.widgets.any(|name: str| -> bool { !old.widgets.contains(name) })
+        && !after.review.permissions.any(|line: str| -> bool { !old.review.permissions.contains(line) })
+        && !after.review.programs.any(|pin: str| -> bool { !old.review.programs.contains(pin) })
+}
+
+/// Private file beside the approval: the folder ext dev built the installed version from.
+priv fn ext_dev_origin_path(home: str, slug: str) -> str {
+    plugin_kind_path(home, slug, .DevFolder)
+}
+
+priv fn ext_dev_origin(folder: str, review: ExtApproval) -> str {
+    "$folder\n${review.manifest_digest}\n${review.module_digest}\n"
+}
+
+/// Read once per build, never per frame.
+priv fn ext_dev_review(home: str, slug: str, folder: str) -> Option<(ExtPackSummary, ExtDevBuild)> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let reg = ExtRegistry.load(home, host_scan_apps_catalog_for(home, get_home_dir()))
+    for pack in reg.packs {
+        if pack.slug != slug { continue }
+        let review = ext_approval_review(home, pack) ?? return .None
+        let path = ext_dev_origin_path(home, slug)
+        let ours = !path.is_empty() && Store.read_private(path) == ext_dev_origin(folder, review)
+        let widgets: Vec<str> = []
+        for w in pack.widgets { widgets.push(w.name.clone()) }
+        let build = ExtDevBuild { review: move review, grants: pack.wasm_grants.clone(), hooks: pack.hooks, widgets: move widgets, ours: ours }
+        return .Some((pack.clone(), move build))
+    }
+    .None
+}
+
+/// After a publish: record the folder, allow the new build when ext_dev_carry says so, else say how to review it.
+priv fn ext_dev_allow(home: str, slug: str, folder: str, before: Option<ExtDevBuild>) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let (pack, after) = ext_dev_review(home, slug, folder) ?? return ()
+    let noted = ext_save_record(home, pack, .DevFolder, ext_dev_origin(folder, after.review))
+    if after.review.approved { return () }
+    if noted && ext_dev_carry(before, after) && ext_approval_approve(home, pack, after.review) {
+        let _ = std.os.print("Allowed this build of $slug: its rights did not grow.\n") ?? ()
+        return ()
+    }
+    let _ = std.os.print("Review this version with keystack ext approve $slug.\n") ?? ()
+}

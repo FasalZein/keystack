@@ -1,0 +1,283 @@
+/// The plugin image cache without launcher state: its limits, its records, the files on disk (0600, least
+/// recently used go first) and the request for one image. `plugin_images.blood` drives it.
+namespace switchblade
+
+priv const PLUGIN_IMG_CACHE_SUB: str = "plugin-images"
+priv const PLUGIN_IMG_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024
+priv const PLUGIN_IMG_CACHE_MAX_FILES: u64 = 512
+priv const PLUGIN_IMG_PREVIEW_MAX_BYTES: u64 = 4 * 1024 * 1024
+priv const PLUGIN_IMG_FULL_MAX_BYTES: u64 = 8 * 1024 * 1024
+priv const PLUGIN_IMG_PREVIEW_TIMEOUT_MS: u64 = 10_000
+priv const PLUGIN_IMG_FULL_TIMEOUT_MS: u64 = 15_000
+priv const PLUGIN_IMG_PREVIEW_MAX_DIM: u64 = 512
+priv const PLUGIN_IMG_FULL_MAX_DIM: u64 = 2048
+priv const PLUGIN_IMG_GIF_MAX_DIM: u32 = 4096
+priv const PLUGIN_IMG_MAX_IN_FLIGHT: u64 = 4
+priv const PLUGIN_IMG_MEM_MAX_ENTRIES: u64 = 256
+
+/// Cached per-session status for one plugin image URL.
+@derive(Eq)
+pub struct PluginImageEntry {
+    pub url: str
+    pub path: str = ""
+    pub full_path: str = ""
+    pub is_gif: bool = false
+    pub failed: bool = false
+}
+
+/// Phase of an in-flight plugin image preview or clipboard job.
+@derive(Eq, Copy)
+pub enum PluginImagePhase {
+    Queued,
+    Fetching,
+    Decoding,
+}
+
+/// One in-flight preview download or `host_image_to_png` transcode.
+@derive(Eq)
+pub struct PluginImageFetch {
+    pub req_id: u64
+    pub slug: str
+    pub url: str
+    pub dest: str = ""
+    pub phase: PluginImagePhase = PluginImagePhase.Fetching
+}
+
+/// Deferred image copy or paste triggered by a user-gestured `ClipWrite` / `ClipPaste`.
+@derive(Eq)
+pub struct PluginPendingClip {
+    pub req_id: u64 = 0
+    pub instance_id: u64
+    pub slug: str
+    pub title: str
+    pub url: str
+    pub dest: str = ""
+    pub is_paste: bool
+    pub hide: bool
+    pub is_root: bool
+    /// It belongs to a command beside an open view and waits in that run (PluginBgEntry.clips).
+    priv run: bool = false
+    pub paste_req_id: plugin.ReqId = plugin.ReqId { raw: 0 }
+    pub phase: PluginImagePhase = PluginImagePhase.Queued
+}
+
+/// Host-side image state for the active plugin view and any pending plugin image clipboard action.
+pub struct PluginImageState {
+    pub entries: Vec<PluginImageEntry> = []
+    pub in_flight: Vec<PluginImageFetch> = []
+    pub pending_clip: Option<PluginPendingClip> = .None
+}
+
+priv struct PluginImgDiskEntry {
+    name: str
+    len: u64
+    mtime_ns: i64
+}
+
+/// True when `url` is a valid public `https://` URL permitted by `allowlist` and SSRF host rules.
+priv fn plugin_image_url_permitted(url: str, allowlist: Vec<str>) -> bool {
+    if !plugin.image_url_allowed(url, allowlist) { return false }
+    let host = link_extract_host(std.text.lower(url))
+    preview_host_is_public(host)
+}
+
+/// Safe 64-char lowercase hex BLAKE3 key scoped to `(slug, url)` (no path separators or traversal).
+priv fn plugin_image_cache_key(slug: str, url: str) -> str {
+    gif_cache_key("$slug\n$url")
+}
+
+priv fn plugin_image_cache_dir(home: str) -> str {
+    host_cache_dir(home, PLUGIN_IMG_CACHE_SUB)
+}
+
+@derive(Eq, Copy)
+priv enum PluginImgSlot { PreviewPng, FullPng, Gif }
+
+priv fn plugin_image_path_in(dir: str, slug: str, url: str, slot: PluginImgSlot) -> str {
+    if dir.len() == 0 || slug.len() == 0 || url.len() == 0 { return "" }
+    let suffix = match slot { .PreviewPng => ".png", .FullPng => "-full.png", .Gif => ".gif" }
+    "$dir/${plugin_image_cache_key(slug, url)}$suffix"
+}
+
+priv fn plugin_image_is_cache_name(name: str) -> bool {
+    name.ends_with(".png") || name.ends_with(".gif")
+}
+
+/// True when `bytes` begins with a PNG, JPEG, or WebP magic signature. A GIF passes by its dimensions instead.
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_has_raster_magic(bytes: [u8]) -> bool {
+    image_mime_from_magic(bytes) is .Some(mime) && mime != "image/gif"
+}
+
+/// True when `path` is still a non-empty regular file (never a symlink), without touching mtime.
+priv fn plugin_image_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).ok() is .Some(m) && m.kind is std.sys.FileKind.File && m.len > 0
+}
+
+/// Clear cached preview/full paths whose files are no longer on disk (e.g. after cache pruning).
+priv fn plugin_image_drop_missing(mut imgs: PluginImageState) needs { std.sys.Fs } {
+    for i in 0..imgs.entries.len() {
+        let p = imgs.entries[i].path.clone()
+        if p.len() > 0 && !plugin_image_file_exists(p) { imgs.entries[i].path = "" }
+        let fp = imgs.entries[i].full_path.clone()
+        if fp.len() > 0 && !plugin_image_file_exists(fp) { imgs.entries[i].full_path = "" }
+    }
+}
+
+/// Return `path` if it is a non-empty regular file (never a symlink) within `max_bytes`, touching mtime.
+priv fn plugin_image_stat_regular(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    let meta = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > max_bytes {
+        return .None
+    }
+    let _ = (try std.sys.Fs.set_times_nofollow(path, std.sys.FileTime.Omit, std.sys.FileTime.Now)).ok()
+    .Some(path.clone())
+}
+
+/// Look up a cached preview file (`.png` or `.gif`) for `(slug, url)` in `dir`.
+priv fn plugin_image_lookup_preview_in(dir: str, slug: str, url: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let png = plugin_image_path_in(dir, slug, url, .PreviewPng)
+    if plugin_image_stat_regular(png, PLUGIN_IMG_CACHE_MAX_BYTES) is .Some(p) {
+        return .Some((p, false))
+    }
+    let gif = plugin_image_path_in(dir, slug, url, .Gif)
+    if plugin_image_stat_regular(gif, PLUGIN_IMG_FULL_MAX_BYTES) is .Some(p) {
+        return .Some((p, true))
+    }
+    .None
+}
+
+/// Look up a cached full image file (`.gif` or `-full.png`) for `(slug, url)` in `dir`.
+priv fn plugin_image_lookup_full_in(dir: str, slug: str, url: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let gif = plugin_image_path_in(dir, slug, url, .Gif)
+    if plugin_image_stat_regular(gif, PLUGIN_IMG_FULL_MAX_BYTES) is .Some(p) {
+        return .Some((p, true))
+    }
+    let png = plugin_image_path_in(dir, slug, url, .FullPng)
+    if plugin_image_stat_regular(png, PLUGIN_IMG_CACHE_MAX_BYTES) is .Some(p) {
+        return .Some((p, false))
+    }
+    .None
+}
+
+/// Evict least-recently-modified `.png`/`.gif` files in `dir` until `max_bytes` and `max_files` hold.
+priv fn plugin_image_cache_prune(dir: str, max_bytes: u64, max_files: u64) needs { std.sys.Fs } {
+    let listed = (try std.sys.Fs.list(dir)).ok() ?? return ()
+    let entries: Vec<PluginImgDiskEntry> = []
+    let total: u64 = 0
+    for e in listed {
+        if !(e.kind is std.sys.FileKind.File) || !plugin_image_is_cache_name(e.name) { continue }
+        let meta = (try std.sys.Fs.lstat("$dir/${e.name}")).ok() ?? continue
+        if !(meta.kind is std.sys.FileKind.File) { continue }
+        total = total + meta.len
+        entries.push(PluginImgDiskEntry { name: e.name.clone(), len: meta.len, mtime_ns: meta.modified.ns })
+    }
+    if total <= max_bytes && entries.len() <= max_files { return () }
+    entries.sort_by(|a: PluginImgDiskEntry, b: PluginImgDiskEntry| -> std.Ordering {
+        if a.mtime_ns != b.mtime_ns { std.Ord.cmp(a.mtime_ns, b.mtime_ns) } else { a.name.cmp(b.name) }
+    })
+    let remaining = entries.len()
+    for i in 0..entries.len() {
+        if total <= max_bytes && remaining <= max_files { break () }
+        let p = "$dir/${entries[i].name}"
+        if (try std.sys.Fs.remove(p)).is_ok() {
+            total = if total >= entries[i].len { total - entries[i].len } else { 0 }
+            remaining = remaining - 1
+        }
+    }
+}
+
+/// Validate a GIF header and dimensions, atomically write `bytes` with mode `0600`, and prune `dir`.
+priv fn plugin_image_write_gif_in(
+    dir: str,
+    slug: str,
+    url: str,
+    bytes: [u8],
+    max_bytes: u64,
+    max_files: u64,
+) -> Option<str> needs { Store, std.sys.Fs } {
+    if dir.len() == 0 || slug.len() == 0 || url.len() == 0 { return .None }
+    if bytes.len() == 0 || bytes.len() > PLUGIN_IMG_FULL_MAX_BYTES { return .None }
+    let (w, h) = gif_probe_dims(bytes) ?? return .None
+    if w > PLUGIN_IMG_GIF_MAX_DIM || h > PLUGIN_IMG_GIF_MAX_DIM { return .None }
+    if !gif_cache_ensure_dir(dir) { return .None }
+    let dest = plugin_image_path_in(dir, slug, url, .Gif)
+    if !host_file_or_missing(dest) || !Store.write_cache_bytes(dest, bytes) { return .None }
+    plugin_image_cache_prune(dir, max_bytes, max_files)
+    if (try std.sys.Fs.lstat(dest)).ok() is .Some(m) && m.kind is std.sys.FileKind.File {
+        .Some(dest)
+    } else {
+        .None
+    }
+}
+
+priv fn plugin_image_http_spec(url: str, is_full: bool) -> HttpSpec {
+    HttpSpec {
+        method: "GET",
+        url: url.clone(),
+        flags: HTTP_NO_REDIRECT | HTTP_PUBLIC_ONLY,
+        timeout_ms: if is_full { PLUGIN_IMG_FULL_TIMEOUT_MS } else { PLUGIN_IMG_PREVIEW_TIMEOUT_MS },
+        max_bytes: if is_full { PLUGIN_IMG_FULL_MAX_BYTES } else { PLUGIN_IMG_PREVIEW_MAX_BYTES },
+        headers: [HttpHeader { name: "Accept", value: "image/png,image/jpeg,image/webp,image/gif" }],
+    }
+}
+
+/// Return the cached local preview path for `url` when ready, or `.None` to show the fallback icon.
+priv fn plugin_image_ready_path(imgs: PluginImageState, url: str) -> Option<str> {
+    if url.len() == 0 { return .None }
+    for i in 0..imgs.entries.len() {
+        if imgs.entries[i].url == url {
+            if imgs.entries[i].path.len() > 0 { return .Some(imgs.entries[i].path.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_find_entry(imgs: PluginImageState, url: str) -> Option<u64> {
+    for i in 0..imgs.entries.len() {
+        if imgs.entries[i].url == url { return .Some(i) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_image_in_flight(imgs: PluginImageState, url: str) -> bool {
+    for i in 0..imgs.in_flight.len() {
+        if imgs.in_flight[i].url == url { return true }
+    }
+    false
+}
+
+priv fn plugin_image_record(mut imgs: PluginImageState, url: str, path: str, is_gif: bool, is_full: bool, failed: bool) {
+    if plugin_image_find_entry(imgs, url) is .Some(ix) {
+        if failed {
+            if !is_full { imgs.entries[ix].failed = true }
+            return ()
+        }
+        imgs.entries[ix].failed = false
+        imgs.entries[ix].is_gif = is_gif
+        if is_full {
+            imgs.entries[ix].full_path = path.clone()
+            if is_gif && imgs.entries[ix].path.len() == 0 { imgs.entries[ix].path = path.clone() }
+        } else {
+            imgs.entries[ix].path = path.clone()
+            if is_gif { imgs.entries[ix].full_path = path.clone() }
+        }
+        return ()
+    }
+    if imgs.entries.len() >= PLUGIN_IMG_MEM_MAX_ENTRIES {
+        let kept: Vec<PluginImageEntry> = Vec.with_capacity<PluginImageEntry>(PLUGIN_IMG_MEM_MAX_ENTRIES)
+        for i in 1..imgs.entries.len() { kept.push(imgs.entries[i].clone()) }
+        imgs.entries = move kept
+    }
+    imgs.entries.push(PluginImageEntry {
+        url: url.clone(),
+        path: if !failed && (!is_full || is_gif) { path.clone() } else { "" },
+        full_path: if !failed && (is_full || is_gif) { path.clone() } else { "" },
+        is_gif: !failed && is_gif,
+        failed: failed && !is_full,
+    })
+}

@@ -1,0 +1,664 @@
+/// Config and private-state persistence at the filesystem / `switchblade_host.DesktopHost` boundary.
+namespace switchblade
+
+/// Record `msg` in `logs` and write a diagnostic line to `stderr` so `stdout` stays clean for MCP/readiness JSON.
+pub fn app_log(mut logs: LogRing, msg: str) needs { std.os.Libc } {
+    LogRing.push(mut logs, msg)
+    let _ = std.os.eprint("$msg\n") ?? ()
+}
+
+priv const STORE_HOME_PREFIX: str = "SWITCHBLADE_HOME="
+
+priv fn get_home_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let profile = std.os.env("USERPROFILE") ?? ""
+        if profile.len() > 0 { return profile }
+    }
+    std.os.env("HOME") ?? ""
+}
+
+/// Strip trailing `/` and `\` characters while keeping root `/` and drive roots (`C:\`) intact.
+priv fn trim_trailing_slash(raw: str) -> str {
+    let s = std.text.trim(raw)
+    let end = path_trimmed_len(s)
+    s[0..end].clone()
+}
+
+/// Strip trailing separators for the target platform (`\` only when `win`), keeping `/` and `C:\` intact.
+priv fn trim_trailing_slash_on(raw: str, win: bool) -> str {
+    let s = std.text.trim(raw)
+    s[0..path_trimmed_len_on(s, win)].clone()
+}
+
+/// Encode isolated `SWITCHBLADE_HOME` root when set, otherwise return `user_home`.
+priv fn resolve_store_home(user_home: str, sb_home: str) -> str {
+    let custom = trim_trailing_slash(sb_home)
+    if custom.len() > 0 { "$STORE_HOME_PREFIX$custom" } else { user_home.clone() }
+}
+
+/// Keep Keystack's control socket, clipboard, settings and history separate from the vendor app on
+/// every system. A caller-supplied home still wins for isolated development and synthetic tests.
+priv fn studio_store_root(user_home: str, custom: str) -> str {
+    if std.text.trim(custom).len() == 0 && user_home.len() > 0 {
+        "${trim_trailing_slash(user_home)}/.switchblade-studio"
+    } else { custom.clone() }
+}
+
+pub fn get_store_home_dir() -> str needs { std.sys.Env } {
+    let home = get_home_dir()
+    resolve_store_home(home, studio_store_root(home, std.os.env("SWITCHBLADE_HOME") ?? ""))
+}
+
+/// Extract custom `$SWITCHBLADE_HOME` directory when `home` uses `STORE_HOME_PREFIX`.
+priv fn store_custom_root(home: str) -> Option<str> {
+    if !std.text.starts_with(home, STORE_HOME_PREFIX) { return .None }
+    let dir = home[STORE_HOME_PREFIX.len()..home.len()].clone()
+    if dir.len() > 0 { .Some(dir) } else { .None }
+}
+
+priv fn now_epoch_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+priv fn now_epoch_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+/// Directory for user-editable config files (`$SWITCHBLADE_HOME/config` or `~/.config/switchblade`).
+priv fn host_config_dir(home: str) -> str {
+    match store_custom_root(home) {
+        .Some(root) => "$root/config"
+        .None => "$home/.config/switchblade"
+    }
+}
+
+/// Directory for private Switchblade data (`$SWITCHBLADE_HOME/share` or `~/.local/share/switchblade`).
+priv fn host_data_dir(home: str) -> str {
+    match store_custom_root(home) {
+        .Some(root) => "$root/share"
+        .None => "$home/.local/share/switchblade"
+    }
+}
+
+/// Directory for transient caches (`$SWITCHBLADE_HOME/cache/<sub>` or `~/.cache/switchblade/<sub>`).
+priv fn host_cache_dir(home: str, sub: str) -> str {
+    if home.len() == 0 { return "" }
+    match store_custom_root(home) {
+        .Some(root) => "$root/cache/$sub"
+        .None => "$home/.cache/switchblade/$sub"
+    }
+}
+
+/// `~/.config/switchblade/<name>` (or `$SWITCHBLADE_HOME/config/<name>`).
+priv fn host_config_path(home: str, name: str) -> str {
+    "${host_config_dir(home)}/$name"
+}
+
+/// `~/.local/share/switchblade/<name>` (or `$SWITCHBLADE_HOME/share/<name>`).
+priv fn host_data_path(home: str, name: str) -> str {
+    "${host_data_dir(home)}/$name"
+}
+
+@derive(Eq)
+pub enum ConfigRead {
+    Text { text: str },
+    Missing,
+    Failed,
+}
+
+/// Read config file `name`, distinguishing missing files (`IoKind.NotFound` -> `Missing`) from real
+/// I/O or UTF-8 `Malformed` errors (`Failed`) so failed reads never seed demo/default data over user files.
+priv fn host_read_config(home: str, name: str) -> ConfigRead needs { std.sys.Fs } {
+    if home.len() == 0 { return ConfigRead.Missing }
+    host_read_store(host_config_path(home, name))
+}
+
+priv fn host_read_store(path: str) -> ConfigRead needs { std.sys.Fs } {
+    try {
+        ConfigRead.Text { text: std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { ConfigRead.Missing } else { ConfigRead.Failed }
+        std.Malformed { .. } => ConfigRead.Failed
+    }
+}
+
+/// What `host_read_bounded` found. Each caller tells a refusal in its own words.
+pub enum BoundedRead {
+    Text { text: str },
+    Missing,
+    NotOpened,
+    NotInspected,
+    NotFile,
+    LooseMode,
+    TooLarge,
+    Changed,
+    NotRead,
+    NotUtf8,
+}
+
+/// `owner_only` refuses a file that others may read or write (Windows guards it with an access
+/// list, not with mode bits). `head` reads the first `limit` bytes of a longer file.
+@derive(Copy)
+pub struct BoundedHow {
+    pub limit: u64
+    pub owner_only: bool = false
+    pub head: bool = false
+}
+
+/// Stat and read one descriptor without following a link: a file swapped in between cannot get
+/// past the size, kind or mode check, and a pipe cannot block.
+priv fn host_read_bounded(path: str, how: BoundedHow) -> BoundedRead needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is std.sys.IoKind.NotFound { .Missing } else { .NotOpened }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .NotInspected
+    if !(meta.kind is std.sys.FileKind.File) { return .NotFile }
+    if how.owner_only && !std.os.windows() && (meta.mode & 0o777) != 0o600 { return .LooseMode }
+    if meta.len > how.limit && !how.head { return .TooLarge }
+    // One byte more than expected shows a file that grew after the check.
+    let want = if how.head { std.num.min(meta.len, how.limit) } else { meta.len + 1 }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let n = (try std.sys.Fs.read_at(fd, 0, want, mut buf)).ok() ?? return .NotRead
+    if n != meta.len && !how.head { return .Changed }
+    let text = (try std.text.from_utf8_slice(buf.view_of())).ok() ?? return .NotUtf8
+    .Text { text }
+}
+
+/// The text of config file `name`, empty when `home` is unknown or the file is missing/unreadable.
+priv fn host_read_config_text(home: str, name: str) -> str needs { std.sys.Fs } {
+    match host_read_config(home, name) {
+        ConfigRead.Text { text } => text
+        ConfigRead.Missing | ConfigRead.Failed => ""
+    }
+}
+
+/// Read data file `name` through `store_read_private_checked`, distinguishing missing files from
+/// I/O, UTF-8, non-regular-file, or >16 MiB errors so callers never overwrite unreadable user data.
+priv fn host_read_data(home: str, name: str) -> ConfigRead needs { std.sys.Fs } {
+    if home.len() == 0 { ConfigRead.Missing } else { store_read_private_checked(host_data_path(home, name)) }
+}
+
+/// What a compared save of a data file found.
+pub enum DataCommit {
+    Saved,
+    /// Another copy changed the file after `base` was read: merge with `disk` and save again.
+    Changed { disk: Option<str> },
+    Failed,
+}
+
+/// Save data file `file` only while it still holds `base` (`.None`: no file), with the same
+/// compare-and-swap that quicklinks and notes use, so a second copy never silently overwrites it.
+priv fn host_commit_data(home: str, file: str, base: Option<str>, next: str) -> DataCommit needs { Store } {
+    if home.len() == 0 { return .Failed }
+    let path = host_data_path(home, file)
+    let disk = match Store.read_private_checked(path) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return .Failed
+    }
+    if disk != base { return .Changed { disk } }
+    let saved = match base {
+        .Some(old) => Store.replace_private_if_equal(path, next, old)
+        // A first save also creates the folder; create_private alone cannot.
+        .None => Store.create_private(path, next) || (Store.read_private_checked(path) is ConfigRead.Missing && host_write_private_data(home, file, next))
+    }
+    if saved { return .Saved }
+    match Store.read_private_checked(path) {
+        ConfigRead.Text { text } => if Option<str>.Some(text.clone()) != base { DataCommit.Changed { disk: .Some(text) } } else { DataCommit.Failed }
+        ConfigRead.Missing => if base is .Some { DataCommit.Changed { disk: .None } } else { DataCommit.Failed }
+        ConfigRead.Failed => DataCommit.Failed
+    }
+}
+
+/// The text of data file `name`, empty when `home` is unknown or the file is missing.
+priv fn host_read_data_text(home: str, name: str) -> str needs { std.sys.Fs } {
+    if home.len() == 0 { "" } else { std.sys.Fs.read_text(host_data_path(home, name)) ?? "" }
+}
+
+/// Resolve a user-editable config path for atomic replacement so per-file symlinks (e.g. dotfiles
+/// managers) stay intact while the sibling temp file is renamed onto the real target.
+/// Refuses symlink loops, dangling symlinks, non-regular targets, and symlinked secret configs
+/// (`opencode.password` and `gif.tsv`).
+priv fn host_resolve_config_target(home: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if home.len() == 0 || name.len() == 0 { return .None }
+    let path = host_config_path(home, name)
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is std.sys.IoKind.NotFound { .Some(path) } else { .None }
+    }
+    match meta.kind {
+        std.sys.FileKind.File => .Some(path)
+        std.sys.FileKind.Symlink => {
+            if name == "opencode.password" || name == GIF_CONFIG_FILE { return .None }
+            let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return .None
+            let target_meta = (try std.sys.Fs.lstat(resolved)).ok() ?? return .None
+            if target_meta.kind is std.sys.FileKind.File { .Some(resolved) } else { .None }
+        }
+        std.sys.FileKind.Dir | std.sys.FileKind.Other => .None
+    }
+}
+
+/// Lock a stable cache inode, never the config inode replaced by rename. Offline transactions
+/// hold name.lock; every publisher takes name.commit.lock last, without waiting on the UI thread.
+priv fn host_lock_config(home: str, name: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = host_cache_dir(home, "locks")
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.OsPath.from_str("$dir/$name.lock")
+    let fd = std.sys.Fs.open_mode_os(path, std.sys.OpenHow.ReadWriteCreateNoFollow, 384)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, mode)?
+    fd
+}
+
+priv fn host_try_commit_lock(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    if home.len() == 0 || name.len() == 0 { return .None }
+    (try host_lock_config(home, "$name.commit", std.os.FlockMode.ExclusiveNonBlocking)).ok()
+}
+
+/// Atomically write user-editable config file `name` with mode `0600`, preserving a symlink at
+/// `name` by writing and renaming in the resolved target's parent directory.
+priv fn host_write_private_config(home: str, name: str, text: str) -> bool needs { Store } {
+    Store.write_config(home, name, text)
+}
+
+/// Write config file `name`, creating its config directory first; refuses to clobber an existing
+/// file whose read fails (`ConfigRead.Failed`) and returns false on unknown home or I/O error.
+priv fn host_write_config_text(home: str, name: str, text: str) -> bool needs { Store } {
+    host_write_private_config(home, name, text)
+}
+
+priv fn load_usage_store(home: str) -> UsageStore needs { std.sys.Fs } {
+    match host_read_data(home, "usage.tsv") {
+        ConfigRead.Missing => UsageStore.new()
+        ConfigRead.Text { text } => if text.len() == 0 { UsageStore.new() } else { UsageStore.decode_tsv(text) }
+        ConfigRead.Failed => UsageStore { read_failed: true, ..UsageStore.new() }
+    }
+}
+
+/// Atomically write `text` to an explicit path via a 0600 temp file + rename inside a 0700 directory.
+priv fn host_write_private_path(path: str, text: str) -> bool needs { Store } {
+    Store.write_private(path, text)
+}
+
+/// True when `path` is missing or a regular file. Data and cache files never sit behind a link.
+priv fn host_file_or_missing(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is .File } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+}
+
+/// Atomically write `text` to `~/.local/share/switchblade/<name>` via a 0600 temp file + rename inside a 0700 directory.
+priv fn host_write_private_data(home: str, name: str, text: str) -> bool needs { Store } {
+    if home.len() == 0 { false } else { host_write_private_path(host_data_path(home, name), text) }
+}
+
+/// Keep existing cache locations so older installations can reuse downloads.
+priv fn host_write_cache_data(home: str, name: str, text: str) -> bool needs { Store } {
+    home.len() > 0 && Store.write_cache(host_data_path(home, name), text)
+}
+
+priv fn save_usage_store(home: str, usage: UsageStore) needs { Store } {
+    if usage.read_failed { return () }
+    // Never race an outstanding extension snapshot. Its frame drain will pick
+    // up changes to the shared ranking table before it releases ownership.
+    if usage.write is .Idle | .Dirty(_) { let _ = host_write_private_data(home, "usage.tsv", UsageStore.encode_tsv(usage)) }
+}
+
+priv fn load_override_store(home: str) -> OverrideStore needs { std.sys.Fs } {
+    match host_read_config(home, "overrides.tsv") {
+        ConfigRead.Missing => OverrideStore.new()
+        ConfigRead.Text { text } => if text.len() == 0 { OverrideStore.new() } else { OverrideStore.decode_tsv(text) }
+        ConfigRead.Failed => OverrideStore { read_failed: true, ..OverrideStore.new() }
+    }
+}
+
+/// Persist `overrides.tsv`, refusing to overwrite when the last load failed.
+/// Changes another copy saved since this copy's last read or save are merged per row.
+priv fn try_save_override_store(home: str, mut ov: OverrideStore) -> bool needs { Store } {
+    if ov.read_failed { return false }
+    let text = OverrideStore.encode_tsv(ov)
+    if !Store.commit_overrides(home, ov.saved, text) { return false }
+    ov.saved = text
+    true
+}
+
+priv fn save_override_store(home: str, mut ov: OverrideStore) needs { Store } {
+    let _ = try_save_override_store(home, mut ov)
+}
+
+/// Undo this copy's save of `wrote` (the saved text it left) back to `prev` through the merge:
+/// the settings that save changed return, another copy's changes since then stay. False when that
+/// save failed (lock held, file unreadable or newer): the file then keeps this copy's save.
+priv fn roll_back_override_store(home: str, mut prev: OverrideStore, wrote: str) -> bool needs { Store } {
+    prev.saved = wrote.clone()
+    try_save_override_store(home, mut prev)
+}
+
+/// A ctl error after a reset: says so when overrides.tsv could not be put back.
+priv fn ctl_rollback_err(what: str, undone: bool) -> str {
+    if undone { what.clone() } else { "$what; overrides.tsv could not be put back and keeps the reset" }
+}
+
+priv fn load_weather_prefs(home: str, mut w: WeatherState, locale_raw: str) needs { std.sys.Fs } {
+    match host_read_config(home, "weather.tsv") {
+        ConfigRead.Missing => {
+            w.prefs_read_failed = false
+            WeatherState.apply_prefs(mut w, "", locale_raw)
+        }
+        ConfigRead.Text { text } => {
+            w.prefs_read_failed = false
+            WeatherState.apply_prefs(mut w, text, locale_raw)
+        }
+        ConfigRead.Failed => {
+            w.prefs_read_failed = true
+            WeatherState.apply_prefs(mut w, "", locale_raw)
+        }
+    }
+}
+
+priv fn save_weather_prefs(home: str, w: WeatherState) -> bool needs { Store } {
+    !w.prefs_read_failed && host_write_config_text(home, "weather.tsv", WeatherState.prefs_tsv(w))
+}
+
+priv fn load_weather_cache_tsv(home: str) -> str needs { std.sys.Fs } {
+    host_read_data_text(home, "weather-cache.tsv")
+}
+
+priv fn save_weather_cache_tsv(home: str, raw: str) needs { Store } {
+    let _ = host_write_cache_data(home, "weather-cache.tsv", raw)
+}
+
+priv fn load_price_cache(home: str, symbol: str) -> PriceState needs { std.sys.Fs } {
+    price_decode_cache(host_read_data_text(home, PRICE_CACHE_FILE), symbol)
+}
+
+priv fn load_rates_cache_tsv(home: str) -> str needs { std.sys.Fs } {
+    host_read_data_text(home, "rates-cache.tsv")
+}
+
+priv fn save_rates_cache_tsv(home: str, raw: str) needs { Store } {
+    let _ = host_write_cache_data(home, "rates-cache.tsv", raw)
+}
+
+/// Save with the comparison; when another copy saved in between, merge its entries and try again.
+priv fn save_calc_history(home: str, mut h: CalcHistory) -> bool needs { Store } {
+    if h.read_failed { return false }
+    for _ in 0..3 {
+        let next = CalcHistory.encode_tsv(h)
+        match host_commit_data(home, "calc-history.tsv", h.disk, next) {
+            DataCommit.Saved => {
+                h.disk = .Some(next)
+                return true
+            }
+            DataCommit.Changed { disk } => {
+                let theirs = disk.clone() ?? ""
+                if saved_newer("calc-history.tsv", theirs) { return false }
+                let base = CalcHistory.decode_tsv(h.disk.clone() ?? "")
+                calc_history_merge(mut h, base, CalcHistory.decode_tsv(theirs))
+                h.disk = disk
+            }
+            DataCommit.Failed => return false
+        }
+    }
+    false
+}
+
+priv fn load_widget_config(home: str) -> WidgetConfig needs { std.sys.Fs } {
+    match host_read_config(home, "widgets.tsv") {
+        ConfigRead.Missing => WidgetConfig.default_config()
+        ConfigRead.Text { text } => if text.len() == 0 { WidgetConfig.default_config() } else { WidgetConfig.decode_tsv(text) }
+        ConfigRead.Failed => WidgetConfig { read_failed: true, ..WidgetConfig.default_config() }
+    }
+}
+
+priv fn save_widget_config(home: str, config: WidgetConfig) -> bool needs { Store } {
+    !config.read_failed && host_write_config_text(home, "widgets.tsv", WidgetConfig.encode_tsv(config))
+}
+
+priv const GLASS_PRESETS_FILE: str = "glass-presets.tsv"
+
+/// Load named Glass Studio presets from `glass-presets.tsv`. Once that file exists (even when
+/// valid and empty after deleting every preset), legacy `glass-custom-1..6.tsv` files are never
+/// re-imported. Fails closed on unreadable or corrupt files so user data is never overwritten.
+priv fn load_glass_slots(home: str, headless: bool) -> GlassSlots needs { std.sys.Fs } {
+    if headless || home.len() == 0 { return GlassSlots.new() }
+    match host_read_config(home, GLASS_PRESETS_FILE) {
+        ConfigRead.Text { text } => match GlassSlots.decode_tsv(text) {
+            .Some(decoded) => decoded,
+            .None => GlassSlots { presets_read_failed: true, has_presets_file: true },
+        }
+        ConfigRead.Failed => GlassSlots { presets_read_failed: true, has_presets_file: true }
+        ConfigRead.Missing => {
+            let slots = GlassSlots.new()
+            for i in 0..GLASS_LEGACY_SLOTS {
+                let num = i + 1
+                match host_read_config(home, "glass-custom-$num.tsv") {
+                    ConfigRead.Text { text } => if text.len() > 0 {
+                        let _ = glass_slots_put_legacy(mut slots, num, GlassConfig.decode_tsv(text))
+                        slots.migrated_legacy = true
+                    }
+                    ConfigRead.Missing => ()
+                    ConfigRead.Failed => { slots.presets_read_failed = true }
+                }
+            }
+            slots
+        }
+    }
+}
+
+/// Atomically persist named Glass Studio presets to `glass-presets.tsv` (mode 0600 via
+/// `Store.write_config`). Refuses to write when `presets_read_failed` is set.
+priv fn save_glass_presets(home: str, slots: GlassSlots) -> bool needs { Store } {
+    !slots.presets_read_failed && host_write_config_text(home, GLASS_PRESETS_FILE, GlassSlots.encode_tsv(slots))
+}
+
+/// The glass to start with: the `--glass` preset, else what `glass.tsv` saved. A saved built-in
+/// (Mist, Dusk, Obsidian, ...) names the preset, not its values at the time: any knob turned on one
+/// makes it Custom, so its numbers come fresh from this build in the theme `slots` holds, and a
+/// retuned preset or a changed appearance reaches a config saved earlier.
+priv fn load_glass_config(home: str, cli_preset: u64, mut slots: GlassSlots, headless: bool) -> GlassConfig needs { std.sys.Fs } {
+    if cli_preset >= 1 && cli_preset <= GLASS_SAVED_ID_MAX {
+        if !headless { slots.config_read_failed = host_read_config(home, "glass.tsv") is ConfigRead.Failed }
+        GlassSlots.select(slots, cli_preset) ?? GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+    } else if headless {
+        GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+    } else {
+        match host_read_config(home, "glass.tsv") {
+            ConfigRead.Missing => {
+                slots.config_read_failed = false
+                GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+            }
+            ConfigRead.Text { text } => {
+                slots.config_read_failed = false
+                glass_refresh_builtin(GlassConfig.decode_tsv(text), slots.theme)
+            }
+            ConfigRead.Failed => {
+                slots.config_read_failed = true
+                GlassConfig.for_preset_in(GlassPreset.Dusk, slots.theme)
+            }
+        }
+    }
+}
+
+priv fn save_glass_config(home: str, slots: GlassSlots, g: GlassConfig) -> bool needs { Store } {
+    !slots.config_read_failed && host_write_config_text(home, "glass.tsv", GlassConfig.encode_tsv(g))
+}
+
+priv fn load_quicklinks_tsv_raw(home: str) -> str needs { std.sys.Fs } {
+    host_read_config_text(home, "quicklinks.tsv")
+}
+
+priv fn save_config_if_unchanged(home: str, file: str, expected: Option<str>, next: str) -> bool needs { Store, std.sys.Fs } {
+    let lock = host_try_commit_lock(home, file) ?? return false
+    defer std.sys.Fs.close_quiet(move lock)
+    if file == SETTINGS_FILE {
+        if !(settings_read(home) is .Ok(current) && current == expected) { return false }
+        let path = settings_file_path(home)
+        return match expected {
+            .None => Store.create_private(path, next)
+            .Some(text) => Store.replace_private_if_equal(path, next, text)
+        }
+    }
+    let current = match host_read_config(home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return false
+    }
+    if current != expected || (file == OVERRIDES_FILE && ov_newer(current ?? "")) { return false }
+    // Already locked: use the private writer directly, not Store.write_config.
+    let target = host_resolve_config_target(home, file) ?? return false
+    host_write_private_path(target, next)
+}
+
+priv fn save_quicklink_change(home: str, before: Vec<Quicklink>, next: Vec<Quicklink>) -> bool needs { Store, std.sys.Fs } {
+    let file = "quicklinks.tsv"
+    let source = match host_read_config(home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return false
+    }
+    let raw = source.clone() ?? ""
+    if merge_quicklinks_tsv(raw) != before { return false }
+    let updated = quicklinks_changed_tsv(raw, before, next)
+    save_config_if_unchanged(home, file, source, updated)
+}
+
+/// Open config file `name` in the default text editor, writing `seed` first only when missing or 0-byte valid UTF-8.
+priv fn host_edit_config_file(home: str, name: str, seed: str) needs { AppServices, std.sys.Fs } {
+    if home.len() == 0 { return () }
+    match host_read_config(home, name) {
+        ConfigRead.Missing => { let _ = save_config_if_unchanged(home, name, .None, seed) }
+        ConfigRead.Text { text } => if text.len() == 0 { let _ = save_config_if_unchanged(home, name, .Some(""), seed) }
+        ConfigRead.Failed => ()
+    }
+    open_in_editor(host_config_path(home, name))
+}
+
+/// The saved snippets, the demo set on a first launch (`Missing`), or an empty `read_failed` store on I/O/UTF-8 error.
+priv fn load_snippet_store(home: str) -> SnippetStore needs { std.sys.Fs } {
+    let store = match host_read_config(home, "snippets.tsv") {
+        ConfigRead.Missing => SnippetStore.demo()
+        ConfigRead.Text { text } => SnippetStore.decode_tsv(text)
+        ConfigRead.Failed => SnippetStore { read_failed: true }
+    }
+    snippet_load_tags(home, mut store)
+    store
+}
+
+priv fn save_snippets_tsv_raw(home: str, raw: str, expected: Option<str>) -> bool needs { Store, std.sys.Fs } {
+    save_config_if_unchanged(home, "snippets.tsv", expected, raw)
+}
+
+/// Only commit a staged mutation against the version it was built from. An agent or a sync
+/// service may have changed the file since summon; never overwrite those changes with stale data.
+priv fn save_snippet_change(home: str, mut next: SnippetStore, change: SnippetChange) -> bool needs { Store, std.sys.Fs } {
+    if next.read_failed || home.len() == 0 { return false }
+    let raw = SnippetStore.changed_tsv(next, change) ?? return false
+    if !save_snippets_tsv_raw(home, raw, next.source) { return false }
+    next.source = .Some(raw)
+    true
+}
+
+/// `~/.config/switchblade/scripts`, the folder Script Commands are scanned from.
+priv fn host_scripts_dir(home: str) -> str {
+    host_config_path(home, "scripts")
+}
+
+/// Create `~/.config/switchblade/scripts` (or `$SWITCHBLADE_HOME/config/scripts`) when missing.
+priv fn host_ensure_scripts_dir(home: str) needs { std.sys.Fs } {
+    if home.len() > 0 { let _ = std.sys.Fs.make_dir_all(host_scripts_dir(home)) ?? () }
+}
+
+priv fn host_read_text_head(path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text.len() <= max_bytes { text } else { text[0..utf8_floor(text, max_bytes)].clone() }
+}
+
+/// The saved clipboard history, empty when missing, or an empty `read_failed` store on I/O, UTF-8, or size error.
+priv fn load_clipboard_history(home: str) -> ClipboardHistory needs { std.sys.Fs } {
+    if home.len() == 0 { return ClipboardHistory.new() }
+    match store_read_history_checked(host_data_path(home, "clipboard.tsv")) {
+        BytesRead.Missing => {
+            let h = ClipboardHistory.new()
+            h.index_missing = true
+            h
+        }
+        BytesRead.Failed => ClipboardHistory { items: Vec.new(), read_failed: true }
+        BytesRead.Data { bytes } => {
+            if clip_has_encrypted_magic(bytes.view_of()) {
+                return clip_locked_history(CLIP_ENC_ERR_LOCKED_UNAVAIL)
+            }
+            if bytes.len() > STORE_HISTORY_MAX_BYTES {
+                return ClipboardHistory { items: Vec.new(), read_failed: true }
+            }
+            match try std.bytes.Bytes.from_vec(move bytes).into_str() {
+                .Ok(text) => {
+                    let history = ClipboardHistory.decode_tsv(text)
+                    clip_mark_persisted(mut history, text)
+                    history
+                }
+                .Err(_) => ClipboardHistory { items: Vec.new(), read_failed: true }
+            }
+        }
+    }
+}
+
+/// Never leave clipboard.tsv absent between two renames. The Windows conditional
+/// writer moves the old file aside first, so check it here and use its single,
+/// write-through private replacement instead. The launcher owns history writes.
+priv fn replace_clipboard_tsv(home: str, file: str, platform: Platform, raw: str, expected: str) -> bool needs { Store } {
+    if home.is_empty() { return false }
+    let path = host_data_path(home, file)
+    if platform.is_windows() { Store.rewrite_private_if_equal(path, raw, expected) } else { Store.replace_private_if_equal(path, raw, expected) }
+}
+
+priv fn save_clipboard_tsv_raw(home: str, raw: str) -> bool needs { Store } {
+    host_write_private_data(home, "clipboard.tsv", raw)
+}
+
+priv fn host_unlink_file(path: str) needs { Store } {
+    Store.unlink(path)
+}
+
+/// Load `chat-gen.txt`, returning `(gen, read_failed)` so unreadable files stay untouched.
+priv fn load_chat_gen(home: str) -> (u64, bool) needs { std.sys.Fs } {
+    match host_read_data(home, "chat-gen.txt") {
+        ConfigRead.Missing => (1, false)
+        ConfigRead.Text { text } => (std.num.parse_u64(std.text.trim(text)) ?? 1, false)
+        ConfigRead.Failed => (1, true)
+    }
+}
+
+priv fn save_chat_gen(home: str, gen: u64) needs { Store } {
+    if home.len() == 0 { return () }
+    if Store.read_private_checked(host_data_path(home, "chat-gen.txt")) is ConfigRead.Failed { return () }
+    let _ = host_write_private_data(home, "chat-gen.txt", "$gen\n")
+}
+
+/// Load `chat-quick-sids.txt` (one server-minted session ID per line), returning `(sids, read_failed)`
+/// so unreadable files stay untouched.
+priv fn load_quick_sids(home: str) -> (Vec<str>, bool) needs { std.sys.Fs } {
+    match host_read_data(home, "chat-quick-sids.txt") {
+        ConfigRead.Missing => ([], false)
+        ConfigRead.Text { text } => {
+            let out: Vec<str> = []
+            for raw in std.text.lines(text) {
+                let sid = std.text.trim(raw)
+                if oc_sid_is_valid(sid) && !sid.starts_with("ses_switchblade_") && !occ_has_str(out, sid) {
+                    out.push(sid)
+                }
+            }
+            if out.len() > OC_QUICK_SLOTS {
+                let drop = out.len() - OC_QUICK_SLOTS
+                out = out.slice(drop, out.len())
+            }
+            (out, false)
+        }
+        ConfigRead.Failed => ([], true)
+    }
+}
+
+priv fn save_quick_sids(home: str, sids: Vec<str>) needs { Store } {
+    if home.len() == 0 { return () }
+    if Store.read_private_checked(host_data_path(home, "chat-quick-sids.txt")) is ConfigRead.Failed { return () }
+    let body = if sids.len() == 0 { "" } else { "${std.text.join(sids, "\n")}\n" }
+    let _ = host_write_private_data(home, "chat-quick-sids.txt", body)
+}

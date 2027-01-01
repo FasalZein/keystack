@@ -1,0 +1,121 @@
+/// A modal field reuses the action menu's text binding and focus return.
+/// The launcher's own alias verdict is checked again on the save chord.
+namespace switchblade
+
+priv fn ks_alias_dialog(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, item: AppListItem, error: str) {
+    let oversized = m.menu.value.len() > ALIAS_DRAFT_MAX
+    let aliases: Vec<str> = if oversized { [] } else { alias_parse_list(m.menu.value) }
+    let clear = !oversized && !item.alias.is_empty() && aliases.is_empty()
+    let example = alias_example(item.title)
+    let long = aliases.any(|a: str| -> bool { a.len() > ALIAS_MAX })
+    let hint = if clear { "This removes the alias from search." } else { if item.alias.is_empty() { "Separate search aliases with commas." } else { "Separate search aliases with commas. Other aliases stay." } }
+    ks_edit_dialog(m, c, mut v, KsEditText {
+        title: "Set alias for ${item.title}", placeholder: "For example, $example", hint,
+        danger: clear, save: if clear { "Remove alias" } else { "Save alias" }
+    }, if oversized { ks_alias_list_limit() } else if long { ks_alias_limit() } else { error.clone() })
+}
+
+/// Return saves the one line, as in the launcher. Removing an alias keeps the longer chord.
+priv fn ks_return_saves(m: KsModel) -> bool {
+    match m.overlay {
+        .Edit { .. } => true
+        .Alias { item, .. } => item.alias.is_empty() || !alias_parse_list(m.menu.value).is_empty()
+        _ => false
+    }
+}
+
+priv fn ks_alias_list_limit() -> str { "Use at most $ALIAS_DRAFT_MAX bytes for the list." }
+priv fn ks_alias_limit() -> str { "Choose a shorter alias. Each can use up to $ALIAS_MAX bytes." }
+
+priv struct KsEditText {
+    title: str
+    placeholder: str
+    hint: str
+    save: str = "Save"
+    danger: bool = false
+}
+
+priv fn ks_edit_dialog(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, t: KsEditText, error: str) {
+    let over = ks_scrim(mut v, c.scrim)
+    let col = v.col("place", .Fill, .Fill, 0.0)
+    v.spacer("above", .Fill, .Fill)
+    let line = v.row("line", .Fill, .Hug, 0.0)
+    v.spacer("before", .Fill, .Fixed { pt: KS_RULE })
+    let panel = v.col("panel", .Fixed { pt: KS_ASK_W }, .Hug, 0.0)
+    v.style(ks_dialog_style(m, c))
+    v.describe_dialog()
+    ks_text(mut v, "title", t.title, ks_type_head(), c.title)
+    v.spacer("field gap", .Fill, .Fixed { pt: GAP_ITEM })
+    v.field_in("query", t.placeholder, .Fill, .Fixed { pt: KS_FIELD_H }, ks_type_body(), m.menu, ks_send_menu)
+    let focus = m.ringed(v.last_id())
+    let edge = if !error.is_empty() { c.danger } else if focus && m.more_contrast { c.ring } else { c.field_edge }
+    v.style(ks_field_style(edge, if focus { c.field } else { m.th.ember(.Field, m.more_contrast) }, if m.menu.value.is_empty() { c.quiet } else { c.ink }))
+    v.spacer("hint gap", .Fill, .Fixed { pt: GAP_PART })
+    if error.is_empty() { ks_text(mut v, "length", t.hint, ks_type_small(), c.quiet) }
+    else { ks_text(mut v, "error", error, ks_type_small(), c.danger) }
+    v.spacer("gap", .Fill, .Fixed { pt: CONTROL_DIALOG_FOOT })
+    let answers = v.aligned("buttons", .Fill, .Hug, DIALOG_GAP, .Center)
+    v.spacer("before", .Fill, .Fixed { pt: KS_RULE })
+    let actions = ks_overlay_id().child("place").child("line").child("panel").child("buttons")
+    let reached = m.ringed(actions.child("cancel").child("hit")) || t.danger
+    ks_answer(m, mut v, "cancel", "Cancel", reached, false, .Escape)
+    let pc = !m.platform.is_macos()
+    // With Cancel reached Return cancels, so Save shows the chord that saves from everywhere.
+    ks_caption_button(m, mut v, "save", t.save, if !ks_return_saves(m) || m.focus == actions.child("cancel").child("hit") { dialog_hint(false, pc) } else if pc { "Enter" } else { "↵" }, !reached, t.danger, true, ks_set_msg(.SaveAlias))
+    v.end(move answers)
+    v.end(move panel)
+    v.spacer("after", .Fill, .Fixed { pt: KS_RULE })
+    v.end(move line)
+    v.spacer("below", .Fill, .Fill)
+    v.end(move col)
+    v.end(move over)
+}
+
+priv fn ks_apply_visibility(mut st: LauncherState, host: HostHandle, key: str, now_ns: u64) needs { AppServices } {
+    let title = for a in st.catalog.cat.apps { if a.uri_key == key { break a.title.clone() } } else { return () }
+    let hide = !OverrideStore.is_hidden(st.overrides, key)
+    let changed = if hide { OverrideStore.hide(mut st.overrides, key) } else { OverrideStore.unhide(mut st.overrides, key) }
+    if !changed { return () }
+    if !app_save_bindings(mut st) {
+        if hide { let _ = OverrideStore.unhide(mut st.overrides, key) } else { let _ = OverrideStore.hide(mut st.overrides, key) }
+        app_fail_toast(mut st, "Couldn’t save search visibility", now_ns)
+        return ()
+    }
+    if hide { st.rows.retain(|r: DisplayRow| -> bool { r.uri_key != key }) }
+    host_haptic(host, HapticKind.Alignment)
+    app_set_toast(mut st, if hide { "$title hidden from search" } else { "$title shown in search" }, now_ns)
+}
+
+priv fn ks_apply_alias(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, item: AppListItem, draft: str, now_ns: u64) -> str needs { AppServices, std.sys.Clock } {
+    if part_off(st.overrides.parts, PART_ALIASES) { return "Search aliases are turned off." }
+    let known = st.catalog.cat.apps.any(|a: AppRecord| -> bool { a.uri_key == item.key }) || st.catalog.cmds.any(|a: SystemCmd| -> bool { a.slug == item.key }) || st.catalog.exts.items.any(|a: ExtCmd| -> bool { a.uri_key == item.key })
+    if !known { return "Keystack can’t find this item. Cancel and reopen the list." }
+    let current = OverrideStore.get_aliases(st.overrides, item.key)
+    if (item.alias.is_empty() && !current.is_empty()) || (!item.alias.is_empty() && !current.contains(item.alias)) {
+        return "The alias changed. Cancel and reopen the editor."
+    }
+    if draft.contains("\t") || draft.contains("\n") || draft.contains("\r") { return "Use a single line without tabs." }
+    if draft.len() > ALIAS_DRAFT_MAX { return ks_alias_list_limit() }
+    let edits: Vec<str> = match alias_verdict(st.overrides, item.key, draft) {
+        .Taken { alias, owner } => {
+            let (title, _, _) = alias_item_label(st, owner)
+            return "“$alias” already opens $title. Choose a different alias."
+        }
+        .TooLong { .. } => return ks_alias_limit()
+        .Unchanged => return ""
+        .Clear => if item.alias.is_empty() { return "Type an alias first." } else { [] }
+        .Save { aliases } => aliases
+    }
+    let next: Vec<str> = if current.is_empty() { edits.clone() } else { [] }
+    for a in current {
+        if a == item.alias {
+            for replacement in edits { next.push(replacement.clone()) }
+        } else { next.push(a.clone()) }
+    }
+    if next == current { return "" }
+    if !app_write_aliases(mut st, item.key, next, now_ns) { return "Couldn’t save this alias. Try again." }
+    app_after_aliases_changed(mut st, mut vs, host, item.key, if edits.is_empty() { "" } else { edits[0].clone() })
+    let msg = if edits.is_empty() { "Alias removed" } else if edits.len() == 1 { "Type “${edits[0]}” to open ${item.title}" } else { "Aliases saved for ${item.title}" }
+    app_set_toast(mut st, msg, now_ns)
+    ""
+}

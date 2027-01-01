@@ -1,0 +1,113 @@
+/// Switches follow the selected subject, not the currently visible menu. Check
+/// them before offering an action and again on direct and delayed dispatch.
+namespace switchblade
+
+priv const PART_APP_ACTIONS: u64 = 66
+priv const PART_FILE_ACTIONS: u64 = 67
+priv const PART_CLIP_ACTIONS: u64 = 68
+priv const PART_LINK_ACTIONS: u64 = 69
+priv const PART_PORT_ACTIONS: u64 = 70
+priv const PART_PROC_ACTIONS: u64 = 71
+priv const PART_SNIP_ACTIONS: u64 = 72
+priv const PART_PLUGIN_ACTIONS: u64 = 73
+
+@budget(max_heap_allocs: 0)
+priv fn root_actions_slot(row: DisplayRow) -> u64 {
+    match row.kind {
+        .App => PART_APP_ACTIONS
+        .Entry => PART_FILE_ACTIONS
+        .Clipboard => PART_CLIP_ACTIONS
+        .Quicklink => PART_LINK_ACTIONS
+        .Snippet => PART_SNIP_ACTIONS
+        .Process if row.proc_port > 0 => PART_PORT_ACTIONS
+        .Process => PART_PROC_ACTIONS
+        .Command if row.uri_key == DIRECT_PATH_URI_KEY => PART_FILE_ACTIONS
+        _ => 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn selected_actions_slot(st: LauncherState) -> u64 {
+    match st.mode {
+        .FileTools => PART_FILE_ACTIONS
+        .Snippets if !snip_editor_open(st) && st.selected < st.catalog.snippet_indices.len() => PART_SNIP_ACTIONS
+        .Processes if st.live.inspector.page == .Ports => PART_PORT_ACTIONS
+        .Processes => PART_PROC_ACTIONS
+        .Quicklinks if !st.overlay.ql_editor.editing && st.selected < st.catalog.quicklink_indices.len() => PART_LINK_ACTIONS
+        .Clipboard if !st.overlay.paste_deck.open && clip_selected_item_idx(st) is .Some => PART_CLIP_ACTIONS
+        .Root if st.live.strip_sel is .None && st.selected < root_visible_count(st) => root_actions_slot(st.rows[st.selected])
+        _ => 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_actions_off(st: LauncherState) -> bool {
+    parts_any(st.overrides.parts) && part_off(st.overrides.parts, selected_actions_slot(st))
+}
+
+/// `clip_enter` is the Return Key setting of clips: the action Return runs is the one that stays.
+priv fn root_action_kept(row: DisplayRow, kind: RowActionKind, clip_enter: ClipEnterAction) -> bool {
+    if kind is .ChangeScreen | .OpenWidgets { return true }
+    // Lifecycle phrases are secondary app actions even when a stale row
+    // records Quit or Restart as its default. Never turn one into Open.
+    row.app_lifecycle is .None && kind == primary_action_for_row_for(row, false, clip_enter)
+}
+
+priv fn row_action_kept(st: LauncherState, kind: RowActionKind) -> bool {
+    if kind is .ChangeScreen | .OpenWidgets | .UndoImport { return true }
+    match st.mode {
+        .Root => st.selected < root_visible_count(st) && root_action_kept(st.rows[st.selected], kind, st.overrides.clip_enter_action)
+        .Snippets => kind is .PasteSnippet | .CreateSnippet | .NewSnippetFromClip | .ExportSnippets | .ImportExport
+        .Processes => match st.live.inspector.page {
+            .Ports => kind is .OpenPortUrl | .ProcessRefresh | .ProcessSystem
+            .Closed => kind is .KillTerm | .ProcessRefresh | .ProcessToggleSort
+            .Activity => {
+                let listener = proc_target(st.live.inspector, st.selected) is .Some(t) && t.port > 0
+                kind is .ProcessRefresh || (kind is .ProcessShowPorts && listener) || (kind is .ProcessShowActivity && (!listener || st.live.inspector.details))
+            }
+        }
+        .Quicklinks => kind is .OpenUrl | .SaveCurrentPageQuicklink | .NewQuicklink | .AddQuicklinkFromLibrary | .EditQuicklinksFile | .ImportExport
+        .Clipboard => match kind {
+            .DeckOpen | .StackPasteNext | .StackClear | .DeckPasteTogetherLines | .DeckPasteTogetherMarkdown => true
+            .PasteClip => st.overrides.clip_enter_action is .Paste
+            .CopyResult => st.overrides.clip_enter_action is .Copy
+            _ => false
+        }
+        .FileTools => kind is .RunCommand
+        _ => false
+    }
+}
+
+/// View actions (including form controls) do not belong to an item. For a
+/// list or grid item use exactly the safe action chosen by plain Return.
+priv fn plugin_item_allowed(st: LauncherState, action: str, item: str) -> bool {
+    if !part_off(st.overrides.parts, PART_PLUGIN_ACTIONS) || item.is_empty() { return true }
+    plugin_primary_action(st.live.plugin, st.selected) is .Some((id, target, _)) && id == action && target == item
+}
+
+priv fn inline_item_allowed(st: LauncherState, uri: str, action: str, item: str) -> bool {
+    if !part_off(st.overrides.parts, PART_PLUGIN_ACTIONS) { return true }
+    plugin_inline_primary_action(st.live.plugin_root, uri, item) is .Some((id, target, _)) && id == action && target == item
+}
+
+priv fn plugin_menu_allowed(st: LauncherState, kind: RowActionKind) -> bool {
+    let .PluginAction { index } = kind else { return true }
+    let i = index.to_u64()
+    if st.mode is .Plugin && i < st.live.plugin.menu_actions.len() {
+        let (action, item) = st.live.plugin.menu_actions[i]
+        return plugin_item_allowed(st, action, item)
+    }
+    if st.mode is .Root && i < st.live.plugin_root.inline_menu_actions.len() {
+        let (uri, action, item) = st.live.plugin_root.inline_menu_actions[i]
+        return inline_item_allowed(st, uri, action, item)
+    }
+    false
+}
+
+priv fn part_filter_actions(st: LauncherState, mut acts: Vec<RowAction>) {
+    if part_off(st.overrides.parts, PART_ALIASES) { acts.retain(|a: RowAction| -> bool { !(a.kind is .SetAlias | .ClearAlias) }) }
+    if part_off(st.overrides.parts, PART_TRANSFORMS) { acts.retain(|a: RowAction| -> bool { !part_clip_transform(a.kind) }) }
+    if part_off(st.overrides.parts, PART_PLUGIN_ACTIONS) { acts.retain(|a: RowAction| -> bool { plugin_menu_allowed(st, a.kind) }) }
+    if row_actions_off(st) { acts.retain(|a: RowAction| -> bool { row_action_kept(st, a.kind) }) }
+    action_hide(st, mut acts)
+}

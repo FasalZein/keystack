@@ -1,0 +1,420 @@
+/// Turns of guests without rights run on one worker thread that lives beside the loop, so a guest that loops until
+/// its fuel runs out never holds a key press, and an answer lands in any pumped frame, also while another frame job
+/// (the file index walk) runs. One type of turn for a Root search provider's query and a widget's refresh.
+///
+/// The one place that moves a turn (`plugin_turn_ask_*`, `app_plugin_turns_land`):
+/// - Idle: the copy holds its guest, or none.
+/// - Out: the guest is with the worker, and nowhere else. A newer query and a pressed Return wait behind it.
+/// The worker owns the guest and a copy of its input, nothing of the launcher. Effects come back as data and are
+/// carried out here, on the drawing thread. An answer finds its copy by instance id: a copy that was closed, replaced,
+/// revoked or switched off meanwhile is not there, or no longer current, and its guest is closed unseen.
+namespace switchblade
+
+/// Quick answers of several providers land together: the first one waits this long at most for the others.
+priv const PLUGIN_TURN_GATHER_NS: u64 = 8_000_000
+/// The worker wakes the loop when it has nothing left to do; until then the loop looks this often.
+priv const PLUGIN_TURN_POLL_MS: u64 = 8
+
+/// What waits behind a turn that is out: the newest query, and Return on a shown row, as it was when it was pressed.
+priv struct PluginTurnNext { query: Option<str> = .None, key: Option<InlineConfirmation> = .None }
+
+priv enum PluginTurn { Idle, Out(PluginTurnNext) }
+
+priv struct PluginTurnStart { bytes: Vec<u8>, grants: plugin.Grants, ctx: plugin.InitContext }
+
+/// One turn as data: start the guest or take the one given, send it the query if there is one, then draw.
+priv struct PluginTurnJob {
+    id: u64
+    slug: str
+    guest: Option<plugin.host.PluginInstance> = .None
+    start: Option<PluginTurnStart> = .None
+    query: Option<str> = .None
+    turn: plugin.host.TurnInput
+}
+
+/// `view` is `.None` when the guest trapped.
+priv struct PluginTurnDone {
+    id: u64
+    slug: str
+    guest: Option<plugin.host.PluginInstance>
+    query: Option<str>
+    outs: Vec<plugin.host.TurnOutcome>
+    view: Option<plugin.View>
+}
+
+/// The worker as the drawing thread sees it. Only the app's own loop owns one (`app_run`); everywhere else
+/// `ready` is false and turns run on the calling thread.
+priv service PluginTurns {
+    fn ready() -> bool
+    /// Never waits. The job comes back when the worker is gone.
+    fn give(move job: PluginTurnJob) -> Option<PluginTurnJob>
+    fn arrived() -> u64
+    fn take() -> Option<PluginTurnDone>
+}
+
+priv layer PluginTurnsOff: PluginTurns {
+    fn ready() -> bool { false }
+    fn give(move job: PluginTurnJob) -> Option<PluginTurnJob> { .Some(move job) }
+    fn arrived() -> u64 { 0 }
+    fn take() -> Option<PluginTurnDone> { .None }
+}
+
+/// Wakes the loop from another thread: the window's inbox is thread-safe, and a closed window is refused by its handle.
+priv shareable extern service LoopWake {
+    fn post(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+priv struct PluginTurnWork {
+    asks: std.sync.Channel<PluginTurnJob>
+    answers: std.sync.Sink<PluginTurnDone>
+    stop: std.tasks.CancelSource
+    wake: u64
+}
+
+priv struct PluginTurnDesk {
+    thread: Vec<std.sys.Thread<()>>
+    asks: std.sync.Sink<PluginTurnJob>
+    answers: std.sync.Channel<PluginTurnDone>
+    stop: std.tasks.CancelSource
+}
+
+priv layer PluginTurnsOn(desk: PluginTurnDesk): PluginTurns {
+    fn ready() -> bool {
+        let threads = desk.thread.view_linear()
+        threads.len > 0 && !std.sys.Thread.is_finished(threads[0])
+    }
+    fn give(move job: PluginTurnJob) -> Option<PluginTurnJob> {
+        match desk.asks.try_send(move job) {
+            .Ok(_) => .None
+            .Err(.Full { item }) => .Some(move item)
+            .Err(.Closed { item }) => .Some(move item)
+        }
+    }
+    fn arrived() -> u64 { desk.answers.len() }
+    fn take() -> Option<PluginTurnDone> { desk.answers.try_recv().ok() }
+}
+
+/// The desk of a live loop. Without a thread (a demo, or none could start) `ready` stays false.
+priv fn plugin_turn_desk(live: bool, wake: u64) -> PluginTurnDesk needs { std.sys.Threads, LoopWake, plugin.host.Entropy } {
+    let asks = std.sync.Channel.new<PluginTurnJob>(0)
+    let answers = std.sync.Channel.new<PluginTurnDone>(0)
+    let sender = asks.sink()
+    let back = answers.sink()
+    let stop = std.tasks.CancelSource.new()
+    let work = PluginTurnWork { asks: move asks, answers: move back, stop: stop.share(), wake }
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    if live {
+        match std.sys.Thread.spawn(move work, plugin_turn_worker) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(e) => plugin_turn_work_drop(move e.arg)
+        }
+    } else { plugin_turn_work_drop(move work) }
+    PluginTurnDesk { thread: move threads, asks: move sender, answers: move answers, stop: move stop }
+}
+
+priv fn plugin_turn_work_drop(move work: PluginTurnWork) {
+    let PluginTurnWork { asks, answers, stop, .. } = move work
+    std.sync.Channel.close_drain(move asks) { move job => plugin_turn_close_guest(move job.guest) }
+    std.sync.Sink.release(move answers)
+    std.tasks.CancelSource.close(move stop)
+}
+
+priv fn plugin_turn_close_guest(move guest: Option<plugin.host.PluginInstance>) {
+    if guest is .Some(inst) { inst.close() }
+}
+
+/// Quit: turns not begun are dropped, the one running ends by its fuel, and every guest is closed.
+priv fn plugin_turn_desk_close(move desk: PluginTurnDesk) {
+    let PluginTurnDesk { thread, asks, answers, stop } = move desk
+    stop.cancel()
+    std.sync.Sink.release(move asks)
+    for t in move thread { std.sys.Thread.join(move t) }
+    std.sync.Channel.close_drain(move answers) { move done => plugin_turn_close_guest(move done.guest) }
+    std.tasks.CancelSource.close(move stop)
+}
+
+priv fn plugin_turn_worker(move work: PluginTurnWork) needs { LoopWake, plugin.host.Entropy } {
+    loop {
+        let job = work.asks.recv() ?? break ()
+        if work.stop.is_cancelled() { plugin_turn_close_guest(move job.guest); continue }
+        let done = plugin_turn_run(move job)
+        match work.answers.try_send(move done) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => plugin_turn_close_guest(move item.guest)
+            .Err(.Closed { item }) => plugin_turn_close_guest(move item.guest)
+        }
+        if work.wake != 0 && work.asks.len() == 0 { let _ = LoopWake.post(work.wake, 0, 0, 0, 0) }
+    }
+    plugin_turn_work_drop(move work)
+}
+
+/// The guest's part of a turn. No launcher state and no service but entropy.
+priv fn plugin_turn_run(move job: PluginTurnJob) -> PluginTurnDone needs { plugin.host.Entropy } {
+    let PluginTurnJob { id, slug, guest, start, query, turn } = move job
+    let outs: Vec<plugin.host.TurnOutcome> = []
+    let held = move guest
+    if start is .Some(s) {
+        turn.own = place_of_trigger(s.ctx.trigger)
+        match plugin.host.PluginInstance.spawn(s.bytes.view_of(), s.grants, plugin.host.Config {}, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), s.ctx, turn) {
+            .Ok((fresh, out)) => { held = .Some(move fresh); outs.push(move out) }
+            .Err(_) => ()
+        }
+    }
+    let .Some(inst) = move held else { return PluginTurnDone { id, slug, guest: .None, query, outs, view: .None } }
+    let ok = true
+    if query is .Some(q) {
+        match inst.send_event(.Query { text: q.clone(), composing: false }, turn) {
+            .Ok(out) => outs.push(move out)
+            .Err(_) => ok = false
+        }
+    }
+    let view: Option<plugin.View> = if ok { inst.render_view(plugin.SLOT_MAIN, turn.now_ms).ok() } else { .None }
+    PluginTurnDone { id, slug, guest: .Some(move inst), query, outs: move outs, view: move view }
+}
+
+/// Guests with no rights, no storage and no network, while the loop has its worker.
+priv fn plugin_turn_on_worker(st: LauncherState, grants: plugin.Grants) -> bool needs { PluginTurns } {
+    grants.features == 0 && plugin_start_on_worker(st, grants) && PluginTurns.ready()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_turn_out(turn: PluginTurn) -> bool { turn is .Out(_) }
+
+/// The start of a guest as data, after the full check of its files on this thread. `.None`: not allowed, or no module.
+priv fn plugin_turn_start(st: LauncherState, slug: str, version: str, wasm_path: str, grants: plugin.Grants, trigger: plugin.Trigger, turn: plugin.host.TurnInput) -> Option<PluginTurnStart>
+    needs { Extensions } {
+    if wasm_path.len() == 0 { return .None }
+    let bytes = Extensions.read_wasm(wasm_path)
+    if bytes.len() == 0 || !plugin_start_allowed(st, slug, bytes.view_of(), grants) { return .None }
+    .Some(PluginTurnStart { bytes: move bytes, grants: grants.clone(), ctx: plugin.InitContext {
+        trigger: trigger.clone(), plugin: plugin.Info { slug: slug.clone(), version: version.clone() },
+        selection: .None, env: plugin_abi_env(st), now_ms: turn.now_ms, mono_ms: turn.mono_ms, last_trap: .None,
+    } })
+}
+
+/// Hands a query to the worker. False: not a guest for it, the caller runs the query itself.
+priv fn plugin_turn_ask_query(mut st: LauncherState, host: HostHandle, idx: u64, query: str, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let p = st.live.plugin_root.inline_providers[idx]
+    if p.trapped { return false }
+    if p.turn is .Out(next) {
+        st.live.plugin_root.inline_providers[idx].turn = .Out(PluginTurnNext { query: .Some(query.clone()), key: next.key.clone() })
+        return true
+    }
+    if !plugin_turn_on_worker(st, p.grants) { return false }
+    let id = p.instance_id
+    let slug = p.slug.clone()
+    let turn = plugin_root_make_turn(st, host, p.grants, now_ns)
+    let start: Option<PluginTurnStart> = .None
+    if p.inst is .None {
+        start = .Some(plugin_turn_start(st, slug, p.version, p.wasm_path, p.grants, .Inline { name: p.command.clone() }, turn) ?? return false)
+        id = plugin_alloc_instance_id(mut st.live.plugin_root)
+        st.live.plugin_root.inline_providers[idx].instance_id = id
+    }
+    let guest = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].inst, .None)
+    let job = PluginTurnJob { id, slug, guest: move guest, start: move start, query: .Some(query.clone()), turn }
+    match PluginTurns.give(move job) {
+        .None => {
+            st.live.plugin_root.inline_providers[idx].turn = .Out(PluginTurnNext {})
+            st.live.plugin_root.turns_out += 1
+            true
+        }
+        .Some(back) => { st.live.plugin_root.inline_providers[idx].inst = move back.guest; false }
+    }
+}
+
+/// Hands a widget's refresh to the worker. False: the caller starts the guest itself (and marks a missing module).
+priv fn plugin_turn_ask_widget(mut st: LauncherState, host: HostHandle, idx: u64, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let e = st.live.plugin_root.plugin_widgets[idx]
+    if !plugin_turn_on_worker(st, e.grants) { return false }
+    let turn = plugin_root_make_turn(st, host, e.grants, now_ns)
+    let start = plugin_turn_start(st, e.slug, e.version, e.wasm_path, e.grants, .Widget { name: e.name.clone() }, turn) ?? return false
+    if PluginTurns.give(PluginTurnJob { id: e.instance_id, slug: e.slug.clone(), start: .Some(move start), turn }) is .Some(_) { return false }
+    st.live.plugin_root.plugin_widgets[idx].turn = .Out(PluginTurnNext {})
+    st.live.plugin_root.turns_out += 1
+    true
+}
+
+/// Return on a row whose guest is out: kept as it was shown, delivered once by `plugin_turn_deliver`.
+priv fn plugin_turn_keep_key(mut st: LauncherState, idx: u64, action_id: str, item_id: str) -> bool {
+    let p = st.live.plugin_root.inline_providers[idx]
+    let .Out(next) = p.turn else { return false }
+    let key = plugin_inline_target(st.live.plugin_root, p.uri_key, item_id, action_id)
+    st.live.plugin_root.inline_providers[idx].turn = .Out(PluginTurnNext { query: next.query.clone(), key })
+    true
+}
+
+/// The gate after a turn, from memory: the package is still in the catalog in the version, with the module and the
+/// rights the guest was started with. Taking back an approval or switching off drops the copy itself; the files are
+/// read and checked at a start, a reload and the recheck (plugin_recheck.blood).
+priv fn plugin_turn_current(st: LauncherState, slug: str, version: str, wasm_path: str, grants: plugin.Grants) -> bool {
+    if st.should_quit { return false }
+    if !ext_gate_on(st) { return true }
+    for pack in st.catalog.exts.packs {
+        if pack.slug == slug { return pack.version == version && pack.wasm_path == wasm_path && pack.wasm_grants == grants }
+    }
+    false
+}
+
+/// A guest nobody waits for any more.
+priv fn plugin_turn_drop(mut st: LauncherState, host: HostHandle, id: u64, slug: str, move guest: Option<plugin.host.PluginInstance>) needs { Store, Notify, std.sys.Clock } {
+    let .Some(inst) = move guest else { return () }
+    plugin_finish_saves(mut st, host, id)
+    if !plugin_is_older(st, slug, id) { plugin_flush_logs(st, slug, inst) }
+    inst.close()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn plugin_turns_wait_ms(pr: PluginRootState, now_ns: u64) -> Option<u64> {
+    if pr.turns_out == 0 { return .None }
+    if pr.turns_seen_ns == 0 { return .Some(PLUGIN_TURN_POLL_MS) }
+    let due = pr.turns_seen_ns + PLUGIN_TURN_GATHER_NS
+    .Some(if now_ns >= due { 0 } else { (due - now_ns + 999_999) / 1_000_000 })
+}
+
+/// Once per tick: every answer that came, then Root is built once for all of them.
+priv fn app_plugin_turns_land(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.plugin_root.turns_out == 0 { return () }
+    let n = PluginTurns.arrived()
+    if n == 0 {
+        if !PluginTurns.ready() { plugin_turns_lost(mut st) }
+        return ()
+    }
+    if n < st.live.plugin_root.turns_out {
+        if st.live.plugin_root.turns_seen_ns == 0 { st.live.plugin_root.turns_seen_ns = now_ns }
+        if now_ns < st.live.plugin_root.turns_seen_ns + PLUGIN_TURN_GATHER_NS { return () }
+    }
+    st.live.plugin_root.turns_seen_ns = 0
+    let rows = false
+    let cards = false
+    let hide = false
+    let keys: Vec<InlineConfirmation> = []
+    for _ in 0..n {
+        let done = PluginTurns.take() ?? break ()
+        st.live.plugin_root.turns_out -= 1
+        match plugin_copy_find(st, done.id) {
+            .Some(.Inline(i)) => {
+                let (closes, key) = plugin_turn_land_query(mut st, host, i, move done, now_ns)
+                rows = true
+                if closes { hide = true }
+                if key is .Some(k) { keys.push(k) }
+            }
+            .Some(.Widget(i)) => if plugin_turn_land_widget(mut st, host, i, move done, now_ns) { cards = true }
+            _ => plugin_turn_drop(mut st, host, done.id, done.slug, move done.guest)
+        }
+    }
+    if cards {
+        app_sync_live_widgets(mut st, now_epoch_s())
+        st.dirty = true
+    }
+    if rows && st.visible && st.mode is .Root { app_plugin_root_rebuild_preserving_sel(mut st, host) }
+    if hide && st.visible { return app_hide(mut st, host) }
+    for key in keys { plugin_turn_deliver(mut st, host, key, now_ns) }
+}
+
+/// True while Root still shows the results of this query.
+priv fn plugin_turn_on_screen(st: LauncherState, query: str) -> bool {
+    st.visible && st.mode is .Root && st.scope is .Root && st.input.active_arg is .None && st.query == query
+}
+
+/// Returns whether the guest asked to close the panel, and the Return that waited.
+priv fn plugin_turn_land_query(mut st: LauncherState, host: HostHandle, idx: u64, move done: PluginTurnDone, now_ns: u64) -> (bool, Option<InlineConfirmation>) needs { AppServices, std.sys.Clock } {
+    let PluginTurnDone { id, slug, guest, query, outs, view } = move done
+    let next = match std.mem.replace(mut st.live.plugin_root.inline_providers[idx].turn, .Idle) { .Out(n) => n, .Idle => PluginTurnNext {} }
+    let p = st.live.plugin_root.inline_providers[idx]
+    if part_off(st.overrides.parts, PART_INLINE) || !OverrideStore.ext_allows(st.overrides, p.uri_key) || !plugin_turn_current(st, slug, p.version, p.wasm_path, p.grants) {
+        plugin_turn_drop(mut st, host, id, slug, move guest)
+        st.live.plugin_root.inline_providers[idx].instance_id = 0
+        st.live.plugin_root.inline_providers[idx].items.clear()
+        st.live.plugin_root.inline_providers[idx].loading = false
+        return (false, .None)
+    }
+    let asked = query ?? ""
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title: p.pack_title.clone(), instance_id: id, grants: p.grants.clone() }
+    let req_map = std.mem.replace(mut st.live.plugin_root.inline_providers[idx].req_map, [])
+    let .Some(inst) = move guest else {
+        plugin_turn_trapped(mut st.live.plugin_root.inline_providers[idx])
+        return (false, .None)
+    }
+    let ok = view is .Some
+    let closes = false
+    let yields = false
+    let shown = plugin_turn_on_screen(st, asked)
+    for out in outs {
+        if !ok { break () }
+        // Off the screen of this query nothing is carried out; the guest only keeps its turn to go on.
+        if !shown {
+            for eff in out.effects { if eff is .YieldRequested { yields = true } }
+            continue
+        }
+        let (fine, hides, more) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+        ok = fine
+        if hides { closes = true }
+        if more { yields = true }
+    }
+    app_plugin_inline_put_back(mut st, host, idx, id, slug, ok, move inst, move req_map, view, .Some(asked.clone()), yields)
+    // A query typed during the turn goes out next; the one just answered does not run twice.
+    if ok && next.query is .Some(q) && q != asked && plugin_turn_on_screen(st, q) {
+        let _ = plugin_turn_ask_query(mut st, host, idx, q, now_ns)
+    }
+    (closes, if ok { next.key } else { .None })
+}
+
+priv fn plugin_turn_trapped(mut p: InlineProvider) {
+    p.instance_id = 0
+    p.items.clear()
+    p.loading = false
+    p.trapped = true
+}
+
+/// True when the card changed.
+priv fn plugin_turn_land_widget(mut st: LauncherState, host: HostHandle, idx: u64, move done: PluginTurnDone, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let PluginTurnDone { id, slug, guest, outs, view, .. } = move done
+    st.live.plugin_root.plugin_widgets[idx].turn = .Idle
+    let w = st.live.plugin_root.plugin_widgets[idx]
+    if !OverrideStore.ext_allows(st.overrides, ext_pack_key(slug)) || !st.live.widgets_cfg.plugin_enabled(w.key) || !plugin_turn_current(st, slug, w.version, w.wasm_path, w.grants) {
+        plugin_turn_drop(mut st, host, id, slug, move guest)
+        st.live.plugin_root.plugin_widgets[idx].instance_id = 0
+        return false
+    }
+    let ctx = PluginRootEffectContext { slug: slug.clone(), title: w.title.clone(), instance_id: id, grants: w.grants.clone() }
+    let .Some(inst) = move guest else {
+        st.live.plugin_root.plugin_widgets[idx].instance_id = 0
+        st.live.plugin_root.plugin_widgets[idx].trapped = true
+        return false
+    }
+    let req_map: Vec<(u64, u64)> = []
+    let ok = view is .Some
+    for out in outs {
+        if !ok { break () }
+        let (fine, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut req_map, out, now_ns, 0)
+        ok = fine
+    }
+    let card: Result<plugin.View, plugin.TrapInfo> = match view { .Some(v) => .Ok(v), .None => .Err(plugin.TrapInfo { reason: "" }) }
+    app_plugin_widget_finish_rendered(mut st, host, idx, id, slug, ok, move inst, move req_map, move card)
+}
+
+/// The Return that waited: only when the same row, unchanged, is still the chosen one of the same query.
+priv fn plugin_turn_deliver(mut st: LauncherState, host: HostHandle, key: InlineConfirmation, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !plugin_turn_on_screen(st, key.query) || st.selected >= st.rows.len() { return () }
+    let row = st.rows[st.selected]
+    if row.plugin_uri != key.uri || row.plugin_item_id != key.item.id { return () }
+    let live = plugin_inline_target(st.live.plugin_root, key.uri, key.item.id, key.action.id) ?? return ()
+    if live == key { app_plugin_inline_send_action(mut st, host, key.uri, key.action.id, key.item.id, now_ns) }
+}
+
+/// The worker ended without answering: its guests are gone with it, and later turns run on this thread.
+priv fn plugin_turns_lost(mut st: LauncherState) {
+    st.live.plugin_root.turns_out = 0
+    st.live.plugin_root.turns_seen_ns = 0
+    for i in 0..st.live.plugin_root.inline_providers.len() {
+        if !plugin_turn_out(st.live.plugin_root.inline_providers[i].turn) { continue }
+        st.live.plugin_root.inline_providers[i].turn = .Idle
+        plugin_turn_trapped(mut st.live.plugin_root.inline_providers[i])
+    }
+    for i in 0..st.live.plugin_root.plugin_widgets.len() {
+        if !plugin_turn_out(st.live.plugin_root.plugin_widgets[i].turn) { continue }
+        st.live.plugin_root.plugin_widgets[i].turn = .Idle
+        st.live.plugin_root.plugin_widgets[i].instance_id = 0
+        st.live.plugin_root.plugin_widgets[i].trapped = true
+    }
+}

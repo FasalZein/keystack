@@ -1,0 +1,76 @@
+/// A talk is an HttpRequest with the method TALK: it takes the road of every request, so its answer comes back as
+/// HttpDone, is cancelled with it, and has every password taken out that the extension ever sent.
+namespace plugin.host
+
+@derive(Eq)
+pub struct TalkStep {
+    pub hear: bool
+    pub text: str = ""
+}
+
+/// `[{"tell": "text"}, {"hear": ""}, {"hear": "start"}]`. A line of tcp or tls is one line: a line break inside
+/// would say more than one, so it is refused, also when it comes out of a password.
+pub fn talk_steps(body: Vec<u8>, lines: bool) -> Result<Vec<TalkStep>, str> {
+    let text = (try std.text.from_utf8(body)).ok() ?? return .Err("the steps are not UTF-8")
+    let parsed = (try std.json.decode<std.json.Value>(text)).ok() ?? return .Err("the steps are not JSON")
+    let .List { items } = parsed else { return .Err("the steps are a JSON list") }
+    if items.len() == 0 || items.len() > plugin.MAX_TALK_STEPS { return .Err("a talk has 1 to 32 steps") }
+    let out: Vec<TalkStep> = []
+    for i in 0..items.len() {
+        let .Object { keys, values } = items[i] else { return .Err("a step is {\"tell\": text} or {\"hear\": text}") }
+        if keys.len() != 1 || (keys[0] != "tell" && keys[0] != "hear") { return .Err("a step is {\"tell\": text} or {\"hear\": text}") }
+        let .Str { value } = values[0] else { return .Err("a step is {\"tell\": text} or {\"hear\": text}") }
+        if value.len() >= plugin.MAX_TALK_BYTES { return .Err("a message has less than 64 KiB") }
+        for k in 0..value.len() {
+            let b = value.byte(k)
+            if b == 0 || (lines && (b == '\n' || b == '\r')) { return .Err("a line has no line break and no zero byte") }
+        }
+        out.push(TalkStep { hear: keys[0] == "hear", text: value.clone() })
+    }
+    .Ok(move out)
+}
+
+priv fn dispatch_talk(mut inst: ScriptHost, request: plugin.HttpRequest, mut outcome: TurnOutcome) -> plugin.HostReply {
+    let place = plugin.talk_place(request.url) ?? return err_reply(.Denied, "this address is not listed under talk")
+    if !inst.grants.talks(request.url) { return err_reply(.Denied, "this address is not listed under talk") }
+    if !request.headers.is_empty() || !request.query.is_empty() || !request.secret_key.is_empty() || !request.secret_header.is_empty()
+        || !request.secret_prefix.is_empty() || !(request.sink is .Memory) {
+        return err_reply(.InvalidInput, "a talk has only an address and steps")
+    }
+    if request.body.len() > plugin.MAX_PAYLOAD_BYTES { return err_reply(.Quota, "the steps are too large") }
+    if inst.in_flight_http.len() >= plugin.MAX_HTTP_IN_FLIGHT { return err_reply(.RateLimited, "too many requests under way (max 16)") }
+    // As JSON, so a password keeps its shape inside the text it stands in.
+    let ask = request.clone()
+    ask.headers = [plugin.Header { name: "content-type", value: "application/json" }]
+    let filled = match fill_http_typed(inst.grants, inst.secrets, inst.typed, ask) { .Ok(f) => f, .Err(e) => return .Err(move e) }
+    if talk_steps(filled.body, !place.kind.starts_with("ws")) is .Err(why) { return err_reply(.InvalidInput, why) }
+    let id = allocate_req_id(mut inst)
+    inst.in_flight_http.push(id.raw)
+    for form in filled.forms {
+        if inst.sent_forms.len() < 256 && !inst.sent_forms.contains(form) { inst.sent_forms.push(form.clone()) }
+    }
+    let forms = sited_forms(inst.grants, inst.secrets, inst.sent_forms)
+    if !forms.is_empty() { inst.echoes.push(SecretEcho { raw: id.raw, forms: forms.clone() }) }
+    outcome.effects.push(.HttpSend(OutboundHttp {
+        req_id: id, method: plugin.TALK, url: request.url.clone(), headers: [], body: filled.body.clone(), stream: false,
+        timeout_ms: if request.timeout_ms == 0 || request.timeout_ms > TALK_ALL_MS { TALK_ALL_MS } else { request.timeout_ms },
+        secrets: move forms,
+    }))
+    .Req(id)
+}
+
+/// What a line heard, without the passwords. The one place that cleans it: before `hear` compares, before the status is
+/// known and before the extension gets it. `before` and `after` are what came around it, for a password cut in two.
+pub fn talk_clean(before: Vec<u8>, pieces: Vec<Vec<u8>>, after: Vec<u8>, secrets: Vec<str>) -> Vec<Vec<u8>> {
+    hide_spelled_pieces(before, pieces, after, secrets, HIDDEN)
+}
+
+/// All steps of one talk together; each wait ends after 10 seconds.
+priv const TALK_ALL_MS: u32 = 60_000
+
+/// The name in the record of what an extension used.
+priv fn use_talk_name(address: str, described: plugin.Grants) -> str {
+    if described.talks(address) { "talk to a device" } else { USE_TALK_UNLISTED }
+}
+
+pub const USE_TALK_UNLISTED: str = "a device that is not in its description"

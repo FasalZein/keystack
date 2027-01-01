@@ -1,0 +1,212 @@
+namespace switchblade
+
+test "Storage keeps legacy skipped totals and exposes native skip reasons" {
+    let s = StorageState { scan: .Attached(3), page: StoragePage { path: "/Fixture" } }
+    assert s.accept("3\tdone\t100\t2\t2\t0\t2\nrow\t60\t1\tA\nrow\t40\t1\tB\n", "")
+    assert s.page.skipped == 2 && s.page.skip_denied == 0 && s.page.skip_unreadable == 0 && s.page.skip_deep == 0
+    assert s.page.skip_detail() == "2 skipped: 2 reasons unknown"
+    s.step(.Begin(4))
+    assert s.accept("4\tdone\t100\t2\t4\t0\t2\t2:1:1\nrow\t60\t1\tA\nrow\t40\t1\tB\n", "")
+    assert s.page.skip_denied == 2 && s.page.skip_unreadable == 1 && s.page.skip_deep == 1
+    assert s.page.skip_detail() == "4 skipped: 2 need permission, 1 unreadable, 1 nested too deeply"
+    s.step(.Begin(5))
+    assert s.accept("5\tscan\t100\t2\t3\t0\tA\t1:2:0\nrow\t60\t1\tA\n", "")
+    assert s.page.skip_denied == 1 && s.page.skip_unreadable == 2 && s.page.skip_deep == 0
+    s.step(.Begin(6))
+    assert s.accept("6\tdone\t0\t0\t1\t0\t0\t1:0:0\n", "")
+    assert s.page.empty_note("") == "No permission to read items here"
+    s.step(.Begin(7))
+    assert s.accept("7\tdone\t0\t0\t2\t0\t0\n", "")
+    assert s.page.empty_note("") == "Some items weren’t scanned"
+    s.step(.Begin(8))
+    assert s.accept("8\tdone\t0\t0\t1\t0\t0\t0:0:1\n", "")
+    assert s.page.empty_note("") == "Items are nested too deeply"
+    s.step(.Begin(9))
+    assert s.accept("9\terror\t0\t0\t1\t0\t0\t1:0:0\n", "")
+    assert s.page.status == StorageStatus.Failed && s.page.empty_note("") == "No permission to read this folder"
+    s.step(.Begin(10))
+    assert s.accept("10\terror\t0\t0\t1\t0\t0\t0:1:0\n", "")
+    assert s.page.empty_note("") == "Can’t read this folder"
+}
+
+test "Storage failed root scan requires every skip to be denied before blaming permission" {
+    let s = StorageState { scan: .Attached(1), page: StoragePage { path: "/Fixture" } }
+    // A denied child plus an unreadable root failure must not blame folder permission.
+    assert s.accept("1\terror\t0\t0\t2\t0\t0\t1:1:0\n", "")
+    assert s.page.status == StorageStatus.Failed && s.page.empty_note("") == "Can’t read this folder"
+    // Zero skips (for example a rejected request) must not match skip_denied == skipped.
+    s.step(.Begin(2))
+    assert s.accept("2\terror\t0\t0\t0\t0\t0\n", "")
+    assert s.page.empty_note("") == "Can’t read this folder"
+    // An incomplete breakdown with a denied child must not assume the root was denied.
+    s.step(.Begin(3))
+    assert s.accept("3\terror\t0\t0\t2\t0\t0\t1:0:0\n", "")
+    assert s.page.empty_note("") == "Can’t read this folder"
+    // When every recorded skip is denied, still report missing folder permission.
+    s.step(.Begin(4))
+    assert s.accept("4\terror\t0\t0\t2\t0\t0\t2:0:0\n", "")
+    assert s.page.empty_note("") == "No permission to read this folder"
+}
+
+test "Storage snapshot describes partial scan reasons without assuming permission" {
+    let st = test_launcher(ViewMode.Storage, true)
+    st.storage = StorageState { scan: .Attached(1), page: StoragePage { path: "/Demo", title: "Home" } }
+    let vs = LauncherViewState.new()
+    assert st.storage.accept("1\tdone\t100\t2\t3\t0\t2\t1:1:1\nrow\t60\t1\tA\nrow\t40\t1\tB\n", "")
+    provide { TextMeasure.Fixed } {
+        render_launcher(mut vs, st, FrameOptions { mode: .Storage }, 1, 1000000000)
+        let snap = build_ui_snapshot(st, vs)
+        let warnings = snap.audit_warnings.len()
+        let found = false
+        for el in snap.elements {
+            if el.ref_id == "storage:coverage" {
+                found = true
+                assert el.label == "Partial scan" && el.subtitle == "3 skipped: 1 needs permission, 1 unreadable, 1 nested too deeply"
+            }
+        }
+        assert found && warnings == 0
+    }
+}
+
+test "StorageCaption stores skip reasons and cross-fades when the breakdown changes" {
+    let c = StorageCaption {}
+    let p = StoragePage { status: .Ready, skipped: 2, skip_denied: 2 }
+    assert !c.step(p, 0.0, 1.0, 0.0, true)
+    assert c.words() == "Partial scan · 2 skipped: 2 need permission" && c.result.x == 1.0
+
+    p.skip_denied = 1
+    p.skip_unreadable = 1
+    assert c.step(p, 0.0, 1.01, 0.01, false)
+    assert c.words() == "Partial scan · 2 skipped: 2 need permission" && c.result.to == 0.0
+    for i: u64 in 1..160 { let _ = c.step(p, 0.0, 1.01 + i.to_f64() / 100.0, 0.01, false) }
+    assert c.words() == "Partial scan · 2 skipped: 1 needs permission, 1 unreadable" && c.result.x == 1.0
+
+    p.skipped = 4
+    p.skip_denied = 1
+    p.skip_unreadable = 0
+    p.skip_deep = 1
+    assert !c.step(p, 0.0, 3.0, 0.0, true)
+    assert c.words() == "Partial scan · 4 skipped: 1 needs permission, 1 nested too deeply, 2 reasons unknown"
+
+    p.skipped = 2
+    p.skip_denied = 0
+    p.skip_unreadable = 0
+    p.skip_deep = 0
+    assert !c.step(p, 0.0, 4.0, 0.0, true)
+    assert c.words() == "Partial scan · 2 skipped"
+
+    p.status = .Failed
+    p.skipped = 1
+    p.skip_denied = 1
+    assert !c.step(p, 0.0, 5.0, 0.0, true)
+    assert c.words() == "Scan failed" && c.skip_denied == 0 && c.skip_unreadable == 0 && c.skip_deep == 0
+}
+
+priv fn storage_review_render(raw: str) -> LauncherViewState needs { TextMeasure } {
+    let st = test_launcher(ViewMode.Storage, true)
+    st.storage = StorageState { scan: .Attached(1), page: StoragePage { path: "/Demo", title: "Home" } }
+    assert st.storage.accept(raw, "")
+    let vs = LauncherViewState.new()
+    render_launcher(mut vs, st, FrameOptions { mode: .Storage, reduced_motion: true }, 1, 1000000000)
+    assert build_ui_snapshot(st, vs).audit_warnings.len() == 0
+    vs
+}
+
+/// Whether the footer starts `want` on or after the label line and stops it clear of the first key. How many
+/// letters fit follows the platform's key widths, so only the start of the text is fixed.
+priv fn storage_footer_starts(vs: LauncherViewState, want: str) -> bool {
+    let words = bytes_into_str(vs.text)
+    let edge = PANEL_W
+    for q in vs.buffers.quads {
+        let r = vt_rect(q.rect)
+        if r.y == FOOTER_CAP_Y && r.h == 20.0 { edge = std.num.min(edge, r.x) }
+    }
+    for t in vs.buffers.runs {
+        let shown = words[t.byte_off.to_u64()..(t.byte_off.to_u64() + t.byte_len.to_u64())]
+        let r = vt_rect(t.rect)
+        if shown.starts_with(want) { return r.x >= FOOTER_LABEL_X && r.right() < edge }
+    }
+    false
+}
+
+test "Storage footer paints skip reasons and narrows cleanly when space is tight" {
+    provide { TextMeasure.Fixed } {
+        let full_file = storage_review_render("1\tdone\t100\t1\t1\t0\t1\t1:0:0\nrow\t100\t0\tA.zip\n")
+        assert vt_find_run(full_file, "1 skipped: 1 needs permission") is .Some(file_run) && vt_rect(file_run.rect).x == FOOTER_LABEL_X
+
+        let folder_one = storage_review_render("1\tdone\t100\t1\t1\t0\t1\t1:0:0\nrow\t100\t1\tA\n")
+        assert storage_footer_starts(folder_one, "1 skipped: 1 needs permi")
+
+        let folder_all = storage_review_render("1\tdone\t100\t2\t3\t0\t2\t1:1:1\nrow\t60\t1\tA\nrow\t40\t1\tB\n")
+        assert storage_footer_starts(folder_all, "3 skipped: 1 needs permi")
+
+        let disk = storage_review_render(storage_demo(STORAGE_DISK, 1))
+        assert storage_footer_starts(disk, "3 skipped")
+
+        let empty = storage_review_render("1\tdone\t0\t0\t3\t0\t0\t1:1:1\n")
+        assert empty.storage.caption.words() == "Partial scan · 3 skipped: 1 needs permission, 1 unreadable, 1 nested too deeply"
+        // The wider Linux keys leave no room for the whole sentence: the reasons stay, the lead-in goes.
+        assert storage_footer_starts(empty, "Partial scan · 3 skipped: 1 needs permission") || storage_footer_starts(empty, "3 skipped: 1 needs permi")
+    }
+}
+
+test "Storage review excludes shared allocation and accepts old rows" {
+    let s = StorageState { scan: .Attached(42), page: StoragePage { path: "/Fixture" } }
+    assert s.accept("42\tdone\t600\t5\t0\t20\t2\t0:0:0\t0\t500\nrow\t500\t0\tClone\t11\t12\t500\nrow\t100\t0\tPrivate\t11\t13\n", "")
+    assert s.page.rows.len() == 2
+    for row in s.page.rows { let _ = s.cleanup.toggle("/Fixture/${row.item.name}", row.item) }
+    assert s.cleanup.total() == 100
+}
+
+test "a place being counted says so from the first frame, with the number, the free space and its known size" {
+    let st = test_launcher(ViewMode.Storage, true)
+    st.storage.step(.Begin(4))
+    st.storage.page = StoragePage { path: STORAGE_DISK, title: "Data volume" }
+    provide { TextMeasure.Fixed } {
+        // Not the settled picture: the very first frame of a page that has just opened.
+        let vs = LauncherViewState.new()
+        render_launcher(mut vs, st, FrameOptions { mode: .Storage }, 1, 1000000000)
+        assert vt_find_run(vs, "Counting your disk…") is .Some(note) && note.rgba[3] > 100
+        assert vt_find_run(vs, "Actions") is .Some(pill) && pill.rgba[3] > 100
+        assert build_ui_snapshot(st, vs).elements.find_index(|e: UiElement| -> bool { e.ref_id == "storage:note" && e.label == "Counting your disk…" }) is .Some
+        // The walk has started and has no row yet.
+        assert st.storage.accept("4\tscan\t0\t0\t0\t68000000000\t\n", "")
+        assert st.storage.page.free == 68000000000 && st.storage.page.empty_note("") == "Counting your disk…"
+        assert st.storage.accept("4\tscan\t0\t12345\t0\t68000000000\tUsers\n", "")
+        assert st.storage.page.empty_note("") == "Counting your disk… 12,345 items"
+        assert st.storage.accept("4\tscan\t900\t12346\t0\t68000000000\tUsers\nrow\t900\t1\tUsers\n", "none")
+        assert st.storage.page.empty_note("none") == "No matching items yet"
+        // It ends without a result: what happened, and what to do.
+        assert st.storage.accept("4\terror\t0\t0\t1\t0\t0\t1:0:0\n", "")
+        render_launcher(mut vs, st, FrameOptions { mode: .Storage, reduced_motion: true }, 1, 1100000000)
+        assert vt_find_run(vs, "No permission to read this folder") is .Some && vt_find_run(vs, "Allow Full Disk Access in System Settings, then rescan") is .Some
+    }
+    // A folder opened from its parent keeps the size the parent measured until rows come.
+    let s = StorageState { scan: .Attached(5), page: StoragePage { path: "/Fixture/scratch", title: "scratch", total: 27700000000 } }
+    assert s.accept("5\tscan\t0\t0\t0\t100000000000\t\n", "")
+    assert s.page.total == 27700000000 && s.page.empty_note("") == "Counting this folder…"
+}
+
+test "Home and Disk stand in the footer's glass, with a light pill on the chosen one, dark and light" {
+    provide { TextMeasure.Fixed } {
+        for disk in [false, true] {
+            for mode in [Theme.Dark, .Light] {
+                let vs = LauncherViewState.new()
+                vs.th = Palette { mode }
+                view_emit_storage_root_pill(mut vs, disk, vt_full())
+                let r = storage_root_rect()
+                let glass: u64 = 0
+                let pill: u64 = 0
+                for q in vs.buffers.quads {
+                    let at = vt_rect(q.rect)
+                    if q.kind == ui.QUAD_GRADIENT && q.flags & ui.QUAD_FROST != 0 && at == r { glass += 1 }
+                    if q.kind == ui.QUAD_GLASS_PILL && at.w < r.w * 0.6 {
+                        pill += 1
+                        assert at.y == r.y + 3.0 && (at.x > r.x + r.w * 0.4) == disk
+                    }
+                }
+                assert glass == 1 && pill == 1
+            }
+        }
+    }
+}

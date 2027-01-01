@@ -1,0 +1,309 @@
+/// One capture session. The host owns focus and registrations; only recorder_step
+/// changes the proposal. A conflict is never an offer to take another item's keys.
+namespace switchblade
+
+pub enum ShortcutStage {
+    Listening
+    Review { draft: UserHotkey }
+    Removing
+    Refused
+}
+
+/// Matches SB_DT_MAX_TAP_MS (250 ms) and SB_DT_MAX_GAP_MS (300 ms) in double_tap_core.h.
+priv const REC_DT_MAX_TAP_NS: u64 = 250_000_000
+priv const REC_DT_MAX_GAP_NS: u64 = 300_000_000
+
+/// Phase of the hotkey recorder's bare double-tap modifier detector (#1157).
+@derive(Eq, Copy)
+pub enum RecorderDtPhase {
+    Idle,
+    FirstDown,
+    WaitSecond,
+    SecondDown,
+    WaitRelease,
+}
+
+/// Pure double-tap modifier detector for the hotkey recorder, mirroring `double_tap_core.h`.
+@derive(Eq, Copy)
+pub struct RecorderDoubleTap {
+    pub phase: RecorderDtPhase = RecorderDtPhase.Idle
+    pub target: u32 = 0
+    pub down_ns: u64 = 0
+    pub up_ns: u64 = 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.reset(mut d: RecorderDoubleTap) {
+    d.phase = RecorderDtPhase.Idle
+    d.target = 0
+    d.down_ns = 0
+    d.up_ns = 0
+}
+
+/// Cancel an in-progress tap or gap because a key or mouse button fired. While a modifier is
+/// held, wait until all modifiers are released before starting a new tap.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.cancel(mut d: RecorderDoubleTap) {
+    if d.phase is RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown | RecorderDtPhase.WaitRelease {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+    } else {
+        RecorderDoubleTap.reset(mut d)
+    }
+}
+
+/// Step with the current modifier mask; returns the single portable modifier bit on the clean
+/// release of a supported second tap, or 0 otherwise.
+@budget(max_heap_allocs: 0)
+pub fn RecorderDoubleTap.on_mods(mut d: RecorderDoubleTap, platform: Platform, mods_raw: u32, now_ns: u64) -> u32 {
+    let m = mods_raw & SUMMON_MOD_MASK
+    if m == 0 {
+        match d.phase {
+            RecorderDtPhase.FirstDown => {
+                if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS {
+                    d.phase = RecorderDtPhase.WaitSecond
+                    d.up_ns = now_ns
+                } else {
+                    RecorderDoubleTap.reset(mut d)
+                }
+                return 0
+            }
+            RecorderDtPhase.SecondDown => {
+                let fire = if now_ns >= d.down_ns && now_ns - d.down_ns <= REC_DT_MAX_TAP_NS { d.target } else { 0 }
+                RecorderDoubleTap.reset(mut d)
+                return fire
+            }
+            RecorderDtPhase.WaitSecond | RecorderDtPhase.WaitRelease | RecorderDtPhase.Idle => {
+                RecorderDoubleTap.reset(mut d)
+                return 0
+            }
+        }
+    }
+    if !hotkey_is_single_mod(m) || !summon_double_tap_supported(platform, m) {
+        d.phase = RecorderDtPhase.WaitRelease
+        d.target = 0
+        d.down_ns = 0
+        d.up_ns = 0
+        return 0
+    }
+    match d.phase {
+        RecorderDtPhase.Idle => {
+            d.phase = RecorderDtPhase.FirstDown
+            d.target = m
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.WaitSecond => {
+            if m == d.target && now_ns >= d.up_ns && now_ns - d.up_ns <= REC_DT_MAX_GAP_NS {
+                d.phase = RecorderDtPhase.SecondDown
+            } else {
+                d.phase = RecorderDtPhase.FirstDown
+                d.target = m
+                d.up_ns = 0
+            }
+            d.down_ns = now_ns
+        }
+        RecorderDtPhase.FirstDown | RecorderDtPhase.SecondDown => {
+            if m != d.target {
+                d.phase = RecorderDtPhase.WaitRelease
+                d.target = 0
+                d.down_ns = 0
+                d.up_ns = 0
+            }
+        }
+        RecorderDtPhase.WaitRelease => ()
+    }
+    0
+}
+
+pub struct HotkeyRecorderState {
+    pub active: bool = false
+    pub key: str = ""
+    pub title: str = ""
+    pub icon_path: str = ""
+    pub symbol: str = "keyboard"
+    pub existing: str = ""
+    pub dt: RecorderDoubleTap = RecorderDoubleTap {}
+    pub stage: ShortcutStage = .Listening
+    pub note: str = ""
+    pub consequence: str = ""
+    pub held: str = ""
+    pub proposed: str = ""
+    pub release_mask: u32 = 0
+    pub local: bool = false
+    pub before: Vec<UserHotkey> = []
+    pub preference: SummonHotkey = .Auto
+    pub suspended: bool = false
+    pub summon_can_reset: bool = false
+    pub announce: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn ActionsMenuState.recording(m: ActionsMenuState) -> bool {
+    m.open && m.rec.active
+}
+
+pub struct HotkeyRecorderTarget { pub key: str, pub title: str, pub existing: str, pub icon_path: str, pub symbol: str }
+
+pub fn HotkeyRecorderState.for_item(target: HotkeyRecorderTarget) -> HotkeyRecorderState {
+    HotkeyRecorderState {
+        active: true, announce: true,
+        key: target.key.clone(), title: target.title.clone(), icon_path: target.icon_path.clone(),
+        symbol: if target.symbol.len() > 0 { target.symbol.clone() } else { "keyboard" },
+        existing: normalize_hotkey_label(target.existing), suspended: true,
+    }
+}
+
+pub fn HotkeyRecorderState.chord(r: HotkeyRecorderState) -> str {
+    if !r.held.is_empty() { r.held.clone() } else { r.proposed.clone() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.is_summon(r: HotkeyRecorderState) -> bool { r.key == SUMMON_RECORDER_KEY }
+
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.can_remove(r: HotkeyRecorderState) -> bool {
+    !(r.stage is .Removing) && if r.is_summon() || r.local { r.summon_can_reset } else { !r.existing.is_empty() }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.can_save(r: HotkeyRecorderState) -> bool { r.stage is .Review { .. } | .Removing }
+
+@budget(max_heap_allocs: 0)
+pub fn HotkeyRecorderState.remove_label(r: HotkeyRecorderState) -> str {
+    if r.is_summon() || r.local { "Reset" } else { "Remove" }
+}
+
+priv fn hotkey_held_label(mods: u32) -> str { format_hotkey_key_label(mods & SUMMON_MOD_MASK, "") }
+
+@derive(Copy)
+priv enum RecorderInput {
+    Ignore
+    Cancel
+    Remove
+    Save
+    Key { key: u32, hardware: u32, bits: u32 }
+}
+
+/// Physical Ctrl is MOD_CMD in both PC shells. Never let repeats confirm.
+@budget(max_heap_allocs: 0)
+priv fn recorder_input(key: u32, hardware: u32, raw: u32) -> RecorderInput {
+    if (raw & MOD_REPEAT) != 0 { return .Ignore }
+    let bits = raw & SUMMON_MOD_MASK
+    if key == KEY_ESCAPE && bits == 0 { return .Cancel }
+    if key == KEY_RETURN && bits == 0 { return .Ignore }
+    if key == KEY_RETURN && bits == MOD_CMD { return .Save }
+    if key == KEY_BACKSPACE && bits == MOD_CMD { return .Remove }
+    .Key { key, hardware, bits }
+}
+
+priv enum RecorderEvent {
+    Mods { bits: u32, label: str }
+    Review { draft: UserHotkey, label: str }
+    Refuse { reason: str }
+    Remove
+}
+
+priv fn recorder_step(mut r: HotkeyRecorderState, event: RecorderEvent) {
+    match event {
+        .Mods { bits, label } => {
+            // Key-up events and pressing the Save modifier must not erase a draft.
+            if !(r.stage is .Listening) && ((bits & r.release_mask) == bits || bits == MOD_CMD) {
+                r.release_mask = bits
+                return ()
+            }
+            r.release_mask = bits
+            r.held = label.clone()
+            r.stage = .Listening
+            r.proposed = ""
+            r.note = ""
+        }
+        .Review { draft, label } => {
+            r.release_mask = if draft.mac_keycode == SUMMON_KEY_DOUBLE_TAP.to_u32() { 0 } else { draft.mods }
+            r.held = ""
+            r.proposed = label.clone()
+            r.note = ""
+            r.stage = .Review { draft: draft.clone() }
+        }
+        .Refuse { reason } => {
+            r.stage = .Refused
+            r.note = reason.clone()
+            r.held = ""
+        }
+        .Remove => {
+            if !r.can_remove() { return () }
+            r.held = ""
+            r.proposed = ""
+            r.note = ""
+            r.stage = .Removing
+        }
+    }
+    r.announce = true
+}
+
+/// The same value is used by the visible cap and the spoken review. Raw
+/// labels on UserHotkey stay portable and never include presentation spacing.
+priv fn recorder_label(platform: Platform, label: str) -> str {
+    if !platform.is_macos() {
+        return std.text.replace(std.text.replace(shortcut_text(platform, label), "PgDn", "Page Down"), "PgUp", "Page Up")
+    }
+    if label.ends_with("Space") && label.len() > 5 && !label.ends_with(" Space") { return "${label[0..label.len() - 5]} Space" }
+    label.clone()
+}
+
+priv fn recorder_chord(platform: Platform, target: str, key: u32, hardware: u32, bits: u32) -> (UserHotkey, str) {
+    let draft = UserHotkey { key: target.clone(), mac_keycode: hardware, mods: bits, label: "" }
+    let error = match hotkey_chord_for(platform, bits, key, hardware) {
+        .NeedsModifier => {
+            let cap = if hotkey_resolve_special(key, hardware) is .Some(s) { s.label.clone() } else if hotkey_resolved_ascii(key, hardware) is .Some(a) { format_hotkey_label(0, a) } else { "this key" }
+            draft.label = format_hotkey_key_label(bits, cap)
+            if platform.is_macos() { "Hold ⌥ or ⌃ with $cap." } else { "Hold Alt with $cap." }
+        }
+        .Unsupported => "Unsupported shortcut. Press other keys."
+        .Reserved { label } => {
+            draft.label = label.clone()
+            if label.ends_with("⇥") { "${shortcut_text(platform, label)} is reserved by ${hotkey_os_name(platform)}" }
+            else if hotkey_os_reserved(platform, hardware, bits) { "$label is reserved by Windows — try adding Ctrl or Alt" }
+            else if !platform.is_macos() { "${shortcut_text(platform, label)} is reserved — try adding Shift or Alt" }
+            else { "Reserved shortcut. Press other keys." }
+        }
+        .Bind { mac_keycode, mods, label } | .Warn { mac_keycode, mods, label } => {
+            draft.mac_keycode = mac_keycode
+            draft.mods = mods
+            draft.label = label.clone()
+            if target == SUMMON_RECORDER_KEY && !summon_chord_valid(mac_keycode, mods, summon_label_key_ascii(label)) { "Reserved shortcut. Press other keys." } else { "" }
+        }
+    }
+    (draft, error)
+}
+
+priv fn recorder_prompt(r: HotkeyRecorderState) -> str {
+    if r.stage is .Removing { if r.local || r.is_summon() { "Default shortcut" } else { "No shortcut" } } else { "Recording…" }
+}
+
+priv fn recorder_hint(r: HotkeyRecorderState, pc: bool) -> str {
+    if !r.note.is_empty() { return r.note.clone() }
+    if !r.held.is_empty() { return "Press one more key" }
+    if r.stage is .Removing { return if r.local || r.is_summon() { "Save to restore the default shortcut" } else { "Save to remove the current shortcut" } }
+    if r.can_save() { return r.consequence.clone() }
+    if r.local { "Press a key or a shortcut" } else if pc { "Hold Ctrl or Alt and press a key" } else { "Hold ⌘, ⌥ or ⌃ and press a key" }
+}
+
+priv fn recorder_notice(r: HotkeyRecorderState, pc: bool) -> str {
+    let title = if r.key.starts_with("snip:") { "Snippet" } else { r.title.clone() }
+    let cap = r.chord()
+    let value = if cap.is_empty() { recorder_prompt(r) } else { cap }
+    let save = if r.can_save() { if pc { "Ctrl Enter to save." } else { "Command Return to save." } } else { "" }
+    let current = if r.existing.is_empty() { "" } else { "Current ${r.existing}." }
+    "$title. $current $value. ${recorder_hint(r, pc)} $save Esc to cancel."
+}
+
+priv fn hotkey_recorder_proof(name: str) -> Option<(str, str)> {
+    match name {
+        "hotkey" => .Some(("", ""))
+        "hotkey-hyper" => .Some(("✦←", ""))
+        "hotkey-error" => .Some(("", "Reserved shortcut. Press other keys."))
+        _ => .None
+    }
+}

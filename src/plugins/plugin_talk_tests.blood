@@ -1,0 +1,244 @@
+namespace switchblade
+
+/// The made-up service: this test itself, on 127.0.0.1. The line has a thread of its own, so both take turns here.
+@derive(Copy)
+priv struct TalkPeer { fd: i32, port: u64 }
+
+priv fn tk_peer() -> TalkPeer needs { std.os.Libc, std.sys.Clock } {
+    for i: u64 in 0..200 {
+        let port: u64 = 41_000 + (std.sys.Clock.wall().ns.to_u64() / 1000 + i * 7919) % 20_000
+        match try std.os.tcp_listen(0x7f00_0001, port.to_u16(), 4) {
+            .Ok(fd) => return TalkPeer { fd: std.os.into_raw(move fd), port },
+            .Err(_) => (),
+        }
+    }
+    assert false
+    TalkPeer { fd: -1, port: 0 }
+}
+
+priv fn tk_accept(p: TalkPeer) -> i32 needs { std.os.Libc } {
+    let l = std.os.from_raw(p.fd)
+    let got = try std.os.accept(l)
+    let _ = std.os.into_raw(move l)
+    match got { .Ok(c) => std.os.into_raw(move c), .Err(_) => -1 }
+}
+
+priv fn tk_say(raw: i32, text: str) needs { std.os.Libc } { tk_bytes(raw, std.bytes.of_str(text)) }
+
+priv fn tk_bytes(raw: i32, bytes: Vec<u8>) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let _ = (try std.os.send_all(fd, bytes.view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// What comes until `end` was said.
+priv fn tk_until(raw: i32, end: str) -> str needs { std.os.Libc } {
+    let got = ""
+    let buf: [u8; 4096] = [0u8; 4096]
+    while !got.contains(end) {
+        let fd = std.os.from_raw(raw)
+        let n = (try std.os.recv(fd, mut buf)).ok() ?? 0
+        let _ = std.os.into_raw(move fd)
+        if n == 0 { return got }
+        got.push(std.text.from_utf8_lossy(buf[0..n]))
+    }
+    got
+}
+
+priv fn tk_end(raw: i32) needs { std.os.Libc } { if raw >= 0 { std.os.close_quiet(std.os.from_raw(raw)) } }
+
+priv const TK_HOST: HostHandle = HostHandle { raw: 0 }
+
+priv fn tk_send(req: u64, screen: u64, address: str, steps: str, all_ms: u64) -> bool needs { ScriptImage } {
+    let body = std.bytes.of_str(steps)
+    talk_send(TK_HOST, req, HttpSpec { method: plugin.TALK, url: address.clone(), timeout_ms: all_ms, headers: [HttpHeader { name: "screen", value: "$screen" }] }, body.view_of())
+}
+
+priv fn tk_answer(req: u64) -> (u16, str, str) needs { ScriptImage, std.sys.Clock } {
+    for _ in 0..4000 {
+        let out: Vec<HttpEvent> = []
+        talk_drain(TK_HOST, mut out)
+        for ev in out { if ev.req_id == req { return (ev.status, std.text.from_utf8_lossy(ev.body.view_of()), ev.meta.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    (0, "", "")
+}
+
+test "a line is told and heard, stays open between two talks, and a silent one says so" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        assert tk_send(1, 7, to, "[{\"hear\":\"220 \"},{\"tell\":\"EHLO demo\"},{\"hear\":\"??? \"}]", 9000)
+        // One line, one talk at a time.
+        assert !tk_send(2, 7, to, "[{\"hear\":\"\"}]", 9000)
+        let c = tk_accept(p)
+        tk_say(c, "220 demo ready\r\n")
+        assert tk_until(c, "\n") == "EHLO demo\r\n"
+        tk_say(c, "250-first\r\n250 last\r\nmore\r\n")
+        assert tk_answer(1) == (200, "[\"220 demo ready\",\"250-first\\r\\n250 last\"]", "")
+        // The same line: nobody has to accept again, and what came early was kept.
+        assert tk_send(3, 7, to, "[{\"hear\":\"\"}]", 9000)
+        assert tk_answer(3) == (200, "[\"more\"]", "")
+        // Silence: nothing at all, then only the first of two.
+        assert tk_send(4, 7, to, "[{\"hear\":\"\"}]", 200)
+        assert tk_answer(4) == (408, "[]", "talk=silent\n")
+        tk_say(c, "one\r\n")
+        assert tk_send(5, 7, to, "[{\"hear\":\"\"},{\"hear\":\"\"}]", 300)
+        assert tk_answer(5) == (206, "[\"one\"]", "talk=silent\n")
+        // Closed with the screen: the other side sees the end, and no answer comes.
+        assert tk_send(6, 7, to, "[{\"hear\":\"\"}]", 9000)
+        assert talk_cancel(TALK_SCREEN | 7)
+        assert tk_until(c, "never").is_empty()
+        let late: Vec<HttpEvent> = []
+        talk_drain(TK_HOST, mut late)
+        assert late.is_empty()
+        tk_end(c)
+        tk_end(p.fd)
+    }
+}
+
+test "a cut line, half a message and one that is too long end the line and give nothing half" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "tcp://127.0.0.1:${p.port}"
+        let long = "x"
+        while long.len() < 70_000 { long.push(long.clone()) }
+        for (n, said, status, body, note) in [(11u64, "one\r\nhalf", 206u16, "[\"one\"]", "talk=cut\n"), (12, "", 502, "[]", "talk=cut\n"), (13, "half", 502, "[]", "talk=cut\n"), (14, long, 413, "[]", "talk=too-long\n")] {
+            assert tk_send(n, 8, to, "[{\"hear\":\"\"},{\"hear\":\"\"}]", 9000)
+            let c = tk_accept(p)
+            tk_say(c, said)
+            tk_end(c)
+            assert tk_answer(n) == (status, body.clone(), note.clone())
+        }
+        // Half a line and then silence: the next talk opens a new line instead of hearing the other half.
+        assert tk_send(15, 8, to, "[{\"hear\":\"\"}]", 200)
+        let c = tk_accept(p)
+        tk_say(c, "half")
+        assert tk_answer(15) == (502, "[]", "talk=cut\n")
+        assert tk_until(c, "never").is_empty()
+        tk_end(c)
+        tk_end(p.fd)
+        // Nobody is there.
+        assert tk_send(16, 8, to, "[{\"hear\":\"\"}]", 3000)
+        assert tk_answer(16) == (502, "[]", "talk=unreachable\n")
+    }
+}
+
+test "a WebSocket hears whole messages, answers a ping, skips what was not asked for and refuses a masked or endless one" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let p = tk_peer()
+        let to = "ws://127.0.0.1:${p.port}/live"
+        let open = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n"
+        assert tk_send(21, 9, to, "[{\"hear\":\"\\\"op\\\":2\"}]", 9000)
+        let c = tk_accept(p)
+        let asked = tk_until(c, "\r\n\r\n")
+        assert asked.starts_with("GET /live HTTP/1.1\r\n") && asked.contains("Host: 127.0.0.1:${p.port}\r\n")
+        tk_say(c, open)
+        tk_bytes(c, [0x81, 2, 'n', 'o', 0x89, 1, 'p', 0x01, 5, '{', '"', 'o', 'p', '"', 0x80, 3, ':', '2', '}'])
+        assert tk_answer(21) == (200, "[\"{\\\"op\\\":2}\"]", "")
+        tk_end(c)
+        let bads: Vec<(u64, Vec<u8>, u16)> = [(22, [0x81, 0x81, 1, 2, 3, 4, 5], 502), (23, [0x81, 127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 413), (24, [0x81, 126, 0, 9, 'h'], 502)]
+        for (n, bad, status) in bads {
+            let _ = talk_cancel(TALK_SCREEN | 9)
+            assert tk_send(n, 9, to, "[{\"hear\":\"\"}]", 9000)
+            let d = tk_accept(p)
+            let _ = tk_until(d, "\r\n\r\n")
+            tk_say(d, open)
+            tk_bytes(d, bad.clone())
+            tk_end(d)
+            assert tk_answer(n).0 == status
+        }
+        tk_end(p.fd)
+    }
+}
+
+priv fn tk_manifest(needs_: str, more: str) -> ExtParseResult {
+    parse_ext_manifest("schema = 3\nid = \"demo\"\ntitle = \"Demo\"\nversion = \"1.0.0\"\nrun = \"main.ts\"\n[needs]\n$needs_\n$more\n[[commands]]\nname = \"open\"\ntitle = \"Open\"\n", true)
+}
+
+test "only an address in its one spelling is listed; without encryption only near and by number" {
+    for good in ["ws://localhost:4455", "ws://localhost:4455/a?b=1", "tcp://192.168.1.5:9100", "tcp://[::1]:80", "tls://mail.example.test:465", "wss://10.0.0.2:8443"] {
+        let m = tk_manifest("talk = [\"$good\"]", "")
+        assert m.ok && m.manifest.wasm_grants.talks(good)
+    }
+    for bad in ["ws://printer.local:80", "tcp://8.8.8.8:53", "ws://example.test:80", "tcp://localhost", "tcp://localhost:080", "tcp://localhost:0", "tls://a@b.test:1", "tls://B.test:1",
+        "tls://b.test:1/x", "udp://localhost:1", "http://localhost:1", "tcp://127.1:80", "tcp://0x7f000001:80", "tcp://{no}:80", "ws://localhost:1/{x}"] {
+        assert !tk_manifest("talk = [\"$bad\"]", "").ok
+    }
+    let set = tk_manifest("talk = [\"tls://{server}:465\"]", "[[settings]]\nname = \"server\"\ntype = \"text\"\ntitle = \"Mail server\"\n")
+    assert set.ok
+    let words = ext_right_words(ext_rights(set.manifest))
+    assert words.any(|w: str| -> bool { w == "Can talk to the device you name in its setting “Mail server”, port 465, at any time while it is open" })
+    let near = ext_right_words(ext_rights(tk_manifest("talk = [\"ws://192.168.1.5:80\"]", "").manifest))
+    assert near.any(|w: str| -> bool { w == "Can talk to “192.168.1.5:80” on your local network without encryption, at any time while it is open" })
+    // More talk is more right: a dev reload does not carry the approval over.
+    assert !ext_talk_within(plugin.Grants {}, set.manifest.wasm_grants) && ext_talk_within(set.manifest.wasm_grants, set.manifest.wasm_grants)
+    // The setting cannot lead a plain line away from here.
+    let prefs = plugin.host.PluginKv.new()
+    assert talk_resolved("tcp://{server}:80", prefs) is .Err(e) && e.kind is .NotFound
+    for (typed, fine) in [("192.168.1.9", true), (" LOCALHOST ", true), ("example.test", false), ("8.8.8.8", false), ("192.168.1.9:22", false), ("a/b", false), ("127.0.0.1@x", false)] {
+        assert prefs.commit([plugin.StoreOp { key: "setting//server", value: .Some(std.bytes.of_str(typed)) }], .None) is .Ok
+        assert (talk_resolved("tcp://{server}:80", prefs) is .Ok) == fine
+    }
+}
+
+test "a password goes only to the talk address it names, breaks no line, and is taken out of what comes back" {
+    provide { plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let to = "tls://mail.example.test:465"
+        let spec = plugin.InputSpec { name: "pass", kind: .Password, sites: [to.clone()] }
+        let g = plugin.Grants { features: 1, rights: [.Talk], talk: [to.clone(), "tls://other.example.test:1"], secrets: true, settings: [spec] }
+        for (typed, ok) in [("hunter2\"demo", true), ("hunter2\r\nQUIT", false)] {
+            let prefs = plugin.host.PluginKv.new()
+            let secrets = plugin.host.PluginKv.new()
+            assert plugin.host.edit_setting(g, "", plugin.SettingEntry { id: "pass", value: typed.clone() }, mut prefs, mut secrets) is .Ok
+            let host = plugin.host.ScriptHost.new(g, plugin.host.PluginKv.new(), secrets)
+            let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }
+            let steps = "[{\"tell\":\"AUTH {secret:pass}\"},{\"hear\":\"\"}]"
+            let out = script_empty_outcome()
+            assert plugin.host.dispatch_script(mut host, tk_ask("tls://other.example.test:1", steps), turn, .User, 0, mut out) is .Err(e) && e.kind is .Denied
+            assert plugin.host.dispatch_script(mut host, tk_ask("tls://mail.example.test:466", steps), turn, .User, 0, mut out) is .Err(e) && e.kind is .Denied
+            assert out.effects.is_empty()
+            let reply = plugin.host.dispatch_script(mut host, tk_ask(to, steps), turn, .User, 0, mut out)
+            assert (reply is .Req) == ok
+            let .Req(id) = reply else { continue }
+            assert out.effects[0] is .HttpSend(h) && plugin.host.talk_steps(h.body, true) is .Ok(s) && s[0].text == "AUTH $typed"
+            let echo = plugin.HttpResponse { status: 200, body: std.bytes.of_str("[${jstr("you said $typed twice $typed")}]") }
+            assert host.scrub_result(id, .Ok(echo)) is .Ok(r) && std.text.from_utf8_lossy(r.body.view_of()) == "[\"you said [hidden] twice [hidden]\"]"
+        }
+    }
+}
+
+priv fn tk_ask(url: str, body: str) -> plugin.HostCall { .HttpSend(plugin.HttpRequest { method: plugin.TALK, url: url.clone(), body: std.bytes.of_str(body) }) }
+
+test "the question shows the whole fingerprint, also for the longest name" {
+    provide { std.sys.Host, AppTest, ui.WindowHost, switchblade_host.DesktopHost } { provide { Panel.Live, TextMeasure.Live } {
+        // Offscreen: real letter widths come from an open panel.
+        let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+        defer { host_close(panel) }
+        assert view_text_w("demo", TYPE_LABEL, 0) > 1.0
+        let long = "a"
+        while long.len() < 200 { long.push(".demo-device-with-a-long-name") }
+        let shown = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for place in ["192.168.1.5", long] {
+            let site = "$place:465"
+            let pc = talk_question(TalkAsk { place: site.clone(), shown: shown.clone() })
+            let all = std.text.join(empty_message_lines("${pc.prompt} ${confirm_instruction(.MacOS)}", EMPTY_MSG_W), " ")
+            assert std.text.replace(all, " ", "").contains(shown) && all.contains(site[(site.len() - 14)..site.len()])
+        }
+    } }
+}
+
+test "a password may be named for an encrypted talk or this computer only, and nothing but an open extension talks" {
+    for (address, fine) in [("tls://mail.example.test:465", true), ("ws://localhost:4455", true), ("ws://192.168.1.5:80", false)] {
+        let spec = "[[settings]]\nname = \"pass\"\ntype = \"password\"\ntitle = \"Password\"\nsites = [\"$address\"]\n"
+        assert tk_manifest("secrets = true\ntalk = [\"$address\"]", spec).ok == fine
+        assert !tk_manifest("secrets = true\ntalk = [\"tcp://localhost:1\"]", spec).ok
+    }
+    // The road of search rows, widgets and background runs.
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        let map: Vec<(u64, u64)> = []
+        let h = plugin.host.OutboundHttp { req_id: plugin.ReqId { raw: 1 }, method: plugin.TALK, url: "tcp://localhost:1", headers: [], body: [], stream: false, timeout_ms: 1000 }
+        assert plugin_send_http(TK_HOST, mut st.live.http, 1, mut map, h, [], "demo") is .Some(.HttpDone { result: .Err(e), .. }) && e.kind is .Denied && map.is_empty()
+    }
+}

@@ -1,0 +1,102 @@
+namespace switchblade
+
+priv fn acl_send(port: u64, request: str) -> std.os.Fd needs { std.os.Libc } {
+    let fd = std.os.tcp_connect(0x7f00_0001, port.to_u16(), .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch {
+        std.os.Errno { .. } => { assert false; return std.os.from_raw(-1) },
+    }
+    let _ = (try std.os.send_all(fd, std.bytes.of_str(request).view_of())).is_ok()
+    fd
+}
+
+priv fn acl_read_all(move fd: std.os.Fd) -> str needs { std.os.Libc } {
+    let out = ""
+    let buf: [u8; 1024] = [0u8; 1024]
+    for _ in 0..50 {
+        match try std.os.recv(fd, mut buf) {
+            .Ok(n) => { if n == 0 { break }; out.push(std.text.from_utf8_lossy(buf[0..n])) },
+            .Err(_) => break,
+        }
+    }
+    std.os.close_quiet(move fd)
+    out
+}
+
+/// Polls until something other than "nothing yet" happens. On loopback the
+/// request is in the kernel once send_all returns, so few polls are needed.
+priv fn acl_poll(mut l: AccountListener, mut step: AccountStep, now: u64) -> AccountAnswer needs { std.os.Libc } {
+    for _ in 0..100_000 {
+        let a = account_listen_poll(mut l, mut step, now)
+        if !(a is .Ignored { why } && why.is_empty()) { return a }
+    }
+    .Ignored { why: "" }
+}
+
+test "the listener takes one good answer on 127.0.0.1, shows a plain page and then is closed" {
+    provide { std.os.Libc } {
+        let l = account_listen_open(0, 1234) ?? { assert false; return }
+        assert l.port >= ACCOUNT_PORT_FIRST && account_listen_back(l, "/back").starts_with("http://127.0.0.1:")
+        let step = account_wait("good-state", "/back", 1000)
+        let other = acl_send(l.port, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        assert acl_poll(mut l, mut step, 2000) is .Ignored
+        assert acl_read_all(move other).starts_with("HTTP/1.1 404")
+        let wrong = acl_send(l.port, "GET /back?code=c0&state=bad-state HTTP/1.1\r\n\r\n")
+        assert acl_poll(mut l, mut step, 2000) is .Ignored
+        assert acl_read_all(move wrong).starts_with("HTTP/1.1 404")
+        assert account_listen_is_open(l) && step is .Waiting
+        let good = acl_send(l.port, "GET /back?code=c%2B1&state=good-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        let a = acl_poll(mut l, mut step, 2000)
+        assert a is .Code { code } && code == "c+1"
+        let page = acl_read_all(move good)
+        assert page.starts_with("HTTP/1.1 200") && page.ends_with("\r\n\r\nYou can close this tab") && !page.contains("c+1") && !page.contains("<")
+        assert !account_listen_is_open(l) && step is .Answered
+        // A second answer finds nobody listening.
+        let refused = match try std.os.tcp_connect(0x7f00_0001, l.port.to_u16(), .Some(std.os.Timespec { sec: 1, nsec: 0 })) {
+            .Ok(fd) => { std.os.close_quiet(move fd); false },
+            .Err(_) => true,
+        }
+        assert refused
+        assert account_listen_poll(mut l, mut step, 2001) is .Ignored
+        account_listen_close(mut l)
+    }
+}
+
+test "the listener ends after 5 minutes when the browser was closed, and a refusal ends it too" {
+    provide { std.os.Libc } {
+        let l = account_listen_open(0, 99) ?? { assert false; return }
+        let step = account_wait("s", "/back", 0)
+        assert account_listen_poll(mut l, mut step, 1) is .Ignored { why } && why.is_empty()
+        assert account_listen_poll(mut l, mut step, ACCOUNT_WAIT_MS) is .Ended
+        assert !account_listen_is_open(l) && step is .TimedOut
+        let l2 = account_listen_open(0, 99) ?? { assert false; return }
+        let step2 = account_wait("s", "/back", 0)
+        let c = acl_send(l2.port, "GET /back?error=access_denied&state=s HTTP/1.1\r\n\r\n")
+        assert acl_poll(mut l2, mut step2, 5) is .Ended
+        assert acl_read_all(move c).contains("You can close this tab")
+        assert !account_listen_is_open(l2) && step2 is .Refused
+    }
+}
+
+test "a busy port is not taken twice and a request line is read exactly" {
+    provide { std.os.Libc } {
+        let a = account_listen_open(0, 7) ?? { assert false; return }
+        assert account_listen_open(a.port, 0) is .None
+        account_listen_close(mut a)
+        assert account_parse_request("POST /back HTTP/1.1\r\n\r\n") is .None
+        let h = account_parse_request("GET /back?state=a%20b&code=x+y&error= HTTP/1.1\r\n") ?? { assert false; return }
+        assert h.path == "/back" && h.state == "a b" && h.code == "x y" && h.error.is_empty()
+    }
+}
+
+test "while a sign-in listens the loop wakes every 250 ms, also hidden" {
+    provide { std.sys.Host, Arena, AppTest, std.os.Libc } {
+        let st = test_launcher(ViewMode.Root, true)
+        st.visible = false
+        let idle = app_wait_ms_for(st, WaitActivity {}, 1797553260, 500_000_000)
+        assert idle > ACCOUNT_LISTEN_WAKE_MS
+        let l = account_listen_open(0, 11) ?? { assert false; return }
+        st.live.http.accounts.push(AccountSession { slug: "demo", command: "open", name: "login",
+            spec: AccountSpec { sign_in: "", tokens: "", scopes: "", client: "", port: 0, sites: [] }, listener: .Some(l.clone()) })
+        assert app_wait_ms_for(st, WaitActivity {}, 1797553260, 500_000_000) <= ACCOUNT_LISTEN_WAKE_MS
+        account_listen_close(mut l)
+    }
+}

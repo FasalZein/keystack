@@ -1,0 +1,398 @@
+/// Orders of events that once broke a promise of the model check account-sign-in-verify: each test replays the shortest
+/// path of its break-* config on the real engine, with two copies on one made-up home and a made-up service.
+namespace switchblade
+
+priv const KSF_OVER: str = "{\"error\":\"invalid_grant\"}"
+
+/// Sign Out pressed: the question is open and names the account.
+priv fn ksf_ask(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    if !ksa_tab(mut k, "Sign Out") { return false }
+    kt_key(mut k, .Enter, ui.slab.Mods {})
+    ksa_turn(mut k, mut st, mut vs, host)
+    k.app.overlay is .Ask { ask } && ask.title.contains("mira.demo")
+}
+
+/// The question is answered after it could be read.
+priv fn ksf_press(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    k.app.pages.settings.ext.account_asked -= DELIVERY_SETTLE_NS
+    kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+    ksa_turn(mut k, mut st, mut vs, host)
+}
+
+/// A renewal is out, the other copy signs someone else in, and Sign Out here finds the newer tokens. Gives that
+/// renewal, 0 when a step went wrong.
+priv fn ksf_late(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, mut other: LauncherState, host: HostHandle) -> u64 needs { AppServices, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Random } {
+    let r = ksc_401(mut st, host, 1)
+    if r == 0 || !ksf_ask(mut k, mut st, mut vs, host) || !ksc_other_person(mut other, host, true) { return 0 }
+    ksf_press(mut k, mut st, mut vs, host)
+    if st.overlay.toast == ACCOUNT_CHANGED && ksc_refresh(st) == "other-refresh-9" { r } else { 0 }
+}
+
+test "two-renew: one copy renews at a time, and the other uses what it got" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-a")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let r = ksc_401(mut st, host, 1)
+            let q = ksc_401(mut other, host, 1)
+            assert r != 0 && q == 0 && other.live.http.accounts[0].tokens.signed_in && !other.live.http.accounts[0].tokens.renewing
+            // Also while the new tokens wait for the disk.
+            let dir = host_data_dir(st.home)
+            let now = account_now_ms()
+            assert shell_exec_ok("/bin/chmod", ["0500", dir.clone()])
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), now)
+            assert shell_exec_ok("/bin/chmod", ["0700", dir.clone()])
+            other.live.http.accounts[0].retry_at = 0
+            assert st.live.http.accounts[0].held is .Some && ksc_401(mut other, host, 2) == 0
+            app_accounts_step(mut st, host, now + 2000)
+            assert ksc_refresh(st) == "demo-refresh-2" && st.live.http.account_locks.is_empty()
+            other.live.http.accounts[0].retry_at = 0
+            assert ksc_401(mut other, host, 3) == 0 && other.live.http.accounts[0].uses.refresh == account_mark("demo-refresh-2")
+            // The lock is free again: the other copy renews the next time.
+            assert ksc_401(mut other, host, 4) != 0
+        }
+    }
+}
+
+test "two-renew-401: a 401 on a token the other copy is just renewing deletes nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-b")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let r = ksc_401(mut st, host, 1)
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            let q = ksc_401(mut other, host, 1)
+            assert r != 0 && q != 0 && other.live.http.accounts[0].uses.refresh == account_mark("demo-refresh-2")
+            // The service replaced token 2; its answer is on the way to the second copy.
+            assert ksc_401(mut st, host, 2) == 0 && st.live.http.accounts[0].tokens.signed_in && ksc_refresh(st) == "demo-refresh-2"
+            app_account_on_http(mut other, q, ksc_renewed(q, 3), account_now_ms())
+            assert ksc_refresh(st) == "demo-refresh-3"
+            st.live.http.accounts[0].retry_at = 0
+            assert ksc_401(mut st, host, 3) == 0 && st.live.http.accounts[0].uses.refresh == account_mark("demo-refresh-3")
+        }
+    }
+}
+
+test "late-answer: a renewal still out when Sign Out met a newer sign-in writes nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-c")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let r = ksf_late(mut k, mut st, mut vs, mut other, host)
+            assert r != 0
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            assert ksc_refresh(st) == "other-refresh-9" && ksc_who(st) == "other.demo" && st.live.http.accounts[0].uses.refresh == account_mark("other-refresh-9")
+        }
+    }
+}
+
+test "late-refusal: the refusal of that renewal deletes nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-d")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let r = ksf_late(mut k, mut st, mut vs, mut other, host)
+            assert r != 0
+            app_account_on_http(mut st, r, asn_reply(r, 400, KSF_OVER), account_now_ms())
+            assert ksc_refresh(st) == "other-refresh-9" && st.live.http.accounts[0].tokens.signed_in
+        }
+    }
+}
+
+test "old-401: the first answer of a run, a 401 to the token before, leaves the sign-in of today" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-e")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            // The second copy's first request leaves with the token of mira.demo.
+            asn_send(mut other, 5, "https://api.example.test/me")
+            assert ksc_other_person(mut st, host, false)
+            asn_answer(mut other, host, 5, 401)
+            assert ksc_who(st) == "other.demo" && !ksa_empty(st)
+        }
+    }
+}
+
+test "old-401-one: in one copy, a 401 to the token before a cancelled Sign In leaves the new token" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-f")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            asn_send(mut st, 7, "https://api.example.test/me")
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            account_cancel(mut st, host, "demo", "login")
+            assert ksc_other_person(mut st, host, false)
+            asn_answer(mut st, host, 7, 401)
+            assert ksc_who(other) == "other.demo" && !ksa_empty(st)
+        }
+    }
+}
+
+test "question: it names mira.demo, the window comes to the front, and the press leaves other.demo signed in" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-g")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert ksf_ask(mut k, mut st, mut vs, host)
+            assert ksc_other_person(mut other, host, true)
+            // The step of the window at EV_FOCUS.
+            assert ks_account_reread(mut k.app, st)
+            assert k.app.overlay is .Ask { ask } && ask.title.contains("mira.demo")
+            ksf_press(mut k, mut st, mut vs, host)
+            assert ksc_refresh(st) == "other-refresh-9" && st.overlay.toast == ACCOUNT_CHANGED
+            // A renewal while the question is open changes nothing about whom it names.
+            k.win.invalidate()
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ksa_tab(mut k, "Sign Out")
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert k.app.overlay is .Ask { ask } && ask.title.contains("other.demo")
+            other.live.http.accounts[0].retry_at = 0
+            let q = ksc_401(mut other, host, 21)
+            assert q != 0
+            app_account_on_http(mut other, q, ksc_renewed(q, 10), account_now_ms())
+            // The page reads the new tokens; no word on the row changes.
+            assert !ks_account_reread(mut k.app, st) && ksc_refresh(st) == "demo-refresh-10"
+            ksf_press(mut k, mut st, mut vs, host)
+            assert ksa_empty(st)
+        }
+    }
+}
+
+test "unused: a renewed token that no request used before its end is renewed again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-h")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let r = ksc_401(mut st, host, 1)
+            assert r != 0
+            // The service names no end, so nothing renews before it.
+            app_account_on_http(mut st, r, asn_reply(r, 200, "{\"access_token\":\"demo-access-2\",\"refresh_token\":\"demo-refresh-2\"}"), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms() + 48 * 3_600_000)
+            assert ksc_refresh(st) == "demo-refresh-2" && st.live.http.accounts[0].req == 0
+            // Two days later the first request with token 2: it is past its end.
+            st.live.http.accounts[0].tokens.fresh_at -= 48 * 3_600_000
+            let next = ksc_401(mut st, host, 2)
+            assert next != 0 && ksc_refresh(st) == "demo-refresh-2"
+        }
+    }
+}
+
+test "stuck: after Sign In and Cancel while a renewal is out, the session still follows the file" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-i")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert ksc_401(mut st, host, 1) != 0
+            assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert ks_account_reread(mut k.app, st)
+            k.win.invalidate()
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Not signed in. Opens")
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            account_cancel(mut st, host, "demo", "login")
+            assert ksc_other_person(mut other, host, true)
+            let first = ksc_401(mut st, host, 2)
+            let s = st.live.http.accounts[0].clone()
+            assert first == 0 && s.uses.refresh == account_mark("other-refresh-9") && s.tokens.signed_in && !s.tokens.renewing
+        }
+    }
+}
+
+test "held-out: a sign-in that waits for the disk stays when the other copy signs the older one out" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-j")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            let a = ksa_browser(mut st, host)
+            assert ksc_other_person(mut other, host, true)
+            let dir = host_data_dir(st.home)
+            let now = account_now_ms()
+            assert shell_exec_ok("/bin/chmod", ["0500", dir.clone()])
+            app_account_on_http(mut st, a, asn_reply(a, 200, KSA_TOKENS), now)
+            assert shell_exec_ok("/bin/chmod", ["0700", dir.clone()])
+            assert st.live.http.accounts[0].held is .Some && st.live.http.accounts[0].over is .Some && ksc_refresh(st) == "other-refresh-9"
+            assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            app_accounts_step(mut st, host, now + 2000)
+            assert ksc_refresh(st) == "demo-refresh-1" && st.live.http.accounts[0].tokens.signed_in && st.live.http.accounts[0].held is .None
+        }
+    }
+}
+
+test "held-over: a sign-in kept because the file was unreadable gives way to a later one" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-k")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            let a = ksa_browser(mut st, host)
+            let path = plugin_secrets_path(st.home, "demo")
+            let now = account_now_ms()
+            assert shell_exec_ok("/bin/chmod", ["0000", path.clone()])
+            app_account_on_http(mut st, a, asn_reply(a, 200, KSA_TOKENS), now)
+            assert shell_exec_ok("/bin/chmod", ["0600", path.clone()])
+            assert st.live.http.accounts[0].held is .Some && st.live.http.accounts[0].over is .None
+            assert ksc_other_person(mut other, host, true)
+            app_accounts_step(mut st, host, now + 2000)
+            assert ksc_refresh(st) == "other-refresh-9" && ksc_who(st) == "other.demo"
+        }
+    }
+}
+
+test "stop: switching the extension off while a renewal is out still saves its answer" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-l")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let r = ksc_401(mut st, host, 1)
+            assert r != 0
+            // The service has replaced token 1. The answer comes after the switch.
+            account_drop_slug(mut st, host, "demo")
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            assert st.live.http.accounts.is_empty() && st.live.http.account_locks.is_empty() && ksc_refresh(st) == "demo-refresh-2" && ksc_who(st) == "mira.demo"
+            // On again: the next 401 renews with token 2. Off once more, and the other copy signs out: nothing comes back.
+            let q = ksc_401(mut st, host, 2)
+            assert q != 0
+            account_drop_slug(mut st, host, "demo")
+            let other = ksc_copy(st)
+            assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            app_account_on_http(mut st, q, ksc_renewed(q, 3), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            assert ksa_empty(st) && st.live.http.accounts.is_empty()
+        }
+    }
+}
+
+test "held-live: an extension that saves a password of its own while tokens wait for the disk brings no account back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-find-m")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let path = plugin_secrets_path(st.home, "demo")
+            let r = ksc_401(mut st, host, 1)
+            // What plugin_sync_live_kv gives a running extension when the save of token 2 was refused.
+            let s = st.live.http.accounts[0].clone()
+            let live = account_tokens_kv(account_place(st, s, .Some(s.uses)), s.spec.sites, AccountGot { access: "demo-access-2", refresh: "demo-refresh-2", life_ms: 0 }, false, 1)
+            assert live.get(account_refresh_key("open", "login")) is .Some(raw) && std.text.from_utf8_lossy(raw.view_of()) == "demo-refresh-2"
+            // Two passwords of its own leave them waiting: only the extension's two keys reach the file.
+            assert r != 0 && kso_guest(mut st, live, 2) && ksc_refresh(st) == "demo-refresh-1" && kso_file(st).1 == 2
+            assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT && ksa_empty(st)
+            // They stand on the file as it was, not on the one after the Sign Out.
+            assert live.rev() < plugin_load_kv(path).rev()
+            assert kso_guest(mut st, live, 4) && ksa_empty(st) && kso_file(st).1 == 4
+        }
+    }
+}

@@ -1,0 +1,127 @@
+namespace switchblade
+
+priv fn icons_manifest(body: str) -> str { "schema = 2\nabi = 1\nfeatures = 2\nslug = \"my-icons\"\ntitle = \"My icons\"\n\n[icons]\n$body\n" }
+
+test "a drawing is checked when it is read, and one bad drawing refuses the whole package" {
+    let good = parse_ext_manifest(icons_manifest("folder = \"line M3 7 H21 V19 H3 Z\""), true)
+    assert good.ok && good.manifest.texts.drawings.len() == 1 && good.manifest.texts.drawings[0].pieces.len() == 4
+    let bad: Vec<str> = ["folder = \"\"", "folder = \"line\"", "folder = \"M3 3 L20 20\"", "folder = \"line L3 3\"", "folder = \"line M3 3 L30 3\"", "folder = \"line M3 3 L-2 3\"",
+        "folder = \"line M3 3 L20\"", "folder = \"line M10 10 L12 12\"", "folder = \"line M0 3 H24\"", "folder = \"fill M0 0 H24 V24 H0 Z\"", "folder = \"fill M3 3 L21 3 Z\"",
+        "folder = \"line M3 3 A4 4\"", "folder = \"line O2 12 9\"", "folder = \"line M3 3 L1e1 3\"", "folder = 4",
+        "shield = \"line M3 7 H21 V19 H3 Z\"", "warning = \"line M3 7 H21 V19 H3 Z\"", "neutral = \"line M3 7 H21 V19 H3 Z\"", "nothing = \"line M3 7 H21 V19 H3 Z\""]
+    for line in bad {
+        let p = parse_ext_manifest(icons_manifest("file = \"line M3 7 H21 V19 H3 Z\"\n$line"), true)
+        assert !p.ok && !p.diagnostics.is_empty()
+    }
+    assert !parse_ext_manifest(icons_manifest(""), true).ok
+    let long = "line M3 3"
+    for _ in 0..520 { long.push(" L21 21 L3 3") }
+    assert icon_read(long) is .Err
+}
+
+test "every piece of a drawing lands inside its tile, in the ink of the built-in icons" {
+    provide { std.sys.Host } {
+        let p = parse_ext_manifest(design_sample("line-icons"), true)
+        assert p.ok && p.manifest.texts.drawings.len() == 17
+        for size in 0..EMBER_SIDES.len() {
+            let side = EMBER_SIDES[size]
+            for icon in p.manifest.texts.drawings {
+                let mask: Vec<u8> = []
+                icon_mask(mut mask, icon, size)
+                assert mask.len() == side * side * 4
+                let inked: u64 = 0
+                for i in 0..(side * side) {
+                    assert mask[i * 4] == 0 && mask[i * 4 + 2] == 0 && mask[i * 4 + 3] == 0
+                    let (x, y) = (i % side, i / side)
+                    if x < side / 12 || y < side / 12 || x >= side - side / 12 || y >= side - side / 12 { assert mask[i * 4 + 1] == 0 }
+                    if mask[i * 4 + 1] > 200 { inked += 1 }
+                }
+                assert inked > side * side / 40
+            }
+        }
+    }
+}
+
+priv fn icons_uv(vs: LauncherViewState) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for im in vs.buffers.images { out.push(std.simd.f32x4.to_array(im.uv)) }
+    out
+}
+
+test "a drawing replaces its icon in every tint, never on a question, and without it the built-in one is back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = sw_demo_state()
+        let vs = LauncherViewState.new()
+        let plain = ember_manifest(st.catalog.exts)
+        let p = parse_ext_manifest(design_sample("line-icons"), true)
+        st.catalog.exts.icons = p.manifest.texts.drawings.clone()
+        let m = ember_manifest(st.catalog.exts)
+        for name in ["ember.app", "ember.folder", "ember.launcher"] {
+            let shape = ember_index(name) ?? 0
+            for tint in [ExtTint.Accent, .Blue] {
+                let at = ember_shown(m, shape, tint, false)
+                if tint is .Accent || name == "ember.app" {
+                    assert at >= EMBER_NAMES.len() && m.drawn[m.extra[at - EMBER_NAMES.len()].shape - EMBER_NAMES.len()].shape == shape
+                }
+                assert ember_shown(m, shape, tint, true) == ember_slot(m, shape, tint)
+                assert ember_shown(plain, shape, tint, false) == ember_slot(plain, shape, tint)
+            }
+        }
+        for name in ["ember.shield", "ember.warning", "ember.disk"] { let shape = ember_index(name) ?? 0; assert ember_shown(m, shape, .Accent, false) == shape }
+        vs.ember_ready = true
+        vs.ember_manifest = move m
+        sw_enter_mode(mut st, mut vs, HostHandle { raw: 0 }, .Snippets)
+        let _ = design_frame(mut vs, st)
+        let drawn = icons_uv(vs)
+        assert !vs.icons_own && !drawn.is_empty()
+        st.overlay.confirm_slug = .Some("demo")
+        let _ = design_frame(mut vs, st)
+        assert vs.icons_own && icons_uv(vs) != drawn
+        st.overlay.confirm_slug = .None
+        let _ = design_frame(mut vs, st)
+        assert !vs.icons_own && icons_uv(vs) == drawn
+        // The launcher's own page of rights, and the page it is reached from.
+        sw_enter_mode(mut st, mut vs, HostHandle { raw: 0 }, .Settings)
+        assert !icons_own(st)
+        st.panel.settings.page = SettingsPage.Group { group: .Permissions, sel: 0, scroll: 0.0, platform: st.platform, parts: st.overrides.parts }
+        assert icons_own(st)
+    }
+}
+
+test "icons change only by a pick, Cmd Z takes the pick back, and a package that breaks or loses its approval is out at once" {
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live, Extensions.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_icons")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let vs = LauncherViewState.new()
+        let st = choice_state(tmp, ["line-icons"])
+        let host = HostHandle { raw: 0 }
+        design_watch(mut st)
+        assert st.catalog.exts.icons.is_empty() && choice_now(st, "app.icons") == "built-in"
+        let k = kt_open(st)
+        ks_sync(mut k.app, st)
+        k.send(ks_ext_msg(.Pick { key: "part:app.icons", choice: "line-icons" }))
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        assert choice_now(st, "app.icons") == "line-icons" && st.catalog.exts.icons.len() == 17
+        let revision = st.catalog.exts.icon_revision
+        design_watch(mut st)
+        assert st.catalog.exts.icon_revision == revision
+        choice_undo(mut k, mut st, mut vs, false, 2)
+        assert choice_now(st, "app.icons") == "built-in" && st.catalog.exts.icons.is_empty() && st.catalog.exts.icon_revision == revision + 1
+        choice_undo(mut k, mut st, mut vs, true, 3)
+        assert st.catalog.exts.icons.len() == 17
+        part_pick(mut st, mut vs, host, "part:app.icons", "off", "", 4)
+        assert choice_now(st, "app.icons") == "line-icons"
+        // Changed on disk: its approval no longer fits, so nothing of it is drawn.
+        let path = st.catalog.exts.packs[0].manifest_path.clone()
+        let raw = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write(path, std.bytes.of_str(std.text.replace(raw, "line M8 6", "line Z8 6")))?
+        design_watch(mut st)
+        assert st.catalog.exts.icons.is_empty()
+        std.sys.Fs.write(path, std.bytes.of_str(raw))?
+        design_watch(mut st)
+        assert st.catalog.exts.icons.len() == 17
+        assert ext_approval_revoke(st.home, "line-icons")
+        design_watch(mut st)
+        assert st.catalog.exts.icons.is_empty()
+    } }
+}

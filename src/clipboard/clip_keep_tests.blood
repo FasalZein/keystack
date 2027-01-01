@@ -1,0 +1,112 @@
+/// Keep after quitting (Everything, Pinned Copies, Nothing), also with two running copies on one home.
+namespace switchblade
+
+priv fn keep_test_set(home: str, keep: ClipKeep) needs { Store, std.sys.Fs } {
+    let ov = load_override_store(home)
+    ov.clip_keep = keep
+    assert try_save_override_store(home, mut ov)
+}
+
+priv fn keep_test_texts(h: ClipboardHistory) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in h.items { out.push(e.text.clone()) }
+    out
+}
+
+test "older setting files read as Everything and the keep row round-trips" {
+    assert OverrideStore.decode_tsv("R\t2\n").clip_keep == ClipKeep.Everything
+    assert ClipKeep.from_slug("unknown") == ClipKeep.Everything
+    for k in [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing] {
+        let o = OverrideStore.new()
+        o.clip_keep = k
+        assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(o)).clip_keep == k
+    }
+}
+
+test "pinned copies writes only pinned rows and a second copy that missed the switch loses none" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-keep-pin")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let a = test_launcher(ViewMode.Clipboard, false)
+            a.home = home.clone()
+            a.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut a.clipboard, true)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic loose", 1000)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic pinned", 1100)
+            assert ClipboardHistory.toggle_pin(mut a.clipboard, a.clipboard.items[0].id)
+            assert app_save_clipboard(mut a)
+            let b = test_launcher(ViewMode.Clipboard, false)
+            b.home = home.clone()
+            let (hb, _) = load_clipboard_history_with_key(home, false)
+            b.clipboard = hb
+            ClipboardHistory.set_recording(mut b.clipboard, true)
+            assert b.clipboard.items.len() == 2
+            // A switches to Pinned Copies; B still holds Everything in memory.
+            keep_test_set(home, .Pinned)
+            a.overrides.clip_keep = .Pinned
+            assert app_save_clipboard(mut a)
+            let (h1, _) = load_clipboard_history_with_key(home, false)
+            assert keep_test_texts(h1) == ["synthetic pinned"]
+            assert a.clipboard.items.len() == 2
+            assert ClipboardHistory.record(mut b.clipboard, "synthetic from b", 2000)
+            assert app_save_clipboard(mut b)
+            // B keeps its rows in memory but follows the shared setting on disk.
+            assert b.overrides.clip_keep == ClipKeep.Pinned
+            let tb = keep_test_texts(b.clipboard)
+            assert tb.len() == 3 && tb.contains("synthetic loose") && tb.contains("synthetic from b")
+            let (h2, _) = load_clipboard_history_with_key(home, false)
+            assert keep_test_texts(h2) == ["synthetic pinned"]
+            // Back to Everything: the rows still in memory are written again.
+            keep_test_set(home, .Everything)
+            assert app_save_clipboard(mut b)
+            let (h3, _) = load_clipboard_history_with_key(home, false)
+            assert h3.items.len() == 3
+        }
+    }
+}
+
+test "nothing keeps unpinned rows off disk, joins the other copy's rows and deletes the file at quit" {
+    provide { std.sys.Host, AppTest } {
+        for other_wrote in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("sb-keep-none")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let tsv = host_data_path(home, "clipboard.tsv")
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let a = test_launcher(ViewMode.Clipboard, false)
+                a.home = home.clone()
+                a.clipboard = ClipboardHistory.new()
+                ClipboardHistory.set_recording(mut a.clipboard, true)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic saved", 1000)
+                assert app_save_clipboard(mut a)
+                let b = test_launcher(ViewMode.Clipboard, false)
+                b.home = home.clone()
+                let (hb, _) = load_clipboard_history_with_key(home, false)
+                b.clipboard = hb
+                ClipboardHistory.set_recording(mut b.clipboard, true)
+                if other_wrote {
+                    assert ClipboardHistory.record(mut b.clipboard, "synthetic from b", 1500)
+                    assert app_save_clipboard(mut b)
+                }
+                keep_test_set(home, .Nothing)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic memory only", 2000)
+                assert app_save_clipboard(mut a)
+                let (h1, _) = load_clipboard_history_with_key(home, false)
+                assert !keep_test_texts(h1).contains("synthetic memory only")
+                assert a.clipboard.items.len() == if other_wrote { 3 } else { 2 }
+                assert clip_keep_quit(mut a)
+                assert !(Store.read_private_bytes(tsv) is BytesRead.Data { .. })
+                // B under Nothing brings back no row, and its own quit leaves no file.
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic later from b", 3000)
+                assert app_save_clipboard(mut b)
+                let (h2, _) = load_clipboard_history_with_key(home, false)
+                assert h2.items.len() == 0
+                assert clip_keep_quit(mut b)
+                assert !(Store.read_private_bytes(tsv) is BytesRead.Data { .. })
+                assert keep_test_texts(b.clipboard).contains("synthetic later from b")
+            }
+        }
+    }
+}

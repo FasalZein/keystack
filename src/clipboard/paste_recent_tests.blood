@@ -1,0 +1,125 @@
+namespace switchblade
+
+test "Paste Recent Copies is bindable only on hosts with dispatch receipts" {
+    for platform in [Platform.MacOS, Platform.Linux, Platform.Windows] {
+        let cmds = builtin_commands_for(platform)
+        let found = cmds.any(|c: SystemCmd| -> bool { c.slug == "cmd:paste_recent" })
+        assert found
+    }
+}
+
+test "Paste Recent Copies needs a local gesture, not a URL or control request" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.catalog.cmds = builtin_commands_for(.MacOS)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for command in ["cmd:paste_recent", "Paste Recent Copies"] {
+            let reply = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: command.clone(), reveal: false }), 100)
+            assert !ctl_response_is_ok(reply)
+        }
+        assert deep_link_action_policy(.PasteRecent) is .Deny
+    }
+}
+
+test "Global paste walks safe history without opening the panel or changing the deck" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(.Root, true)
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            st.visible = false
+            st.platform = .MacOS
+            st.catalog.cmds = builtin_commands_for(st.platform)
+            st.overrides.ignore_secrets = false
+            st.overrides.ignored_patterns = ["exclude"]
+            OverrideStore.set_hotkey(mut st.overrides, "cmd:paste_recent", 2, MOD_CMD | MOD_SHIFT, "⌘⇧D")
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            let at = now_epoch_s()
+            let secret = cs_tok("-----", "BEGIN ", "PRIVATE KEY-----")
+            for item in ["first", "exclude", secret, "second", "third"] {
+                assert ClipboardHistory.record(mut st.clipboard, item, at)
+            }
+            let pinned = st.clipboard.items[4].id
+            assert ClipboardHistory.toggle_pin(mut st.clipboard, pinned)
+            assert clip_stack_push(mut st.clipboard, pinned) == 1
+            let original = ClipboardHistory.encode_tsv(st.clipboard)
+            for i: u64 in 0..5 {
+                let now = 1000 + i
+                app_run_custom_hotkey(mut st, mut vs, host, 0, now)
+                assert !st.visible && st.mode is .Root
+                let positions: Vec<u64> = [1, 2, 5, 5, 5]
+                assert st.clipboard.recent.cursor == positions[i]
+                assert st.clipboard.paste_stack == [pinned]
+                assert ClipboardHistory.encode_tsv(st.clipboard) == original
+            }
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 60_000_001_003)
+            assert st.clipboard.recent.cursor == 5
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 120_000_001_003)
+            assert st.clipboard.recent.cursor == 1
+            assert ClipboardHistory.record(mut st.clipboard, "third", at)
+            assert st.clipboard.recent.cursor == 0
+            st.overrides.clip_enabled = false
+            app_run_custom_hotkey(mut st, mut vs, host, 0, 120_000_001_004)
+            assert st.clipboard.recent.cursor == 0
+        }
+    }
+}
+
+test "Only a matching positive receipt advances recent paste, not a late receipt after a copy" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(.Root, true)
+            let host = HostHandle { raw: 0 }
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record(mut st.clipboard, "one", 10)
+            let id = st.clipboard.items[0].id
+            assert clip_stack_push(mut st.clipboard, id) == 1
+            for i: u64 in 0..5 {
+                assert recent_candidate(mut st.clipboard, st.overrides, i, 10) is .Some(0)
+                st.rt.pending_paste = PendingPaste { ticket: 42, recent: .Some(id), started_ns: i }
+                if i == 3 { assert ClipboardHistory.record(mut st.clipboard, "two", 10) }
+                let receipt: i32 = if i == 0 { -42 } else if i == 1 { 43 } else { 42 }
+                if i == 4 { st.rt.pending_paste.recent = .Some(st.clipboard.items[0].id) }
+                app_paste_dispatched(mut st, host, receipt, i == 2, i + 1)
+                assert st.clipboard.recent.cursor == if i == 4 { 1 } else { 0 }
+                assert st.clipboard.paste_stack == [id]
+            }
+        }
+    }
+}
+
+test "a receipt after the deadline still counts, so the same clip is not pasted twice" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(.Root, true)
+            let host = HostHandle { raw: 0 }
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            for item in ["older", "newer"] { assert ClipboardHistory.record(mut st.clipboard, item, 10) }
+            let cases: Vec<(i32, bool, u64)> = [(-42, false, 0), (43, false, 0), (42, true, 0), (42, false, 1), (42, false, 1)]
+            for (receipt, partial, cursor) in cases {
+                assert recent_candidate(mut st.clipboard, st.overrides, 1, 10) is .Some
+                st.rt.pending_paste = PendingPaste { ticket: 42, recent: .Some(st.clipboard.items[0].id), started_ns: 1 }
+                app_paste_dispatched(mut st, host, receipt, partial, 4_000_000_000)
+                assert st.clipboard.recent.cursor == cursor && st.rt.pending_paste.ticket == 0
+            }
+        }
+    }
+}
+
+test "Paste Recent stages an encrypted picture first and says so when it cannot" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(.Root, false)
+            let host = HostHandle { raw: 0 }
+            st.visible = false
+            st.platform = .Linux
+            st.overrides.clip_encrypt = true
+            ClipboardHistory.set_recording(mut st.clipboard, true)
+            assert ClipboardHistory.record_image(mut st.clipboard, "/nonexistent/clip-images/clip-1.png", 8, 8, now_epoch_s())
+            app_paste_recent(mut st, host, 1000)
+            assert st.overlay.toast == "Couldn’t open this picture · Try again"
+            assert st.rt.pending_paste.ticket == 0
+        }
+    }
+}

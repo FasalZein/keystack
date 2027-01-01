@@ -1,0 +1,362 @@
+/// Real worker, real scoped jobs, no profiles or external services.
+namespace switchblade
+
+priv fn fixture(source: str, event: plugin.Event) -> JsRun {
+    let worker = if std.os.target() is .Windows { "./worker-bin.exe" } else { "./worker-bin" }
+    JsRun.new(JsScript { binary: worker, file: "demo.ts", source: source.clone(), query: "az" }, event)
+}
+
+priv fn fake_broker(approved: plugin.Grants) -> JsBroker {
+    JsBroker.new(plugin.Grants { http: ["*.example.org"], store: true, notify: true, secrets: true, clipboard: .ReadWrite, open_schemes: ["https://"] },
+        approved, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+}
+
+priv fn js_poll(run: JsRun, mut broker: JsBroker, turn: plugin.host.TurnInput, mut out: plugin.host.TurnOutcome) -> bool needs { plugin.host.Entropy, plugin.host.Persistence } {
+    provide { plugin.host.Broker.Offline } { js_poll_connected(run, mut broker, turn, mut out) }
+}
+
+priv fn simulate(move run: JsRun, mut broker: JsBroker, mut out: plugin.host.TurnOutcome, cancel: bool) -> Result<plugin.View, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, plugin.host.Entropy, plugin.host.Persistence } {
+    simulate_answer(move run, mut broker, mut out, cancel, plugin.HttpResponse { status: 200, body: std.bytes.of_str("Azure") })
+}
+
+priv fn simulate_answer(move run: JsRun, mut broker: JsBroker, mut out: plugin.host.TurnOutcome, cancel: bool, answer: plugin.HttpResponse) -> Result<plugin.View, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, plugin.host.Entropy, plugin.host.Persistence } {
+    let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0, clipboard_text: "Demo" }
+    let joined = scope {
+        let job = fork {
+            provide { std.sys.SystemProcess } { js_execute(run) }
+        }
+        while !js_finished(run) {
+            if js_poll(run, mut broker, turn, mut out) && js_pending_http(run) is .Some(id) {
+                if cancel {
+                    js_abort(run, mut broker, mut out)
+                    assert !js_http_done(run, mut broker, id, .Ok(plugin.HttpResponse { status: 200 }))
+                } else {
+                    let response = answer.clone()
+                    assert !js_http_done(run, mut broker, plugin.ReqId { raw: id.raw + 1 }, .Ok(response.clone()))
+                    assert js_http_done(run, mut broker, id, .Ok(move response))
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.tasks.Task.join(move job)
+    }
+    assert joined is .Ok(_)
+    js_finish(move run, mut broker, mut out)
+}
+
+priv fn empty_turn() -> plugin.host.TurnOutcome { plugin.host.TurnOutcome { dirty: false, effects: [], pending_events: [] } }
+
+test "script selections and forms round trip through the native ABI" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let source = (try std.sys.Fs.read_text("search.ts")).ok() ?? ""
+        let broker = fake_broker(plugin.Grants { store: true, notify: true })
+        let out = empty_turn()
+        let run = fixture(source, .Query { text: "az", composing: false })
+        let item = plugin.item("Azure", "Azure", detail: "Shade: Azure", actions: [plugin.action("show", "Show color")])
+        assert simulate(move run, mut broker, mut out, false) == .Ok(plugin.list(items: [item], detail: true))
+        let act = fixture(source, .Action { id: "show", item_id: "Azure" })
+        assert simulate(move act, mut broker, mut out, false) == .Ok(plugin.detail("Selected: Azure", title: "Azure"))
+        let form = (try std.sys.Fs.read_text("form.ts")).ok() ?? ""
+        let submit = fixture(form, .Submit { fields: [plugin.FieldEntry { id: "note", value: .Text("New note") }] })
+        let view = plugin.form([.TextArea { id: "note", label: "Note", placeholder: "", value: "New note", error: "" }], title: "Pocket note", submit_label: "Save")
+        assert simulate(move submit, mut broker, mut out, false) == .Ok(view.clone())
+        assert out.effects.len() == 2 && out.effects[0] is .StoreDirty && out.effects[1] is .Toast { .. }
+        let reopen = fixture(form, .Back)
+        assert simulate(move reopen, mut broker, mut out, false) == .Ok(view.clone())
+        let grid = fixture("return { kind: 'grid', columns: 3, items: [{ id: 'a', title: 'A' }] };", .Back)
+        assert simulate(move grid, mut broker, mut out, false) == .Ok(plugin.grid(items: [plugin.grid_item("a", title: "A")], columns: 3))
+    }
+}
+
+test "HTTP resumes in the same VM; cancelled and wrong-id replies cannot publish" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let source = "const name = host('http', 'https://api.example.org/'); host(21,'last',name); return host(20,'last');"
+        let broker = fake_broker(plugin.Grants { store: true, http: ["api.example.org"] })
+        let out = empty_turn()
+        let old = fixture(source, .Back)
+        assert simulate(move old, mut broker, mut out, true) == .Err("Script cancelled")
+        assert out.effects.len() == 2 && out.effects[1] is .HttpCancel(_)
+        assert broker.host.kv.len() == 0
+        let next = fixture(source, .Back)
+        assert simulate(move next, mut broker, mut out, false) == .Ok(plugin.detail("Azure"))
+        assert broker.host.kv.len() == 1
+        assert js_pending_http_is_retired(mut broker)
+    }
+}
+
+test "a script request sends each method with headers, query and body and gets status, headers and body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { http: ["api.example.org"] })
+        let answer = plugin.HttpResponse { status: 201, headers: [plugin.Header { name: "x-reply", value: "ok" }], body: std.bytes.of_str("Azure") }
+        for method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] {
+            let out = empty_turn()
+            let body = if method == "GET" || method == "HEAD" { "" } else { ", body: '{\"a\":1}'" }
+            let source = "const a = host('http', { url: 'https://api.example.org/x', method: '$method', headers: { 'Content-Type': 'application/json', 'X-Demo': '1' }, query: { q: 'a z' }$body }); return a.status + ' ' + a.headers['x-reply'] + ' ' + a.body;"
+            let run = fixture(source, .Back)
+            assert simulate_answer(move run, mut broker, mut out, false, answer) == .Ok(plugin.detail("201 ok Azure"))
+            let .HttpSend(sent) = out.effects[0] else { assert false; return }
+            assert sent.method == method && sent.url.starts_with("https://api.example.org/x?q=a")
+            assert sent.headers.any(|h: plugin.Header| -> bool { h.name == "content-type" && h.value == "application/json" })
+            assert sent.headers.any(|h: plugin.Header| -> bool { h.name == "x-demo" && h.value == "1" })
+            assert (sent.body.len() == 7) == (body != "")
+        }
+        // The old form still gives the text only.
+        let out = empty_turn()
+        let old = fixture("return host('http', 'https://api.example.org/');", .Back)
+        assert simulate_answer(move old, mut broker, mut out, false, answer) == .Ok(plugin.detail("Azure"))
+    }
+}
+
+test "a script answer holds up to 1 MiB and one byte more is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { http: ["api.example.org"] })
+        for extra in [0u64, 1] {
+            let out = empty_turn()
+            let answer = plugin.HttpResponse { status: 200, body: Vec.zeroed_u8(JS_MAX_ANSWER_BYTES + extra) }
+            let run = fixture("return 'n=' + host('http', { url: 'https://api.example.org/' }).body.length;", .Back)
+            let got = simulate_answer(move run, mut broker, mut out, false, answer)
+            if extra == 0 { assert got == .Ok(plugin.detail("n=1048576")) } else { assert got is .Err(_) }
+        }
+    }
+}
+
+priv fn send(method: str, headers: Vec<plugin.Header>, body: Vec<u8>) -> bool {
+    let request = plugin.HttpRequest { method: method.clone(), url: "https://api.example.org/", headers: headers.clone(), body: body.clone(), timeout_ms: 5000 }
+    js_permitted(.HttpSend(move request), plugin.Grants { http: ["api.example.org"] }, false)
+}
+
+priv fn h(name: str, value: str) -> plugin.Header { plugin.Header { name: name.clone(), value: value.clone() } }
+
+test "a script header is refused when bad, Authorization and Cookie only with a password placeholder" {
+    assert send("POST", [h("content-type", "application/json")], std.bytes.of_str("{}"))
+    assert send("GET", [h("authorization", "Bearer {secret:token}")], [])
+    assert send("GET", [h("cookie", "sid={secret:token}")], [])
+    assert !send("GET", [h("authorization", "Bearer demo")], [])
+    assert !send("GET", [h("cookie", "sid=demo")], [])
+    assert !send("GET", [h("bad name", "x")], [])
+    assert !send("GET", [h("x-demo", "a\r\nb")], [])
+    assert !send("GET", [h("host", "other.example.org")], [])
+    assert !send("TRACE", [], [])
+    assert !send("GET", [], std.bytes.of_str("x"))
+    assert !send("POST", [], Vec.zeroed_u8(32_769))
+    let many: Vec<plugin.Header> = []
+    for i in 0..17 { many.push(h("x-n$i", "1")) }
+    assert !send("GET", many, [])
+}
+
+test "a password typed into a field with sites reaches the site, never the script's values or view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { store: true, http: ["api.example.org"] })
+        let pin = "4821-demo-pin"
+        let stand_in = broker.host.hold_typed("pin", pin, ["api.example.org"])
+        let out = empty_turn()
+        let source = "const a = host('http', { url: 'https://api.example.org/login', method: 'POST', headers: { Authorization: 'Bearer ' + fields.pin } }); host('set', 'seen', String(fields.pin)); return a.body + '|' + fields.pin;"
+        let run = fixture(source, .Submit { fields: [plugin.FieldEntry { id: "pin", value: .Text(stand_in.clone()) }] })
+        let answer = plugin.HttpResponse { status: 200, body: std.bytes.of_str("welcome $pin") }
+        let .Ok(view) = simulate_answer(move run, mut broker, mut out, false, answer) else { assert false; return }
+        let .HttpSend(sent) = out.effects[0] else { assert false; return }
+        assert sent.headers.any(|h: plugin.Header| -> bool { h.name == "authorization" && h.value == "Bearer $pin" })
+        assert view == plugin.detail("welcome [hidden]|$stand_in")
+        let seen = broker.host.kv.get("seen") ?? []
+        assert std.text.from_utf8_lossy(seen.view_of()) == stand_in
+        broker.host.forget_typed()
+        let later = empty_turn()
+        let again = fixture("return host('http', { url: 'https://api.example.org/', headers: { authorization: '$stand_in' } }).body;", .Back)
+        assert simulate_answer(move again, mut broker, mut later, false, answer) is .Err(_)
+    }
+}
+
+/// Deterministically model the worker deadline expiring while HTTP is in flight.
+priv fn js_pending_http_is_retired(mut broker: JsBroker) -> bool needs { plugin.host.Entropy, plugin.host.Persistence } {
+    let run = fixture("", .Back)
+    let out = empty_turn()
+    let call = plugin.HostCall.HttpSend(plugin.HttpRequest { url: "https://api.example.org/", timeout_ms: 100 })
+    let _ = js_step(run, .Start)
+    let _ = js_step(run, .Request(call))
+    let _ = js_poll(run, mut broker, plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }, mut out)
+    let _ = js_step(run, .Complete(.Err("deadline")))
+    let stale = js_step(run, .Answer([]))
+    let result = js_finish(move run, mut broker, mut out)
+    stale is .None && result == .Err("deadline") && out.effects.len() == 2 && out.effects[1] is .HttpCancel(_)
+}
+
+test "broker gates gestures, manifest and user approvals; errors name original TS source" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { secrets: true, clipboard: .ReadWrite, http: ["other.invalid"], open_schemes: ["https://"] })
+        let out = empty_turn()
+        for code in ["host('get','x')", "host('http','https://api.example.org/')", "host('http','https://other.invalid/')", "host('paste','x')", "host('open','https://example.org/')"] {
+            let denied = fixture("$code; return 'bad';", .Back)
+            assert simulate(move denied, mut broker, mut out, false) is .Err(_)
+        }
+        assert out.effects.is_empty()
+        let run = fixture("host('secretSet','key','demo'); host('copy',host('secretGet','key')); host('open','https://example.org/'); return host('clipboard');", .Action { id: "a", item_id: "i" })
+        assert simulate(move run, mut broker, mut out, false) == .Ok(plugin.detail("Demo"))
+        assert out.effects.len() == 3 && out.effects[1] is .ClipWrite { .. } && out.effects[2] is .OpenUrl { .. }
+        let denied = fixture("host(90, {kind:'notification',message:'demo'}); return 'ignored';", .Back)
+        assert simulate(move denied, mut broker, mut out, false) is .Err(_)
+        let broken = fixture("const a: string = 'x';\nreturn missing();", .Back)
+        let err = simulate(move broken, mut broker, mut out, false)
+        assert err is .Err(message) && message.contains("demo.ts:2:8:")
+    }
+}
+
+test "broker checks a forged worker call against both grants and the JS surface" {
+    provide { plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let turn = plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }
+        for requested in [false, true] {
+            for approved in [false, true] {
+                let broker = JsBroker.new(plugin.Grants { notify: requested }, plugin.Grants { notify: approved }, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+                let out = empty_turn()
+                let run = fixture("", .Back)
+                let _ = js_step(run, .Start)
+                let _ = js_step(run, .Request(.NotifyToast { message: "demo" }))
+                assert js_poll(run, mut broker, turn, mut out)
+                assert (out.effects.len() == 1) == (requested && approved)
+                js_abort(run, mut broker, mut out)
+                let _ = js_finish(move run, mut broker, mut out)
+            }
+        }
+        let grants = plugin.Grants { clipboard: .ReadWrite, store: true }
+        assert !js_permitted(.ClipRead { max_bytes: 65_536 }, grants, true)
+        assert !js_permitted(.StoreClearPrefix { prefix: "" }, grants, true)
+        assert !js_permitted(.StoreCommit { ops: [], expect_rev: .None }, grants, true)
+        assert !js_permitted(.ShellClosePanel, grants, true)
+    }
+}
+
+test "untrusted response is cleaned before identity checks and rendering" {
+    let one = plugin.item("a", "A\nB")
+    let two = plugin.item("a\n", "C")
+    assert js_decode_view(plugin.encode_view(plugin.list(items: [one.clone()]))) == .Ok(plugin.list(items: [plugin.item("a", "AB")]))
+    assert js_decode_view(plugin.encode_view(plugin.list(items: [one, two]))) is .Err(_)
+    for n in 0..128 { assert js_decode_view(Vec.zeroed_u8(n)) is .Err(_) }
+}
+
+priv fn recipe_fixture(source: str, event: plugin.Event, query: str) -> JsRun {
+    let worker = if std.os.target() is .Windows { "./worker-bin.exe" } else { "./worker-bin" }
+    JsRun.new(JsScript { binary: worker, file: "recipe.txt", source: source.clone(), query: query.clone() }, event)
+}
+
+priv fn recipe_titles(r: Result<plugin.View, str>) -> str {
+    let .Ok(.List(v)) = r else { return "" }
+    let out: Vec<str> = []
+    for s in v.sections { for it in s.items { out.push(it.title.clone()) } }
+    std.text.join(out, ",")
+}
+
+test "a recipe asks through the same broker, and runs again with the answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { http: ["api.example.org"], clipboard: .ReadWrite })
+        let source = "[search]\nfetch https://api.example.org/find?q={typed}\neach items\n  row {name}\n  copy {name}\nend\n"
+        let answer = plugin.HttpResponse { status: 200, body: std.bytes.of_str("{\"items\":[{\"name\":\"Azure\"},{\"name\":\"Amber\"}]}") }
+        let out = empty_turn()
+        let first = recipe_fixture(source, .Back, "a z")
+        let got = simulate_answer(move first, mut broker, mut out, false, answer)
+        assert recipe_titles(got) == "Azure,Amber"
+        let .HttpSend(sent) = out.effects[0] else { assert false; return }
+        assert sent.url == "https://api.example.org/find?q=a%20z" && sent.method == "GET"
+        // A site that is not listed is refused by the broker; the recipe cannot reach it another way.
+        let other = empty_turn()
+        let far = recipe_fixture("[search]\nfetch https://other.invalid/\nrow x\n", .Back, "")
+        let denied = simulate_answer(move far, mut broker, mut other, false, answer)
+        assert denied is .Err(why) && why.contains("recipe.txt: Line 2")
+        assert other.effects.is_empty()
+        // A cancelled run (a new key press) publishes nothing.
+        let cancelled = empty_turn()
+        let old = recipe_fixture(source, .Back, "a")
+        assert simulate_answer(move old, mut broker, mut cancelled, true, answer) == .Err("Script cancelled")
+        // The row's action goes through the broker as the same host call a script makes.
+        let acted = empty_turn()
+        let act = recipe_fixture(source, .Action { id: "copy:Azure", item_id: "Azure" }, "a")
+        let after = simulate_answer(move act, mut broker, mut acted, false, answer)
+        assert after == .Ok(plugin.list())
+        assert acted.effects.len() == 1 && acted.effects[0] is .ClipWrite { .. }
+    }
+}
+
+test "a recipe without a network, a next page, and a broken recipe that names line and word" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants {})
+        let out = empty_turn()
+        let local = "[open]\nrow Hello {typed}\nrow page {more}\nmore 2\n"
+        let start = recipe_fixture(local, .Back, "demo")
+        assert recipe_titles(simulate(move start, mut broker, mut out, false)) == "Hello demo"
+        for _ in 0..2 {
+            let next = recipe_fixture(local, .Action { id: "more:2", item_id: "" }, "demo")
+            assert recipe_titles(simulate(move next, mut broker, mut out, false)) == "Hello demo,page 2"
+        }
+        assert out.effects.is_empty()
+        let bad = recipe_fixture("[open]\nfetc https://api.example.org/\n", .Back, "")
+        let broken = simulate(move bad, mut broker, mut out, false)
+        assert broken is .Err(why) && why.contains("Line 2") && why.contains("fetc")
+        assert out.effects.is_empty()
+    }
+}
+
+test "a recipe's copy acts on the row without a new run, go is refused with line and word, 32 calls are said in plain words, ago has the launcher's clock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let broker = fake_broker(plugin.Grants { http: ["api.example.org"], clipboard: .ReadWrite })
+        let answer = plugin.HttpResponse { status: 200, body: std.bytes.of_str("{\"items\":[{\"name\":\"Azure\"}]}") }
+        let source = "[search]\nfetch https://api.example.org/find?q={typed}\neach items\n  row {name}\n  copy {name}\nend\n"
+        let acted = empty_turn()
+        let act = recipe_fixture(source, .Action { id: "copy:Azure", item_id: "row-1" }, "a")
+        assert simulate_answer(move act, mut broker, mut acted, false, answer) == .Ok(plugin.list())
+        assert acted.effects.len() == 1 && acted.effects[0] is .ClipWrite { .. }
+        let out = empty_turn()
+        let go = recipe_fixture("[search]\nrow A\ngo other\n[other]\nrow B\n", .Back, "")
+        assert simulate_answer(move go, mut broker, mut out, false, answer) is .Err(why) && why.contains("Line 3, \"go\"")
+        let many = "[s]\n"
+        for g in 0..6 {
+            many.push("fetch https://api.example.org/$g\n")
+            for k in 0..5 { many.push("also https://api.example.org/$g-$k\n") }
+        }
+        many.push("row done\n")
+        let lots = empty_turn()
+        let big = recipe_fixture(many, .Back, "")
+        assert simulate_answer(move big, mut broker, mut lots, false, answer) is .Err(cap) && cap.contains("more than 32 times in one run")
+        let clock = empty_turn()
+        let ago = recipe_fixture("[s]\nread t \"2020-01-01T00:00:00Z\"\nrow {t|ago}\n", .Back, "")
+        assert recipe_titles(simulate_answer(move ago, mut broker, mut clock, false, answer)).ends_with(" y ago")
+    }
+}
+
+/// Answers as the launcher does after its own checks, and says what reached it.
+priv layer FolderAnswers: plugin.host.Broker {
+    fn call(request: plugin.Request) -> plugin.HostReply {
+        match request {
+            .FolderList { .. } => .Entries([plugin.StoreEntry { key: "a.md", value: std.bytes.of_str("5") }, plugin.StoreEntry { key: "deep", value: std.bytes.of_str("folder") }])
+            .FolderRead { folder, path } => .Bytes(std.bytes.of_str("$folder/$path"))
+            .FolderSave { data, .. } => if data == std.bytes.of_str("new") { .Ok } else { .Err(plugin.Error { kind: .Io }) }
+            _ => .Err(plugin.Error { kind: .Denied })
+        }
+    }
+}
+
+priv fn folder_turn(source: str, event: plugin.Event, may: plugin.FolderMay) -> Result<plugin.View, str> needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock, plugin.host.Entropy, plugin.host.Persistence } {
+    let grants = plugin.Grants { features: 1, rights: [.Folders], folders: [plugin.FolderGrant { path: "~/Notes", may }] }
+    let broker = JsBroker.new(grants, grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new())
+    let out = empty_turn()
+    let run = fixture(source, event)
+    let joined = scope {
+        let job = fork { provide { std.sys.SystemProcess } { js_execute(run) } }
+        while !js_finished(run) {
+            provide { FolderAnswers } { let _ = js_poll_connected(run, mut broker, plugin.host.TurnInput { now_ms: 0, mono_ms: 0 }, mut out) }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        std.tasks.Task.join(move job)
+    }
+    assert joined is .Ok(_)
+    js_finish(move run, mut broker, mut out)
+}
+
+test "a script lists, reads and saves in a listed folder; saving needs an action and the right" {
+    provide { std.sys.Host, std.tasks.PoolTasks, plugin.host.Entropy.Deterministic, plugin.host.Persistence.Deferred } {
+        let list = "const e = host('extension', { kind: 'folderList', folder: '~/Notes', path: '' }); const t = host('extension', { kind: 'folderRead', folder: '~/Notes', path: 'a.md' }); return { kind: 'list', items: [{ id: 'x', title: e[0].name + ' ' + e[0].size + ' ' + e[1].folder + ' ' + t }] };"
+        assert recipe_titles(folder_turn(list, .Back, .Read)) == "a.md 5 true ~/Notes/a.md"
+        assert folder_turn(list, .Back, .Save) is .Err
+        let save = "host('extension', { kind: 'folderSave', folder: '~/Notes', path: 'b.md', text: 'new' }); return { kind: 'list', items: [{ id: 'x', title: 'saved' }] };"
+        assert recipe_titles(folder_turn(save, .Action { id: "go", item_id: "x" }, .Save)) == "saved"
+        assert folder_turn(save, .Back, .Save) is .Err
+        assert folder_turn(save, .Action { id: "go", item_id: "x" }, .Read) is .Err
+    }
+}

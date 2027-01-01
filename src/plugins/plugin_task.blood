@@ -1,0 +1,233 @@
+/// A single, replaceable pending start belongs to the active instance. A scoped worker
+/// owns only immutable inputs; the launcher keeps pumping frames and owns all UI effects.
+namespace switchblade
+
+/// A quarter of a 120 Hz frame: only slower starts share the thread with input.
+priv const PLUGIN_START_GRACE_NS: u64 = 2_000_000
+
+priv enum PluginStart {
+    Idle
+    Queued(PluginStartJob)
+    Running
+}
+
+priv enum PluginStartStep { Queue(PluginStartJob), Begin, Close }
+
+/// Only the launcher changes start ownership. A close or replacement while
+/// pumping invalidates a running start without handing the worker UI state.
+priv fn plugin_start_step(mut ps: PluginState, move step: PluginStartStep) -> Option<PluginStartJob> {
+    match move step {
+        .Queue(job) => ps.start_job = .Queued(move job)
+        .Begin => {
+            if !(ps.start_job is .Queued(_)) { return .None }
+            let .Queued(job) = std.mem.replace(mut ps.start_job, .Running) else { return .None }
+            return .Some(move job)
+        }
+        .Close => ps.start_job = .Idle
+    }
+    .None
+}
+
+priv fn plugin_start_current(st: LauncherState, job: PluginStartJob) -> bool {
+    if !st.is_live() || st.should_quit || st.live.plugin.instance_id != job.id || !(st.live.plugin.start_job is .Running) { return false }
+    if !OverrideStore.ext_allows(st.overrides, "ext:${job.ctx.plugin.slug}/${st.live.plugin.command}") { return false }
+    st.live.plugin.no_view || (st.visible && st.panel.last_hidden_ns == job.hidden_ns && st.mode == job.mode)
+}
+
+priv struct PluginStartJob {
+    id: u64
+    mode: ViewMode
+    hidden_ns: u64
+    home: str
+    package: PluginPackage
+    bytes: Vec<u8>
+    grants: plugin.Grants
+    kv: plugin.host.PluginKv
+    secrets: plugin.host.PluginKv
+    ctx: plugin.InitContext
+    turn: plugin.host.TurnInput
+}
+
+priv fn plugin_start_on_worker(st: LauncherState, grants: plugin.Grants) -> bool {
+    if !st.is_live() || !grants.rights.is_empty() { return false }
+    // A storage guest needs the POSIX durable writer. A guest with no host
+    // permissions has nothing to persist, including on Windows.
+    if grants.store || grants.secrets { return !std.os.windows() && grants.features == 1 }
+    grants.features <= 1 && grants.http.is_empty() && grants.talk.is_empty() && grants.clipboard is .None && !grants.notify
+        && grants.open_schemes.is_empty() && !grants.selection && grants.programs.is_empty() && grants.background.is_empty()
+}
+
+priv fn plugin_start_job(st: LauncherState, bytes: [u8], kv: plugin.host.PluginKv, secrets: plugin.host.PluginKv,
+    ctx: plugin.InitContext, turn: plugin.host.TurnInput) -> PluginStartJob needs { Store } {
+    let input = turn.clone()
+    if st.live.plugin.grants.features != 0 { input.preferences = plugin_filter_prefs(st.live.plugin_root, ctx.plugin.slug, st.live.plugin.grants, plugin_load_kv(plugin_preferences_path(st.home, ctx.plugin.slug))) }
+    let code = Vec.with_capacity<u8>(bytes.len())
+    for b in bytes { code.push(b) }
+    PluginStartJob { id: st.live.plugin.instance_id, mode: st.mode, hidden_ns: st.panel.last_hidden_ns,
+        home: st.home.clone(), package: plugin_manifest(st, ctx.plugin.slug), bytes: move code,
+        grants: st.live.plugin.grants.clone(), kv: kv.clone(), secrets: secrets.clone(), ctx: ctx.clone(), turn: move input }
+}
+
+// A scoped task cannot inherit DesktopHost. Use the standard library's durable 0600
+// writer on POSIX. Windows must keep the native private-DACL writer on the launcher.
+priv layer PluginStorageWorker = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, PluginEntropyLive }
+
+priv fn plugin_worker_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.AtomicFile.create(path, 384) ?? return false
+    let data = std.bytes.of_str(text)
+    if (try file.write_all(data.view_of())) is .Err {
+        std.sys.AtomicFile.abort(move file)
+        return false
+    }
+    (try std.sys.AtomicFile.commit_durable(move file, .Stable)) is .Ok
+}
+
+priv layer WorkerPersistence(home: str, package: PluginPackage, slug: str): plugin.host.Persistence needs { std.sys.Fs, std.sys.Clock } {
+    fn save(secret: bool, previous: u64, next: plugin.host.PluginKv) -> plugin.host.SaveResult {
+        if std.os.windows() || !ext_slug_valid(slug) || next.is_corrupt() || next.rev() <= previous { return .Failed }
+        let name = plugin_kind_file(slug, if secret { .Passwords } else { .Values })
+        // Beside the loop it may wait, for both locks together as long as any save.
+        let until = std.sys.Clock.now() + PLUGIN_LOCK_WAIT_NS
+        let removal = match plugin_take_lock_until(home, "extensions", .SharedNonBlocking, until) { .Ok(fd) => move fd, .Err(why) => return if why is .Busy { .Busy } else { .Failed } }
+        defer std.sys.Fs.close_quiet(move removal)
+        let lock = match plugin_take_lock_until(home, name, .ExclusiveNonBlocking, until) { .Ok(fd) => move fd, .Err(why) => return if why is .Busy { .Busy } else { .Failed } }
+        defer std.sys.Fs.close_quiet(move lock)
+        let path = host_data_path(home, name)
+        let current = store_read_private_checked(path)
+        if current is .Failed { return .Failed }
+        if !plugin_revision_matches(current, previous) || !(plugin_may_write(package, ext_installation(package.manifest), current) is .Yes) { return .Conflict }
+        if (try std.sys.Fs.make_dir_all(host_data_dir(home))) is .Err { return .Failed }
+        let .Ok(text) = plugin_changed_text(current, next) else { return .Conflict }
+        if plugin_worker_write(path, text) { .Saved } else { .Failed }
+    }
+}
+
+priv fn plugin_storage_start(job: PluginStartJob) -> Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), plugin.TrapInfo> needs { std.sys.Fs, std.sys.Clock, plugin.host.Entropy } {
+    if job.grants.features == 0 {
+        return plugin.host.PluginInstance.spawn(job.bytes.view_of(), job.grants, plugin.host.Config {}, job.kv, job.secrets, job.ctx, job.turn)
+    }
+    let slug = job.ctx.plugin.slug
+    let input = job.turn.clone()
+    input.command_scope = plugin.input_scope(job.ctx.trigger)
+    provide { WorkerPersistence(job.home, job.package, slug), plugin.host.Broker.Offline } {
+        let (inst, out) = plugin.host.PluginInstance.spawn_with(job.bytes.view_of(), job.grants, plugin.host.Config {}, job.kv, job.secrets, job.ctx, input)?
+        let busy = false
+        let refused = false
+        for secret in [false, true] {
+            if (if secret { out.secret_base } else { out.store_base }) is .None { continue }
+            let snapshot = if secret { inst.secrets_snapshot() } else { inst.kv_snapshot() }
+            let saved = plugin_save_turn(job.home, slug, secret, mut snapshot)
+            if secret { inst.replace_secrets(move snapshot) } else { inst.replace_kv(move snapshot) }
+            if saved is .Busy { busy = true; continue }
+            if !(saved is .Saved) { refused = true; continue }
+            out.effects.retain(|effect: plugin.host.Effect| -> bool { !(if secret { effect is .SecretsDirty } else { effect is .StoreDirty }) })
+        }
+        // What met a taken lock is the loop's: it tries again, with what was refused beside it, and holds back what the
+        // extension says until then (plugin_persist). Only when nothing waits does the start fail.
+        if refused && !busy {
+            inst.close()
+            return .Err(plugin.TrapInfo { reason: PLUGIN_NOT_SAVED, at_ms: input.now_ms, used: out.used.clone() })
+        }
+        .Ok((move inst, move out))
+    }
+}
+
+/// Nobody waits for the started copy any more. What found a lock taken is saved all the same, but never into another installation.
+priv fn plugin_start_left(mut st: LauncherState, host: HostHandle, work: PluginStartJob, move inst: plugin.host.PluginInstance, out: plugin.host.TurnOutcome) needs { Store, Notify, std.sys.Clock } {
+    let slug = work.ctx.plugin.slug
+    let now = plugin_manifest(st, slug)
+    if now.manifest == work.package.manifest && now.installed == work.package.installed {
+        for eff in out.effects { if eff is .StoreDirty | .SecretsDirty { let _ = plugin_persist_kv(mut st, slug, work.id, mut inst, eff is .SecretsDirty) } }
+        plugin_finish_saves(mut st, host, work.id)
+    }
+    inst.close()
+}
+
+priv fn app_plugin_run_start(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let work = plugin_start_step(mut st.live.plugin, .Begin) ?? return ()
+    if !plugin_start_current(st, work) {
+        if st.live.plugin.instance_id == work.id { app_plugin_close(mut st, host) }
+        return ()
+    }
+    let done = std.sync.WaitFlag.new()
+    let joined = scope {
+        let task = fork {
+            let result = provide { PluginStorageWorker } { plugin_storage_start(work) }
+            done.notify_all()
+            result
+        }
+        // An ordinary start takes under 0.1 ms. Do not make it wait out a poll of up to 8 ms.
+        let _ = done.wait_timeout(st.rt.turn_grace_ns)
+        join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    let result: Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), plugin.TrapInfo> = match joined {
+        .Ok(completed) => completed,
+        .Err => .Err(plugin.TrapInfo { reason: "Extension worker failed" }),
+    }
+    // Counted before the check below: a start whose window closed meanwhile was refused things too.
+    plugin_used_turn(mut st, work.ctx.plugin.slug, match result { .Ok((_, out)) => out.used.clone(), .Err(trap) => trap.used.clone() })
+    plugin_reconcile_commit(mut st, work.ctx.plugin.slug, work.grants)
+    if !plugin_start_current(st, work) {
+        if st.live.plugin.instance_id == work.id { app_plugin_close(mut st, host) }
+        if result is .Ok((inst, out)) { plugin_start_left(mut st, host, work, move inst, out) }
+        return ()
+    }
+    let _ = plugin_start_step(mut st.live.plugin, .Close)
+    plugin_finish_start(mut st, mut vs, host, move result, std.sys.Clock.now())
+}
+
+priv fn plugin_finish_start(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle,
+    move result: Result<(plugin.host.PluginInstance, plugin.host.TurnOutcome), plugin.TrapInfo>, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let no_view = st.live.plugin.no_view
+    match result {
+        .Ok((inst, outcome)) => {
+            st.live.plugin.next_timer_ms = inst.next_timer_ms()
+            inst.keep_sent(plugin_typed_sent(st.live.plugin_root, st.live.plugin.slug))
+            st.live.plugin.inst = .Some(move inst)
+            let prev_toast_gen = st.overlay.feedback.generation
+            app_plugin_apply_outcome(mut st, host, outcome, now_ns, 0)
+            if no_view {
+                if app_plugin_no_view_idle(st) {
+                    app_plugin_close(mut st, host)
+                }
+                return ()
+            }
+            if st.live.plugin.inst is .Some {
+                app_plugin_refresh_view(mut st, host, now_ns)
+            }
+            if !(st.mode is ViewMode.Plugin) {
+                // Entering the view clears the message line: a failure told while starting stays.
+                let init_fail = if st.overlay.feedback.generation != prev_toast_gen && st.overlay.feedback.phase is ToastPhase.Failure {
+                    st.overlay.toast.clone()
+                } else { "" }
+                app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+                if init_fail.len() > 0 {
+                    app_show_words(mut st, init_fail, now_ns)
+                    st.overlay.feedback.phase = ToastPhase.Failure
+                    st.overlay.feedback.announce = true
+                }
+            } else {
+                app_set_query_plain(mut st, "")
+                st.live.plugin.last_query = ""
+                if plugin_uses_host_filter(st.live.plugin) { plugin_rebuild_flat(mut st.live.plugin, "") }
+                st.selected = 0
+                st.scroll_y = 0.0
+                st.dirty = true
+            }
+            let init_sel = plugin_explicit_selected(st.live.plugin)
+            if init_sel.len() > 0 && plugin_find_item_index(st.live.plugin, init_sel) is .Some(idx) {
+                st.selected = idx
+                st.scroll_y = plugin_reveal_scroll(st.live.plugin, 0.0, idx)
+                st.dirty = true
+            }
+        }
+        .Err(trap) => {
+            app_plugin_record_trap(mut st, host, trap, now_ns)
+            if !no_view && !(st.mode is ViewMode.Plugin) {
+                app_enter_mode(mut st, mut vs, host, ViewMode.Plugin)
+            }
+        }
+    }
+}

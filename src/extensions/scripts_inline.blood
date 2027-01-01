@@ -1,0 +1,155 @@
+/// Script commands with `@raycast.mode inline` and a valid `@raycast.refreshTime` run by themselves at
+/// that interval, only while the launcher is open (the host stops a run after 15 s), and show the last
+/// line they printed in their row until the next run.
+namespace switchblade
+
+/// The allowed range of `@raycast.refreshTime`: below 10 s it is raised to 10 s (Raycast's minimum);
+/// above one week, or anything that is not a whole number and a unit, means no automatic run.
+priv const SCRIPT_INLINE_MIN_S: u64 = 10
+priv const SCRIPT_INLINE_MAX_S: u64 = 604_800
+
+/// The first non-blank line of `output`, trimmed and cut to 120 bytes.
+priv fn script_first_line(output: str) -> str {
+    let first: str = for ln in std.text.split(output, "\n") {
+        let t = std.text.trim(strip_cr(ln))
+        if t.len() > 0 { break t.clone() }
+    } else {
+        ""
+    }
+    if first.len() <= 120 { first } else { "${first[0..utf8_floor(first, 119)]}…" }
+}
+
+/// The last non-blank line of `output`, trimmed and cut to 120 bytes.
+priv fn script_last_line(output: str) -> str {
+    let lines = std.text.split(output, "\n")
+    let n = lines.len()
+    for k in 0..n {
+        let t = std.text.trim(strip_cr(lines[n - 1 - k]))
+        if t.len() > 0 { return if t.len() <= 120 { t } else { "${t[0..utf8_floor(t, 119)]}…" } }
+    }
+    ""
+}
+
+/// `@raycast.refreshTime`: a whole number and s, m, h or d ("10s", "1m", "12h", "1d") within
+/// SCRIPT_INLINE_MIN_S..SCRIPT_INLINE_MAX_S. Anything else is 0 (no automatic runs).
+priv fn script_refresh_s(v: str) -> u64 {
+    let t = std.text.lower(std.text.trim(script_unquote(v)))
+    if t.len() < 2 || t.len() > 8 { return 0 }
+    let unit: u64 = match t.byte(t.len() - 1) { 's' => 1, 'm' => 60, 'h' => 3600, 'd' => 86400, _ => 0 }
+    let digits = t[0..t.len() - 1]
+    for k in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(k)) { return 0 } }
+    let n = std.num.parse_u64(digits) ?? 0
+    // n is at most 7 digits, so n * unit stays far below the u64 limit.
+    if unit == 0 || n == 0 || n * unit > SCRIPT_INLINE_MAX_S { return 0 }
+    std.num.max(n * unit, SCRIPT_INLINE_MIN_S)
+}
+
+/// The row's sentence for an inline script whose refresh time is given but cannot be used.
+priv fn script_refresh_note(mode: ScriptMode, v: str) -> str {
+    if !(mode is .Inline) || std.text.trim(v).len() == 0 || script_refresh_s(v) > 0 { return "" }
+    "Runs only on Return · refresh time must be 10s to 7d"
+}
+
+/// When the next automatic run of `sc` is due; the interval is bounded, so this never overflows.
+priv fn script_inline_next_ns(sc: ScriptCmd) -> u64 {
+    sc.inline_ns + std.num.min(sc.inline_every_s, SCRIPT_INLINE_MAX_S) * 1_000_000_000
+}
+
+/// A run whose result never came back stops counting as running after this long (the host stops runs at 15 s).
+priv const SCRIPT_INLINE_LOST_NS: u64 = 120_000_000_000
+
+/// The run of an inline script that is going on and who started it, with its start time. An
+/// automatic and a manual run each own their mark, and neither starts while the other is going.
+@derive(Copy)
+pub enum InlineRun {
+    Idle
+    Auto(u64)
+    Manual(u64)
+}
+
+/// True while a run of `sc` is going on and has not been lost.
+priv fn script_inline_busy(sc: ScriptCmd, now_ns: u64) -> bool {
+    match sc.inline_run {
+        .Idle => false
+        .Auto(t) => now_ns < t + SCRIPT_INLINE_LOST_NS
+        .Manual(t) => now_ns < t + SCRIPT_INLINE_LOST_NS
+    }
+}
+
+/// An inline script may run by itself: a refresh time, no question first, no required argument,
+/// its row shown, and no run of it still going.
+priv fn script_inline_allowed(sc: ScriptCmd, ov: OverrideStore, now_ns: u64) -> bool {
+    if !(sc.mode is .Inline) || sc.inline_every_s == 0 || sc.needs_confirmation { return false }
+    for a in sc.args { if !a.optional { return false } }
+    if OverrideStore.is_hidden(ov, sc.uri_key) || part_result_off(ov.parts, sc.uri_key) { return false }
+    !script_inline_busy(sc, now_ns)
+}
+
+/// Allowed inline scripts whose interval has passed since their last start.
+priv fn scripts_inline_due(cat: ScriptCatalog, ov: OverrideStore, now_ns: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..cat.items.len() {
+        let sc = cat.items[i]
+        if script_inline_allowed(sc, ov, now_ns) && (sc.inline_ns == 0 || now_ns >= script_inline_next_ns(sc)) { out.push(i) }
+    }
+    out
+}
+
+/// Only while the launcher is open: start each due inline script in the background.
+priv fn app_scripts_inline_run(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !st.visible { return }
+    for i in scripts_inline_due(st.catalog.scripts, st.overrides, now_ns) {
+        let sc = st.catalog.scripts.items[i]
+        let ctx = ScriptRunContext { stdin_text: "", cwd: script_expand_cwd(sc.cwd, st.home), selection: "" }
+        if host_run_script(host, sc.path, script_mode_code(.Inline), ctx) {
+            st.catalog.scripts.items[i].inline_ns = now_ns
+            st.catalog.scripts.items[i].inline_run = .Auto(now_ns)
+        }
+    }
+}
+
+/// While open, wake for the next inline run.
+priv fn scripts_inline_wait_ms(st: LauncherState, base: u64, now_ns: u64) -> u64 {
+    if !st.visible { return base }
+    let out = base
+    for sc in st.catalog.scripts.items {
+        if !script_inline_allowed(sc, st.overrides, now_ns) { continue }
+        let due = script_inline_next_ns(sc)
+        out = std.num.min(out, if sc.inline_ns == 0 || due <= now_ns { 1 } else { (due - now_ns + 999_999) / 1_000_000 })
+    }
+    out
+}
+
+/// Keep the last line of a finished inline run in its row; false when `res` is not an inline run.
+priv fn scripts_inline_finish(mut cat: ScriptCatalog, res: ScriptRunResult) -> bool {
+    if !(res.mode is .Inline) || res.path.contains(":live") { return res.mode is .Inline }
+    for i in 0..cat.items.len() {
+        if cat.items[i].path == res.path {
+            let last = script_last_line(res.output)
+            cat.items[i].inline_run = .Idle
+            cat.items[i].inline_line = if res.exit_code != 0 { "Script error${if last.len() > 0 { ": $last" } else { "" }}" } else { last }
+        }
+    }
+    true
+}
+
+/// A manual run of an inline script takes the running mark; false (and a toast) while a run of it is going on.
+priv fn app_inline_claim(mut st: LauncherState, sc: ScriptCmd, now_ns: u64) -> bool {
+    if !(sc.mode is .Inline) || !st.is_live() { return true }
+    for i in 0..st.catalog.scripts.items.len() {
+        if st.catalog.scripts.items[i].path != sc.path { continue }
+        if script_inline_busy(st.catalog.scripts.items[i], now_ns) {
+            app_say_name(mut st, "$$name is still running", sc.title, now_ns)
+            return false
+        }
+        st.catalog.scripts.items[i].inline_run = .Manual(now_ns)
+    }
+    true
+}
+
+/// A manual run that did not start gives its mark back.
+priv fn scripts_inline_unclaim(mut cat: ScriptCatalog, path: str) {
+    for i in 0..cat.items.len() {
+        if cat.items[i].path == path && cat.items[i].inline_run is .Manual { cat.items[i].inline_run = .Idle }
+    }
+}

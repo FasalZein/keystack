@@ -1,0 +1,785 @@
+/// AI Commands: `prompt` / `model` / `input` manifest parsing, single-pass placeholder expansion, the
+/// no-selection error, model fallback order, session keep/delete rules, the bundled `ai` pack and the
+/// selection palette rows. App-level runs use demo launchers, so no test ever reaches an OpenCode server.
+namespace switchblade
+
+priv const AI_TEST_TOML: str = """
+schema = 1
+slug = "writing"
+title = "Writing"
+
+[[commands]]
+name = "fix"
+title = "Fix Grammar"
+mode = "paste"
+input = "selection"
+model = "acme/alpha-1"
+prompt = "Fix this: {selection}"
+
+[[commands]]
+name = "translate"
+title = "Translate"
+mode = "result"
+prompt = "Translate into {language} ({date}): {selection}"
+
+[[commands.arguments]]
+name = "language"
+placeholder = "Language"
+
+[[commands]]
+name = "summarize-clip"
+title = "Summarize Clipboard"
+prompt = "Summarize this."
+input = "clipboard"
+"""
+
+priv fn ai_test_prompt_parts(cmd: ExtCmd) -> (str, str, ScriptInput) {
+    match cmd.exec {
+        ExtExec.Prompt { template, model, input } => (template.clone(), model.clone(), input)
+        _ => ("", "", ScriptInput.None)
+    }
+}
+
+test "prompt commands parse prompt, model and input from switchblade.toml" {
+    let parsed = parse_ext_manifest(AI_TEST_TOML, true)
+    assert parsed.ok && parsed.diagnostics.len() == 0
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/x/writing/switchblade.toml", "", "")
+    assert reg.items.len() == 3
+
+    let fix = reg.items[0]
+    let (t0, m0, i0) = ai_test_prompt_parts(fix)
+    assert t0 == "Fix this: {selection}" && m0 == "acme/alpha-1" && i0 == ScriptInput.Selection
+    assert ai_run_mode(fix.mode) == AiRunMode.Paste
+    assert ext_cmd_reads_selection(fix)
+
+    let tr = reg.items[1]
+    let (_t1, m1, i1) = ai_test_prompt_parts(tr)
+    assert m1 == "" && i1 == ScriptInput.Selection
+    assert ai_run_mode(tr.mode) == AiRunMode.Result
+    assert tr.has_arg && tr.arg_name == "language"
+
+    let (_t2, _m2, i2) = ai_test_prompt_parts(reg.items[2])
+    assert i2 == ScriptInput.Clipboard
+    assert ai_run_mode(reg.items[2].mode) == AiRunMode.Result
+    assert !ext_cmd_reads_selection(reg.items[2])
+}
+
+test "prompt manifests reject bad models, unknown inputs, silent mode and prompt-only keys on other targets" {
+    let bad_model = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nprompt = \"hi\"\nmodel = \"beta-2\"\n", true)
+    assert !bad_model.ok && bad_model.diagnostics[0].code == "ext.manifest.invalid_model"
+    let bad_input = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nprompt = \"hi\"\ninput = \"screen\"\n", true)
+    assert !bad_input.ok && bad_input.diagnostics[0].code == "ext.manifest.invalid_input"
+    let silent = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nprompt = \"hi\"\nmode = \"silent\"\n", true)
+    assert !silent.ok && silent.diagnostics[0].code == "ext.manifest.invalid_mode"
+    let stray = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nurl = \"https://example.com\"\nmodel = \"a/b\"\n", true)
+    assert !stray.ok && stray.diagnostics[0].code == "ext.manifest.prompt_only_key"
+    let both = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nurl = \"https://example.com\"\nprompt = \"hi\"\n", true)
+    assert !both.ok && both.diagnostics[0].code == "ext.manifest.multiple_targets"
+    assert ai_input_parse("Selection") is .Some(ScriptInput.Selection)
+    assert ai_input_parse("none") is .Some(ScriptInput.None)
+    assert ai_input_parse("screen") is .None
+    assert ai_prompt_input("Rewrite {clipboard}", Option<ScriptInput>.None) == ScriptInput.Clipboard
+    assert ai_prompt_input("Rewrite {selection}", .Some(ScriptInput.None)) == ScriptInput.None
+}
+
+test "prompt placeholders expand selection, clipboard, date and named arguments in one pass" {
+    let ctx = AiPromptContext { selection: "teh {date} cat", clipboard: "clip text", date: "2026-12-11", arg: "French", arg_name: "language" }
+    let out = ai_expand_prompt("Translate into {language} on {date}: {selection} / {clipboard} / {arg} {unknown}", ctx, ScriptInput.Selection)
+    assert out == "Translate into French on 2026-12-11: teh {date} cat / clip text / French {unknown}"
+    let appended = ai_expand_prompt("Fix the spelling.", AiPromptContext { selection: "teh cat" }, ScriptInput.Selection)
+    assert appended == "Fix the spelling.\n\nteh cat"
+    let clip = ai_expand_prompt("Summarize:", AiPromptContext { clipboard: "notes" }, ScriptInput.Clipboard)
+    assert clip == "Summarize:\n\nnotes"
+    assert ai_expand_prompt("No input {query}", AiPromptContext { arg: "x" }, ScriptInput.None) == "No input x"
+    assert ai_date_today(1797004800, 0) == "2026-12-11"
+}
+
+test "a selection command with nothing selected shows an error and sends nothing" {
+    assert ai_input_error(ScriptInput.Selection, "", "clip") == "Select some text first"
+    assert ai_input_error(ScriptInput.Selection, "  \n ", "") == "Select some text first"
+    assert ai_input_error(ScriptInput.Selection, "teh", "") == ""
+    assert ai_input_error(ScriptInput.Clipboard, "sel", "") == "Clipboard is empty"
+    assert ai_input_error(ScriptInput.None, "", "") == ""
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+            app_ai_launch(mut st, mut vs, host, fix, "", 1000)
+            assert st.overlay.toast == "Select some text first"
+            assert !st.live.ai.paste_live && st.live.ai.seq == 0
+            assert st.mode is ViewMode.Root && !app_ai_result_open(st)
+        }
+    }
+}
+
+test "AI command model falls back from the command to the setting to OpenCode's default" {
+    assert ai_resolve_model("acme/alpha-1", "example/beta-2") == "acme/alpha-1"
+    assert ai_resolve_model("", "example/beta-2") == "example/beta-2"
+    assert ai_resolve_model("not-a-model", " example/beta-2 ") == "example/beta-2"
+    assert ai_resolve_model("", "") == ""
+    assert ai_model_valid("acme/alpha-1#high") && ai_model_valid("a/b")
+    assert !ai_model_valid("beta-2") && !ai_model_valid("/model") && !ai_model_valid("provider/") && !ai_model_valid("a/b#") && !ai_model_valid("a b/c")
+    assert ai_model_display_label_for("", OcServerStatus {}) == "Server default"
+    assert ai_model_display_label_for("example/beta-2", OcServerStatus {}) == "example/beta-2"
+    let ov = OverrideStore.new()
+    ov.ai_model = "example/beta-2"
+    let round = OverrideStore.decode_tsv(OverrideStore.encode_tsv(ov))
+    assert round.ai_model == "example/beta-2"
+    ov.ai_model = "junk"
+    assert OverrideStore.decode_tsv(OverrideStore.encode_tsv(ov)).ai_model == ""
+}
+
+test "each AI run gets its own session, deleted afterwards unless continued in Chat" {
+    assert ai_run_end_keeps_session(AiRunEnd.ContinueInChat)
+    assert !ai_run_end_keeps_session(AiRunEnd.Pasted)
+    assert !ai_run_end_keeps_session(AiRunEnd.Dismissed)
+    assert !ai_run_end_keeps_session(AiRunEnd.Failed)
+    assert !ai_run_end_keeps_session(AiRunEnd.Cancelled)
+    let a = ai_run_sid(1797004800, 1)
+    let b = ai_run_sid(1797004800, 2)
+    assert a != b && a.starts_with("ses_switchblade_quick_ai")
+    for i: u64 in 4..a.len() {
+        let c = a.byte(i)
+        assert std.text.is_ascii_alnum(c) || c == '_'
+    }
+}
+
+test "a result command opens its answer in the Ask AI view and gives the thread back when dismissed" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            st.input.context_sel = "The quick brown fox jumps over the lazy dog."
+            let _ = ChatState.begin_turn(mut st.chat, "Earlier question", 10)
+            let explain = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? return ()
+            app_ai_launch(mut st, mut vs, host, explain, "", 1000)
+            assert st.mode is ViewMode.Chat && app_ai_result_open(st)
+            assert st.live.ai.run_model == ""
+            assert st.chat.result_title == "Explain" && st.chat.run_sid.starts_with("ses_switchblade_quick_ai")
+            assert ChatState.session_id(st.chat) == st.chat.run_sid
+            assert st.chat.phase == ChatPhase.Complete && ChatState.last_assistant_text(st.chat).len() > 0
+            assert build_chat_actions(st.chat).any(|a: RowAction| -> bool { a.kind is RowActionKind.AiContinueInChat })
+
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            assert !app_ai_result_open(st)
+            assert st.chat.result_title == "" && st.chat.turns.len() == 1 && st.chat.turns[0].user_prompt == "Earlier question"
+
+            app_ai_launch(mut st, mut vs, host, explain, "", 2000)
+            assert app_ai_result_open(st)
+            app_ai_continue_in_chat(mut st, host, 3000)
+            assert !app_ai_result_open(st) && st.chat.result_title == "" && st.chat.run_sid.len() > 0
+            assert st.overlay.toast == "Continued in Chat"
+            app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+            assert st.chat.run_sid.len() > 0 && st.chat.turns[0].user_prompt == "Explain"
+        }
+    }
+}
+
+test "paste commands pin their target even without selected text" {
+    provide { std.sys.Host, AppTest } {
+        let st = oct_launcher()
+        st.platform = .MacOS
+        st.catalog.exts = ExtRegistry.demo()
+        let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/make-shorter") ?? return ()
+        cmd.exec = .Prompt { template: "Write a greeting", input: .None, model: "" }
+        let vs = LauncherViewState.new()
+        app_ai_start(mut st, mut vs, HostHandle { raw: 1 }, cmd, "", "", "", 10)
+        assert st.chat.review_original.len() == 0 && st.chat.review_pinned
+    }
+}
+
+test "a paste command compares the selection and answer and requires modified Return" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            st.input.context_sel = "Teh quick brown fox"
+            let shorter = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/make-shorter") ?? return ()
+            app_ai_launch(mut st, mut vs, host, shorter, "", 1000)
+            assert st.mode is ViewMode.Chat && app_ai_result_open(st) && !app_ai_owns_wire(st)
+            assert st.chat.phase == ChatPhase.Complete
+            assert st.chat.lines.any(|line: ChatLine| -> bool {
+                line.spans.any(|sp: ChatSpan| -> bool { sp.text == "Teh quick brown fox" && sp.x_pt < CHAT_CONTENT_W * 0.5 })
+            })
+            assert st.chat.lines.any(|line: ChatLine| -> bool {
+                line.spans.any(|sp: ChatSpan| -> bool { sp.text == "Answer" && sp.x_pt > CHAT_CONTENT_W * 0.5 })
+            })
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1100)
+            assert app_ai_result_open(st)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 1200)
+            assert !app_ai_result_open(st) && st.overlay.toast == "Pasted answer"
+            app_ai_launch(mut st, mut vs, host, shorter, "", 1300)
+            assert app_ai_result_open(st)
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD | MOD_SHIFT, 1400)
+            assert !app_ai_result_open(st) && st.overlay.toast == "Pasted answer"
+        }
+    }
+}
+
+test "a background paste run answers from its own transcript and cleans the reply" {
+    let chat = ChatState.new(1)
+    chat.run_sid = ai_run_sid(1, 1)
+    let _ = ChatState.begin_turn(mut chat, "Fix Grammar", 10)
+    let events: Vec<OcEvent> = [
+        OcEvent.Reasoning,
+        OcEvent.TextDelta { msg_id: "msg_fix", ordinal: 0, text: "\"The quick" },
+        OcEvent.TextDelta { msg_id: "msg_fix", ordinal: 0, text: " brown fox.\"" },
+        OcEvent.Idle,
+    ]
+    assert ChatState.apply_batch(mut chat, events, 20)
+    assert chat.phase == ChatPhase.Complete
+    assert ai_clean_answer(ChatState.last_assistant_text(chat), "") == "The quick brown fox."
+    assert ai_clean_answer("```\nfixed text\n```", "") == "fixed text"
+    assert ai_clean_answer("```txt\nfixed text\n```", "") == "fixed text"
+    assert ai_clean_answer("````md\n```\ninner\n```\n````", "") == "```\ninner\n```"
+    let two_blocks = "```\nfirst\n```\n\nmiddle\n\n```\nsecond\n```"
+    assert ai_clean_answer(two_blocks, "") == two_blocks
+    let adjacent = "```\nfirst\n```\n```\nsecond\n```"
+    assert ai_clean_answer(adjacent, "") == adjacent
+    assert ai_clean_answer("```a``` and\n```b```", "") == "```a``` and\n```b```"
+    assert ai_clean_answer("  plain  ", "") == "plain"
+    assert ai_clean_answer("\"a\" and \"b\"", "") == "\"a\" and \"b\""
+    assert ai_clean_answer("“Hello”", "") == "Hello"
+    assert tr_clean_answer("“Hello”", "") == "Hello"
+    let straight_two = "\"Hi,\" she said. \"Bye.\""
+    let curly_two = "“Hi,” she said. “Bye.”"
+    assert ai_clean_answer(straight_two, "") == straight_two
+    assert tr_clean_answer(straight_two, "") == straight_two
+    assert ai_clean_answer(curly_two, "") == curly_two
+    assert tr_clean_answer(curly_two, "") == curly_two
+}
+
+test "the bundled ai pack loads without any app and joins the selection palette" {
+    let packs = bundled_ext_packs()
+    let ai = for bp in packs { if bp.slug == "ai" { break bp.clone() } } else { return () }
+    assert ai.always_on && !ai.macos_only && ai.alt_bundle_ids.len() == 0
+    let reg = ExtRegistry.demo_for(Platform.Linux)
+    assert ExtRegistry.find_uri(reg, "ext:ai/fix-spelling-grammar") is .Some
+    let fix = ExtRegistry.find_uri(reg, "ext:ai/fix-spelling-grammar") ?? return ()
+    assert fix.title == "Fix Grammar" && ai_run_mode(fix.mode) == AiRunMode.Paste
+    assert ExtRegistry.find_uri(reg, "ext:ai/make-shorter") is .Some
+    assert ExtRegistry.find_uri(reg, "ext:ai/make-longer") is .None
+    assert !ext_app_bundle_slug_allowed("ai", "com.example.squatter")
+
+    let none: Vec<DisplayRow> = []
+    inject_selection_ai_commands(mut none, reg.items, OverrideStore.new(), "", 24)
+    assert none.len() == 0
+    let rows: Vec<DisplayRow> = []
+    inject_selection_ai_commands(mut rows, reg.items, OverrideStore.new(), "teh text", 24)
+    assert rows.len() == 3
+    assert rows[0].uri_key == "ext:ai/fix-spelling-grammar" && rows[0].kind is DisplayRowKind.Extension
+    assert rows[0].script_has_sel
+    let titles: Vec<str> = [r.title.clone() for r in rows]
+    assert titles.contains("Make Shorter") && !titles.contains("Make Longer") && titles.contains("Explain")
+}
+
+test "retrying an AI result resends its expanded prompt and model, not the command title" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            st.overrides.ai_model = "example/beta-2"
+            st.input.context_sel = "The quick brown fox jumps over the lazy dog."
+            let explain = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? return ()
+            app_ai_launch(mut st, mut vs, host, explain, "", 1000)
+            let sid = ChatState.session_id(st.chat)
+            assert st.chat.turns[0].user_prompt == "Explain"
+            let full = AiRunState.retry_prompt(st.live.ai, sid, 1) ?? ""
+            assert std.text.contains(full, "The quick brown fox jumps over the lazy dog.") && full != "Explain"
+            assert st.live.ai.run_model == "example/beta-2"
+            assert AiRunState.retry_prompt(st.live.ai, sid, 2) is .None
+            assert AiRunState.retry_prompt(st.live.ai, "ses_switchblade_quick_7", 1) is .None
+            app_chat_retry(mut st, host, 2000)
+            assert st.chat.turns.len() == 1 && st.chat.turns[0].user_prompt == "Explain"
+        }
+    }
+}
+
+test "leaving a result view through Search Files or the window switcher gives the Ask AI thread back" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(ViewMode.Root, true)
+            st.visible = true
+            st.catalog.exts = ExtRegistry.demo()
+            st.input.context_sel = "The quick brown fox"
+            let _ = ChatState.begin_turn(mut st.chat, "Earlier question", 10)
+            let explain = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/explain") ?? return ()
+            app_ai_launch(mut st, mut vs, host, explain, "", 1000)
+            assert app_ai_result_open(st)
+            app_run_system_action(mut st, mut vs, host, SystemAction.SearchFiles, 2000)
+            assert st.mode is ViewMode.Root && !app_ai_result_open(st)
+            assert st.chat.turns[0].user_prompt == "Earlier question"
+
+            st.overrides.cmd_tab_switcher = true
+            app_ai_launch(mut st, mut vs, host, explain, "", 3000)
+            assert app_ai_result_open(st)
+            app_cmd_tab_step(mut st, mut vs, host, 1, false, 4000)
+            assert st.mode is ViewMode.Windows && !app_ai_result_open(st)
+            assert st.chat.turns[0].user_prompt == "Earlier question"
+        }
+    }
+}
+
+test "a hidden-panel run reads the selection fresh whenever its template names it" {
+    let parsed = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nprompt = \"Compare {clipboard} with {selection}\"\ninput = \"clipboard\"\n[[commands]]\nname = \"y\"\ntitle = \"Y\"\nprompt = \"Summarize {clipboard}\"\n", true)
+    assert parsed.ok
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    assert ExtRegistry.register_manifest(mut reg, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/x/a/switchblade.toml", "", "")
+    assert !ext_cmd_reads_selection(reg.items[0]) && ai_cmd_wants_selection(reg.items[0])
+    assert !ai_cmd_wants_selection(reg.items[1])
+    let demo = ExtRegistry.demo()
+    let fix = ExtRegistry.find_uri(demo, "ext:ai/fix-spelling-grammar") ?? return ()
+    assert ai_cmd_wants_selection(fix)
+}
+
+test "a paste run that cannot paste back copies the answer and says why" {
+    assert ai_paste_fallback_toast(true, Platform.MacOS.mod_symbol()) == "Copied the answer — paste with ⌘V"
+    assert ai_paste_fallback_toast(true, Platform.Linux.mod_symbol()) == "Copied the answer — paste with Ctrl+V"
+    assert ai_paste_fallback_toast(false, "⌘") == "Copied the answer — allow Accessibility to paste"
+}
+
+test "app-bundled manifests with prompt commands need a signed bundle" {
+    let prompt = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nprompt = \"Fix {selection}\"\n", true)
+    assert prompt.ok && ext_manifest_needs_bundle_sig(prompt.manifest)
+    let url = parse_ext_manifest("schema = 1\nslug = \"a\"\n[[commands]]\nname = \"x\"\ntitle = \"X\"\nurl = \"https://example.com\"\n", true)
+    assert url.ok && !ext_manifest_needs_bundle_sig(url.manifest)
+}
+
+test "AI hotkey and panel wait for their own AX generation, preserving the exact selection" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for visible in [false, true] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.catalog.exts = ExtRegistry.demo()
+                let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+                let text = "  don't 👩🏽‍💻\nI’m\tready!  "
+                st.visible = visible
+                st.chat.ctx = ContextAttachment.from_clipboard_text("unrelated clipboard")
+                st.input.context_sel = "last summon"
+                st.live.ai.awaiting = .Some(AiPendingRun { cmd: fix.clone(), arg: "", capture_seq: 8 })
+                let before = st.live.ai.seq
+                for wire in ["2\t1\tBrowser\tapp\t\t\t3\t7\nold", "1\t1\tBrowser\tapp\t\t\t0\t8\n"] {
+                    app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire(wire), 100)
+                    assert st.live.ai.seq == before && st.live.ai.awaiting is .Some
+                }
+                let ready = ContextAttachment.parse_wire("2\t1\tBrowser\tapp\t\t\t${text.len()}\t8\n$text")
+                app_ai_on_context(mut st, mut vs, host, ready, 200)
+                assert st.live.ai.awaiting is .None && st.live.ai.seq == before + 1
+                assert st.chat.ctx.selected_text == text
+                app_ai_on_context(mut st, mut vs, host, ready, 300)
+                assert st.live.ai.seq == before + 1
+            }
+        }
+    }
+}
+
+test "Mac selection handoff dismisses only an explicit run and cancellation wins over late AX" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.MacOS
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.catalog.exts = ExtRegistry.demo()
+            let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+            app_ai_await_selection(mut st, host, cmd, "private argument", 0, 100)
+            assert st.visible && st.live.ai.awaiting is .None
+            assert st.overlay.toast.contains("reopen Keystack")
+            assert LogRing.tail(st.logs, 1)[0] == "ai-selection stage=start result=unavailable"
+            app_ai_await_selection(mut st, host, cmd, "private argument", 15, 200)
+            assert !st.visible && st.panel.reset_to_root_on_show
+            let ready = ContextAttachment.parse_wire("2\t1\tApp\tid\t\t\t4\t15\ntext")
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("2\t1\tApp\tid\t\t\t3\t14\nold"), 250)
+            assert st.live.ai.awaiting is .Some && st.live.ai.seq == 0
+            app_ai_cancel_paste(mut st, host)
+            app_ai_on_context(mut st, mut vs, host, ready, 300)
+            assert st.live.ai.seq == 0 && st.live.ai.awaiting is .None
+            app_ai_await_selection(mut st, host, cmd, "", 16, 350)
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("7\t1\tApp\tid\t\t\t0\t16\n"), 400)
+            assert st.overlay.toast.contains("nothing was sent") && st.live.ai.seq == 0
+        }
+    }
+}
+
+test "Linux selection capture tracks generation without hiding a visible panel" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.Linux
+            st.visible = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            st.catalog.exts = ExtRegistry.demo()
+            let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+            app_ai_await_selection(mut st, host, cmd, "", 9, 100)
+            assert st.visible && st.live.ai.awaiting is .Some
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("2\t0\tFirefox\tfirefox\t\t\t3\t8\nold"), 120)
+            assert st.live.ai.awaiting is .Some && st.live.ai.seq == 0
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("1\t0\tFirefox\tfirefox\t\t\t0\t9\n"), 140)
+            assert st.live.ai.awaiting is .Some && st.live.ai.seq == 0
+            app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire("2\t0\tFirefox\tfirefox\t\t\t5\t9\nhello"), 160)
+            assert st.live.ai.awaiting is .None && st.live.ai.seq == 1
+            assert st.chat.ctx.selected_text == "hello" && st.chat.review_pinned
+        }
+    }
+}
+
+test "custom prompt placeholders require a verified selection even without selection input" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let parsed = parse_ext_manifest("schema = 1\nslug = \"custom\"\n[[commands]]\nname = \"rewrite\"\ntitle = \"Rewrite\"\nprompt = \"Rewrite {selection}\"\ninput = \"none\"\nmode = \"paste\"\n", true)
+            assert parsed.ok
+            for visible in [false, true] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.platform = Platform.MacOS
+                st.visible = visible
+                let seen: Map<str, bool> = Map.new()
+                assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, ExtSourceKind.UserExt, "/x/custom/switchblade.toml", "", "")
+                let cmd = ExtRegistry.find_uri(st.catalog.exts, "ext:custom/rewrite") ?? return ()
+                assert ai_cmd_wants_selection(cmd) && !ext_cmd_reads_selection(cmd)
+                st.input.context_sel = "stale"
+                st.chat.ctx = ContextAttachment.from_clipboard_text("unrelated clipboard")
+                for wire in ["9\t1\tB\tb\t\t\t0\t8\n", "2\t1\tB\tb\t\t\t4\t8\ntext"] {
+                    st.visible = visible
+                    app_ai_await_selection(mut st, host, cmd, "", 8, 50)
+                    assert !st.visible && st.live.ai.awaiting is .Some
+                    app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire(wire), 100)
+                    if wire.starts_with("9") { assert st.live.ai.seq == 0 }
+                    else { assert st.live.ai.seq == 1 && st.chat.ctx.selected_text == "text" }
+                }
+            }
+        }
+    }
+}
+
+test "empty, superseded, inaccessible and partial AX reads never start AI commands" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            for wire in ["2\t1\tB\tb\t\t\t3\t9\nnew", "4\t1\tB\tb\t\t\t3\t8\nabc", "5\t1\tB\tb\t\t\t0\t8\n", "6\t1\tB\tb\t\t\t0\t8\n", "2\t1\tB\tb\t\t\t8\t8\nabc", "3\t1\tB\tb\t\t\t0\t8\n",
+                         "7\t1\tB\tb\t\t\t0\t8\n", "8\t1\tB\tb\t\t\t0\t8\n", "9\t1\tB\tb\t\t\t0\t8\n",
+                         "10\t1\tB\tb\t\t\t0\t8\n", "11\t1\tB\tb\t\t\t0\t8\n"] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.visible = true
+                st.catalog.exts = ExtRegistry.demo()
+                let fix = ExtRegistry.find_uri(st.catalog.exts, "ext:ai/fix-spelling-grammar") ?? return ()
+                st.input.context_sel = "stale"
+                st.live.ai.awaiting = .Some(AiPendingRun { cmd: fix.clone(), arg: "", capture_seq: 8 })
+                app_ai_on_context(mut st, mut vs, host, ContextAttachment.parse_wire(wire), 100)
+                assert st.live.ai.seq == 0 && st.live.ai.awaiting is .None
+                assert !st.overlay.toast.contains("try again")
+                if wire.starts_with("8") { assert st.overlay.toast.contains("another editor") }
+                if wire.starts_with("9") { assert st.overlay.toast.contains("changed") }
+                if wire.starts_with("2") && wire.ends_with("abc") { assert st.overlay.toast.contains("Incomplete") }
+                if wire.starts_with("3") { assert st.overlay.toast == "Select some text first" }
+                else { assert st.overlay.toast != "Select some text first" }
+            }
+        }
+    }
+}
+
+test "bundled AI upgrades preserve grammar hotkeys, retire longer and honor shadow packs" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            st.catalog.exts = ExtRegistry.demo()
+            let key = "ext:ai/fix-spelling-grammar"
+            let retired = "ext:ai/make-longer"
+            OverrideStore.set_hotkey(mut st.overrides, key, 5, MOD_CMD | MOD_SHIFT, "⌘⇧G")
+            OverrideStore.set_hotkey(mut st.overrides, retired, 37, MOD_CMD | MOD_SHIFT, "⌘⇧L")
+            let rows = hotkey_list_rows(st)
+            assert rows.any(|r: HotkeyListRow| -> bool { r.title == "Fix Grammar" && !r.off && r.label == "⌘⇧G" })
+            assert !app_hotkey_enabled(st, retired)
+            for cmd in st.catalog.exts.items {
+                if cmd.uri_key.starts_with("ext:ai/") {
+                    assert ai_command_model(st.catalog.exts, cmd, "") == ""
+                    assert ai_command_model(st.catalog.exts, cmd, "other/choice#low") == "other/choice#low"
+                }
+            }
+            let custom = parse_ext_manifest("schema = 1\nslug = \"ai\"\n[[commands]]\nname = \"make-longer\"\ntitle = \"My Longer\"\nprompt = \"Expand {selection}\"\n[[commands]]\nname = \"fix-spelling-grammar\"\ntitle = \"Proofread\"\nmodel = \"custom/my-model\"\nprompt = \"Fix {selection}\"\n", true)
+            assert custom.ok
+            let seen: Map<str, bool> = Map.new()
+            st.catalog.exts = ExtRegistry.new()
+            assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, custom.manifest, ExtSourceKind.UserExt, "/extensions/ai/switchblade.toml", "", "")
+            assert app_hotkey_enabled(st, retired)
+            assert ai_command_model(st.catalog.exts, st.catalog.exts.items[0], "") == ""
+            assert ai_command_model(st.catalog.exts, st.catalog.exts.items[1], "other/choice") == "custom/my-model"
+        }
+    }
+}
+
+test "live AI results show working indicator while live and hide it once complete but keep errors and Stop" {
+    let chat = ChatState.new(1)
+    chat.result_title = "Explain"
+    let _ = ChatState.begin_turn(mut chat, "Explain", 10)
+    assert ChatState.is_live(chat)
+    let vs = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut vs, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert vt_find_run(vs, "Thinking") is .Some
+    assert vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Stop" })
+    assert ChatState.apply_event(mut chat, OcEvent.Error { code: 500, msg: "Server unavailable" }, 20)
+    let failed = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut failed, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert vt_find_run(failed, "Server unavailable") is .Some
+}
+
+test "AI result footer and paste guard follow ChatPhase" {
+    let chat = ChatState.new(1)
+    chat.result_title = "Explain"
+    let _ = ChatState.begin_turn(mut chat, "Explain", 10)
+    assert ChatState.apply_event(mut chat, OcEvent.TextDelta { msg_id: "msg_partial", ordinal: 0, text: "partial" }, 15)
+    let streaming = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut streaming, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert vt_find_run(streaming, "Writing") is .Some
+    assert streaming.footer_hits.any(|h: FooterHit| -> bool { h.label == "Stop" })
+    assert streaming.footer_hits.any(|h: FooterHit| -> bool { h.label == "Continue in Chat" })
+    assert !streaming.footer_hits.any(|h: FooterHit| -> bool { h.label == "Paste" || h.label == "Copy" || h.label == "Retry" })
+
+    assert ChatState.apply_event(mut chat, OcEvent.Error { code: 500, msg: "Server unavailable" }, 20)
+    let failed = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut failed, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert failed.footer_hits.any(|h: FooterHit| -> bool { h.label == "Retry" && h.key == "⌘" })
+    assert !failed.footer_hits.any(|h: FooterHit| -> bool { h.label == "Paste" || h.label == "Copy" })
+
+    let empty_done = ChatState.new(2)
+    empty_done.result_title = "Explain"
+    let _ = ChatState.begin_turn(mut empty_done, "Explain", 10)
+    assert ChatState.apply_event(mut empty_done, OcEvent.Idle, 20)
+    let empty_vs = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut empty_vs, empty_done, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert !empty_vs.footer_hits.any(|h: FooterHit| -> bool { h.label == "Paste" || h.label == "Copy" || h.label == "Retry" })
+
+    assert ChatState.retry_last_turn(mut chat, 30) is .Some
+    assert ChatState.apply_event(mut chat, OcEvent.TextDelta { msg_id: "msg_done", ordinal: 0, text: "Complete answer." }, 35)
+    assert ChatState.apply_event(mut chat, OcEvent.Idle, 40)
+    let done = LauncherViewState.new()
+    provide { TextMeasure.Fixed } {
+        let _ = render_chat_view(mut done, chat, "", 0.0, FrameOptions { mode: ViewMode.Chat }, ActionsMenuState {}, "", ChatClock {}, vt_full())
+    }
+    assert vt_find_run(done, "Writing") is .None
+    assert done.footer_hits.any(|h: FooterHit| -> bool { h.label == "Paste" && h.key == "⌘" })
+    assert done.footer_hits.any(|h: FooterHit| -> bool { h.label == "Copy" })
+    assert !done.footer_hits.any(|h: FooterHit| -> bool { h.label == "Retry" })
+
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Chat, true)
+            st.live.ai.stash = .Some(ChatState.new(9))
+            st.chat.result_title = "Explain"
+            let _ = ChatState.begin_turn(mut st.chat, "Explain", 10)
+            assert ChatState.apply_event(mut st.chat, OcEvent.TextDelta { msg_id: "msg_app_partial", ordinal: 0, text: "partial" }, 15)
+            app_ai_paste_result(mut st, host, 20)
+            assert app_ai_result_open(st) && st.overlay.toast == "Wait for answer to finish"
+
+            assert ChatState.apply_event(mut st.chat, OcEvent.Error { code: 500, msg: "Server unavailable" }, 25)
+            app_ai_paste_result(mut st, host, 30)
+            assert app_ai_result_open(st) && st.overlay.toast == "No answer to paste"
+
+            assert ChatState.retry_last_turn(mut st.chat, 40) is .Some
+            assert ChatState.apply_event(mut st.chat, OcEvent.TextDelta { msg_id: "msg_app_done", ordinal: 0, text: "Done." }, 45)
+            assert ChatState.apply_event(mut st.chat, OcEvent.Idle, 50)
+            app_ai_paste_result(mut st, host, 60)
+            assert !app_ai_result_open(st) && st.overlay.toast == "Pasted answer"
+        }
+    }
+}
+
+test "a paste command stays quiet during streaming and surfaces a failure instead of pasting partial text" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let st = test_launcher(ViewMode.Root, true)
+            let host = HostHandle { raw: 0 }
+            st.live.ai.paste_live = true
+            let _ = ChatState.begin_turn(mut st.live.ai.paste_chat, "Make Shorter", 10)
+            app_ai_apply_wire(mut st, host, [OcEvent.Reasoning, OcEvent.TextDelta { msg_id: "msg_paste", ordinal: 0, text: "partial" }], 20)
+            assert st.live.ai.paste_live && st.overlay.toast == "" && st.mode is ViewMode.Root
+            app_ai_apply_wire(mut st, host, [OcEvent.Error { code: 500, msg: "Server unavailable" }, OcEvent.Idle], 30)
+            assert !st.live.ai.paste_live && st.overlay.toast == "Server unavailable"
+            app_ai_apply_wire(mut st, host, [OcEvent.TextEnded { msg_id: "msg_obsolete", ordinal: 0, text: "obsolete" }, OcEvent.Idle], 40)
+            assert st.live.ai.paste_chat.turns.len() == 0 && st.overlay.toast == "Server unavailable"
+        }
+    }
+}
+
+test "ai-model CLI validates before dispatch and keeps legacy AM and unrelated settings across offline changes" {
+    assert ctl_parse_ai_model_cli(["ai-model"]) == ctl_parse_ai_model_cli(["ai-model", "get"])
+    assert ctl_parse_ai_model_cli(["ai-model", "set"]) is .Err
+    assert ctl_parse_ai_model_cli(["ai-model", "reset", "extra"]) is .Err
+    for bad in ["", "/model", "a/b c", "a/b#", "a/b#x#y", "a/#variant", "https://example.org", "a//b", "a/b\nx"] {
+        assert ctl_parse_ai_model_cli(["ai-model", "set", bad.clone()]) is .Err
+    }
+    assert ai_model_cli_help().contains("server default") && CTL_USAGE.contains("ai-model") && CLI_USAGE.contains("ai-model")
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "sb_ai_model_ctl")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            assert host_write_config_text(home, "overrides.tsv", "# switchblade-overrides v2\nAM\told/model\nZ\tlarge\n")
+            let get = ctl_op_req_json("ai-model")
+            assert ctl_dispatch_offline(home, get).contains("\"configured\":\"old/model\"")
+            let set = match ctl_parse_ai_model_cli(["ai-model", "set", "  router/vendor/model#high  "]) {
+                .Ok(value) => value
+                .Err => ""
+            }
+            let reply = ctl_dispatch_offline(home, set)
+            assert ctl_response_is_ok(reply) && reply.contains("\"builtin_model\":\"router/vendor/model#high\"")
+            assert load_override_store(home).ai_model == "router/vendor/model#high"
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"ai_model\",\"action\":\"set\",\"model\":\"\"}"))
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"ai_model\",\"action\":\"reset\",\"model\":\"bad\"}"))
+            assert ctl_dispatch_offline(home, get) == reply
+            let reset = match ctl_parse_ai_model_cli(["ai-model", "reset"]) {
+                .Ok(value) => value
+                .Err => ""
+            }
+            let cleared = ctl_dispatch_offline(home, reset)
+            assert cleared.contains("\"builtin_model\":\"server default\"") && cleared.contains("\"file_pack_model\":\"server default\"")
+            assert load_override_store(home).ai_model == "" && load_override_store(home).ui_scale == "large"
+            assert !host_read_config_text(home, "overrides.tsv").contains("AM\t")
+            std.sys.Fs.remove_tree(tmp)?
+        }
+    }
+}
+
+test "live ai-model changes follow the editor, preserve a dirty draft and roll back failed writes" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Settings, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        app_open_ai_model_page(mut st)
+        let set = "{\"op\":\"ai-model\",\"action\":\"set\",\"model\":\"new/model#fast\"}"
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, set, 100))
+        assert settings_snapshot(st).ai_model_label == "new/model#fast"
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "settings:ai-model:input" && e.value == "new/model#fast" })
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            assert ai_model_commit(mut st.overrides, .None, "").len() > 0 && st.overrides.ai_model == "new/model#fast"
+        }
+        app_handle_text(mut st, mut vs, host, 'z', 110)
+        assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"ai_model\",\"action\":\"reset\"}", 120))
+        assert st.overrides.ai_model == ""
+        assert tabs_snapshot(mut vs, st).elements.any(|e: UiElement| -> bool { e.ref_id == "settings:ai-model:input" && e.value == "z" && e.subtitle.len() > 0 })
+        app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 130)
+        assert !settings_has_page(st) && st.overrides.ai_model == ""
+    }
+}
+
+test "late server default refresh preserves browsed AI model selection and typed filters" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        for refresh in ["none", "late", "early"] {
+            let st = tabs_state(Platform.MacOS)
+            let vs = LauncherViewState.new()
+            st.overrides.ai_model = "acme/alpha"
+            st.live.http.oc.status = OcServerStatus {
+                conn: OcConnState.Connected,
+                models_loaded: true,
+                models: [
+                    OcModelInfo { provider_id: "acme", id: "alpha", name: "Alpha" },
+                    OcModelInfo { provider_id: "acme", id: "beta", name: "Beta" },
+                ],
+            }
+            if refresh == "early" {
+                st.live.http.oc.status.default_model = "acme/alpha"
+                st.live.http.oc.status.default_model_name = "Alpha"
+            }
+            app_open_ai_model_page(mut st)
+            app_handle_key(mut st, mut vs, host, KEY_DOWN, 0, 100)
+            if refresh == "late" {
+                st.live.http.oc.status.default_model = "acme/alpha"
+                st.live.http.oc.status.default_model_name = "Alpha"
+                let status = st.live.http.oc.status.clone()
+                app_apply_opencode_ready(mut st, host, [OcEvent.ServerStatus { status }], 110)
+            }
+            assert st.panel.settings.page is SettingsPage.AiModel { editor }
+                && editor.items.len() == 3
+                && editor.items[editor.sel].ref_str == "acme/beta"
+            app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 120)
+            assert st.overrides.ai_model == "acme/beta"
+        }
+
+        // A filter the user actually typed still applies when the server status refreshes.
+        let st = tabs_state(Platform.MacOS)
+        let vs = LauncherViewState.new()
+        st.overrides.ai_model = "acme/alpha"
+        st.live.http.oc.status = OcServerStatus {
+            conn: OcConnState.Connected,
+            models_loaded: true,
+            models: [
+                OcModelInfo { provider_id: "acme", id: "alpha", name: "Alpha" },
+                OcModelInfo { provider_id: "acme", id: "beta", name: "Beta" },
+            ],
+        }
+        app_open_ai_model_page(mut st)
+        for c in "beta".chars() { app_handle_text(mut st, mut vs, host, c.to_i32(), 130) }
+        st.live.http.oc.status.default_model = "acme/alpha"
+        st.live.http.oc.status.default_model_name = "Alpha"
+        let status = st.live.http.oc.status.clone()
+        app_apply_opencode_ready(mut st, host, [OcEvent.ServerStatus { status }], 140)
+        assert st.panel.settings.page is SettingsPage.AiModel { editor }
+            && editor.items.len() == 1
+            && editor.items[0].ref_str == "acme/beta"
+    }
+}
+
+test "model and URL drafts preserve selections on empty paste and delete by scalar even with modifiers" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Settings, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for model in [true, false] {
+            let limit = if model { AI_MODEL_MAX } else { OC_URL_MAX_BYTES }
+            let exact = "é${std.text.repeat("a", limit - 2)}"
+            if model { app_ai_model_insert(mut st, AiModelEditor {}, exact) }
+            else { app_oc_url_insert(mut st, OcUrlEditor {}, exact) }
+            app_handle_text(mut st, mut vs, host, 'x', 1)
+            if st.panel.settings.page is SettingsPage.AiModel { editor } {
+                assert model && editor.overflow && editor.draft == exact
+            } else if st.panel.settings.page is SettingsPage.OpenCodeUrl { editor } {
+                assert !model && editor.note.len() > 0 && editor.draft == exact
+            } else { assert false }
+            app_handle_key(mut st, mut vs, host, KEY_LEFT, MOD_CMD | MOD_SHIFT, 2)
+            app_handle_key(mut st, mut vs, host, 'v', MOD_CMD, 3)
+            app_handle_key(mut st, mut vs, host, KEY_LEFT, 0, 4)
+            app_handle_key(mut st, mut vs, host, KEY_DELETE, MOD_CMD | MOD_ALT, 5)
+            provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, if model { "model-draft" } else { "server-draft" }) }
+            if st.panel.settings.page is SettingsPage.AiModel { editor } {
+                assert model && !editor.overflow && editor.draft == exact[2..limit]
+            } else if st.panel.settings.page is SettingsPage.OpenCodeUrl { editor } {
+                assert !model && editor.note.len() == 0 && editor.draft == exact[2..limit]
+            } else { assert false }
+        }
+    }
+}

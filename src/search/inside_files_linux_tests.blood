@@ -1,0 +1,128 @@
+/// Inside Files: on Linux bgrep is pumped while it runs and
+/// ended once at the time limit, the words file belongs to one running copy in its own home, and
+/// Settings offers the part only where it runs. Doubles and a temporary folder only: no real bgrep.
+namespace switchblade
+
+priv layer IfLastAnswer: InsideFilesHost {
+    fn start(host: HostHandle, seq: u64, predicate: str, scopes: str) -> bool { let _ = host; let _ = seq; let _ = predicate; let _ = scopes; true }
+    fn read(host: HostHandle) -> str {
+        let _ = host
+        "OK\t1\t1\nR\t9\treturn.pdf\t/Users/demo/Documents/Taxes/return.pdf\n"
+    }
+}
+
+priv fn if_last_state(platform: Platform) -> LauncherState {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = platform
+    st.demo = false
+    st.headless = false
+    st.scope = SearchScope.Root
+    st.home = if platform.is_linux() { "/home/demo" } else { "/Users/demo" }
+    st.rt.user_home = st.home.clone()
+    st.query = "refund"
+    st.rows = []
+    st
+}
+
+test "Inside Files is off with its own part off and masks the query for other programs" {
+    let st = if_last_state(Platform.MacOS)
+    apply_parts(mut st.overrides, test_parts_off([PART_INSIDE_FILES]))
+    provide { IfLastAnswer } { app_inside_files_tick(mut st, HostHandle { raw: 1 }, 0) }
+    assert st.live.inside_files.pending.len() == 0
+    let on = if_last_state(Platform.MacOS)
+    provide { IfLastAnswer } {
+        app_inside_files_tick(mut on, HostHandle { raw: 1 }, 0)
+        app_inside_files_tick(mut on, HostHandle { raw: 1 }, 200_000_000)
+        app_inside_files_tick(mut on, HostHandle { raw: 1 }, 210_000_000)
+    }
+    assert on.rows.len() == 1
+    assert ui_query_mask(on, true) is .Some
+}
+
+test "The bgrep command line is exactly the flags, the words file and the roots" {
+    let a = tool_args(inside_files_bgrep_request(["/home/demo", "/data/x"], "/home/demo/.local/share/switchblade/inside-files-words-7"))
+    assert a == ["--json", "--no-config", "-F", "-i", "-f", "/home/demo/.local/share/switchblade/inside-files-words-7", "--", "/home/demo", "/data/x"]
+}
+
+test "Linux pumps bgrep while it runs, ends it once at 10 s, and then sleeps again" {
+    let host = HostHandle { raw: 1 }
+    let st = if_last_state(Platform.Linux)
+    st.rt.custom_roots = ["demo/running"]
+    let slot = Vec.new_linear<InsideJob>()
+    provide { std.sys.Host, IfLastAnswer, Tools.Test, Store.None } {
+        app_inside_files_tick(mut st, host, 0)
+        inside_files_linux_frame(mut st, mut slot, 200_000_000)
+        assert st.live.inside_files.in_flight
+        assert !slot.is_empty_linear()
+        // bgrep has no host event: the loop wakes on a short cap to read its output, never 1 ms.
+        assert inside_files_wait_ms(st, 60_000, 1_000_000_000) == 50
+        assert inside_files_wait_ms(st, 60_000, 9_000_000_000) == 50
+        inside_files_linux_frame(mut st, mut slot, 10_300_000_000)
+        assert !st.live.inside_files.in_flight
+        assert slot.is_empty_linear()
+        assert st.rows.len() == 1
+        assert st.rows[0].title == "bgrep did not answer in time"
+        assert inside_files_wait_ms(st, 60_000, 10_300_000_000) == 60_000
+        inside_files_linux_frame(mut st, mut slot, 11_000_000_000)
+        app_inside_files_tick(mut st, host, 11_000_000_000)
+        assert slot.is_empty_linear()
+        assert st.rows.len() == 1
+        for job in move slot { Tools.close(move job.session) }
+    }
+}
+
+test "The words file sits in SWITCHBLADE_HOME and carries the pid of its running copy" {
+    assert inside_files_words_path("SWITCHBLADE_HOME=/tmp/sb-iso", "4242") == "/tmp/sb-iso/share/inside-files-words-4242"
+    assert inside_files_words_path("/home/demo", "7") == "/home/demo/.local/share/switchblade/inside-files-words-7"
+    assert (inside_files_words_pid("inside-files-words-4242") ?? "none") == "4242"
+    assert (inside_files_words_pid("inside-files-words") ?? "none") == ""
+    assert (inside_files_words_pid("inside-files-words-") ?? "none") == "none"
+    assert (inside_files_words_pid("inside-files-words-12x") ?? "none") == "none"
+    assert (inside_files_words_pid("clipboard.tsv") ?? "none") == "none"
+    let host = HostHandle { raw: 1 }
+    let st = if_last_state(Platform.Linux)
+    st.home = "SWITCHBLADE_HOME=/tmp/sb-iso"
+    st.rt.custom_roots = ["demo/running"]
+    let slot = Vec.new_linear<InsideJob>()
+    provide { std.sys.Host, IfLastAnswer, Tools.Test, Store.None } {
+        app_inside_files_tick(mut st, host, 0)
+        inside_files_linux_frame(mut st, mut slot, 200_000_000)
+        assert !slot.is_empty_linear()
+        let want = "/tmp/sb-iso/share/inside-files-words-${std.sys.Process.pid()}"
+        for job in move slot {
+            assert job.words_file == want
+            Tools.close(move job.session)
+        }
+    }
+}
+
+priv fn if_last_sweep() needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let own = "${std.sys.Process.pid()}"
+    let root = "${std.sys.temp_dir()}/sb-if-words-$own"
+    defer { let _ = std.sys.Fs.remove_tree(root) ?? () }
+    let home = "SWITCHBLADE_HOME=$root"
+    let dir = host_data_dir(home)
+    std.sys.Fs.make_dir_all(dir)?
+    for name in ["inside-files-words", "inside-files-words-$own", "inside-files-words-4000000001", "clipboard.tsv"] {
+        std.sys.Fs.write("$dir/$name", std.bytes.of_str("tax\n"))?
+    }
+    inside_files_words_sweep(home, own)
+    assert !std.sys.Fs.exists("$dir/inside-files-words")?
+    assert !std.sys.Fs.exists("$dir/inside-files-words-4000000001")?
+    assert std.sys.Fs.exists("$dir/inside-files-words-$own")?
+    assert std.sys.Fs.exists("$dir/clipboard.tsv")?
+}
+
+test "A start removes the words files a crashed copy left, never its own or other files" {
+    provide { std.sys.Host } { if_last_sweep()? }
+}
+
+test "Settings offers the Words inside files switch on macOS and Linux, not on Windows" {
+    for (p, want) in [(Platform.MacOS, true), (Platform.Linux, true), (Platform.Windows, false)] {
+        let st = if_last_state(p)
+        let rows = part_settings_rows("parts", st)
+        assert rows.any(|r: ExtToggleRow| -> bool { r.key == "part:root.inside_files" }) == want
+        assert rows.any(|r: ExtToggleRow| -> bool { r.key == "part:root.files" })
+    }
+}

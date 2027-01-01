@@ -1,0 +1,453 @@
+/// The import page: one row per entry of the file, grouped as "You have one with this name",
+/// "New", "Already there" and "Left out". Each choice plans the import again, so the page,
+/// the undo log and the saved file all read the same `after` text.
+namespace switchblade
+
+pub struct ImportPage {
+    pub items: Vec<MigrationItem> = []
+    pub snippets: bool = true
+    pub before: str = ""
+    pub choices: Vec<ImportChoice> = []
+    pub plan: ImportPlan = ImportPlan {}
+    /// Index into import_page_order.
+    pub sel: u64 = 0
+    /// Where the plan is saved, and the text it was planned on (None: the file was missing).
+    pub file: str = ""
+    pub expected: Option<str> = .None
+    /// Notes about the whole file: too large to undo, parts not brought over, clipboard entries.
+    pub notes: str = ""
+    /// Set while an encrypted export waits for its password; the rows come after it opens.
+    pub lock: Option<ImportLock> = .None
+    /// The list's scroll: the wheel sets it, keys reveal the selection, clicks keep it.
+    pub scroll_y: f32 = 0.0
+}
+
+priv fn import_page_open(items: Vec<MigrationItem>, snippets: bool, before: str) -> ImportPage {
+    let plan = import_plan_choose(items, snippets, before, [])
+    let choices: Vec<ImportChoice> = []
+    for row in plan.rows { choices.push(row.choice) }
+    ImportPage { items: items.clone(), snippets, before: before.clone(), choices, plan }
+}
+
+/// Rows in page order: section by section, file order inside a section.
+priv fn import_page_order(page: ImportPage) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for section in [ImportSection.Conflict, ImportSection.New, ImportSection.Present, ImportSection.LeftOut] {
+        for i in 0..page.plan.rows.len() {
+            if page.plan.rows[i].section == section { order.push(i) }
+        }
+    }
+    order
+}
+
+/// A row with a same-name copy takes Leave, Replace or Both, also when the chosen one was
+/// refused and the row shows under "Left out"; a new row takes Add or Leave.
+priv fn import_page_allows(row: ImportRow, choice: ImportChoice) -> bool {
+    if row.conflict { return !(choice is ImportChoice.Add) }
+    match row.section {
+        ImportSection.Conflict => !(choice is ImportChoice.Add)
+        ImportSection.New => choice is ImportChoice.Add | ImportChoice.Leave
+        _ => false
+    }
+}
+
+priv fn import_page_replan(mut page: ImportPage) {
+    page.plan = import_plan_choose(page.items, page.snippets, page.before, page.choices)
+}
+
+priv fn import_page_set(mut page: ImportPage, row: u64, choice: ImportChoice) -> bool {
+    if row >= page.plan.rows.len() || !import_page_allows(page.plan.rows[row], choice) { return false }
+    let order = import_page_order(page)
+    let held = if page.sel < order.len() { order[page.sel] } else { row }
+    page.choices[row] = choice
+    import_page_replan(mut page)
+    // A refused choice moves its row to "Left out"; the selection stays on the same row.
+    let moved = import_page_order(page)
+    for k in 0..moved.len() { if moved[k] == held { page.sel = k } }
+    true
+}
+
+/// "One choice for all" applies to every row that has a copy of yours.
+priv fn import_page_set_all(mut page: ImportPage, choice: ImportChoice) -> bool {
+    if choice is ImportChoice.Add { return false }
+    let any = false
+    for i in 0..page.plan.rows.len() {
+        if page.plan.rows[i].conflict {
+            page.choices[i] = choice
+            any = true
+        }
+    }
+    if any { import_page_replan(mut page) }
+    any
+}
+
+/// Plain Return imports only when nothing of yours is replaced; otherwise the primary
+/// modifier (Cmd on macOS, Ctrl on Windows and Linux) must be held.
+priv fn import_page_accepts(page: ImportPage, primary: bool) -> bool {
+    page.plan.ready > 0 && (page.plan.replaced == 0 || primary)
+}
+
+priv fn import_page_button(page: ImportPage) -> str {
+    if page.plan.ready == 0 { return "Nothing to Import" }
+    if page.plan.replaced > 0 { "Import and Replace ${page.plan.replaced}" } else { "Import ${page.plan.ready}" }
+}
+
+priv fn import_section_title(section: ImportSection) -> str {
+    match section {
+        ImportSection.Conflict => "You have one with this name"
+        ImportSection.New => "New"
+        ImportSection.Present => "Already there"
+        ImportSection.LeftOut => "Left out"
+    }
+}
+
+priv fn import_choice_label(choice: ImportChoice) -> str {
+    match choice {
+        ImportChoice.Leave => "Keep Mine"
+        ImportChoice.Replace => "Use the File's"
+        ImportChoice.Both => "Keep Both"
+        ImportChoice.Add => "Add"
+    }
+}
+
+priv const IMPORT_ROW_H: f32 = 44.0
+priv const IMPORT_HEAD_H: f32 = 26.0
+priv const IMPORT_SEG_W: f32 = 300.0
+priv const IMPORT_NOTE_H: f32 = 18.0
+priv const IMPORT_GROUP_GAP: f32 = 12.0
+
+/// A row that is already saved shows its text, not a second "Already there".
+priv fn import_row_detail(page: ImportPage, row: u64) -> str {
+    let r = page.plan.rows[row]
+    if r.section is ImportSection.Present && page.plan.rows.len() == page.items.len() { return import_line(page.items[row].value) }
+    r.detail.clone()
+}
+
+priv fn import_choice_index(choice: ImportChoice) -> u64 {
+    match choice {
+        ImportChoice.Replace => 1
+        ImportChoice.Both => 2
+        _ => 0
+    }
+}
+
+/// Left and Right walk a row's choices; Space flips a new row or steps a same-name row.
+priv fn import_page_step(mut page: ImportPage, forward: bool) -> bool {
+    let order = import_page_order(page)
+    if page.sel >= order.len() { return false }
+    let row = order[page.sel]
+    let cur = page.choices[row]
+    let section = if page.plan.rows[row].conflict { ImportSection.Conflict } else { page.plan.rows[row].section }
+    match section {
+        ImportSection.New => import_page_set(mut page, row, if cur is ImportChoice.Add { ImportChoice.Leave } else { ImportChoice.Add })
+        ImportSection.Conflict => {
+            let all = [ImportChoice.Leave, ImportChoice.Replace, ImportChoice.Both]
+            let i = import_choice_index(cur)
+            let next = if forward { (i + 1) % 3 } else { (i + 2) % 3 }
+            import_page_set(mut page, row, all[next])
+        }
+        _ => false
+    }
+}
+
+/// What the launcher does after a key on the open page.
+@derive(Eq, Copy)
+pub enum ImportPageKey { Stay, Close, Commit, NeedPrimary }
+
+priv fn import_page_keys(mut page: ImportPage, key: u32, primary: bool, plain: bool) -> ImportPageKey {
+    let count = import_page_order(page).len()
+    if key == KEY_ESCAPE { return .Close }
+    if key == KEY_RETURN {
+        if import_page_accepts(page, primary) { return .Commit }
+        return if page.plan.ready > 0 { .NeedPrimary } else { .Stay }
+    }
+    if primary && (key == '1' || key == '2' || key == '3') {
+        let _ = import_page_set_all(mut page, if key == '1' { ImportChoice.Leave } else if key == '2' { ImportChoice.Replace } else { ImportChoice.Both })
+        return .Stay
+    }
+    if !plain { return .Stay }
+    if key == KEY_DOWN && page.sel + 1 < count { page.sel += 1 }
+    else if key == KEY_UP && page.sel > 0 { page.sel -= 1 }
+    else if key == KEY_HOME || key == KEY_PAGEUP && page.sel < 8 { page.sel = 0 }
+    else if key == KEY_PAGEUP { page.sel -= 8 }
+    else if (key == KEY_END || key == KEY_PAGEDOWN && page.sel + 8 >= count) && count > 0 { page.sel = count - 1 }
+    else if key == KEY_PAGEDOWN { page.sel += 8 }
+    else if key == KEY_RIGHT || key == ' ' { let _ = import_page_step(mut page, true) }
+    else if key == KEY_LEFT { let _ = import_page_step(mut page, false) }
+    import_page_reveal(mut page)
+    .Stay
+}
+
+/// Scroll only as far as needed to show the selected row whole.
+priv fn import_page_reveal(mut page: ImportPage) {
+    let (ys, _, content_h, sy) = import_page_layout(page)
+    if page.sel >= ys.len() { return () }
+    let view_h = PANEL_H - FOOTER_H - LIST_TOP
+    let y = ys[page.sel]
+    // The first row of a section brings its heading along.
+    let head = if y - IMPORT_HEAD_H <= sy { IMPORT_HEAD_H } else { 0.0 }
+    let want = if y - head < sy { y - head } else if y + IMPORT_ROW_H + 8.0 > sy + view_h { y + IMPORT_ROW_H + 8.0 - view_h } else { sy }
+    page.scroll_y = std.num.clamp(want, 0.0, std.num.max(0.0, content_h - view_h))
+}
+
+/// The wheel moves the page's own list, never the list behind it; no spring.
+priv fn import_page_scroll(mut st: LauncherState, dy: f32, now_ns: u64) -> bool {
+    if !(st.overlay.import_page is .Some) { return false }
+    let page = std.mem.replace(mut st.overlay.import_page, .None) ?? return false
+    if page.lock is .None {
+        let (_, _, content_h, _) = import_page_layout(page)
+        let max_s = std.num.max(0.0, content_h - (PANEL_H - FOOTER_H - LIST_TOP))
+        let next = std.num.clamp(page.scroll_y - dy, 0.0, max_s)
+        if next != page.scroll_y {
+            page.scroll_y = next
+            st.input.scroll_last_ns = now_ns
+            st.dirty = true
+        }
+    }
+    st.overlay.import_page = .Some(page)
+    true
+}
+
+priv fn import_page_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.overlay.import_page is .Some) { return false }
+    let page = std.mem.replace(mut st.overlay.import_page, .None) ?? return false
+    if page.lock is .Some {
+        let lock = std.mem.replace(mut page.lock, .None) ?? return false
+        let paste = key == 'v' && ((mods & MOD_CMD) != 0 || (!st.platform.is_macos() && (mods & MOD_CTRL) != 0))
+        if paste && !st.demo && !import_lock_paste(mut lock, host) { app_set_toast(mut st, "No password to paste", now_ns) }
+        let k = if paste { ImportPageKey.Stay } else { import_lock_keys(mut lock, key) }
+        if key == KEY_RETURN && lock.pw_len == 0 { app_set_toast(mut st, "Type the password first", now_ns) }
+        page.lock = .Some(lock)
+        st.dirty = true
+        match k {
+            ImportPageKey.Close => app_say(mut st, "Nothing imported", now_ns)
+            ImportPageKey.Commit => app_import_lock_try(mut st, mut vs, host, page, now_ns)
+            _ => { st.overlay.import_page = .Some(page) }
+        }
+        return true
+    }
+    let primary = (mods & MOD_CMD) != 0 || (!st.platform.is_macos() && (mods & MOD_CTRL) != 0)
+    // A held arrow repeats: the repeat flag is not a modifier.
+    let done = import_page_keys(mut page, key, primary, (mods & ~MOD_REPEAT) == 0)
+    st.dirty = true
+    match done {
+        ImportPageKey.Close => app_say(mut st, "Nothing imported", now_ns)
+        ImportPageKey.Commit => app_import_page_commit(mut st, mut vs, host, page)
+        ImportPageKey.NeedPrimary => {
+            let keys = if st.platform.is_macos() { "⌘↵" } else { "Ctrl+↵" }
+            app_set_toast(mut st, "Press ${keys} to import and replace", now_ns)
+            st.overlay.import_page = .Some(page)
+        }
+        ImportPageKey.Stay => { st.overlay.import_page = .Some(page) }
+    }
+    true
+}
+
+priv fn render_import_page(mut vs: LauncherViewState, st: LauncherState, page: ImportPage, clip: ui.Rect) needs { TextMeasure } {
+    if page.lock is .Some(lock) { return render_import_lock(mut vs, st, lock, clip) }
+    view_emit_back_btn(mut vs, clip)
+    let title = texts_page(vs, if page.snippets { "Import Snippets" } else { "Import Quicklinks" })
+    view_text(mut vs, ui.Rect { x: MODE_SEARCH_X, y: 17.0, w: 300.0, h: 22.0 }, clip, title, size: TYPE_HEADLINE, weight: 1, ink: Ink.Title, state: State.Selected)
+    let cmd = if vs.linux_keys { "Ctrl+" } else { "⌘" }
+    let any_conflict = page.plan.rows.any(|r: ImportRow| -> bool { r.conflict })
+    if any_conflict {
+        let hint = "For all: ${cmd}1 Keep Mine · ${cmd}2 Use the File's · ${cmd}3 Keep Both"
+        let w: f32 = 380.0
+        view_text(mut vs, ui.Rect { x: PANEL_W - SPINE_X - w, y: 19.0, w, h: 18.0 }, clip, view_fit_text(hint, w, TYPE_CHIP, 0), size: TYPE_CHIP, align: 2, ink: Ink.Faint)
+    }
+    let top = LIST_TOP
+    let bottom = PANEL_H - FOOTER_H
+    let list_clip = ui.Rect { x: 0.0, y: top, w: PANEL_W, h: bottom - top }
+    let order = import_page_order(page)
+    let (rows_y, notes_h, content_h, sy) = import_page_layout(page)
+    let view_h = bottom - top
+    let cy = top - sy
+    if page.notes.len() > 0 {
+        // Every note gets its own line; none is dropped.
+        let lines = std.text.split(page.notes, "\n")
+        for n in 0..lines.len() {
+            view_text(mut vs, ui.Rect { x: SPINE_X, y: cy + 3.0 + n.to_f32() * IMPORT_NOTE_H, w: PANEL_W - SPINE_X * 2.0, h: 16.0 }, list_clip, view_fit_text(lines[n], PANEL_W - SPINE_X * 2.0, TYPE_UI, 0), size: TYPE_UI, ink: Ink.Faint)
+        }
+    }
+    let last: Option<ImportSection> = .None
+    for k in 0..order.len() {
+        let row = page.plan.rows[order[k]]
+        cy = top - sy + rows_y[k]
+        let starts = !(last is .Some(s) && s == row.section)
+        last = .Some(row.section)
+        // Rows out of view draw nothing: a long file costs only what shows.
+        if cy + IMPORT_ROW_H < top - IMPORT_HEAD_H || cy > bottom { continue }
+        if starts { view_emit_section_header(mut vs, cy - IMPORT_HEAD_H, texts_page(vs, import_section_title(row.section)), list_clip) }
+        let selected = k == page.sel
+        view_emit_row_frame(mut vs, st.panel.glass, cy, list_clip, RowFrame { row: k, selected, h: IMPORT_ROW_H })
+        let room = if row.conflict { IMPORT_SEG_W + 16.0 } else if row.section is ImportSection.New { 60.0 } else { 0.0 }
+        // The rows have no icons, so the text starts on the heading line.
+        let text_x = SPINE_X
+        let text_w = PANEL_W - text_x - SPINE_X - room
+        let state = if selected { State.Selected } else { State.Rest }
+        view_text(mut vs, ui.Rect { x: text_x, y: cy + 5.0, w: text_w, h: 18.0 }, list_clip, view_fit_text(row.name, text_w, TYPE_ROW, 0), size: TYPE_ROW, state: state)
+        view_text(mut vs, ui.Rect { x: text_x, y: cy + 24.0, w: text_w, h: 15.0 }, list_clip, view_fit_text(import_row_detail(page, order[k]), text_w, TYPE_UI, 0), size: TYPE_UI, ink: Ink.Faint, state: state)
+        let choice = page.choices[order[k]]
+        // The row's own fill shows the selection; the control inside it stays plain.
+        let cstate = State.Rest
+        if row.conflict {
+            let r = ui.Rect { x: PANEL_W - SPINE_X - IMPORT_SEG_W, y: cy + 8.0, w: IMPORT_SEG_W, h: 28.0 }
+            view_control_choice(mut vs, r, list_clip, ControlChoice { kind: .Segments, value: import_choice_index(choice) }, ["Keep Mine", "Use the File's", "Keep Both"], cstate)
+        } else if row.section is ImportSection.New {
+            let r = ui.Rect { x: PANEL_W - SPINE_X - 36.0, y: cy + 14.0, w: 36.0, h: 16.0 }
+            view_control_choice(mut vs, r, list_clip, ControlChoice { kind: .Toggle, value: if choice is ImportChoice.Add { 1 } else { 0 } }, [], cstate)
+        }
+    }
+    let max_s = std.num.max(0.0, content_h - view_h)
+    if max_s > 0.0 {
+        let track_x = PANEL_W - SCROLLBAR_X_INSET
+        let frac = view_h / content_h
+        view_emit_overlay_scrollbar(mut vs, track_x, top + 4.0, view_h - 8.0, sy, max_s, frac, std.num.max(vs.sb_alpha, 0.45), clip)
+    }
+    let keys: Vec<str> = if page.plan.ready == 0 { [] } else if page.plan.replaced > 0 { [if vs.linux_keys { "Ctrl" } else { "⌘" }, "↵"] } else { ["↵"] }
+    let hints: Vec<FooterHint> = [
+        FooterHint { label: "Cancel", keys: ["⎋"] },
+        FooterHint { label: import_page_button(page), keys, primary: true },
+    ]
+    view_emit_footer(mut vs, FooterLeft { symbol: "square.and.arrow.down", label: "" }, st.overlay.toast, hints, clip)
+}
+
+/// Offscreen pictures only: a made-up file against made-up snippets.
+priv fn import_page_proof(mut st: LauncherState, mode: str) {
+    if mode.starts_with("import-page-lock") {
+        // A made-up password: six dots, and on "-wrong" one try already spent.
+        let lock = ImportLock { file: "Raycast 2026-12-30.rayconfig", payload: [1], pw: std.Vec.zeroed_u8(IMPORT_PW_CAP) }
+        for _i: u64 in 0..6 { let _ = import_lock_type(mut lock, 'x') }
+        // After a wrong try the field is empty again, as the page wipes it.
+        if mode == "import-page-lock-wrong" {
+            import_lock_wipe(mut lock)
+            lock.tries = 1
+        }
+        st.overlay.import_page = .Some(ImportPage { lock: .Some(lock) })
+        st.dirty = true
+        return ()
+    }
+    let before = "SWITCHBLADE_SNIPPETS_V1\n;sig\tSignature\t\tBest, Ana\n;addr\tAddress\t\t1 Elm Street\n;ty\tThanks reply\t\tThanks for the quick reply.\n"
+    let items: Vec<MigrationItem> = [
+        MigrationItem { kind: MigrationKind.Snippet, name: "Signature", keyword: ";sig", value: "Cheers, Ana — sent from the road" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Address", keyword: ";addr", value: "2 Oak Road, Flat 4" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Standup", keyword: ";su", value: "Yesterday:\nToday:\nBlockers:" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Meeting link", keyword: ";meet", value: "https://meet.example.org/team-room" },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Thanks reply", keyword: ";ty", value: "Thanks for the quick reply." },
+        MigrationItem { kind: MigrationKind.Snippet, name: "Order form", keyword: ";of", value: "{argument name=\"a\"}{argument name=\"b\"}{argument name=\"c\"}{argument name=\"d\"}" },
+    ]
+    let page = import_page_open(items, true, before)
+    page.file = "snippets.tsv"
+    page.notes = "Not brought over: settings, extensions"
+    if mode == "import-page-replace" {
+        let _ = import_page_set(mut page, 0, ImportChoice.Replace)
+        let _ = import_page_set(mut page, 3, ImportChoice.Leave)
+        page.sel = 3
+    }
+    st.overlay.import_page = .Some(page)
+    st.dirty = true
+}
+
+/// One layout for drawing and clicks: each row's top inside the list, the notes line, the
+/// content height and the scroll that keeps the selected row whole.
+priv fn import_page_layout(page: ImportPage) -> (Vec<f32>, f32, f32, f32) {
+    let order = import_page_order(page)
+    let notes_h: f32 = if page.notes.len() > 0 { std.text.split(page.notes, "\n").len().to_f32() * IMPORT_NOTE_H + 8.0 } else { 0.0 }
+    let y: f32 = notes_h
+    let ys: Vec<f32> = []
+    let last: Option<ImportSection> = .None
+    for k in 0..order.len() {
+        let section = page.plan.rows[order[k]].section
+        if !(last is .Some(s) && s == section) {
+            // A gap before each later heading ties the heading to the rows below it.
+            if last is .Some { y += IMPORT_GROUP_GAP }
+            y += IMPORT_HEAD_H
+            last = .Some(section)
+        }
+        ys.push(y)
+        y += IMPORT_ROW_H
+    }
+    let view_h = PANEL_H - FOOTER_H - LIST_TOP
+    let sy = snap_half_pt(std.num.clamp(page.scroll_y, 0.0, std.num.max(0.0, y - view_h)))
+    (ys, notes_h, y, sy)
+}
+
+/// Clicks: a segment sets that choice, the switch flips, the row takes the selection;
+/// the footer's Import button imports (it names the replace), Cancel and Back close.
+priv fn import_page_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(st.overlay.import_page is .Some) { return false }
+    let page = std.mem.replace(mut st.overlay.import_page, .None) ?? return false
+    st.dirty = true
+    if hit_test_mode_back(px, py) || hit_test_footer_hint(vs, px, py) is .Some("Cancel") {
+        app_import_page_wipe(mut page)
+        app_say(mut st, "Nothing imported", now_ns)
+        return true
+    }
+    if page.lock is .Some {
+        let ready = page.lock is .Some(l) && l.pw_len > 0
+        if ready && hit_test_footer_hint(vs, px, py) is .Some("Open") {
+            app_import_lock_try(mut st, mut vs, host, page, now_ns)
+        } else {
+            st.overlay.import_page = .Some(page)
+        }
+        return true
+    }
+    if hit_test_footer_hint(vs, px, py) is .Some(label) && label == import_page_button(page) && page.plan.ready > 0 {
+        app_import_page_commit(mut st, mut vs, host, page)
+        return true
+    }
+    let top = LIST_TOP
+    // A press on the scroll track puts the thumb there (the same track the page draws).
+    if page.lock is .None && py >= top && py < PANEL_H - FOOTER_H && px >= PANEL_W - SCROLLBAR_X_INSET - 10.0 {
+        let (_, _, content_h, sy) = import_page_layout(page)
+        let view_h = PANEL_H - FOOTER_H - top
+        let max_s = std.num.max(0.0, content_h - view_h)
+        if max_s > 0.0 {
+            let thumb = scrollbar_thumb_geom(top + 4.0, view_h - 8.0, sy, max_s, view_h / content_h)
+            page.scroll_y = scrollbar_scroll_for_thumb_y(top + 4.0, view_h - 8.0, thumb.h, max_s, py - thumb.h * 0.5)
+            st.input.scroll_last_ns = now_ns
+            st.overlay.import_page = .Some(page)
+            return true
+        }
+    }
+    if py >= top && py < PANEL_H - FOOTER_H {
+        let order = import_page_order(page)
+        let (ys, _, _, sy) = import_page_layout(page)
+        for k in 0..order.len() {
+            let ry = top - sy + ys[k]
+            if py < ry || py >= ry + IMPORT_ROW_H { continue }
+            page.sel = k
+            let row = order[k]
+            let section = page.plan.rows[row].section
+            if page.plan.rows[row].conflict {
+                let seg = ui.Rect { x: PANEL_W - SPINE_X - IMPORT_SEG_W, y: ry + 8.0, w: IMPORT_SEG_W, h: 28.0 }
+                if hit_test_rect(seg, 2.0, px, py) {
+                    let i = std.num.min(((px - seg.x) / (seg.w / 3.0)).to_u64(), 2)
+                    let _ = import_page_set(mut page, row, [ImportChoice.Leave, ImportChoice.Replace, ImportChoice.Both][i])
+                }
+            } else if section is ImportSection.New {
+                let sw = ui.Rect { x: PANEL_W - SPINE_X - 36.0, y: ry + 14.0, w: 36.0, h: 16.0 }
+                if hit_test_rect(sw, 6.0, px, py) { let _ = import_page_step(mut page, true) }
+            }
+            break
+        }
+    }
+    st.overlay.import_page = .Some(page)
+    true
+}
+
+/// Leaving the mode or hiding the panel closes the page; nothing is imported.
+priv fn app_import_page_reset(mut st: LauncherState) {
+    if st.overlay.import_page is .Some {
+        let page = std.mem.replace(mut st.overlay.import_page, .None) ?? return ()
+        app_import_page_wipe(mut page)
+    }
+}
+
+/// Closing by any way wipes a typed password first.
+priv fn app_import_page_wipe(mut page: ImportPage) {
+    if page.lock is .Some {
+        let lock = std.mem.replace(mut page.lock, .None) ?? return ()
+        import_lock_wipe(mut lock)
+    }
+}

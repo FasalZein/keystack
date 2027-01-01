@@ -1,0 +1,161 @@
+/// A tool of an extension that the AI asked for: the question, one turn, the answer.
+namespace switchblade
+
+priv const PART_AI_TOOLS: u64 = 78
+priv const SOURCE_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// One visible request. AiGate owns the lifetime: Pending until a human
+/// answers, Checking for one isolated turn, Closed until the caller collects.
+priv struct SourceCall {
+    request: AiRequest
+    ticket: str
+    client: str
+    pick: RowPick
+    output: str = ""
+}
+
+priv fn source_input(args: std.json.Value) -> Option<str> {
+    let .Object { keys, .. } = args else { return .None }
+    if keys.len() != 1 || keys[0] != "text" { return .None }
+    let text = json_str(args, "text")
+    if text.len() > 256 || !ai_detail_fits(text) { return .None }
+    .Some("{\"text\":${jstr(text)}}")
+}
+
+priv fn source_available(st: LauncherState) -> bool {
+    st.is_live() && !st.should_quit && !part_off(st.overrides.parts, PART_AI_TOOLS) && !screen_off(st.overrides.parts, .Chat) && !screen_off(st.overrides.parts, .Plugin)
+        && !part_off(st.overrides.parts, PART_EXTENSIONS)
+}
+
+priv fn source_offer(st: LauncherState, p: ExtPackSummary) -> Option<RowAdd> {
+    if p.adds.len() != 1 || p.adds[0].part != SOURCE_TOOL || !st.overrides.ext_allows("ext:${p.slug}/${p.adds[0].command}") { return .None }
+    .Some(p.adds[0].clone())
+}
+
+priv fn source_tool_list(st: LauncherState) -> str needs { Extensions } {
+    let tools: Vec<str> = []
+    for pack in st.catalog.exts.packs {
+        let offer = source_offer(st, pack) ?? continue
+        let review = ext_approval_review(st.home, pack) ?? continue
+        if !review.approved { continue }
+        let description = "${pack.title}: ${offer.title}. Requires approval in Ask AI."
+        tools.push("{\"name\":${jstr(offer.command)},\"description\":${jstr(description)},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"maxLength\":256}},\"required\":[\"text\"],\"additionalProperties\":false}}")
+    }
+    ctl_ok_json("[${std.text.join(tools, ",")}]")
+}
+
+priv fn source_ready(st: LauncherState) -> bool {
+    st.visible && st.mode is .Chat && st.chat.agent.backend is .None && !st.chat.is_live() && !st.chat.is_adopted()
+        && !st.chat.picker.open && !st.chat.review_answer && !st.chat.session_created && st.chat.turns.is_empty()
+}
+
+priv fn source_current(st: LauncherState, call: SourceCall, now: u64) -> bool {
+    if !source_available(st) || !source_ready(st) || now < call.request.since_ns || now - call.request.since_ns >= SOURCE_TIMEOUT_NS { return false }
+    if call.request.gate == .Closed { return st.chat.pending_perm_id.is_empty() }
+    st.chat.pending_perm_id == call.request.id && st.chat.question == call.request.question && st.chat.pending_perm_action == call.request.action
+}
+
+priv fn source_authorized(st: LauncherState, call: SourceCall) -> Option<(ExtPackSummary, Vec<u8>)> needs { Extensions, std.sys.Fs } {
+    if !source_access(agent_access(st.home, call.client)) { return .None }
+    let pack = place_pack(st, call.pick.slug, call.pick.add) ?? return .None
+    if source_offer(st, pack) is .None { return .None }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    let review = ext_review_bytes(st.home, pack, bytes.view_of()) ?? return .None
+    if !review.approved || ext_review_digest(review) != call.pick.approval { return .None }
+    .Some((pack, bytes))
+}
+
+/// All changes to the pending request go through here. Never reinterpret a
+/// second answer, or let an older worker complete a new request.
+priv fn source_step(mut st: LauncherState, move next: Option<SourceCall>) {
+    if next is .Some(n) {
+        if st.chat.source_call is .Some(previous) {
+            if previous.ticket != n.ticket || !((previous.request.gate == .Pending && n.request.gate == .Checking)
+                || (previous.request.gate == .Checking && n.request.gate == .Closed)) { return }
+        } else if n.request.gate != .Pending { return }
+        if n.request.gate == .Pending {
+            st.chat.pending_perm_id = n.request.id.clone()
+            st.chat.pending_perm_action = n.request.action.clone()
+            st.chat.pending_since_ns = n.request.since_ns
+            st.chat.question = n.request.question.clone()
+        }
+    }
+    if (next is .None || (next is .Some(n) && n.request.gate == .Closed))
+        && st.chat.source_call is .Some(c) && st.chat.pending_perm_id == c.request.id {
+        st.chat.pending_perm_id = ""
+        st.chat.pending_perm_action = ""
+        st.chat.question = AiQuestion {}
+    }
+    st.chat.source_call = move next
+    st.dirty = true
+}
+
+/// Only ai_answer_permission reaches this function, after its gate, never the socket.
+priv fn source_decide(mut st: LauncherState, decision: str, now: u64) {
+    let call = st.chat.source_call.clone() ?? return
+    if call.request.gate != .Pending { return }
+    if !source_current(st, call, now) || decision == "reject" { return source_step(mut st, .None) }
+    if decision != "once" { return }
+    call.request.gate = .Checking
+    source_step(mut st, .Some(move call))
+}
+
+priv fn source_control(mut st: LauncherState, req: std.json.Value, now: u64) -> str needs { Extensions, std.sys.Random, std.sys.Fs } {
+    let client = json_str(req, "client")
+    let denied = ctl_err_json("Tool unavailable")
+    if !source_available(st) || !mcp_unique_keys(req) || !source_access(agent_access(st.home, client)) { return denied }
+    let method = json_str(req, "method")
+    if method == "list" { return source_tool_list(st) }
+    if method == "result" {
+        let call = st.chat.source_call.clone() ?? return denied
+        if call.client != client || call.ticket != json_str(req, "ticket") { return denied }
+        if !source_current(st, call, now) || source_authorized(st, call) is .None { source_step(mut st, .None); return denied }
+        if call.request.gate != .Closed { return ctl_ok_json("{\"waiting\":true}") }
+        source_step(mut st, .None)
+        return ctl_ok_json("{\"text\":${jstr(call.output)}}")
+    }
+    if method != "ask" || !source_ready(st) || st.chat.source_call.is_some() || st.chat.needs_permission() || st.overlay.actions.open { return denied }
+    let name = json_str(req, "name")
+    if !source_named(name) { return denied }
+    let input = source_input(json_get(req, "arguments") ?? return denied) ?? return denied
+    for p in st.catalog.exts.packs {
+        let a = source_offer(st, p) ?? continue
+        if a.command != name { continue }
+        let review = ext_approval_review(st.home, p) ?? return denied
+        if !review.approved { return denied }
+        let ticket = dt_gen_uuid() ?? return denied
+        let serial = dt_gen_uuid() ?? return denied
+        let id = "per_$serial"
+        let summary = "${p.title} · $name for $client"
+        let question = AiQuestion { id: id.clone(), command: input.clone(), target: true, summary: summary.clone() }
+        let request = AiRequest { sid: st.chat.session_id(), id: id.clone(), action: summary, question, since_ns: now }
+        let pick = RowPick { slug: p.slug.clone(), add: a, approval: ext_review_digest(review), target: name.clone() }
+        source_step(mut st, .Some(SourceCall { request, ticket: ticket.clone(), client, pick }))
+        return ctl_ok_json("{\"ticket\":${jstr(ticket)}}")
+    }
+    denied
+}
+
+priv fn source_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if st.chat.source_call is .Some(c) {
+        if !source_current(st, c, std.sys.Clock.now()) { return source_step(mut st, .None) }
+        if c.request.gate != .Checking { return }
+    }
+    let call = st.chat.source_call.clone() ?? return
+    let (pack, bytes) = source_authorized(st, call) ?? return source_step(mut st, .None)
+    let answer = screen_worker(host, mut st, mut vs, mut events, mut clip, pack, place_offer(call.pick.add), bytes.view_of(), call.request.question.command, 0)
+    if !(st.chat.source_call is .Some(current) && current.ticket == call.ticket) { return }
+    if !source_current(st, call, std.sys.Clock.now()) || source_authorized(st, call) is .None { return source_step(mut st, .None) }
+    if answer is .Ok(.Plain(text)) {
+        source_result(mut st, pack.slug, SOURCE_TOOL, "")
+        call.request.gate = .Closed
+        call.output = text.clone()
+        source_step(mut st, .Some(move call))
+    } else {
+        source_step(mut st, .None)
+        let reason = match answer { .Err(why) => why.clone(), _ => "Invalid result" }
+        source_result(mut st, pack.slug, SOURCE_TOOL, reason)
+        app_set_toast(mut st, reason, std.sys.Clock.now())
+    }
+}

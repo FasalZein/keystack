@@ -1,0 +1,113 @@
+/// Strings used by drawing, inspect and Copy process details. Unknown is not zero.
+namespace switchblade
+
+priv const PROC_META_LABELS: [str; 10] = ["Process", "PID", "Owner", "Started", "Project", "Program", "Also listens", "Connections", "CPU · memory", "Stop unavailable"]
+
+priv fn proc_stop_reason(r: ProcRefusal) -> str {
+    match r {
+        .Core | .System => "System process"
+        .Myself => "This is Keystack"
+        .OtherUser => "Owned by another user"
+        .OwnerUnknown => "Unknown owner"
+        .IdentityUnknown => "Unknown start time"
+        .ExeUnknown => "Unknown program"
+        .NetworkUnknown => "Incomplete network information"
+        _ => proc_refusal_text(r)
+    }
+}
+
+priv fn proc_detail_title(p: ProcPanel, t: ProcTarget) -> str {
+    if p.page == .Activity && p.editing == 0 { p.scan.procs[t.source].name.clone() } else { "${t.port}" }
+}
+
+priv fn proc_fact_label(i: u64, p: ProcPanel) -> str {
+    if i == 6 && p.page == .Activity { "Ports" } else { PROC_META_LABELS[i].clone() }
+}
+
+priv fn proc_name_hint(p: ProcPanel) -> str {
+    if p.save_error.len() > 0 { p.save_error.clone() } else { "Kept by port number after restarts" }
+}
+
+priv fn proc_values(st: LauncherState, t: ProcTarget, now: i64) -> Vec<str> {
+    let p = st.live.inspector
+    let f = p.scan.procs[t.source]
+    let who = f.owner.clone() ?? (if f.uid is .Some(uid) { "UID $uid" } else { "Unknown" })
+    let other = if f.listeners is .None { "Unknown" } else { proc_ports_label(proc_distinct_ports(f), if p.page == .Activity { 0 } else { t.port }) }
+    if p.page == .Activity && t.port > 0 && p.names.get_view(t.port) is .Some(alias) { other.push(" · $alias") }
+    let connections = match f.connections { .Some(n) => format_u64_commas(n.to_u64()), .None => "Unknown" }
+    let start = proc_started(f, st.rt.tz_offset_s, if st.demo { PROC_DEMO_NOW } else { now }, st.rt.locale)
+    let project = proc_project(p, f)
+    let values = [f.name.clone(), "${f.pid}", who, start, if project.len() > 0 { project } else { "—" }, f.exe.clone() ?? "Unknown",
+        if other.len() > 0 { other } else { "—" }, connections, "${proc_cpu(f)} · ${proc_memory(f)}"]
+    if proc_stop_refusal(f, p.scan.me) is .Some(r) { values.push(proc_stop_reason(r)) }
+    values
+}
+
+priv fn proc_details_text(st: LauncherState, t: ProcTarget, now: i64) -> str {
+    let text = if t.port == 0 { "Process details" } else { "Port ${t.port}" }
+    let values = proc_values(st, t, now)
+    for i in 0..values.len() { text.push("\n${proc_fact_label(i, st.live.inspector)}: ${values[i]}") }
+    text
+}
+
+priv fn proc_summary(sys: SysMonState) -> (str, str) {
+    let cpu = if sys.ready && sys.cpu_hist.len() > 0 { "${sys.cpu_x10 / 10}%" } else { "Unknown" }
+    let memory = if sys.ready && sys.mem_total > 0 { "${sysmon_fmt_mem(sys.mem_used)} of ${sysmon_fmt_mem(sys.mem_total)}" } else { "Unknown" }
+    (cpu, memory)
+}
+
+/// The naming hint has its own line between the field and the facts.
+/// Only a tenth fact (why Stop is unavailable) tightens the row pitch.
+@budget(max_heap_allocs: 0)
+priv fn proc_fact_rect(title: ui.Rect, editing: bool, count: u64, i: u64) -> ui.Rect {
+    let top = title.bottom() + if editing { FORM_NOTE_H + 2.0 * FORM_NOTE_GAP } else { PAD_INNER }
+    let pitch = std.num.min(ROOT_GROUP_H, ((LIST_BOTTOM - top) / std.num.max(count, 1).to_f32()).floor())
+    ui.Rect.new(title.x, top + i.to_f32() * pitch, title.w, pitch)
+}
+
+priv fn proc_facts_elements(st: LauncherState, mut els: Vec<UiElement>) {
+    let p = st.live.inspector
+    if p.page == .Activity && !p.details {
+        let (cpu, mem) = proc_summary(st.live.sysmon)
+        els.push(UiElement { ref_id: "activity:summary", role: .SectionHeader, label: "CPU $cpu  Memory $mem", rect: ui.Rect.new(ROOT_SPINE_X, LIST_TOP, 360.0, 20.0) })
+        return
+    }
+    let target = proc_target(p, st.selected) ?? return
+    let title = ui.Rect.new(PROC_DETAIL_X, ROOT_HEADER_H + 14.0, PROC_DETAIL_W, EMBER_FIELD_H)
+    let alias = if p.page == .Activity && p.editing == 0 { "PID ${p.scan.procs[target.source].pid}" } else { p.names.get_cloned(target.port) ?? "" }
+    let redacted = st.redacts_private()
+    els.push(UiElement { ref_id: "ports:title", role: .SectionHeader, label: if redacted { "Details" } else { "${proc_detail_title(p, target)} $alias" }, rect: title })
+    let values = proc_values(st, target, p.read_at)
+    for i in 0..values.len() {
+        let r = proc_fact_rect(title, p.editing > 0, values.len(), i)
+        els.push(UiElement { ref_id: "ports:fact:$i", role: .SectionHeader, label: proc_fact_label(i, p), value: if redacted { "" } else { values[i].clone() }, rect: r })
+    }
+}
+
+priv fn proc_empty(st: LauncherState, redact: bool) -> EmptyState needs { TextMeasure } {
+    let p = st.live.inspector
+    let ports = p.page == .Ports
+    let noun = if ports { "ports" } else { "processes" }
+    let symbol = if ports { "network" } else { "cpu" }
+    if p.read_at == 0 && st.is_live() { return EmptyState { symbol, headline: "Reading $noun…", message: "" } }
+    if p.failed {
+        return EmptyState { symbol: "exclamationmark.triangle.fill", headline: "Couldn’t read $noun", message: "The system didn’t return a complete process list.", hint_label: "Refresh", hint_keys: "⌘⇧R", warning: true }
+    }
+    if p.menu_listener is .Some(a) {
+        let headline = if a.start is .None { "Couldn’t verify this process" } else { "This listener is no longer listed" }
+        return EmptyState { symbol, headline, message: "Type to search other ports." }
+    }
+    if st.query.len() > 0 {
+        let query = view_fit_text(st.query, 440.0, TYPE_ROW, 1)
+        let headline = if redact { "No matching $noun" } else { "No $noun match “$query”" }
+        return EmptyState { symbol, headline, message: "Change the filter or press Esc to clear it." }
+    }
+    if ports && p.filter.value != 0 {
+        let title = if p.filter.value == 1 { "No named ports" } else { "No connected ports" }
+        return EmptyState { symbol, headline: title, message: "Choose All to see every listening port." }
+    }
+    if ports && p.hidden > 0 {
+        return EmptyState { symbol, headline: "No other listening ports", message: proc_hidden_text(st.catalog.exts.strings, p), hint_label: "Show system ports", hint_keys: "⌘⇧H" }
+    }
+    EmptyState { symbol, headline: if ports { "No listening ports" } else { "No processes" }, message: "", hint_label: "Refresh", hint_keys: "⌘⇧R" }
+}

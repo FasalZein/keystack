@@ -1,0 +1,40 @@
+namespace switchblade
+
+/// A worker that greets, then writes without end to one stream: one endless line.
+priv const ENDLESS_WORKER_C: str = "#include <string.h>\n#include <unistd.h>\nint main(void) {\n    char b[4096];\n    memset(b, 'x', sizeof b);\n    if (write(1, \"+\", 1) != 1) return 1;\n    for (;;) if (write(FD, b, sizeof b) < 0) return 1;\n}\n"
+
+priv fn endless_worker_run(dir: str, fd: str) -> (Result<plugin.View, str>, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    let source = "$dir/endless.c"
+    std.sys.Fs.write(source, std.bytes.of_str(ENDLESS_WORKER_C))?
+    let binary = "$dir/endless-$fd"
+    let cc = std.sys.command("cc")
+    cc.args = ["-DFD=$fd", source.clone(), "-o", binary.clone()]
+    assert std.sys.Process.run_status(cc)?.status is .Code { code: 0 }
+    let script = JsScript { binary, file: "main.js", query: "", source: "x" }
+    let run = JsRun.new(script, plugin.Event.Action { id: "go", item_id: "" })
+    let pipe = ChildPipe.new()
+    let offline: Option<JsBroker> = .None
+    let out = plugin.host.TurnOutcome { dirty: false, effects: [], pending_events: [] }
+    let started = std.sys.Clock.now()
+    let result = js_exchange(run, mut pipe, mut offline, mut out)
+    let elapsed = std.sys.Clock.now() - started
+    child_pipe_close(move pipe)
+    std.sync.Shared.release_mutex<JsPhase>(move run.phase)
+    (result, elapsed)
+}
+
+test "one endless line from a plugin worker ends that run at its cap, at once, on stdout and on stderr" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "ks-endless-line")?
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        // Stdout: the endless bytes never form a frame of at most 64 KB.
+        let (out_result, out_ns) = endless_worker_run(dir, "1")?
+        assert out_result is .Err(reason) && (reason == "Invalid script frame" || reason == "Script output too large")
+        assert out_ns < 2_000_000_000
+        // Stderr: at most 4 KB is kept.
+        let (err_result, err_ns) = endless_worker_run(dir, "2")?
+        assert err_result is .Err(reason) && reason == "Script output too large"
+        assert err_ns < 2_000_000_000
+    }
+}

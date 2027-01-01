@@ -1,0 +1,164 @@
+/// The reviewed-stop flow as one pure state type: every page and backend moves it only through
+/// `stop_step`, which is the one place that may ask for a stop signal.
+///
+/// Listed -> Reviewed (snapshot kept) -> Confirming (fresh read requested) -> Sending (only when
+/// `proc_recheck` passes) -> AskedToStop -> Exited. Refused and Failed end the flow with a reason.
+/// Force Quit is the same path from `ReviewForce` (picked, or after a stop that failed or was
+/// ignored) with `force` set: the same re-check, then `SendKill` instead of `SendTerm`.
+namespace switchblade
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum StopPhase { Listed, Reviewed, Confirming, Sending, AskedToStop, Exited, Refused, Failed }
+
+/// What the backend reports after it tried to send the graceful request.
+@derive(Copy, std.Eq, std.Show)
+pub enum StopSendResult { Sent, AlreadyGone, NoGracefulWay, Denied, Reused, NotOwner, Changed(ProcRefusal) }
+
+pub enum StopEvent {
+    /// The user opened the review of this snapshot.
+    Review(ProcFacts),
+    /// The user asked to force this snapshot to quit.
+    ReviewForce(ProcFacts),
+    /// The user confirmed the reviewed snapshot.
+    Confirm,
+    /// The user backed out.
+    Cancel,
+    /// The backend's fresh read of the reviewed pid; `.None` when it is gone.
+    Fresh(Option<ProcFacts>),
+    /// The process table could not be read. This is not evidence of exit.
+    ReadFailed,
+    /// The backend's answer to the send.
+    SendDone(StopSendResult),
+}
+
+/// What the caller must do next. `SendTerm` and `SendKill` are the only effects that lead to a signal.
+@derive(Copy)
+pub enum StopEffect {
+    Nothing,
+    /// Read `pid` again and feed the result back as `StopEvent.Fresh`.
+    ReadAgain(u32),
+    /// Send the graceful request to this exact process (pid plus start time).
+    SendTerm(u32, i64),
+    /// Force this exact process to quit (pid plus start time); only after a forced review.
+    SendKill(u32, i64),
+    /// Read `pid` again later to see whether it exited.
+    Watch(u32),
+}
+
+pub struct StopFlow {
+    pub phase: StopPhase = .Listed,
+    pub snapshot: Option<ProcFacts> = .None,
+    pub refusal: Option<ProcRefusal> = .None,
+    /// Plain text for Failed (or the refusal's own text).
+    pub message: str = "",
+    /// This flow forces the process to quit.
+    pub force: bool = false,
+}
+
+priv fn stop_flow_new() -> StopFlow { StopFlow {} }
+
+priv fn stop_refused(snapshot: Option<ProcFacts>, r: ProcRefusal) -> (StopFlow, StopEffect) {
+    (StopFlow { phase: .Refused, snapshot: snapshot.clone(), refusal: .Some(r), message: proc_refusal_text(r) }, StopEffect.Nothing)
+}
+
+priv fn stop_at(phase: StopPhase, snapshot: Option<ProcFacts>, move effect: StopEffect) -> (StopFlow, StopEffect) {
+    (StopFlow { phase, snapshot: snapshot.clone(), refusal: .None, message: "" }, effect)
+}
+
+priv fn stop_failed(snapshot: Option<ProcFacts>, msg: str) -> (StopFlow, StopEffect) {
+    (StopFlow { phase: .Failed, snapshot: snapshot.clone(), refusal: .None, message: msg.clone() }, StopEffect.Nothing)
+}
+
+/// Opens a review of `p`, plain or forced: a protected process is refused either way.
+priv fn stop_review(p: ProcFacts, me: ProcSelf) -> (StopFlow, StopEffect) {
+    match proc_stop_refusal(p, me) {
+        .Some(r) => stop_refused(.Some(p.clone()), r),
+        .None => stop_at(.Reviewed, .Some(p.clone()), StopEffect.Nothing),
+    }
+}
+
+/// One step. Events that do not fit the phase leave the flow as it is and do nothing.
+priv fn stop_step(f: StopFlow, ev: StopEvent, me: ProcSelf) -> (StopFlow, StopEffect) {
+    let opens = f.phase != .Confirming && f.phase != .Sending && f.phase != .AskedToStop
+    let force = match ev {
+        StopEvent.ReviewForce(_) => opens || f.phase == .AskedToStop || f.force,
+        StopEvent.Review(_) => if opens { false } else { f.force },
+        _ => f.force,
+    }
+    let (next, eff) = stop_step_phase(f, ev, me)
+    let out: StopFlow = next
+    out.force = force && out.phase != .Listed
+    (out, eff)
+}
+
+priv fn stop_step_phase(f: StopFlow, ev: StopEvent, me: ProcSelf) -> (StopFlow, StopEffect) {
+    let same: StopFlow = StopFlow { phase: f.phase, snapshot: f.snapshot.clone(), refusal: f.refusal, message: f.message.clone(), force: f.force }
+    match f.phase {
+        .Listed | .Refused | .Failed | .Exited => match ev {
+            StopEvent.Review(p) | StopEvent.ReviewForce(p) => stop_review(p, me),
+            _ => (same, StopEffect.Nothing),
+        },
+        .Reviewed => match ev {
+            StopEvent.Confirm => {
+                let snap: ProcFacts = f.snapshot.clone() ?? return stop_refused(.None, .NotReviewed)
+                stop_at(.Confirming, .Some(snap.clone()), StopEffect.ReadAgain(snap.pid))
+            },
+            StopEvent.Cancel => stop_at(.Listed, .None, StopEffect.Nothing),
+            StopEvent.Review(p) | StopEvent.ReviewForce(p) => stop_review(p, me),
+            _ => (same, StopEffect.Nothing),
+        },
+        .Confirming => match ev {
+            StopEvent.ReadFailed => stop_failed(f.snapshot, "Could not check the process again. Nothing was stopped."),
+            StopEvent.Fresh(now) => {
+                let snap: ProcFacts = f.snapshot.clone() ?? return stop_refused(.None, .NotReviewed)
+                match proc_recheck(snap, now, me) {
+                    .Some(r) => stop_refused(.Some(snap.clone()), r),
+                    .None => {
+                        let start: i64 = snap.start_us ?? return stop_refused(.Some(snap.clone()), .IdentityUnknown)
+                        let send = if f.force { StopEffect.SendKill(snap.pid, start) } else { StopEffect.SendTerm(snap.pid, start) }
+                        stop_at(.Sending, .Some(snap.clone()), send)
+                    },
+                }
+            },
+            StopEvent.Cancel => stop_at(.Listed, .None, StopEffect.Nothing),
+            _ => (same, StopEffect.Nothing),
+        },
+        .Sending => match ev {
+            StopEvent.SendDone(res) => match res {
+                .Sent => {
+                    let pid: u32 = match f.snapshot { .Some(s) => s.pid, .None => 0 }
+                    stop_at(.AskedToStop, f.snapshot, StopEffect.Watch(pid))
+                },
+                .AlreadyGone => stop_at(.Exited, f.snapshot, StopEffect.Nothing),
+                .NoGracefulWay => stop_failed(f.snapshot, if f.force { "The system didn't allow Force Quit." } else { "It has no window or console to ask. Force Quit ends it at once." }),
+                .Denied => stop_failed(f.snapshot, if f.force { "The system didn't allow Force Quit." } else { "The system didn't allow the quit request." }),
+                // The backend's own last check at the signal: the process changed after the re-check.
+                .Reused => stop_refused(f.snapshot, .Reused),
+                .Changed(r) => stop_refused(f.snapshot, r),
+                .NotOwner => stop_refused(f.snapshot, .OwnerChanged),
+            },
+            _ => (same, StopEffect.Nothing),
+        },
+        .AskedToStop => match ev {
+            // It ignored the request: force only the same process (pid plus start time).
+            StopEvent.ReviewForce(p) => {
+                let start: Option<i64> = match f.snapshot { .Some(s) => s.start_us, .None => .None }
+                let pid: u32 = match f.snapshot { .Some(s) => s.pid, .None => 0 }
+                if p.pid != pid || start is .None || p.start_us != start { return stop_refused(f.snapshot, .Reused) }
+                stop_review(p, me)
+            },
+            StopEvent.Fresh(now) => {
+                let start: Option<i64> = match f.snapshot { .Some(s) => s.start_us, .None => .None }
+                match now {
+                    .None => stop_at(.Exited, f.snapshot, StopEffect.Nothing),
+                    .Some(p) => if p.start_us is .Some && p.start_us != start {
+                        stop_at(.Exited, f.snapshot, StopEffect.Nothing)
+                    } else {
+                        (same, StopEffect.Nothing)
+                    },
+                }
+            },
+            _ => (same, StopEffect.Nothing),
+        },
+    }
+}

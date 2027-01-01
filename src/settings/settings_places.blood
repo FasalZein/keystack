@@ -1,0 +1,218 @@
+/// The single settings inside the pages of System Settings ("Night Shift", "Key repeat", "Serial Number"), in the Mac's own
+/// language. macOS ships them for its own search as XML plists (`*.searchTerms`) in each page's extension under
+/// `PLACES_DIR`. Apple does not document them: a page whose list is missing or looks different finds nothing, and the
+/// curated pages in panes.blood stay. Idea after Bloodcast 0.1.5 (MIT, src/search/places.blood, native/mac/places.m).
+namespace switchblade
+
+priv const PLACES_DIR: str = "/System/Library/ExtensionKit/Extensions"
+/// Shorter queries begin too many setting names.
+priv const PLACES_FROM: u64 = 3
+/// The most rows one search shows, so apps and commands stay in sight.
+priv const MAX_PLACE_ROWS: u64 = 4
+/// A searchTerms list is a few kilobytes; anything far larger is not one.
+priv const MAX_TERMS_BYTES: u64 = 1048576
+
+/// One entry of a searchTerms list: where on the page it is, its name and the other words that find it.
+pub struct PlaceTerm {
+    pub anchor: str
+    pub title: str
+    pub index: str
+}
+
+/// A setting on a page, ranked like a pane; `page` is the title of the page it opens.
+pub struct SettingsPlace {
+    pub pane: SettingsPane
+    pub page: str
+}
+
+/// Where the read stands: not asked, running off the main thread, or done (also when it found nothing).
+@derive(Copy)
+pub enum PlacesPhase { Idle, Reading, Done }
+
+/// The settings of the running macOS version `os`, read once per process (a macOS update restarts it) and kept in
+/// memory. Only `places_take` changes it.
+pub struct PlacesCache {
+    pub os: str = ""
+    pub phase: PlacesPhase = .Idle
+    pub places: Vec<SettingsPlace> = []
+}
+
+/// The extension folder of a curated page, or "" when its list is not read.
+priv fn place_bundle(slug: str) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("pane:about", "AboutExtension"), ("pane:accessibility", "AccessibilitySettingsExtension"), ("pane:airdrop", "AirDropHandoffExtension"),
+        ("pane:appearance", "Appearance"), ("pane:battery", "PowerPreferences"), ("pane:bluetooth", "Bluetooth"),
+        ("pane:control-center", "ControlCenterSettings"), ("pane:date-time", "DateAndTime Extension"), ("pane:dock", "DesktopSettings"),
+        ("pane:displays", "DisplaysExt"), ("pane:focus", "FocusSettingsExtension"), ("pane:internet-accounts", "InternetAccountsSettingsExtension"),
+        ("pane:keyboard", "KeyboardSettings"), ("pane:language", "Localization"), ("pane:lock-screen", "LockScreen"),
+        ("pane:login-items", "LoginItems"), ("pane:mouse", "MouseExtension"), ("pane:network", "Network"),
+        ("pane:notifications", "NotificationsSettings"), ("pane:printers", "PrinterScannerSettings"), ("pane:privacy", "SecurityPrivacyExtension"),
+        ("pane:screen-time", "ScreenTimePreferencesExtension"), ("pane:sharing", "Sharing"), ("pane:siri", "SiriPreferenceExtension"),
+        ("pane:software-update", "SoftwareUpdateSettingsExtension"), ("pane:sound", "Sound"), ("pane:spotlight", "SpotlightPreferenceExtension"),
+        ("pane:startup-disk", "StartupDisk"), ("pane:storage", "Storage"), ("pane:time-machine", "TimeMachineSettings"),
+        ("pane:touch-id", "Touch ID & Password"), ("pane:trackpad", "TrackpadExtension"), ("pane:transfer-reset", "TransferResetExtension"),
+        ("pane:users", "UsersGroups"), ("pane:vpn", "VPN"), ("pane:wallpaper", "Wallpaper"), ("pane:wifi", "Wi-Fi"),
+    ]
+    for p in pairs { if p.0 == slug { return p.1.clone() } }
+    ""
+}
+
+/// `raw` with the five XML entities read; other references stay as written.
+priv fn xml_text(raw: str) -> str {
+    if !raw.contains("&") { return raw.clone() }
+    raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+/// The entries of one searchTerms plist: a dict of anchors, each a dict whose `localizableStrings` array holds dicts
+/// with `title` and `index` (other keys, such as `comments`, are skipped). Malformed input yields what was read so far.
+priv fn parse_search_terms(xml: str) -> Vec<PlaceTerm> {
+    let out: Vec<PlaceTerm> = []
+    let depth: u64 = 0
+    let anchor: str = ""
+    let group: str = ""
+    let field: str = ""
+    let title: str = ""
+    let index: str = ""
+    let at: u64 = 0
+    while at < xml.len() {
+        let open = std.text.find_sub_in(xml, at, xml.len(), "<") ?? break
+        let close = std.text.find_sub_in(xml, open, xml.len(), ">") ?? break
+        let tag = xml[open + 1..close]
+        at = close + 1
+        if tag == "dict" {
+            depth = depth + 1
+            if depth == 3 { title = ""; index = "" }
+        } else if tag == "/dict" {
+            if depth == 3 && group == "localizableStrings" && std.text.trim(title).len() > 0 {
+                out.push(PlaceTerm { anchor: anchor.clone(), title: std.text.trim(title).clone(), index: index.clone() })
+            }
+            if depth > 0 { depth = depth - 1 }
+        } else if tag == "key" || tag == "string" {
+            let end = std.text.find_sub_in(xml, at, xml.len(), "</") ?? break
+            let piece = xml[at..end].clone()
+            let text = xml_text(piece)
+            at = end
+            if tag == "key" {
+                if depth == 1 { anchor = text } else if depth == 2 { group = text } else { field = text }
+            } else if depth == 3 && field == "title" {
+                title = text
+            } else if depth == 3 && field == "index" {
+                index = text
+            }
+        } else if tag == "string/" && depth == 3 && field == "title" {
+            title = ""
+        }
+    }
+    out
+}
+
+/// The link that opens `page_url` at `anchor`, or the page alone when there is none.
+priv fn place_url(page_url: str, anchor: str) -> str {
+    if std.text.trim(anchor).len() == 0 { return page_url.clone() }
+    let enc: str = ""
+    std.enc.push_percent(mut enc, std.text.trim(anchor), std.enc.PercentSet.Component)
+    "${page_url}?${enc}"
+}
+
+/// The settings of `page` from its `terms`; a setting named like its page, or twice, is left out.
+priv fn places_from_terms(page: SettingsPane, terms: Vec<PlaceTerm>) -> Vec<SettingsPlace> {
+    let out: Vec<SettingsPlace> = []
+    let seen: Set<str> = Set.new()
+    let page_low = idx_lower(page.title)
+    // Curated titles add " Settings": "Displays Settings" is the page that macOS calls "Displays".
+    let page_name = if page_low.ends_with(" settings") { page_low[0..page_low.len() - 9].clone() } else { page_low.clone() }
+    for t in terms {
+        let low = idx_lower(t.title)
+        if low == page_low || low == page_name || !seen.insert(low.clone()) { continue }
+        let words = "${t.index.replace(",", " ")} ${page.title}"
+        let p = pane_make(PaneSpec { slug: "", title: t.title.clone(), keywords: words, symbol: page.symbol.clone(), url: place_url(page.url, t.anchor) })
+        out.push(SettingsPlace { pane: SettingsPane { slug: "place:${page.slug[5..page.slug.len()]}/${low}", ..p }, page: page.title.clone() })
+    }
+    out
+}
+
+/// The Resources folders of `pages`, one line each in their order; "" for a page without a list.
+priv fn places_paths(pages: Vec<SettingsPane>) -> str {
+    let lines: Vec<str> = []
+    for page in pages {
+        let bundle = place_bundle(page.slug)
+        lines.push(if bundle.len() == 0 { "" } else { "${PLACES_DIR}/${bundle}.appex/Contents/Resources" })
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The macOS version and the settings of a reply of `places_mac.m`: the version, then "<page number>\x1f<xml>" for
+/// each list, each ended by \x1e. Page numbers index `pages`; one out of range or a list too large is skipped.
+priv fn places_from_reply(pages: Vec<SettingsPane>, reply: str) -> (str, Vec<SettingsPlace>) {
+    let parts = reply.split("\x1e")
+    if parts.len() == 0 { return ("", []) }
+    let out: Vec<SettingsPlace> = []
+    for i: u64 in 1..parts.len() {
+        let part = parts[i]
+        let cut = std.text.find_sub_in(part, 0, part.len(), "\x1f") ?? continue
+        let n = std.text.parse_u64(part[0..cut]) ?? continue
+        if n >= pages.len() || part.len() - cut > MAX_TERMS_BYTES { continue }
+        let xml = part[cut + 1..part.len()].clone()
+        for p in places_from_terms(pages[n], parse_search_terms(xml)) { out.push(p.clone()) }
+    }
+    (parts[0].clone(), out)
+}
+
+/// The one step of the cache: `.None` means the read runs; a reply ends it, an empty one with no settings.
+priv fn places_take(mut c: PlacesCache, pages: Vec<SettingsPane>, reply: Option<str>) {
+    if c.phase is .Done { return }
+    match reply {
+        .None => c.phase = .Reading
+        .Some(text) => {
+            let (os, places) = places_from_reply(pages, text)
+            c.os = os
+            c.places = places
+            c.phase = .Done
+        }
+    }
+}
+
+/// Whether a Root query should see the settings inside pages: macOS, the panes part on, 3 bytes or more.
+priv fn places_wanted(platform: Platform, parts: PartStates, q_trim: str) -> bool {
+    platform.is_macos() && !part_off(parts, PART_PANES) && q_trim.len() >= PLACES_FROM
+}
+
+/// Start or finish the read once the person types a word into Root; the rows follow on the next keystroke.
+priv fn app_places_poll(mut st: LauncherState) needs { SettingsLists } {
+    if st.catalog.places.phase is .Done || !places_wanted(st.platform, st.overrides.parts, std.text.trim(st.query)) { return }
+    let reply = SettingsLists.read(places_paths(st.catalog.panes))
+    places_take(mut st.catalog.places, st.catalog.panes, reply)
+}
+
+priv fn row_from_place_rc(p: SettingsPlace, pinned: bool, rc: RankReceipt) -> DisplayRow {
+    DisplayRow { subtitle: "System Settings · ${p.page}", ..row_from_pane_rc(p.pane, Platform.MacOS, pinned, rc) }
+}
+
+/// Rank the settings inside pages into `ranked`, at most `MAX_PLACE_ROWS` of them, below a page that fits as well.
+priv fn rank_root_places(
+    mut ranked: Vec<DisplayRow>,
+    places: Vec<SettingsPlace>,
+    usage: UsageStore,
+    overrides: OverrideStore,
+    q_low: str,
+    terms: Vec<str>,
+    min_lex: i64,
+    ctx: RootQueryContext,
+) -> u64 {
+    if !places_wanted(ctx.platform, overrides.parts, q_low) { return 0 }
+    let best: Vec<DisplayRow> = []
+    for i: u64 in 0..places.len() {
+        let p = places[i].pane
+        if OverrideStore.is_hidden(overrides, p.slug) { continue }
+        let alias_tier = OverrideStore.alias_match_tier(overrides, p.slug, q_low)
+        let mr = res_score_titled_keywords(p.title, p.title_lower, p.ws_mask, p.kws_lower, p.kws_ws, terms)
+        if alias_tier == 0 && mr.lexical_cb < min_lex { continue }
+        let cand = RankCandidate { mr, prior_cb: 1000, tie: 30000 - std.num.min(i, 30000), alias_tier }
+        if res_rank_candidate(ranked, usage, p.slug, q_low, cand, ctx) is .Some(rc) {
+            res_insert_ranked(mut best, row_from_place_rc(places[i], OverrideStore.is_pinned(overrides, p.slug), rc), MAX_PLACE_ROWS)
+        }
+    }
+    let n = best.len()
+    for r in best { res_insert_ranked(mut ranked, r.clone(), ctx.limit) }
+    n
+}

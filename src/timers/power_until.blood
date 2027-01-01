@@ -1,0 +1,95 @@
+/// Keeps the computer awake until a time or until it is told otherwise.
+namespace switchblade
+
+@derive(Eq, Copy)
+pub enum Awake {
+    Off
+    On
+    // A duration ends on the clock that counts sleep (hold_ms); a clock time on the wall (0).
+    Until { end_s: i64, offset_s: i64, hold_ms: u64 }
+}
+
+@derive(Copy)
+pub enum AwakeRequest { For(i64), At(i64), Stop, Invalid }
+
+priv fn awake_request(q: str, local_now: i64) -> Option<AwakeRequest> {
+    if q == "stop keeping awake" { return .Some(.Stop) }
+    if !q.starts_with("keep awake ") { return .None }
+    if q.len() <= 96 && q.starts_with("keep awake for ") {
+        if timer_exact_span(std.text.trim(q[15..q.len()]), "") is .Some(spec) && spec.secs > 0 && spec.secs <= DT_DAY_S {
+            return .Some(.For(spec.secs))
+        }
+    }
+    if q.len() <= 96 && q.starts_with("keep awake until ") {
+        let clock = std.text.trim(q[17..q.len()])
+        let words = cal_lows(clock, cal_words(clock))
+        if words.len() > 0 && cal_clock_at(words, 0) is .Some(pair) && pair.1 == words.len() {
+            let target = dt_floor_div(local_now, DT_DAY_S) * DT_DAY_S + pair.0 * 60
+            return .Some(.At(if target > local_now { target } else { target + DT_DAY_S }))
+        }
+    }
+    .Some(.Invalid)
+}
+
+priv fn awake_resolve(req: AwakeRequest, now_s: i64, tz: i64, now_ms: u64) -> Option<Awake> needs { std.sys.Clock } {
+    let end_s = match req {
+        .Stop => return .Some(.Off)
+        .Invalid => return .None
+        .For(seconds) => now_s + seconds
+        .At(local_s) => {
+            let span = timer_resolve_at(WallReminder { local_s, label: "" }, now_s, tz) ?? return .None
+            now_s + span.secs
+        }
+    }
+    let offset_s = if dt_local_offset_at(now_s, tz) == tz { dt_local_offset_at(end_s, tz) } else { tz }
+    let hold_ms: u64 = if req is .For(seconds) && now_ms > 0 { now_ms + seconds.to_u64() * 1000 } else { 0 }
+    .Some(.Until { end_s, offset_s, hold_ms })
+}
+
+priv fn awake_label(state: Awake) -> str {
+    if state is .Until { end_s, offset_s, .. } {
+        let day = dt_short_date_in(dt_floor_div(end_s + offset_s, DT_DAY_S), LocaleFormat {})
+        return "Awake until ${timer_format_wall_clock(end_s, offset_s)} · $day"
+    }
+    if state is .On { "Keeping awake" } else { "" }
+}
+
+priv fn awake_menu(timer: str, state: Awake) -> str {
+    if state is .Until { end_s, offset_s, .. } {
+        let label = "Awake until ${timer_format_wall_clock(end_s, offset_s)}"
+        return if timer.len() > 0 { "$timer · $label" } else { label }
+    }
+    timer.clone()
+}
+
+/// The host status is our process's own assertion, never a system-wide setting.
+/// Replacing a deadline keeps the same assertion. Failed release retains the
+/// expired deadline for a later tick; never invert a hold that has already gone.
+priv fn awake_step(mut st: LauncherState, next: Awake) -> bool needs { System } {
+    let want = !(next is .Off)
+    if st.is_live() && host_system_keep_awake_status() != want {
+        if host_system_toggle_keep_awake() != .Some(want) { return false }
+    }
+    st.live.sys_cmds.keep_awake = next
+    true
+}
+
+priv fn awake_apply(mut st: LauncherState, host: HostHandle, next: Awake, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if !awake_step(mut st, next) { return app_set_toast(mut st, "Could not change Keep Awake", now_ns) }
+    app_sync_system_cmds(mut st)
+    app_sync_menu_bar_timer(mut st, host, now_epoch_s())
+    if st.mode is .Root { app_rebuild_rows(mut st, host) }
+    let message = if next is .Until { awake_label(next) } else { keep_awake_toast(st.platform, next is .On) }
+    app_set_toast(mut st, message, now_ns)
+}
+
+priv fn awake_tick(mut st: LauncherState, host: HostHandle, now_s: i64, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let over = if st.live.sys_cmds.keep_awake is .Until { end_s, hold_ms, .. } {
+        if hold_ms > 0 { watch_ms(st, now_ns) >= hold_ms } else { now_s >= end_s }
+    } else { false }
+    if over && awake_step(mut st, .Off) {
+        app_sync_system_cmds(mut st)
+        if st.mode is .Root { app_rebuild_rows(mut st, host) }
+        st.dirty = true
+    }
+}

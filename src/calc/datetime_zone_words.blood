@@ -1,0 +1,111 @@
+/// Spoken forms of world clocks and zone conversions: "what's the time in london right now",
+/// "time in utc+5:30", "3pm london" (to here), "when it's 3pm in tokyo what time is it here",
+/// "friday 3pm london in sydney" and "3pm march 14 2027 new york in london" (DST of that day).
+namespace switchblade
+
+/// "utc+5:30", "gmt-3", "utc+05:30" as a fixed zone; None for anything else.
+priv fn dt_utc_offset_zone(key: str) -> Option<DtZone> {
+    let rest = dt_suffix(key, "utc") ?? dt_suffix(key, "gmt") ?? return .None
+    if rest.len() < 2 || !(rest.byte(0) == '+' || rest.byte(0) == '-') { return .None }
+    let h = dt_parse_digits(rest, 1) ?? return .None
+    if h.digits > 2 || h.value > 14 { return .None }
+    let m: i64 = if h.end == rest.len() { 0 } else if rest.byte(h.end) == ':' && h.end + 3 == rest.len() {
+        dt_two_digits(rest, h.end + 1) ?? return .None
+    } else { return .None }
+    if m != 0 && m != 30 && m != 45 { return .None }
+    let secs = h.value * 3600 + m * 60
+    let off = if rest.byte(0) == '-' { 0 - secs } else { secs }
+    .Some(DtZone { name: "UTC${dt_utc_label(off)[3..dt_utc_label(off).len()]}", std_offset_s: off, rule: DtRule.Fixed })
+}
+
+/// Drop "what's the" before and "right now" after a world-clock phrase.
+priv fn dt_clock_words(q: str) -> str {
+    let s = dt_suffix(q, "what's the ") ?? dt_suffix(q, "whats the ") ?? dt_suffix(q, "what is the ") ?? q.clone()
+    if s.len() > 10 && s.ends_with(" right now") { return s[0..s.len() - 10].clone() }
+    if s.len() > 4 && s.ends_with(" now") { return s[0..s.len() - 4].clone() }
+    s
+}
+
+/// "when it's C in Z what time is it here|in Y" and "what time is it in Y when it's C in Z" as the
+/// conversion "C Z [in Y]".
+priv fn dt_when_its(q: str) -> Option<str> {
+    let ask_here = " what time is it here"
+    let ask_in = " what time is it in "
+    let when: Option<str> = if dt_suffix(q, "when it's ") is .Some(b) { .Some(b) } else if dt_suffix(q, "when its ") is .Some(b) { .Some(b) } else { dt_suffix(q, "when it is ") }
+    if when is .Some(body) {
+        let cut = find_sub_from(body, " in ", 0) ?? return .None
+        let clock = body[0..cut]
+        let tail = body[(cut + 4)..body.len()]
+        if tail.ends_with(ask_here) { return .Some("$clock ${tail[0..tail.len() - ask_here.len()]} in here") }
+        let at = find_sub_from(tail, ask_in, 0) ?? return .None
+        return .Some("$clock ${tail[0..at]} in ${tail[(at + ask_in.len())..tail.len()]}")
+    }
+    let body = dt_suffix(q, "what time is it in ") ?? dt_suffix(q, "what time will it be in ") ?? return .None
+    for sep in [" when it's ", " when its ", " when it is "] {
+        if find_sub_from(body, sep, 0) is .Some(at) {
+            let target = body[0..at]
+            let cond = body[(at + sep.len())..body.len()]
+            let cut = find_sub_from(cond, " in ", 0) ?? return .None
+            return .Some("${cond[0..cut]} ${cond[(cut + 4)..cond.len()]} in $target")
+        }
+    }
+    .None
+}
+
+/// The zones after a clock: "<zone> in <zone>", "in <zone>" (from here) or "<zone> in here", and
+/// whether the source is here. A bare "<clock> <zone>" is read by dt_eval_convert_zone alone.
+priv fn dt_convert_zones(tail_q: str, local_offset_s: i64) -> Option<(DtZonePair, bool)> {
+    let here = DtZone { name: "Local", std_offset_s: local_offset_s, rule: DtRule.Fixed }
+    if dt_split_zones(tail_q) is .Some(zp) { return .Some((zp, false)) }
+    if dt_local_convert_target(tail_q) is .Some(to) { return .Some((DtZonePair { from: here, to }, true)) }
+    if !tail_q.ends_with(" in here") { return .None }
+    let from = dt_zone(tail_q[0..tail_q.len() - 8]) ?? return .None
+    .Some((DtZonePair { from, to: here }, false))
+}
+
+/// Clock `minutes` of day `day` in the source zone, shown in the target zone; a dated answer names the day.
+priv fn dt_convert_answer(zones: DtZonePair, day: i64, minutes: i64, from_off_fixed: Option<i64>, dated: bool, fmt: LocaleFormat) -> DateTimeAnswer {
+    let wall: i64 = day * DT_DAY_S + minutes * 60
+    let guess: i64 = dt_offset_at(zones.from, wall - zones.from.std_offset_s)
+    let from_off: i64 = from_off_fixed ?? dt_offset_at(zones.from, wall - guess)
+    let at: i64 = wall - from_off
+    let to_off: i64 = dt_offset_at(zones.to, at)
+    let to_local: i64 = at + to_off
+    let to_day: i64 = dt_floor_div(to_local, DT_DAY_S)
+    let shift: i64 = to_day - day
+    let mark: str = if dated { "  ·  ${dt_long_date_in(to_day, fmt)}" } else if shift > 0 { " +${shift}d" } else if shift < 0 { " ${shift}d" } else { "" }
+    let answer: str = "${dt_clock_in(dt_floor_mod(to_local, DT_DAY_S) / 60, fmt)} ${zones.to.name}$mark"
+    let subtitle: str = "${dt_clock_in(minutes, fmt)} ${zones.from.name}  →  ${zones.to.name} (${dt_signed_hm(to_off - from_off)})"
+    DateTimeAnswer { title: answer.clone(), subtitle: subtitle.clone(), copy_text: answer.clone(), category: "Time Zone" }
+}
+
+/// A day word of a dated conversion: a bare weekday is its next one (today counts), else a date.
+priv fn dt_convert_day(s: str, today: i64) -> Option<i64> {
+    if dt_weekday_from_name(s) is .Some(tw) { return .Some(today + dt_floor_mod(tw - weekday_index(today).to_i64(), 7)) }
+    let (day, _) = dt_parse_date_expr(s, today, DtYearBias.Forward) ?? return .None
+    .Some(day)
+}
+
+/// "<date> <clock> <zones>" or "<clock> <date> <zones>": the conversion on that day.
+priv fn dt_eval_dated_convert(q: str, now_s: i64, local_offset_s: i64, fmt: LocaleFormat) -> Option<DateTimeAnswer> {
+    let today: i64 = dt_floor_div(now_s + local_offset_s, DT_DAY_S)
+    if dt_parse_clock(q) is .Some(c) {
+        let rest = std.text.trim(q[c.end..q.len()])
+        for p: u64 in 1..rest.len() {
+            if rest.byte(p) != ' ' { continue }
+            let day = dt_convert_day(rest[0..p], today) ?? continue
+            let (zones, from_here) = dt_convert_zones(rest[(p + 1)..rest.len()], local_offset_s) ?? continue
+            return .Some(dt_convert_answer(zones, day, c.minutes, if from_here { .Some(local_offset_s) } else { .None }, true, fmt))
+        }
+        return .None
+    }
+    for p: u64 in 1..q.len() {
+        if q.byte(p) != ' ' { continue }
+        let c = dt_parse_clock(q[(p + 1)..q.len()]) ?? continue
+        let day = dt_convert_day(q[0..p], today) ?? return .None
+        let tail = std.text.trim(q[(p + 1 + c.end)..q.len()])
+        let (zones, from_here) = dt_convert_zones(tail, local_offset_s) ?? return .None
+        return .Some(dt_convert_answer(zones, day, c.minutes, if from_here { .Some(local_offset_s) } else { .None }, true, fmt))
+    }
+    .None
+}

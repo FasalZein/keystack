@@ -1,0 +1,140 @@
+/// The name is also the shortcut identity. Editing geometry never renames a binding.
+namespace switchblade
+
+pub enum LayoutEditStep {
+    Capture,
+    AddLaunch { idx: u64 },
+    Review { idx: u64, items: Vec<WinLaunch>, page: u64 },
+    Project { members: Vec<ProjectWindow> },
+    PositionName,
+    PositionSize { name: str },
+}
+
+@derive(Copy)
+priv struct PositionLength {
+    value: f32
+    points: bool
+}
+
+priv struct WindowPosition {
+    w: PositionLength
+    h: PositionLength
+    horizontal: str
+    vertical: str
+    display: u64
+}
+
+priv const POSITION_EXAMPLE: str = "1/2 700 center top current"
+priv const POSITION_TIP: str = "Width height (points or 1/2), left/center/right, top/center/bottom, current or display #"
+
+priv fn win_position_length(s: str) -> Option<PositionLength> {
+    let parts = std.text.split(s, "/")
+    if parts.len() == 0 || parts.len() > 2 { return .None }
+    let n = std.num.parse_u64(parts[0]) ?? return .None
+    if n == 0 || n > 65535 { return .None }
+    if parts.len() == 1 { return .Some(PositionLength { value: n.to_f32(), points: true }) }
+    let d = std.num.parse_u64(parts[1]) ?? return .None
+    if d < n || d > 65535 { return .None }
+    .Some(PositionLength { value: n.to_f32() / d.to_f32(), points: false })
+}
+
+priv fn win_position_parse(spec: str) -> Option<WindowPosition> {
+    if spec.len() > WIN_LAYOUT_NAME_MAX { return .None }
+    let parts = std.text.split(std.text.lower(std.text.trim(spec)), " ")
+    if parts.len() != 5 { return .None }
+    let w = win_position_length(parts[0]) ?? return .None
+    let h = win_position_length(parts[1]) ?? return .None
+    if parts[2] != "left" && parts[2] != "center" && parts[2] != "right" { return .None }
+    if parts[3] != "top" && parts[3] != "center" && parts[3] != "bottom" { return .None }
+    let display: u64 = 0
+    if parts[4] != "current" {
+        display = std.num.parse_u64(parts[4]) ?? return .None
+        if display == 0 || display > WIN_LAYOUT_MAX_DISPLAYS { return .None }
+    }
+    .Some(WindowPosition { w, h, horizontal: parts[2].clone(), vertical: parts[3].clone(), display })
+}
+
+priv fn win_position_rect(spec: str, geom: WinGeometry, physical: bool) -> Option<ui.Rect> {
+    let p = win_position_parse(spec) ?? return .None
+    let target = geom.target ?? return .None
+    if geom.displays.len() == 0 || p.display > geom.displays.len() { return .None }
+    let di = if p.display == 0 { win_display_index_for(geom.displays, target.frame) } else { p.display - 1 }
+    let v = geom.displays[di].visible
+    let scale = win_units_scale(geom.displays[di], physical)
+    let w = std.num.min(v.w, (p.w.value * (if p.w.points { scale } else { v.w })).round())
+    let h = std.num.min(v.h, (p.h.value * (if p.h.points { scale } else { v.h })).round())
+    if w < 1.0 || h < 1.0 { return .None }
+    let dx = if p.horizontal == "right" { v.w - w } else if p.horizontal == "center" { (v.w - w) * 0.5 } else { 0.0 }
+    let dy = if p.vertical == "bottom" { v.h - h } else if p.vertical == "center" { (v.h - h) * 0.5 } else { 0.0 }
+    .Some(ui.Rect.new((v.x + dx).round(), (v.y + dy).round(), w, h))
+}
+
+priv fn app_win_position_apply(mut st: LauncherState, host: HostHandle, spec: str, now_ns: u64) needs { AppServices } {
+    let geom = if !st.is_live() { WinGeometry.demo() } else {
+        let raw = host_window_metrics_read(host)
+        if st.platform.is_linux() { win_linux_geometry(win_linux_parse(raw)) ?? WinGeometry {} }
+        else { win_geometry_parse_tsv(raw) ?? WinGeometry {} }
+    }
+    if geom.target is .Some(t) && win_position_rect(spec, geom, st.platform.is_windows()) is .Some(rect) {
+        if !st.is_live() || host_window_set_frame(host, t.wid, t.pid, rect) {
+            win_groups_drop_member(mut st.live.win_layout, WinId { pid: t.pid, wid: t.wid })
+            if !win_rects_close(t.frame, rect, 1.0) { win_restore_push(mut st.live.win_layout, t.pid, t.wid, t.frame) }
+            st.live.win_layout.last_cmd = .None
+            st.live.win_layout.last_pid = t.pid
+            st.live.win_layout.last_wid = t.wid
+            st.live.win_layout.last_expected = rect
+            st.live.win_layout.last_applied_ns = now_ns
+            app_notify_hud(mut st, host, "Applied window position", AUDIO_TOAST_TTL_MS, now_ns)
+            return
+        }
+    }
+    let msg = if st.platform.is_linux() && geom.displays.len() == 0 { WIN_LINUX_UNSUPPORTED_TOAST } else { "Check the active window and display number" }
+    app_notify_hud(mut st, host, msg, AUDIO_TOAST_TTL_MS, now_ns)
+}
+
+priv fn app_win_position_edit(mut st: LauncherState, idx: Option<u64>) {
+    let ed = WinLayoutEditorState { open: true, sel_all: true, step: .PositionName }
+    if idx is .Some(i) {
+        if i >= st.live.win_layout.saved.items.len() { return }
+        let item = st.live.win_layout.saved.items[i]
+        if item.position.len() == 0 { return }
+        ed.step = .PositionSize { name: item.name.clone() }
+        ed.draft = item.position.clone()
+    }
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.live.windows.layout_ed = ed
+    st.dirty = true
+}
+
+priv fn app_win_position_save(mut st: LauncherState, name: str, spec: str, now_ns: u64) needs { Store, std.sys.Fs } {
+    if win_position_parse(spec) is .None {
+        app_win_layout_set_draft(mut st, spec, true, "Try: $POSITION_EXAMPLE")
+        return
+    }
+    let next = st.live.win_layout.saved.clone()
+    if !WindowLayoutsStore.put(mut next, SavedWindowLayout { name: name.clone(), position: spec.clone() }) {
+        app_win_layout_set_draft(mut st, spec, false, "Layout limit reached. Delete one first.")
+        return
+    }
+    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+        st.live.win_layout.saved.loaded = false
+        app_win_layout_set_draft(mut st, spec, false, win_save_failure(next))
+        return
+    }
+    st.live.win_layout.saved = next
+    app_close_win_layout_editor(mut st)
+    app_say_name(mut st, "Saved position: $$name", name, now_ns)
+}
+
+priv fn app_win_repeat_toggle(mut st: LauncherState, now_ns: u64) needs { Store, std.sys.Fs } {
+    let next = st.live.win_layout.saved.clone()
+    next.repeat_display = !next.repeat_display
+    if st.is_live() && !save_win_layouts_store(st.home, mut next) {
+        st.live.win_layout.saved.loaded = false
+        app_set_toast(mut st, win_save_failure(next), now_ns)
+        return
+    }
+    let msg = if next.repeat_display { "Repeat half to move to the next display" } else { "Repeat half to cycle sizes" }
+    st.live.win_layout.saved = next
+    app_set_toast(mut st, msg, now_ns)
+}

@@ -1,0 +1,138 @@
+/// Records what the real mailbox and two of its askers do, step by step, for the model of
+/// the model check read-mailbox-verify: one JSON line per event and per loop turn, in
+/// .build/read-mailbox-trace/ of the checkout. `trace.sh` of that skill then checks the lines against the model.
+///
+/// Read from the real state: phase, busyT, next, asked, want, key, screen. Counted by the test: nUser. Not recorded:
+/// what the reader thread does between two turns (the model may fill in those steps), and what the answer was.
+namespace switchblade
+
+priv struct MailTrace { lines: str = "", users: u64 = 0 }
+
+priv fn mt_question(s: u64) -> str { "{\"s\": $s, \"...\": 0}" }
+
+priv fn mt_mailbox(mb: ReadMailbox) -> str {
+    let (phase, busy) = match mb.phase { .Off => ("Off", 0u64), .Idle => ("Idle", 0u64), .Busy { ticket, .. } => ("Busy", ticket) }
+    let next: u64 = match mb.next { .Some(a) => a.ticket, .None => 0 }
+    "\"pc\": \"events\", \"phase\": \"$phase\", \"busyT\": $busy, \"next\": $next, \"asked\": ${mb.asked}"
+}
+
+/// `action`: the action of the model with its parameters. `want` is `.None` where the asker holds nothing to read.
+priv fn mt_step(mut t: MailTrace, action: str, mb: ReadMailbox, visible: bool, want: Option<u64>, key: u64) {
+    let screen = if visible { "open" } else { "hidden" }
+    let wanted = match want { .Some(s) => ", \"want\": ${mt_question(s)}", .None => "" }
+    t.lines.push("{$action\"state\": {${mt_mailbox(mb)}, \"screen\": \"$screen\", \"nUser\": ${t.users}, \"nQuit\": 0, \"key\": ${mt_question(key)}$wanted}}\n")
+}
+
+priv fn mt_turn() -> str { "\"action\": \"TurnEnd\", " }
+priv fn mt_ask(s: u64) -> str { "\"action\": \"Ask\", \"params\": [$s], " }
+priv const MT_HIDE: str = "\"action\": \"Close\", \"params\": [\"hidden\"], "
+priv const MT_SHOW: str = "\"action\": \"Open\", "
+
+priv fn mt_save(t: MailTrace, name: str) needs { std.sys.Fs } {
+    let dir = ".build/read-mailbox-trace"
+    let _ = std.sys.Fs.make_dir_all(dir) ?? ()
+    assert (try std.sys.write_text("$dir/$name.jsonl", t.lines)).is_ok()
+}
+
+priv fn mt_ow_id(path: str) -> u64 { if path.is_empty() { 0 } else if path.ends_with("a.txt") { 1 } else { 2 } }
+
+priv fn mt_ow(mut t: MailTrace, action: str, st: LauncherState, reads: ReadMailboxes) {
+    // A note or a question with the stamp of a screen that was left is none.
+    let now = screen_visit(st)
+    let want = if st.overlay.open_with.pending_visit == now { mt_ow_id(st.overlay.open_with.pending_path) } else { 0 }
+    mt_step(mut t, action, reads.open_with, st.visible, .Some(want), if reads.open_with_visit == now { mt_ow_id(reads.open_with_path) } else { 0 })
+}
+
+priv fn mt_ow_turns(mut t: MailTrace, mut st: LauncherState, mut reads: ReadMailboxes, n: u64) needs { SlowReads, std.sys.Threads, std.sys.Clock } {
+    for _ in 0..n {
+        app_open_with_mail_frame(mut st, mut reads, std.sys.Clock.now())
+        mt_ow(mut t, mt_turn(), st, reads)
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+test "trace openwith: two files asked for, hidden, shown again, and asked for once more" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } { provide { SlowOpenWith } {
+        let host = HostHandle { raw: 0 }
+        let st = ow_live(Platform.MacOS)
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        let t = MailTrace {}
+        mt_ow(mut t, "", st, reads)
+        // The second file is asked for while the first is read, so an old answer comes back first.
+        for path in ["/Volumes/NAS/a.txt", "/Volumes/NAS/b.txt"] {
+            app_open_with_path(mut st, path, "a file", 100)
+            t.users += 1
+            mt_ow(mut t, mt_ask(mt_ow_id(path)), st, reads)
+            mt_ow_turns(mut t, mut st, mut reads, 1)
+        }
+        app_hide(mut st, host)
+        mt_ow(mut t, MT_HIDE, st, reads)
+        mt_ow_turns(mut t, mut st, mut reads, 3)
+        st.visible = true
+        t.users += 1
+        mt_ow(mut t, MT_SHOW, st, reads)
+        mt_ow_turns(mut t, mut st, mut reads, 6)
+        if !(st.overlay.card is .None) { app_close_card(mut st) }
+        app_open_with_path(mut st, "/Volumes/NAS/a.txt", "a file", 200)
+        t.users += 1
+        mt_ow(mut t, mt_ask(1), st, reads)
+        mt_ow_turns(mut t, mut st, mut reads, 6)
+        mt_save(t, "openwith")
+        assert st.overlay.card is .OpenWith { .. }
+        assert quit_close_readers(mut st, move reads) == 0
+    } }
+}
+
+priv fn mt_folder_id(r: Option<FolderRequest>) -> u64 {
+    match r { .None => 0, .Some(f) => if f.prefix.contains("One") { 1 } else { 2 } }
+}
+
+priv fn mt_folder(mut t: MailTrace, action: str, st: LauncherState, reads: ReadMailboxes) {
+    let want: Option<u64> = if !st.visible { .None } else if folder_active(st) { .Some(mt_folder_id(folder_request(st.query))) } else { .Some(0) }
+    mt_step(mut t, action, reads.folder, st.visible, want, if reads.folder_visit == screen_visit(st) { mt_folder_id(reads.folder_req) } else { 0 })
+}
+
+test "trace folder: folders typed, one left for another, hidden and shown again while it is read" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "mail-trace")?
+        defer { let _ = (try std.os.remove_all(root)).is_ok() }
+        for name in ["One", "Two"] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            std.sys.write_text("$root/$name/alpha", "example")?
+        }
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        st.rt.user_home = root.clone()
+        st.rt.quit_exit = .Record
+        let reads = read_mailboxes_new()
+        let t = MailTrace {}
+        mt_folder(mut t, "", st, reads)
+        // 0: a pause for the reader. 1 and 2: that folder is typed. 3: hide. 4: show. After each, one turn.
+        for step in [1u64, 0, 2, 1, 0, 0, 2, 3, 0, 4, 0, 0, 1, 3, 4, 0, 0] {
+            if step == 1 || step == 2 {
+                app_set_query_plain(mut st, if step == 1 { "~/One/" } else { "~/Two/" })
+                app_refresh_results(mut st, mut vs, host)
+                t.users += 1
+                mt_folder(mut t, mt_ask(step), st, reads)
+            } else if step == 3 {
+                app_hide(mut st, host)
+                mt_folder(mut t, MT_HIDE, st, reads)
+            } else if step == 4 {
+                st.visible = true
+                app_refresh_results(mut st, mut vs, host)
+                t.users += 1
+                mt_folder(mut t, MT_SHOW, st, reads)
+            } else { assert std.test.wait_until(std.time.millis(5_000), std.time.millis(1), || -> bool { !(reads.folder.phase is .Busy) || rf_answer_waits(reads.folder) }) }
+            // The last hide and show fall into one turn: the answer from before is still on its way.
+            if step == 3 && t.users == 6 { continue }
+            folder_mail_frame(host, mut st, mut vs, mut reads, std.sys.Clock.now())
+            mt_folder(mut t, mt_turn(), st, reads)
+        }
+        mt_save(t, "folder")
+        assert !(st.rows[0].find is .Loading)
+        assert quit_close_readers(mut st, move reads) == 0
+    }
+}

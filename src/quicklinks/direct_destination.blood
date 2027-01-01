@@ -1,0 +1,168 @@
+/// Resolve provider words through the current catalog, never through a second list of URLs.
+namespace switchblade
+
+/// Never displace an exact app with an inferred city, destination or generator.
+/// A bare filename can look like a domain; explicit web addresses have no such ambiguity.
+priv fn inline_exact_owner(first: DisplayRow, ranked: Vec<DisplayRow>, low: str) -> Option<u64> {
+    let inferred = first.kind is .Quicklink | .Command || random_can_repeat(first) || (first.kind is .DateTime && dt_bare_zone(low) is .Some)
+    if !inferred { return .None }
+    let bare = first.kind is .Command && first.url.len() > low.len()
+    let file: Option<u64> = .None
+    for i in 0..ranked.len() {
+        if !ranked[i].title.eq_ignore_ascii_case(low) { continue }
+        if ranked[i].kind is .App { return .Some(i) }
+        if bare && file is .None && ranked[i].kind is .Entry { file = .Some(i) }
+    }
+    file
+}
+
+priv fn destination_keyword(links: Vec<Quicklink>, word: str) -> Option<u64> {
+    if quicklink_find_folded_idx(links, word) is .Some(i) { return .Some(i) }
+    let key = match word {
+        "youtube" => "yt", "maps" => "map", "google" => "g", "github" => "gh",
+        "wikipedia" => "wiki", "docs.rs" => "rs", "stackoverflow" => "so",
+        _ => return .None
+    }
+    let i = quicklink_find_idx(links, key) ?? return .None
+    let name = if word == "stackoverflow" { "stack overflow" } else { word }
+    if links[i].name_lower == name { .Some(i) } else { .None }
+}
+
+/// DNS labels only. Don't treat decimals, IP networks, email, userinfo or a scheme as a domain.
+priv fn destination_domain(host: str, explicit: bool) -> bool {
+    if host.len() == 0 || host.len() > 253 { return false }
+    let start: u64 = 0
+    for i: u64 in 0..host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if i == start || host.byte(i - 1) == '-' { return false }
+            start = i + 1
+        } else if i - start >= 63 || !(std.text.is_ascii_alnum(b) || (b == '-' && i > start)) { return false }
+    }
+    if start == host.len() || host.ends_with("-") { return false }
+    if !std.text.is_ascii_alpha(host.byte(start)) {
+        if !explicit { return false }
+        let octets = std.text.split(host, ".")
+        if octets.len() != 4 { return false }
+        for octet in octets { if (parse_u64(octet) ?? 256) > 255 { return false } }
+        return true
+    }
+    explicit || (start > 0 && host.len() - start >= 2 && !destination_file_ending(host[start..host.len()]))
+}
+
+/// Validate a lowercased, NFC-normalized hostname from an explicit `http://` or `https://` URL.
+/// Allows Unicode alphanumeric IDN scalars and `_` in labels alongside ASCII letters, digits, and
+/// interior `-`, while rejecting empty/oversized labels, leading/trailing `-`, all-underscore
+/// labels, numeric-only TLDs, whitespace, controls, and punctuation/format scalars.
+@budget(max_heap_allocs: 0)
+priv fn destination_explicit_host(host_low: str) -> bool {
+    if host_low.len() == 0 { return false }
+    let total_chars: u64 = 0
+    let dots: u64 = 0
+    let label_chars: u64 = 0
+    let label_has_alnum = false
+    let label_has_alpha = false
+    let has_alpha = false
+    let prev_hyphen = false
+    for c in host_low.chars() {
+        let u: u32 = c
+        total_chars += 1
+        if total_chars > 253 { return false }
+        if u == '.' {
+            if label_chars == 0 || label_chars > 63 || prev_hyphen || !label_has_alnum { return false }
+            dots += 1
+            label_chars = 0
+            label_has_alnum = false
+            label_has_alpha = false
+            prev_hyphen = false
+        } else if u < 0x80 {
+            let b = u.to_u8()
+            let is_a = std.text.is_ascii_lower(b)
+            let is_d = std.text.is_ascii_digit(b)
+            if !is_a && !is_d && b != '-' && b != '_' { return false }
+            if label_chars == 0 && b == '-' { return false }
+            if is_a {
+                has_alpha = true
+                label_has_alpha = true
+                label_has_alnum = true
+            } else if is_d {
+                label_has_alnum = true
+            }
+            prev_hyphen = b == '-'
+            label_chars += 1
+        } else {
+            if std.text.is_term_hazard(u) || !std.text.is_alphanumeric(c) { return false }
+            if std.text.is_alphabetic(c) {
+                has_alpha = true
+                label_has_alpha = true
+            }
+            label_has_alnum = true
+            prev_hyphen = false
+            label_chars += 1
+        }
+    }
+    if label_chars == 0 || label_chars > 63 || prev_hyphen || !label_has_alnum || !has_alpha { return false }
+    dots == 0 || label_has_alpha
+}
+
+/// "package.json" is a file being typed. None of these is a top-level domain; endings that are one
+/// ("md", "rs", "sh", "zip") still open as a site unless a file has exactly that name.
+priv fn destination_file_ending(end: str) -> bool {
+    match std.text.lower(end) {
+        "js" | "ts" | "jsx" | "tsx" | "json" | "toml" | "yaml" | "yml" | "xml" | "html" | "htm" | "css" | "csv" | "txt" | "log" |
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "heic" | "webp" |
+        "mp3" | "mp4" | "wav" | "swift" | "blood" | "cpp" | "java" | "exe" | "dmg" | "tar" | "gz" => true
+        _ => false
+    }
+}
+
+/// Preserve path, query, fragment and escapes byte for byte. Only add a missing scheme.
+priv fn parse_destination(q: str, low: str) -> Option<str> {
+    let start: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { 0 }
+    if start == 0 && !low.starts_with("localhost") && !q.contains(".") { return .None }
+    let end = std.text.skip_bytes(q, start, |b: u8| -> bool { b != '/' && b != '?' && b != '#' && b != ':' })
+    let host = q[start..end]
+    let local = host.eq_ignore_ascii_case("localhost")
+    if !local && !destination_domain(host, start > 0) {
+        // Only a written scheme allows names outside plain DNS: bücher.example, my_app.example.com.
+        if start == 0 || !destination_explicit_host(unicode_nfc(std.text.lower(host))) { return .None }
+    }
+    if end < q.len() && q.byte(end) == ':' {
+        let last = std.text.skip_bytes(q, end + 1, |b: u8| -> bool { b != '/' && b != '?' && b != '#' })
+        let port = parse_u64(q[end + 1..last]) ?? return .None
+        if port == 0 || port > 65535 { return .None }
+    }
+    for i in end..q.len() {
+        let b = q.byte(i)
+        if b <= ' ' || b == 0x7f || b == '\\' { return .None }
+    }
+    if start > 0 { .Some(q.clone()) } else if local { .Some("http://$q") } else { .Some("https://$q") }
+}
+
+/// One plain address: no display name, list, header or escape can ride along into the mail program.
+priv fn destination_mail(q: str) -> bool {
+    let at = std.text.skip_bytes(q, 0, |b: u8| -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '+' || b == '-' })
+    at > 0 && at <= 64 && at < q.len() && q.byte(at) == '@' && destination_domain(q[at + 1..q.len()], false)
+}
+
+priv fn destination_row(q: str, low: str, links: Vec<Quicklink>, cmds: Vec<SystemCmd>, ov: OverrideStore) -> Option<DisplayRow> {
+    if low.starts_with("translate ") && quicklink_find_idx(links, "translate") is .None {
+        let source = std.text.trim(q[10..q.len()])
+        if source.len() == 0 || source.contains("\n") || source.contains("\r") { return .None }
+        for i in 0..cmds.len() {
+            let c = cmds[i]
+            if !(c.action is .OpenTranslator) { continue }
+            if OverrideStore.is_hidden(ov, c.slug) { return .None }
+            let row = row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, OverrideStore.is_pinned(ov, c.slug), phrase_receipt())
+            return .Some(DisplayRow { subtitle: source.clone(), command_words: .Scope(source.clone()), run_label: "Open Translate", ..row })
+        }
+        return .None
+    }
+    if site_word_row(q, low) is .Some(row) { return .Some(row) }
+    if destination_mail(q) && quicklink_find_idx(links, low) is .None {
+        return .Some(DisplayRow { kind: .Command, title: q.clone(), subtitle: "Write an email", kind_label: "Email", sf_symbol: "envelope", copy_text: q.clone(), run_label: "Write Email", url: "mailto:$q" })
+    }
+    let url = parse_destination(q, low) ?? return .None
+    if quicklink_find_idx(links, low) is .Some { return .None }
+    .Some(DisplayRow { kind: .Command, title: url.clone(), subtitle: "Open in browser", kind_label: "URL", sf_symbol: "globe", copy_text: url.clone(), run_label: "Open in Browser", url })
+}

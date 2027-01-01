@@ -1,0 +1,207 @@
+/// Single-writer multiline form control. ui_doc owns all durable text and undo
+/// bytes; the parallel bounded history stores only the two caret directions.
+namespace switchblade
+
+priv const EDITOR_UNDO_LIMIT: u64 = 64
+priv const EDITOR_INDENT: str = "    "
+
+@derive(Copy)
+pub struct EditorCarets {
+    pub before: ui.FieldSelection
+    pub after: ui.FieldSelection
+}
+
+pub struct ControlEditor {
+    pub doc: ui_doc.Document
+    pub selection: ui.FieldSelection = ui.FieldSelection {}
+    pub undo: Vec<EditorCarets> = []
+    pub redo: Vec<EditorCarets> = []
+    /// Transient marked text never enters undo or the caller's saved value.
+    pub ime: ui.TextField = ui.TextField {}
+}
+
+pub fn ControlEditor.new(move text: str) -> ControlEditor {
+    let end = text.len()
+    let doc = ui_doc.Document.new(move text, ui_doc.HistoryLimit { edits: EDITOR_UNDO_LIMIT })
+    ControlEditor { doc: move doc, selection: ui.FieldSelection { anchor: end, caret: end } }
+}
+
+pub fn ControlEditor.select(mut e: ControlEditor, anchor: u64, caret: u64) {
+    e.ime.blur()
+    e.selection = ui.FieldSelection {
+        anchor: ui_doc.boundary(e.doc.text(), anchor, .Before),
+        caret: ui_doc.boundary(e.doc.text(), caret, .Before),
+    }
+}
+
+pub fn ControlEditor.selected(e: ControlEditor) -> str {
+    e.doc.text()[e.selection.start()..e.selection.end()].clone()
+}
+
+/// UI hosts may replace a marked clause many times before a single commit.
+pub fn ControlEditor.preedit(mut e: ControlEditor, text: str, start: u64, end: u64) {
+    e.ime.preedit(text, start, end)
+}
+
+priv fn editor_edit(mut e: ControlEditor, lo: u64, hi: u64, insert: str, after: ui.FieldSelection) -> ui.FieldAction {
+    e.ime.blur()
+    let rev = e.doc.rev()
+    let edit = ui_doc.Edit.Replace { selection: ui_doc.Selection { anchor: lo, caret: hi }, text: insert.clone() }
+    let before = e.selection
+    if e.doc.apply(rev, edit) is .None { return .Handled }
+    let caret = ui_doc.boundary(e.doc.text(), after.caret, .After)
+    let anchor = if after.empty() { caret } else { ui_doc.boundary(e.doc.text(), after.anchor, .After) }
+    e.selection = ui.FieldSelection { anchor, caret }
+    if e.undo.len() >= EDITOR_UNDO_LIMIT { e.undo.drop_front(1) }
+    e.undo.push(EditorCarets { before, after: e.selection })
+    e.redo.clear()
+    .Changed
+}
+
+priv fn editor_replace(mut e: ControlEditor, span: ui.FieldSelection, insert: str) -> ui.FieldAction {
+    let caret = span.start() + insert.len()
+    editor_edit(mut e, span.start(), span.end(), insert, ui.FieldSelection { anchor: caret, caret })
+}
+
+pub fn ControlEditor.commit(mut e: ControlEditor, insert: str) -> ui.FieldAction {
+    if insert.len() == 0 { e.ime.blur(); return .Handled }
+    let span = e.selection
+    editor_replace(mut e, span, insert)
+}
+
+/// Invoke only after the caller copied selected() successfully.
+pub fn ControlEditor.cut(mut e: ControlEditor) -> ui.FieldAction {
+    let span = e.selection
+    editor_replace(mut e, span, "")
+}
+
+priv fn editor_history(mut e: ControlEditor, redo: bool) -> ui.FieldAction {
+    e.ime.blur()
+    let rev = e.doc.rev()
+    let change = if redo { ui_doc.Edit.Redo } else { ui_doc.Edit.Undo }
+    if e.doc.apply(rev, change) is .None { return .Handled }
+    if redo {
+        let pair = try { e.redo.pop()? } catch { std.NotFound { .. } => return .Handled }
+        e.selection = pair.after
+        e.undo.push(pair)
+    } else {
+        let pair = try { e.undo.pop()? } catch { std.NotFound { .. } => return .Handled }
+        e.selection = pair.before
+        e.redo.push(pair)
+    }
+    .Changed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_start(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_end(s: str, pos: u64) -> u64 {
+    let i = find_byte_at(s, '\n', pos) ?? s.len()
+    if i > pos && s.byte(i - 1) == '\r' { i - 1 } else { i }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn editor_step(s: str, pos: u64, unit: ui.CaretUnit, right: bool) -> u64 {
+    if unit is .Line { return if right { editor_end(s, pos) } else { editor_start(s, pos) } }
+    ui.edit_step(s, 0, s.len(), pos, right, unit)
+}
+
+/// Preserve grapheme column, not byte count, on vertical moves.
+@budget(max_heap_allocs: 0)
+priv fn editor_vertical(s: str, pos: u64, down: bool) -> u64 {
+    let start = editor_start(s, pos)
+    let next = start
+    if down {
+        let end = find_byte_at(s, '\n', pos) ?? return s.len()
+        next = end + 1
+    } else {
+        if start == 0 { return 0 }
+        next = editor_start(s, start - 1)
+    }
+    let limit = editor_end(s, next)
+    let i = start
+    while i < pos && next < limit {
+        i = std.text.next_grapheme(s, i)
+        next = std.text.next_grapheme(s, next)
+    }
+    next
+}
+
+priv fn editor_indent(mut e: ControlEditor) -> ui.FieldAction {
+    let sel = e.selection
+    let lo = editor_start(e.doc.text(), sel.start())
+    let hi = sel.end()
+    let insert = std.text.with_capacity(hi - lo + EDITOR_INDENT.len())
+    insert.push(EDITOR_INDENT)
+    let from = lo
+    while from < hi {
+        let end = std.num.min(hi, (find_byte_at(e.doc.text(), '\n', from) ?? hi) + 1)
+        insert.push(e.doc.text()[from..end])
+        if end < hi { insert.push(EDITOR_INDENT) }
+        from = end
+    }
+    let first = sel.start() + EDITOR_INDENT.len()
+    let last = lo + insert.len()
+    let after = if sel.caret < sel.anchor { ui.FieldSelection { anchor: last, caret: first } }
+        else { ui.FieldSelection { anchor: first, caret: last } }
+    editor_edit(mut e, lo, hi, insert, after)
+}
+
+priv fn editor_move(mut e: ControlEditor, target: u64, extend: bool) -> ui.FieldAction {
+    e.ime.blur()
+    e.selection = ui.FieldSelection { anchor: if extend { e.selection.anchor } else { target }, caret: target }
+    .Handled
+}
+
+/// Host key codes use the primary modifier on all platforms. Tab and modified
+/// Return fall through for traversal and Save. A raw Return inserts a newline.
+pub fn ControlEditor.key(mut e: ControlEditor, ev: ui.HostEvent, state: State) -> ui.FieldAction {
+    if state is .Disabled { return .Pass }
+    let mods = ui.mac_mods(ev.mods)
+    if ev.kind == ui.EV_TEXT {
+        if mods.cmd || mods.ctrl || ev.b < 32 || ev.b == 127 || ev.b > 0x10ffff || (ev.b >= 0xd800 && ev.b <= 0xdfff) { return .Pass }
+        return e.commit(std.text.from_scalar(ev.b.to_u32()))
+    }
+    if ev.kind != ui.EV_KEY { return .Pass }
+    let key = ev.a.to_u32()
+    if key == KEY_TAB { return .Pass }
+    if e.ime.marked_line.len() > 0 {
+        if key == KEY_ESCAPE { e.ime.blur(); return .Handled }
+        return .Pass
+    }
+    if ev.mods == MOD_CMD && key == ']' { return editor_indent(mut e) }
+    let sel = e.selection
+    if !mods.cmd && !mods.ctrl && !mods.opt {
+        if key == KEY_RETURN { return e.commit("\n") }
+        if key == ' ' { return e.commit(" ") }
+        if key == KEY_UP || key == KEY_DOWN {
+            let target = editor_vertical(e.doc.text(), sel.caret, key == KEY_DOWN)
+            return editor_move(mut e, target, mods.shift)
+        }
+    }
+    match ui.edit_key(ui.mac_key(ev.a), mods) {
+        .Pass => .Pass
+        .SelectAll => { e.selection = ui.FieldSelection { anchor: 0, caret: e.doc.text().len() }; .Handled }
+        .Copy => if sel.empty() { .Pass } else { .Copy }
+        .Cut => if sel.empty() { .Handled } else { .Cut }
+        .Paste => .Paste
+        .Undo => editor_history(mut e, false)
+        .Redo => editor_history(mut e, true)
+        .Move { unit, right, extend } => {
+            let target = if !extend && !sel.empty() && unit is .Grapheme {
+                if right { sel.end() } else { sel.start() }
+            } else { editor_step(e.doc.text(), sel.caret, unit, right) }
+            editor_move(mut e, target, extend)
+        }
+        .Delete { unit, right } => {
+            if !sel.empty() { return e.cut() }
+            let target = editor_step(e.doc.text(), sel.caret, unit, right)
+            editor_replace(mut e, ui.FieldSelection { anchor: sel.caret, caret: target }, "")
+        }
+    }
+}

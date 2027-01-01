@@ -1,0 +1,116 @@
+/// A snapshot is built off to the side. No partial tree from a damaged file is published.
+namespace switchblade
+
+// One 16 MiB file plus at most one equally large decoded Firefox block at a time.
+// The row budget also bounds expansion of a shared folder into many search keys.
+priv const BOOKMARK_BYTES: u64 = 16 * 1024 * 1024
+priv const BOOKMARK_ROWS: u64 = 50_000
+priv const BOOKMARK_DEPTH: u64 = 28
+
+priv struct BookmarkLeaf { title: str, url: str, folder: str }
+priv struct BookmarkBatch {
+    leaves: Vec<BookmarkLeaf> = []
+    bytes: u64 = 0
+}
+
+priv fn bookmark_leaf(mut batch: BookmarkBatch, title: str, url: str, folder: str) -> bool {
+    if url.len() == 0 || url.len() > 16384 || title.len() > 4096 || batch.leaves.len() >= BOOKMARK_ROWS { return false }
+    batch.bytes += title.len() + url.len() + folder.len()
+    if batch.bytes > BOOKMARK_BYTES { return false }
+    let label = if title.len() == 0 { tabs_url_short(url) } else { title.replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+    batch.leaves.push(BookmarkLeaf { title: label, url: url.clone(), folder: folder.clone() })
+    true
+}
+
+priv fn bookmark_folder(parent: str, name: str) -> str {
+    if parent.len() == 0 { name.clone() } else if name.len() == 0 { parent.clone() } else { "$parent › $name" }
+}
+
+priv struct BookmarkRow {
+    leaf: BookmarkLeaf
+    browser: str
+    sources: str
+    titles: str
+    folders: str
+    site: str
+    address: str
+}
+
+priv struct BookmarkIndex {
+    items: Vec<BookmarkRow> = []
+    by_url: Map<str, u64> = Map.new()
+    bytes: u64 = 0
+    count: u64 = 0
+}
+
+priv fn bookmark_merge(mut idx: BookmarkIndex, batch: BookmarkBatch, browser: str) -> bool {
+    if idx.count + batch.leaves.len() > BOOKMARK_ROWS || idx.bytes + batch.bytes > BOOKMARK_BYTES { return false }
+    idx.count += batch.leaves.len()
+    idx.bytes += batch.bytes
+    for leaf in batch.leaves {
+        if (try idx.by_url.get(leaf.url)).ok() is .Some(i) {
+            let prev = idx.items[i].sources
+            if !prev.contains(browser) { idx.items[i].sources = "$prev · $browser" }
+            // A shared address may have a different name and location in each profile.
+            let titles = idx.items[i].titles
+            let folders = idx.items[i].folders
+            if titles.len() < 8192 { idx.items[i].titles = "$titles\n${std.text.lower(leaf.title)}" }
+            if folders.len() < 8192 { idx.items[i].folders = "$folders\n${std.text.lower(leaf.folder)}" }
+            continue
+        }
+        idx.by_url.insert(leaf.url.clone(), idx.items.len())
+        idx.items.push(BookmarkRow { leaf: leaf.clone(), browser: browser.clone(), sources: browser.clone(),
+            titles: std.text.lower(leaf.title), folders: std.text.lower(leaf.folder),
+            site: tabs_host_from_url(leaf.url), address: std.text.lower(leaf.url) })
+    }
+    true
+}
+
+// A field that does not contain the term may still hold it with a letter left out or
+// abbreviated at word starts ("kyto" in "kyoto by bike"). No heap work per row.
+priv fn bookmark_fits(text: str, term: str) -> bool {
+    match_sw_full(text, text, compute_word_starts(text), term, false).lexical_cb > 0
+}
+
+/// Title first, then site, folder and address, each exact before forgiving, with the
+/// stable tie break of browser tabs. Cache normalized strings and sort hits, not rows:
+/// tens of thousands of entries are common here.
+priv fn bookmark_filter(items: Vec<BookmarkRow>, query: str) -> Vec<u64> {
+    let terms = split_query_terms(query)
+    let result: Vec<u64> = []
+    let hits: Vec<TabHit> = []
+    for i in 0..items.len() {
+        if terms.len() == 0 { result.push(i); continue }
+        let row = items[i]
+        let score: i64 = 0
+        let all_titles = true
+        for term in terms {
+            if row.titles.contains(term) { score += 40; continue }
+            all_titles = false
+            if bookmark_fits(row.titles, term) { score += 24 }
+            else if row.site.contains(term) { score += 12 }
+            else if row.folders.contains(term) { score += 6 }
+            else if row.address.contains(term) { score += 4 }
+            else if bookmark_fits(row.site, term) { score += 3 }
+            else if bookmark_fits(row.folders, term) { score += 2 }
+            else if bookmark_fits(row.address, term) { score += 1 }
+            else { score = 0; break () }
+        }
+        if all_titles { score += 30 }
+        if score > 0 { hits.push(TabHit { idx: i, score }) }
+    }
+    hits.sort_by(|a: TabHit, b: TabHit| -> std.Ordering {
+        if a.score == b.score { std.Ord.cmp(a.idx, b.idx) } else { std.Ord.cmp(b.score, a.score) }
+    })
+    for hit in hits { result.push(hit.idx) }
+    result
+}
+
+priv fn bookmark_safe(url: str) -> bool {
+    if !quicklink_url_allowed(url) || tabs_host_from_url(url).len() == 0 { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 0x7f || b == '"' || b == '\\' { return false }
+    }
+    true
+}

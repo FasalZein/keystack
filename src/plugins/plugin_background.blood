@@ -1,0 +1,159 @@
+/// Background subscriptions launch fresh, no-view guests, never the foreground session.
+/// Coalesce a repeated signal while that exact command is waiting for HTTP.
+namespace switchblade
+
+/// A background run ends after a minute, finished or not.
+priv const PLUGIN_BACKGROUND_NS: u64 = 60_000_000_000
+
+priv struct PluginBackground {
+    ctx: PluginRootEffectContext
+    authority: PluginAuthority
+    inst: Option<plugin.host.PluginInstance> = .None
+    requests: Vec<(u64, u64)> = []
+    until_ns: u64
+}
+
+priv fn plugin_background_close(mut st: LauncherState, host: HostHandle, i: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    let run = (try st.live.plugin_root.background.remove(i)).ok() ?? return ()
+    plugin_cancel_req_map(mut st.live.http, host, mut run.requests)
+    plugin_finish_saves(mut st, host, run.ctx.instance_id)
+    let taken = std.mem.replace(mut run.inst, .None)
+    if taken is .Some(inst) { inst.close() }
+}
+
+priv fn plugin_background_stop(mut st: LauncherState, host: HostHandle, slug: str) needs { Http, Store, Notify, std.sys.Clock } {
+    let i = st.live.plugin_root.background.len()
+    while i > 0 {
+        i -= 1
+        if slug.is_empty() || st.live.plugin_root.background[i].ctx.slug == slug { plugin_background_close(mut st, host, i) }
+    }
+}
+
+priv fn plugin_background_finish(mut st: LauncherState, host: HostHandle, i: u64, move inst: plugin.host.PluginInstance,
+    out: plugin.host.TurnOutcome, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let ctx = st.live.plugin_root.background[i].ctx.clone()
+    let reqs = std.mem.replace(mut st.live.plugin_root.background[i].requests, [])
+    let (ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut reqs, out, now_ns, 0)
+    let idle = reqs.is_empty() && !plugin_pw_holds(st.live.plugin_root, ctx.instance_id)
+    st.live.plugin_root.background[i].requests = move reqs
+    st.live.plugin_root.background[i].inst = .Some(move inst)
+    if !ok || idle { plugin_background_close(mut st, host, i) }
+}
+
+priv fn plugin_background_enabled(st: LauncherState, slug: str, name: str) -> bool {
+    if part_off(st.overrides.parts, PART_BACKGROUND) { return false }
+    let key = "ext:$slug/$name"
+    if !OverrideStore.ext_allows(st.overrides, key) { return false }
+    let cmd = ExtRegistry.find_uri(st.catalog.exts, key) ?? return false
+    cmd.exec is .Wasm { no_view, inline, .. } && no_view && !inline
+}
+
+priv fn plugin_background_http(mut st: LauncherState, host: HostHandle, id: u64, req: u64, event: HttpEvent, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    for i in 0..st.live.plugin_root.background.len() {
+        if st.live.plugin_root.background[i].ctx.instance_id != id { continue }
+        let auth = st.live.plugin_root.background[i].authority.clone()
+        let slug = auth.pack.slug
+        if !plugin_background_enabled(st, slug, auth.command) || !plugin_authorized(st.home, auth, .Background) {
+            plugin_used_refused(mut st, slug, plugin.host.USE_START)
+            plugin_background_close(mut st, host, i)
+            return true
+        }
+        if !(event.kind is .Headers | .Chunk) { let _ = plugin_remove_req(mut st.live.plugin_root.background[i].requests, req) }
+        let msg = plugin_http_event_to_abi(req, event)
+        // A large answer to a request with a password is searched off the loop first (plugin_pwsearch.blood).
+        let search = match st.live.plugin_root.background[i].inst { .Some(inst) => pw_search_wanted(inst, msg), .None => return true }
+        if plugin_pw_hold_for(mut st, .Background, id, search, msg, true) { return true }
+        plugin_background_deliver(mut st, host, i, msg, now_ns)
+        return true
+    }
+    false
+}
+
+/// Deliver one event to background run `i`; a trap ends the run.
+priv fn plugin_background_deliver(mut st: LauncherState, host: HostHandle, i: u64, msg: plugin.Event, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let id = st.live.plugin_root.background[i].ctx.instance_id
+    let auth = st.live.plugin_root.background[i].authority.clone()
+    let slug = auth.pack.slug
+    let inst = std.mem.replace(mut st.live.plugin_root.background[i].inst, .None) ?? return ()
+    plugin_prepare_stores(mut st, slug, mut inst)
+    let turn = plugin.host.TurnInput { now_ms: now_epoch_ms(), mono_ms: now_ns / 1_000_000, background_enabled: true }
+    match plugin_launcher_event(mut st, host, id, slug, auth.pack.wasm_grants, mut inst, msg, turn) {
+        .Ok(out) => plugin_background_finish(mut st, host, i, move inst, out, now_ns),
+        .Err(_) => { inst.close(); plugin_background_close(mut st, host, i) },
+    }
+}
+
+priv fn plugin_background_start(mut st: LauncherState, host: HostHandle, pack: ExtPackSummary, trigger: plugin.Trigger, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    let .Schedule { name } = trigger else { return () }
+    let slug = pack.slug
+    if !plugin_background_enabled(st, slug, name) || st.live.plugin_root.background.len() >= 8 { return () }
+    for active in st.live.plugin_root.background { if active.ctx.slug == slug && active.authority.command == name { return () } }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    let review = ext_review_bytes(st.home, pack, bytes.view_of()) ?? return ()
+    if !review.approved { return plugin_used_refused(mut st, slug, plugin.host.USE_START) }
+    let grants = pack.wasm_grants
+    if plugin_settings_hold(mut st, slug, pack.title, grants, now_ns) { return () }
+    let kv = if grants.store { plugin_initial_store(mut st, slug, false) } else { plugin.host.PluginKv.new() }
+    let secrets = if grants.secrets { plugin_initial_store(mut st, slug, true) } else { plugin.host.PluginKv.new() }
+    let id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    let turn = plugin.host.TurnInput { now_ms: now_epoch_ms(), mono_ms: now_ns / 1_000_000, background_enabled: true }
+    let init = plugin.InitContext { plugin: plugin.Info { slug: slug.clone(), version: pack.version.clone() }, trigger: trigger.clone(),
+        env: plugin_abi_env(st),
+        now_ms: turn.now_ms, mono_ms: turn.mono_ms }
+    let .Ok((inst, out)) = plugin_launcher_spawn(mut st, host, id, bytes.view_of(), grants, kv, secrets, init, turn) else { return () }
+    let ctx = PluginRootEffectContext { instance_id: id, slug: slug.clone(), title: pack.title.clone(), grants: grants.clone() }
+    let authority = PluginAuthority { pack: pack.clone(), review, command: name.clone(), inline: false, instance_id: id }
+    let i = st.live.plugin_root.background.len()
+    st.live.plugin_root.background.push(PluginBackground { ctx, authority, until_ns: now_ns + PLUGIN_BACKGROUND_NS })
+    plugin_background_finish(mut st, host, i, move inst, out, now_ns)
+}
+
+priv fn app_plugin_signal(mut st: LauncherState, host: HostHandle, signal: plugin.Signal, only: str, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if part_off(st.overrides.parts, PART_BACKGROUND) { return () }
+    if !st.is_live() || st.should_quit || st.mode is .Onboarding { return () }
+    for i in 0..st.catalog.exts.packs.len() {
+        if st.catalog.exts.packs[i].wasm_grants.background.is_empty() { continue }
+        let pack = st.catalog.exts.packs[i].clone()
+        if !only.is_empty() && only != pack.slug { continue }
+        let enabled = OverrideStore.ext_allows(st.overrides, ext_pack_key(pack.slug))
+        for trigger in plugin.background_triggers(pack.wasm_grants, enabled, signal) {
+            plugin_background_start(mut st, host, pack, trigger, now_ns)
+        }
+    }
+}
+
+priv fn plugin_background_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if part_off(st.overrides.parts, PART_BACKGROUND) { return () }
+    if !st.is_live() || st.should_quit || st.mode is .Onboarding { return () }
+    let now_s = now_ns / 1_000_000_000
+    let previous = st.live.plugin_root.previous_tick
+    if previous == .Some(now_s) { return () }
+    st.live.plugin_root.previous_tick = .Some(now_s)
+    let i = st.live.plugin_root.background.len()
+    while i > 0 {
+        i -= 1
+        let bg = st.live.plugin_root.background[i]
+        if now_ns >= bg.until_ns || !plugin_background_enabled(st, bg.ctx.slug, bg.authority.command) { plugin_background_close(mut st, host, i) }
+    }
+    if previous is .Some(previous_s) { app_plugin_signal(mut st, host, .Tick { previous_s, now_s }, "", now_ns) }
+    else { app_plugin_signal(mut st, host, .AppStarted, "", now_ns) }
+    // No path from a manifest, guest message or preference can reach this poll.
+    if st.live.plugin.authority is .Some(auth) && auth.choice is .Some(choice) {
+        let slug = auth.pack.slug.clone()
+        if !OverrideStore.ext_allows(st.overrides, "ext:$slug/${auth.command}") || !plugin_authorized(st.home, auth, .Pick) {
+            st.live.plugin.authority = .None
+            return ()
+        }
+        if !auth.pack.wasm_grants.allows(.Background) { return () }
+        let current = (try std.sys.Fs.lstat(choice.path)).ok() ?? return ()
+        if current != choice.stamp && current.file_id() == choice.stamp.file_id() {
+            let setting = choice.setting.clone()
+            let updated = auth.clone()
+            let selected = choice.clone()
+            selected.stamp = current
+            updated.choice = .Some(move selected)
+            st.live.plugin.authority = .Some(move updated)
+            app_plugin_signal(mut st, host, .Changed { setting }, slug, now_ns)
+        }
+    }
+}

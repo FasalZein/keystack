@@ -1,0 +1,179 @@
+/// Permission authority lives at the wire boundary, not in a selected row. One question
+/// at a time is presented. Repeated snapshots never renew its lifetime. Closed
+/// IDs stay closed, including while an asynchronous verification is in flight.
+namespace switchblade
+
+priv const AI_STALE: str = "Request expired or answered. Check OpenCode."
+priv const AI_VERIFY_FAILED: str = "No reply sent. Review the request in OpenCode."
+
+@derive(Eq, Copy)
+pub enum AiGate { Pending, Checking, Closed }
+
+pub struct AiRequest {
+    pub sid: str
+    pub id: str
+    pub action: str
+    pub question: AiQuestion = AiQuestion {}
+    pub since_ns: u64
+    pub gate: AiGate = AiGate.Pending
+}
+
+/// Never broaden a missing, truncated or wildcard name into a lasting tool grant.
+priv fn ai_named_tool(action: str) -> bool {
+    if action.len() == 0 || action.len() > 63 { return false }
+    for i in 0..action.len() {
+        let b = action.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == ':') { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_expired(r: AiRequest, now_ns: u64) -> bool {
+    now_ns < r.since_ns || now_ns - r.since_ns >= ACP_PERMISSION_TIMEOUT_NS
+}
+
+/// Only this step changes a request's lifetime. A server answer, stop or timeout
+/// cancels verification even if the earlier GET later returns an old snapshot.
+@derive(Copy)
+priv enum AiStep { Ask, Check, Retry, Close }
+
+priv fn ai_step(mut requests: Vec<AiRequest>, sid: str, id: str, action: str, input: AiStep, ns: u64) -> bool {
+    let found = false
+    let closed = false
+    for i in 0..requests.len() {
+        if requests[i].sid != sid || (requests[i].id != id && !(input is .Close && id.is_empty())) { continue }
+        if requests[i].id == id { found = true }
+        if requests[i].gate == AiGate.Closed { continue }
+        match input {
+            .Ask => {
+                if requests[i].id == id && requests[i].action == action { return false }
+                requests[i].gate = AiGate.Closed
+                requests[i].question = AiQuestion {}
+            }
+            .Check => {
+                if requests[i].id != id || requests[i].gate != AiGate.Pending || ai_expired(requests[i], ns) { return false }
+                requests[i].gate = AiGate.Checking
+                return true
+            }
+            .Retry => {
+                // A failed reply can only be retried by an explicit fresh decision and
+                // verification. Never renew the lifetime or reopen a closed identity.
+                if requests[i].gate != AiGate.Checking || ai_expired(requests[i], ns) { return false }
+                requests[i].gate = AiGate.Pending
+                return true
+            }
+            .Close => {
+                requests[i].gate = AiGate.Closed
+                requests[i].question = AiQuestion {}
+                closed = true
+            }
+        }
+    }
+    if input is AiStep.Ask && !found && oc_sid_is_valid(sid) && oc_strict_perm_id_is_valid(id) {
+        // Bounded tombstones: fail closed if a server floods this connection.
+        if requests.len() >= OC_RING_CAP { return false }
+        requests.push(AiRequest { sid: sid.clone(), id: id.clone(), action: action.clone(), since_ns: ns })
+        return true
+    }
+    closed
+}
+
+priv fn ai_close(mut s: OcNetState, sid: str) {
+    let _ = ai_step(mut s.permissions, sid, "", "", AiStep.Close, s.last_now_ns)
+}
+
+priv fn ai_observe_permission(mut s: OcNetState, event: OcEvent) {
+    match event {
+        .LiveStatus { live } => {
+            let input = if live.status is OcStatus.Permission { AiStep.Ask } else { AiStep.Close }
+            if ai_step(mut s.permissions, live.id, live.perm_id, live.perm_action, input, s.last_now_ns) && input is AiStep.Ask {
+                let idx = s.permissions.len() - 1
+                s.permissions[idx].question = live.question.clone()
+            }
+        }
+        .SessionSnapshot { rows, .. } => for row in rows {
+            if row.status is OcStatus.Permission && row.perm_id.len() > 0 {
+                if ai_step(mut s.permissions, row.id, row.perm_id, row.perm_action, AiStep.Ask, s.last_now_ns) {
+                    let idx = s.permissions.len() - 1
+                    s.permissions[idx].question = row.question.clone()
+                }
+                for p in row.queued_perms {
+                    if ai_step(mut s.permissions, row.id, p.id, p.action, AiStep.Ask, s.last_now_ns) {
+                        s.permissions[s.permissions.len() - 1].question = p.question.clone()
+                    }
+                }
+            } else if row.status is OcStatus.Idle { ai_close(mut s, row.id) }
+        }
+        .SessionLifecycle { sid, created } => if !created { ai_close(mut s, sid) }
+        .Idle | .Error { .. } => {
+            let sid = s.sse_dec.active_sid.clone()
+            ai_close(mut s, sid)
+        }
+        _ => ()
+    }
+}
+
+priv fn ai_permission_notice(mut s: OcNetState, sid: str, msg: str, mut out: Vec<OcEffect>) {
+    occ_emit(mut s, mut out, 0, OcEvent.PermissionNotice { sid: sid.clone(), msg: msg.clone() })
+}
+
+priv fn ai_expire_permissions(mut s: OcNetState, now_ns: u64, mut out: Vec<OcEffect>) {
+    for i in 0..s.permissions.len() {
+        if s.permissions[i].gate != AiGate.Closed && ai_expired(s.permissions[i], now_ns) {
+            let sid = s.permissions[i].sid.clone()
+            let perm_id = s.permissions[i].id.clone()
+            occ_emit(mut s, mut out, 0, OcEvent.LiveStatus { live: OcLiveStatus { id: sid.clone(), status: OcStatus.Busy, perm_id } })
+            ai_permission_notice(mut s, sid, AI_STALE, mut out)
+        }
+    }
+}
+
+/// Reply only to the exact request displayed. The server owns the tool-specific
+/// always rule. Never attach a decision to the next (or first) pending question.
+priv fn oc_net_reply_permission(mut s: OcNetState, sid: str, req_id: str, decision: str, env: OcEnv) -> Vec<OcEffect> {
+    if !oc_sid_is_valid(sid) || !oc_strict_perm_id_is_valid(req_id) { return [] }
+    if !(decision == "once" || decision == "always" || decision == "reject") { return [] }
+    let out: Vec<OcEffect> = []
+    if !ai_step(mut s.permissions, sid, req_id, "", AiStep.Check, s.last_now_ns) { return out }
+    let _ = occ_send(mut s, env, false, "GET", "/api/session/$sid/permission", "", 1200, 0, "application/json",
+        OcOpKind.PermLookup { sid: sid.clone(), id: req_id.clone(), decision: decision.clone() }, mut out)
+    out
+}
+
+priv struct AiDecision { sid: str, id: str, decision: str }
+
+priv fn ai_confirmed(s: OcNetState, answer: AiDecision, raw: str) -> bool {
+    let sid = answer.sid
+    let id = answer.id
+    let decision = answer.decision
+    let rows = oc_parse_json_items(raw) ?? return false
+    for r in s.permissions {
+        if r.sid != sid || r.id != id || r.gate != AiGate.Checking || ai_expired(r, s.last_now_ns) { continue }
+        if decision == "always" && !ai_named_tool(r.action) { return false }
+        let matched = false
+        for row in rows {
+            if json_str(row, "id") != id { continue }
+            let owner = json_str(row, "sessionID")
+            if matched || (owner.len() > 0 && owner != sid) || json_str(row, "action") != r.action { return false }
+            if decision != "reject" && (r.question.id != id || !ai_detail_fits(r.question.command) || ai_question(row) != r.question) { return false }
+            matched = true
+        }
+        return matched
+    }
+    false
+}
+
+priv fn ai_finish_check(mut s: OcNetState, answer: AiDecision, body: str, env: OcEnv, mut out: Vec<OcEffect>) {
+    let verified = ai_confirmed(s, answer, body)
+    let sid = answer.sid
+    let id = answer.id
+    let decision = answer.decision
+    if !verified {
+        if !ai_step(mut s.permissions, sid, id, "", AiStep.Close, s.last_now_ns) { return () }
+        ai_permission_notice(mut s, sid, AI_VERIFY_FAILED, mut out)
+        occ_start_list(mut s, env, mut out)
+        return ()
+    }
+    let _ = occ_send(mut s, env, false, "POST", "/api/session/$sid/permission/$id/reply", "{\"decision\":${jstr(decision)}}", 2500, 0, "application/json", OcOpKind.PermReply { sid: sid.clone(), perm_id: id.clone(), approve: decision != "reject", always: decision == "always" }, mut out)
+}

@@ -1,0 +1,150 @@
+namespace switchblade
+
+priv const ROW_SCREENS: [ViewMode; 8] = [.Notes, .Contacts, .Tabs, .Bookmarks, .Timers, .Schedule, .Windows, .Emoji]
+
+priv fn row_screen_keys(keys: buf<str>) -> str {
+    let out: Vec<str> = []
+    for i: u64 in 0..keys.len() { out.push(keys[i].clone()) }
+    std.text.join(out, ", ")
+}
+
+/// One made-up row on every screen, with a secret in each field that no right names.
+priv fn row_screen_state() -> LauncherState needs { std.sys.Host } {
+    let st = sw_demo_state()
+    st.selected = 0
+    st.catalog.notes.book.items = [QuickNote { file: "hidden-file", text: "hidden-body", title: "List", lower: "list", preview: NotePreview { summary: "hidden-body" } }]
+    st.catalog.notes.hits = [0]
+    st.catalog.notes.page = .List
+    st.live.contacts.status = .Ready
+    st.live.contacts.items = [ContactEntry { id: "hidden-id", full_name: "Ada", organization: "hidden-org",
+        emails: [LabeledContactValue { label: "hidden-label", value: "a@example.org" }, LabeledContactValue { label: "", value: "hidden@example.org" }],
+        addresses: [LabeledContactValue { label: "", value: "hidden-street" }] }]
+    st.live.contacts.filtered = [0]
+    st.live.tabs.items = [BrowserTab { bundle: "hidden-app", ordinary: true, title: "Docs", url: "https://example.org" }]
+    st.live.tabs.filtered = [0]
+    st.live.tabs.selected = 0
+    st.live.timers.items = [TimerItem { id: 7, label: "Tea", total_s: 240, left_s: 12 }]
+    st.live.timers.selected = 0
+    st.live.windows.items = [OpenWindow { wid: 1, pid: 2, app: "Editor", app_path: "/hidden-path", title: "draft", plain: true }]
+    st.live.windows.filtered = [0]
+    st.live.windows.selected = 0
+    st
+}
+
+test "each new row record holds only what its right names, and its switch ends it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = row_screen_state()
+        let seen: u64 = 0
+        for mode in ROW_SCREENS {
+            st.mode = mode
+            st.query = ""
+            let (part, slot) = row_screen_part(mode)
+            assert !row_screen_permission(part).is_empty() && row_permission(part) == row_screen_permission(part)
+            let wanted = for p in OTHER_PARTS { if p.id == part { assert p.slot == slot && p.add; break p.record.clone() } } else { "" }
+            let .Some(.Object { keys: sample, .. }) = json_parse("{${row_screen_example(part)}}") else { assert false; return }
+            assert row_screen_keys(sample) == wanted
+            let s = row_subject(st) ?? continue
+            seen += 1
+            assert s.part == part
+            let record = row_record(s, RowAdd { part: part.clone(), snippet_text: true }) ?? ""
+            let .Some(.Object { keys, .. }) = json_parse(record) else { assert false; return }
+            assert row_screen_keys(keys) == "version, part, $wanted"
+            assert !record.contains("hidden")
+            part_set(mut st.overrides.parts, slot, true)
+            assert row_subject(st) is .None && !row_actions_off(st)
+            part_set(mut st.overrides.parts, slot, false)
+            part_set(mut st.overrides.parts, screen_part(mode).slot, true)
+            assert row_subject(st) is .None
+            part_set(mut st.overrides.parts, screen_part(mode).slot, false)
+        }
+        assert seen >= 5
+        // A note in its editor, and a changed row, are not the row that was chosen.
+        st.mode = .Notes
+        let before = row_stamp(row_subject(st) ?? { assert false; return })
+        st.catalog.notes.book.items[0].file = "other"
+        assert row_stamp(row_subject(st) ?? { assert false; return }) != before
+        st.catalog.notes.page = .Choose { target: "", line: "" }
+        assert row_subject(st) is .None
+    }
+}
+
+test "a private tab, a browser window, an ignored app and a key never become a row for an extension" {
+    provide { std.sys.Host, std.os.Libc } {
+        let st = row_screen_state()
+        st.mode = .Tabs
+        assert row_subject(st) is .Some
+        // What macOS sends for a normal, a private and a Safari window, and Windows for any.
+        let row = "TAB\tcom.google.Chrome\tChrome\t1\t1\t1\tBank\thttps://example.org"
+        for (tail, open) in [("\tordinary", true), ("", false), ("\tfocus", false), ("\tclose", false)] {
+            st.live.tabs.items = tabs_parse_tsv("TABS_V1\n$row$tail\n")
+            assert st.live.tabs.items.len() == 1 && row_subject(st).is_some() == open
+        }
+        st.mode = .Windows
+        assert row_subject(st) is .Some
+        for app in ["Safari", "Google Chrome", "Microsoft Edge", "Firefox", "Arc", "Zen", "Tor Browser"] {
+            st.live.windows.items[0].app = app.clone()
+            assert row_subject(st) is .None
+        }
+        st.live.windows.items[0].app = "1Password"
+        st.live.windows.items[0].bundle = "com.1password.1password"
+        assert row_subject(st) is .None
+        let tail = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+        let key = "ghp_$tail"
+        assert clip_contains_secret(key)
+        for mode in [ViewMode.Notes, .Contacts, .Timers, .Tabs] {
+            let made = row_screen_state()
+            made.mode = mode
+            assert row_subject(made) is .Some
+            made.catalog.notes.book.items[0].title = key.clone()
+            made.live.contacts.items[0].full_name = key.clone()
+            made.live.timers.items[0].label = key.clone()
+            made.live.tabs.items[0].url = "https://example.org/?t=$key"
+            assert row_subject(made) is .None
+        }
+        // His own ignore patterns count here as they do for the clipboard.
+        let own = row_screen_state()
+        own.mode = .Notes
+        own.overrides.ignored_patterns = ["List"]
+        assert row_subject(own) is .None
+    }
+}
+
+test "an extension that reads these rows can never reach the internet, files or the clipboard" {
+    for mode in ROW_SCREENS {
+        let (part, _) = row_screen_part(mode)
+        let ok = row_test_manifest(part, "fixture")
+        for strict in [true, false] {
+            let parsed = parse_ext_manifest(ok, strict)
+            assert parsed.ok && ext_right_words(ext_rights(parsed.manifest)).any(|w: str| -> bool { w == row_screen_permission(part) })
+            for right in ["http=['example.org']", "clipboard='read_write'", "store=true", "selection=true", "open=['https']"] {
+                assert !parse_ext_manifest("${ok}[capabilities]\n$right\n", strict).ok
+            }
+        }
+    }
+}
+
+test "a hidden action leaves the menu, its place can be named, and Return and Change This stay" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Tabs, true)
+        let host = HostHandle { raw: 0 }
+        st.live.tabs = row_screen_state().live.tabs.clone()
+        app_open_actions(mut st, host)
+        let all = st.overlay.actions.all_items.map(|a: RowAction| -> str { action_name(a.title) })
+        assert all.len() > 3
+        ActionsMenuState.close(mut st.overlay.actions)
+        let ix = config_find_idx("actions.hidden") ?? { assert false; return }
+        // One everywhere, one in this place, one in another place; then the two that stay.
+        let list: Vec<str> = [all[1].clone(), "tabs.row.actions/${all[2]}", "clipboard.row.actions/${all[3]}", all[0].clone(), "change-this-screen"]
+        assert config_set_on_overrides(mut st.overrides, ix, json_parse(std.json.encode<Vec<str>>(list)) ?? std.json.Value.Null, st.platform) is .Ok
+        st.overrides = OverrideStore.decode_tsv(OverrideStore.encode_tsv(st.overrides))
+        assert st.overrides.values.hidden == list
+        app_open_actions(mut st, host)
+        let left = st.overlay.actions.all_items.map(|a: RowAction| -> str { action_name(a.title) })
+        assert left.len() == all.len() - 2 && left[0] == all[0] && left.contains(all[3]) && left.contains("change-this-screen")
+        assert !left.contains(all[1]) && !left.contains(all[2])
+        for bad in ["[\"two words\"]", "[\"\"]"] {
+            assert config_set_on_overrides(mut st.overrides, ix, json_parse(bad) ?? std.json.Value.Null, st.platform) is .Err && st.overrides.values.hidden == list
+        }
+        assert action_name("Don't Show “This” Again…") == "dont-show-this-again"
+    }
+}

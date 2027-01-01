@@ -1,0 +1,157 @@
+/// Delete Entries From the Last 5 min / 15 min / 30 min / 1 hour / 24 hours: the windows, their
+/// labels, and the history step. Pinned rows always stay.
+namespace switchblade
+
+/// The time windows ⌘K offers, in minutes.
+pub const CLIP_CLEAR_WINDOWS: [u64; 5] = [5, 15, 30, 60, 1_440]
+
+/// The ⌘K label of the window of `mins` minutes.
+pub fn clip_clear_since_label(mins: u64) -> str {
+    let span = if mins == 60 { "1 Hour" } else if mins == 1_440 { "24 Hours" } else { "$mins Min" }
+    "Delete Entries From the Last $span"
+}
+
+/// Deletes the unpinned clips copied less than `secs` before `now_s` (later times count as inside),
+/// and the unpinned kept rows whose time is readable and inside. Returns how many rows went.
+pub fn ClipboardHistory.delete_since(mut h: ClipboardHistory, now_s: i64, secs: i64) -> u64 {
+    if secs <= 0 { return 0 }
+    clip_cleared_note(mut h, now_s - secs + 1, now_s)
+    let before = h.items.len()
+    for i: u64 in 0..h.items.len() {
+        let e = h.items[i]
+        if !e.pinned && now_s - e.copied_at_s < secs { clip_queue_entry_files(mut h.evicted_image_paths, e) }
+    }
+    h.items.retain(|e: ClipEntry| -> bool { e.pinned || now_s - e.copied_at_s >= secs })
+    let gone_items = before - h.items.len()
+    let kept_before = h.kept_rows.len()
+    h.kept_rows.retain(|row: str| -> bool { !clip_kept_row_recent(row, now_s, secs) })
+    let gone_kept = kept_before - h.kept_rows.len()
+    h.skipped_rows = if h.skipped_rows > gone_kept { h.skipped_rows - gone_kept } else { 0 }
+    if gone_items > 0 { clip_reconcile_paste_stack(mut h) }
+    gone_items + gone_kept
+}
+
+priv const CLIP_CLEARED_TAG: str = "#cleared\t"
+priv const CLIP_CLEARED_MAX: u64 = 16
+
+/// Notes that the unpinned rows copied from `from_s` to `to_s` (both included) were deleted. Only the
+/// span is kept, never the text; the newest `CLIP_CLEARED_MAX` spans stay.
+priv fn clip_cleared_note(mut h: ClipboardHistory, from_s: i64, to_s: i64) {
+    let row = "$CLIP_CLEARED_TAG$from_s\t$to_s"
+    clip_mark_seen(mut h, row)
+    if h.cleared.contains(row) { return () }
+    h.cleared_made.push(row.clone())
+    if h.cleared_made.len() > CLIP_CLEARED_MAX { let _ = h.cleared_made.remove(0) ?? "" }
+    h.cleared.push(row)
+    if h.cleared.len() > CLIP_CLEARED_MAX { let _ = h.cleared.remove(0) ?? "" }
+}
+
+/// Undo of the Delete since that noted `spans`: they leave the file with this copy's next save. They stay in
+/// `marks_seen`, so another copy's file that still carries one takes nothing here. True when one was there.
+pub fn ClipboardHistory.cleared_take_back(mut h: ClipboardHistory, spans: Vec<str>) -> bool {
+    let before = h.cleared.len() + h.gone.len()
+    h.cleared.retain(|row: str| -> bool { !spans.contains(row) })
+    h.gone.retain(|row: str| -> bool { !spans.contains(row) })
+    h.cleared_made.retain(|row: str| -> bool { !spans.contains(row) })
+    h.cleared.len() + h.gone.len() < before
+}
+
+priv const CLIP_MARKS_SEEN_MAX: u64 = 256
+
+/// Remembers a `#cleared` span or `#deleted` mark this copy made, read with its rows, or applied, so it is
+/// applied at most once (a later join that meets it again leaves rows alone). Memory only, never written.
+/// The newest 256 stay: a file holds at most 16 of each kind.
+priv fn clip_mark_seen(mut h: ClipboardHistory, row: str) {
+    if h.marks_seen.contains(row) { return () }
+    h.marks_seen.push(row.clone())
+    if h.marks_seen.len() > CLIP_MARKS_SEEN_MAX { let _ = h.marks_seen.remove(0) ?? "" }
+}
+
+/// The span of a `#cleared` row, or .None for any other row.
+priv fn clip_cleared_span(row: str) -> Option<(i64, i64)> {
+    if !row.starts_with(CLIP_CLEARED_TAG) { return .None }
+    let f: Vec<str> = std.text.split(row, "\t")
+    if f.len() != 3 || !clip_is_i64_field(f[1]) || !clip_is_i64_field(f[2]) { return .None }
+    let from = std.num.parse_i64(f[1]) ?? return .None
+    let to = std.num.parse_i64(f[2]) ?? return .None
+    if from > to { .None } else { .Some((from, to)) }
+}
+
+/// Takes the spans of `theirs` (the file another copy saved). A span is an event, not a rule for ever: the
+/// first time this copy meets it (before the join), every unpinned row it holds then with a copy time inside goes, whatever
+/// the keep choice, also a row that never stood on disk. Rows `theirs` holds stay (its writer applied the
+/// span to them), and a span met before is not applied again, so a clip pinned during the delete and
+/// unpinned later, or imported later with an old copy time, stays. Returns how many rows went.
+pub fn ClipboardHistory.apply_cleared(mut h: ClipboardHistory, theirs: ClipboardHistory) -> u64 {
+    let ranges: Vec<(i64, i64)> = []
+    for row in theirs.cleared {
+        let span = clip_cleared_span(row) ?? continue
+        if !h.marks_seen.contains(row) { ranges.push(span) }
+        clip_mark_seen(mut h, row)
+        if !h.cleared.contains(row) { h.cleared.push(row.clone()) }
+    }
+    if h.cleared.len() > CLIP_CLEARED_MAX { h.cleared = h.cleared[h.cleared.len() - CLIP_CLEARED_MAX..h.cleared.len()].to_vec() }
+    if ranges.len() == 0 { return 0 }
+    let their_ix = clip_join_index(theirs.items)
+    let hit: Vec<bool> = []
+    for e in h.items {
+        let gone = clip_cleared_hits(ranges, e) && clip_join_at(their_ix, clip_join_key(e)) is .None
+        if gone { clip_queue_entry_files(mut h.evicted_image_paths, e) }
+        hit.push(gone)
+    }
+    let before = h.items.len()
+    let keep: Vec<ClipEntry> = []
+    for i: u64 in 0..h.items.len() {
+        if !hit[i] { keep.push(h.items[i].clone()) }
+    }
+    h.items = keep
+    let gone = before - h.items.len()
+    if gone > 0 { clip_reconcile_paste_stack(mut h) }
+    gone
+}
+
+/// After the join: the spans this copy made that `theirs` does not carry yet. Its writer never met them, so the
+/// rows this join took from it (`before` indexes the rows held before the join) that a span holds go too.
+/// A span another copy made and `theirs` no longer carries was taken back there: it is dropped here as well.
+/// Returns how many rows went.
+priv fn clip_cleared_own(mut h: ClipboardHistory, theirs: ClipboardHistory, before: Map<str, u64>) -> u64 {
+    let made = h.cleared_made.clone()
+    h.cleared.retain(|row: str| -> bool { made.contains(row) || theirs.cleared.contains(row) })
+    let ranges: Vec<(i64, i64)> = []
+    for row in h.cleared {
+        if theirs.cleared.contains(row) { continue }
+        if clip_cleared_span(row) is .Some(span) { ranges.push(span) }
+    }
+    if ranges.len() == 0 { return 0 }
+    let keep: Vec<ClipEntry> = []
+    let gone: u64 = 0
+    for e in h.items {
+        if clip_cleared_hits(ranges, e) && clip_join_at(before, clip_join_key(e)) is .None {
+            clip_queue_entry_files(mut h.evicted_image_paths, e)
+            gone += 1
+        } else {
+            keep.push(e.clone())
+        }
+    }
+    if gone > 0 {
+        h.items = keep
+        clip_reconcile_paste_stack(mut h)
+    }
+    gone
+}
+
+priv fn clip_cleared_hits(ranges: Vec<(i64, i64)>, e: ClipEntry) -> bool {
+    if e.pinned { return false }
+    for r in ranges {
+        if e.copied_at_s >= r.0 && e.copied_at_s <= r.1 { return true }
+    }
+    false
+}
+
+priv fn clip_kept_row_recent(row: str, now_s: i64, secs: i64) -> bool {
+    if !row.starts_with("0\t") { return false }
+    let f: Vec<str> = std.text.split(row, "\t")
+    if f.len() < 2 || !clip_is_i64_field(f[1]) { return false }
+    let at = std.num.parse_i64(f[1]) ?? return false
+    now_s - at < secs
+}

@@ -1,0 +1,99 @@
+namespace plugin.host
+
+priv fn request_cases() -> Vec<(plugin.Request, plugin.Right, plugin.HostReply)> {
+    [
+        (.Run { program: "/usr/bin/printf", args: ["%s", "a; b"] }, .Program, .Ok),
+        (.Notification { message: "hello" }, .Notification, .Ok),
+        (.AskAi { question: "why?" }, .AskAi, .Ok),
+        (.StartCommand { name: "Open Settings" }, .StartCommand, .Ok),
+        (.Ranked { items: [plugin.ListItem { id: "1", title: "item" }] }, .Ranked, .Ok),
+        (.Fallback { items: [plugin.ListItem { id: "1", title: "item" }] }, .Fallback, .Ok),
+        (.Pick { setting: "source" }, .Pick, .Ok),
+        (.ReadChoice { handle: 42 }, .ReadChoice, .Bytes([1u8])),
+        (.SnippetRead { keyword: "hi" }, .SnippetsRead, .OptText(.Some("demo snippet"))),
+        (.FolderList { folder: "~/Notes", path: "" }, .Folders, .Req(plugin.ReqId { raw: 1 })),
+        (.FolderRead { folder: "~/Notes", path: "a/b.md" }, .Folders, .Req(plugin.ReqId { raw: 1 })),
+        (.FolderSave { folder: "~/Notes", path: "c.md", data: [0u8, 255] }, .Folders, .Req(plugin.ReqId { raw: 1 })),
+        (.FolderChange { folder: "~/Notes", path: "c.md", data: [] }, .Folders, .Req(plugin.ReqId { raw: 1 })),
+        (.SnippetAdd { keyword: "hi", name: "Hello", content: "hello" }, .SnippetsAdd, .Ok),
+        (.AppScript { app: "Music", script: "return 1" }, .Apps, .Req(plugin.ReqId { raw: 1 })),
+    ]
+}
+
+test "only the named right at the supported feature level permits each broker operation" {
+    provide { Entropy.Deterministic, Persistence.Deferred, DriverBroker } {
+        let cases = request_cases()
+        let turn = sample_turn()
+        turn.approved_choices = [42u64]
+        for (request, right, expected) in cases {
+            let call = plugin.HostCall.Extension(request.clone())
+            assert plugin.decode_host_call(plugin.host_call_op(call), plugin.encode_host_call(call)) == .Ok(call.clone())
+            for level in [0u32, 1u32, 2u32] {
+                for (_, other, _) in cases {
+                    let grants = plugin.Grants { features: level, rights: [other], settings: [plugin.InputSpec { name: "source", kind: .File }], programs: ["/usr/bin/printf"], folders: [plugin.FolderGrant { path: "~/Notes", may: .Change }], apps: ["Music"] }
+                    let script = ScriptHost.new(grants, PluginKv.new(), PluginKv.new())
+                    let out = save_outcome()
+                    let result = dispatch_connected(mut script, call, turn, .User, 0, mut out)
+                    if level == 1 && other == right { assert result == expected }
+                    else { assert result is .Err(e) && e.kind is .Denied }
+                    let denied = dispatch_connected(mut script, call, turn, .Draw, 0, mut out)
+                    assert denied is .Err(e) && e.kind is .Denied
+                }
+            }
+        }
+    }
+}
+
+test "program execution requires a gesture, exact allowlist and NUL-free argv" {
+    provide { DriverBroker } {
+        let grants = plugin.Grants { features: 1, rights: [.Program], programs: ["/usr/bin/printf"] }
+        let host = ScriptHost.new(grants, PluginKv.new(), PluginKv.new())
+        let run = plugin.Request.Run { program: "/usr/bin/printf", args: ["%s", "a; b"] }
+        assert broker_call(host, run, false) is .Err(e) && e.kind is .Denied
+        assert broker_call(host, .Run { program: "/usr/bin/print", args: [] }, true) is .Err(d) && d.kind is .Denied
+        assert broker_call(host, .Run { program: "/usr/bin/printf", args: ["x\0y"] }, true) is .Err(i) && i.kind is .InvalidInput
+    }
+}
+
+test "non-gesture actions and results colliding after sanitization are refused" {
+    provide { DriverBroker } {
+        let grants = plugin.Grants { features: 1, rights: [.StartCommand, .AskAi, .Ranked] }
+        let host = ScriptHost.new(grants, PluginKv.new(), PluginKv.new())
+        assert broker_call(host, .AskAi { question: "demo" }, false) is .Err(e) && e.kind is .Denied
+        assert broker_call(host, .StartCommand { name: "demo" }, false) is .Err(d) && d.kind is .Denied
+        let items: Vec<plugin.ListItem> = [plugin.ListItem { id: "x", title: "x" }, plugin.ListItem { id: "x\n", title: "other" }]
+        assert broker_call(host, .Ranked { items }, false) is .Err(i) && i.kind is .InvalidInput
+    }
+}
+
+test "file choice is bound to the current turn, command scope and picker gesture" {
+    provide { DriverBroker } {
+        let spec = plugin.InputSpec { name: "source", command: "open", kind: .Folder, initial: "42" }
+        let host = ScriptHost.new(plugin.Grants { features: 1, rights: [.Pick, .ReadChoice], settings: [spec] }, PluginKv.new(), PluginKv.new())
+        let turn = sample_turn()
+        let pick = plugin.Request.Pick { setting: "source" }
+        let read = plugin.Request.ReadChoice { handle: 42 }
+        assert broker_call(host, pick, true, turn) is .Err(e) && e.kind is .Denied
+        turn.command_scope = "open"
+        assert broker_call(host, pick, true, turn) == .Ok
+        assert broker_call(host, pick, false, turn) is .Err(d) && d.kind is .Denied
+        assert broker_call(host, read, true, turn) is .Err(f) && f.kind is .Denied
+        turn.approved_choices = [42u64]
+        assert broker_call(host, read, false, turn) == .Bytes([1u8])
+        turn.approved_choices = [43u64]
+        assert broker_call(host, read, true, turn) is .Err(g) && g.kind is .Denied
+    }
+}
+
+test "a folder is written only on a gesture and used only as far as its line says" {
+    provide { DriverBroker } {
+        let read = plugin.Request.FolderRead { folder: "~/Notes", path: "a.md" }
+        let save = plugin.Request.FolderSave { folder: "~/Notes", path: "a.md", data: [1u8] }
+        let host = ScriptHost.new(plugin.Grants { features: 1, rights: [.Folders], folders: [plugin.FolderGrant { path: "~/Notes", may: .Save }] }, PluginKv.new(), PluginKv.new())
+        assert broker_call(host, save, true) == later_reply()
+        assert broker_call(host, save, false) is .Err(e) && e.kind is .Denied
+        assert broker_call(host, read, true) is .Err(r) && r.kind is .Denied
+        assert broker_call(host, .FolderSave { folder: "~/Notes", path: "../a.md", data: [] }, true) is .Err(p) && p.kind is .InvalidInput
+        assert broker_call(host, .FolderSave { folder: "~/Other", path: "a.md", data: [] }, true) is .Err(o) && o.kind is .Denied
+    }
+}

@@ -1,0 +1,272 @@
+/// Find and Create of the Settings window, by the functions its tabs call: no launcher, no keys, no drawing.
+namespace switchblade
+
+@derive(Copy)
+priv enum SesPhase { None, Browse, Ready, Asked, Busy }
+
+priv fn ses_phase(st: LauncherState, home: DevelopHome) -> SesPhase {
+    let slot = if home == .Settings { st.rt.develop_settings } else { st.overlay.develop }
+    let .Some(box) = slot else { return .None }
+    match box.view_of()[0].phase {
+        .Browse => .Browse
+        .Ready => .Ready
+        .Consent(_) => .Asked
+        _ => .Busy
+    }
+}
+
+priv fn ses_notice(st: LauncherState, home: DevelopHome) -> str {
+    let slot = if home == .Settings { st.rt.develop_settings } else { st.overlay.develop }
+    if slot is .Some(box) { box.view_of()[0].notice.clone() } else { "" }
+}
+
+/// Long enough after a review that was prepared just now.
+priv fn ses_later() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + DELIVERY_SETTLE_NS }
+
+/// A Settings session whose worker runs, as develop_begin leaves it.
+priv fn ses_running(mut st: LauncherState, req: DevelopRequest) {
+    let box = develop_take(mut st, .Settings) ?? { assert false; return }
+    let d = box.take()
+    if d.finding { let _ = develop_step(mut d, .Inspect("github:owner/repo@v1")) }
+    let _ = develop_step(mut d, .Queue(req.clone()))
+    let _ = develop_step(mut d, .Start)
+    develop_put(mut st, move box, move d)
+}
+
+test "Settings installs with the launcher hidden, only after the review is confirmed and only while its window is open" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-session")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.rt.synthetic_catalog = true
+            st.visible = false
+            let host = HostHandle { raw: 0 }
+            let path = "${host_extensions_dir(st.home)}/local/switchblade.toml"
+            std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(ext_manifest_starter("local")))?
+            // 0: closed before the confirmation, 1: closed after it, 2: not on screen though its session is still there, 3: open.
+            for round: u64 in 0..4 {
+                develop_window(mut st, true)
+                develop_home_find(mut st, .Settings)
+                develop_home_search(mut st, .Settings, tmp)
+                assert !develop_home_confirm(mut st, .Settings, ses_later())
+                develop_home_act(mut st, .Settings, DELIVERY_REVIEW, "")
+                assert develop_begin(host, mut st, .Settings) is .None
+                assert ses_phase(st, .Settings) is .Asked && Store.read_private_checked(path) is .Missing
+                // A frame without an answer writes nothing.
+                assert develop_begin(host, mut st, .Settings) is .None && Store.read_private_checked(path) is .Missing
+                if round == 0 { develop_window(mut st, false) }
+                // Too soon after the review appeared is no answer.
+                assert !develop_home_confirm(mut st, .Settings, std.sys.Clock.now())
+                assert develop_home_confirm(mut st, .Settings, ses_later()) == (round > 0)
+                if round == 1 { develop_window(mut st, false) }
+                if round == 2 { st.rt.settings_open = false }
+                assert develop_begin(host, mut st, .Settings) is .None
+                assert (Store.read_private_checked(path) is .Missing) == (round < 3)
+                assert st.overlay.develop is .None && !st.visible
+            }
+            assert ses_notice(st, .Settings) == "Installed Local"
+        }
+    }
+}
+
+test "launcher and Settings review the same package: the second write is refused and must be reviewed again" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for first in [DevelopHome.Launcher, .Settings] {
+                let second: DevelopHome = if first == .Launcher { .Settings } else { .Launcher }
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-two")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                st.home = resolve_store_home("/Users/demo", tmp)
+                st.rt.synthetic_catalog = true
+                st.visible = true
+                develop_window(mut st, true)
+                let host = HostHandle { raw: 0 }
+                let path = "${host_extensions_dir(st.home)}/local/switchblade.toml"
+                let text = ext_manifest_starter("local")
+                let newer = "$text# newer\n"
+                for home in [first, second] {
+                    std.sys.Fs.write("$tmp/switchblade.toml", std.bytes.of_str(if home == first { text } else { newer }))?
+                    develop_home_find(mut st, home)
+                    develop_home_search(mut st, home, tmp)
+                    develop_home_act(mut st, home, DELIVERY_REVIEW, "")
+                    let _ = develop_begin(host, mut st, home)
+                    assert ses_phase(st, home) is .Asked
+                }
+                assert develop_home_confirm(mut st, first, ses_later()) && develop_home_confirm(mut st, second, ses_later())
+                let _ = develop_begin(host, mut st, first)
+                let written = Store.read_private(path)
+                assert written.starts_with(text) && !written.contains("# newer")
+                let _ = develop_begin(host, mut st, second)
+                assert ses_notice(st, second) == "Extension changed. Review again." && Store.read_private(path) == written
+                // Reviewed again it is an update of what is there now.
+                develop_home_search(mut st, second, "")
+                develop_home_search(mut st, second, tmp)
+                develop_home_act(mut st, second, DELIVERY_REVIEW, "")
+                let _ = develop_begin(host, mut st, second)
+                assert develop_home_confirm(mut st, second, ses_later())
+                let _ = develop_begin(host, mut st, second)
+                assert ses_notice(st, second) == "Updated Local" && Store.read_private(path).contains("# newer")
+            }
+        }
+    }
+}
+
+test "Find by home: filter, page and details; only what the package offers is prepared, and the preview changes nothing" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let st = test_launcher(.Root, true)
+        develop_window(mut st, true)
+        develop_home_find(mut st, .Settings)
+        develop_home_filter(mut st, .Settings, 2)
+        // Hidden by the filter: its page does not open, and another package's does not either.
+        develop_home_choose(mut st, .Settings, "port-tools")
+        assert st.rt.develop_settings is .Some(a) && a.view_of()[0].filtered.len() == 1 && !a.view_of()[0].opened
+        develop_home_filter(mut st, .Settings, 0)
+        develop_home_choose(mut st, .Settings, "estuary")
+        develop_home_exact(mut st, .Settings)
+        assert st.rt.develop_settings is .Some(b) && b.view_of()[0].opened && b.view_of()[0].exact
+        for action in [DELIVERY_BACK, DELIVERY_REMOVE, DELIVERY_PURGE, 99] {
+            develop_home_act(mut st, .Settings, action, "estuary")
+            assert ses_phase(st, .Settings) is .Browse && ses_notice(st, .Settings).is_empty()
+        }
+        develop_home_act(mut st, .Settings, DELIVERY_REVIEW, "estuary")
+        assert ses_phase(st, .Settings) is .Browse && ses_notice(st, .Settings) == "Preview only. No changes made."
+        assert !develop_home_confirm(mut st, .Settings, ses_later())
+        assert develop_home_decline(mut st, .Settings) && !develop_home_decline(mut st, .Settings)
+    }
+}
+
+test "a result that comes after the tab was left, or left and opened again, changes nothing" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let text = ext_manifest_starter("local")
+        let fetch = DeliveryFetch { source: "github:owner/repo@v1" }
+        for again in [false, true] {
+            let st = test_launcher(.Root, false)
+            develop_window(mut st, true)
+            develop_home_find(mut st, .Settings)
+            ses_running(mut st, DevelopRequest { folder: "", fetch: .Some(fetch.clone()) })
+            assert develop_active(st, .Settings)
+            develop_home_close(mut st, .Settings)
+            if again { develop_home_find(mut st, .Settings) }
+            assert !develop_active(st, .Settings)
+            delivery_downloaded(mut st, .Settings, fetch, .Ok(ExtPackage { text: text.clone(), manifest: parse_ext_manifest(text, true).manifest, wasm: [] }))
+            assert if again { ses_phase(st, .Settings) is .Browse } else { ses_phase(st, .Settings) is .None }
+            develop_home_create(mut st, .Settings)
+            let req = DevelopRequest { folder: "/demo/late", create: true, slug: "late", title: "Late" }
+            ses_running(mut st, req)
+            develop_window(mut st, false)
+            assert !develop_active(st, .Settings)
+            if again { develop_window(mut st, true); develop_home_create(mut st, .Settings) }
+            develop_publish(mut st, .Settings, req, DevelopReport { created: true })
+            assert st.rt.develop_recent.folder.is_empty() && st.overlay.develop is .None
+            assert if again { ses_phase(st, .Settings) is .Ready } else { ses_phase(st, .Settings) is .None }
+        }
+    }
+}
+
+test "Create by home: an outcome, its fields and rights, one step back at a time" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        let st = test_launcher(.Root, false)
+        // A full path of this system, or the form refuses the folder.
+        st.rt.user_home = if std.os.windows() { "C:/demo" } else { "/demo" }
+        develop_window(mut st, true)
+        develop_home_create(mut st, .Settings)
+        develop_home_build(mut st, .Settings)
+        assert ses_phase(st, .Settings) is .Ready
+        develop_home_outcome(mut st, .Settings, 1)
+        develop_home_build(mut st, .Settings)
+        assert st.rt.develop_settings is .Some(a) && a.view_of()[0].error_field == 1
+        develop_home_field(mut st, .Settings, 0, "Local Docs")
+        develop_home_right(mut st, .Settings, 2, true)
+        develop_home_field(mut st, .Settings, 5, "https://example.org/")
+        develop_home_build(mut st, .Settings)
+        let rev = st.rt.develop_rev
+        develop_home_file(mut st, .Settings, true)
+        assert st.rt.develop_rev > rev
+        let .Some(b) = st.rt.develop_settings else { assert false; return }
+        let d = b.view_of()[0]
+        assert d.error_field == 6 && d.phase is .Ready && d.file && d.fields[1].value == "local-docs" && d.fields[2].value.ends_with("/local-docs")
+        develop_home_field(mut st, .Settings, 5, "example.org")
+        develop_home_build(mut st, .Settings)
+        assert ses_phase(st, .Settings) is .Busy
+        // Fields are closed while it waits, and Escape gives the form back as it was.
+        develop_home_field(mut st, .Settings, 0, "Other")
+        assert develop_home_decline(mut st, .Settings)
+        let .Some(c) = st.rt.develop_settings else { assert false; return }
+        assert c.view_of()[0].phase is .Ready && c.view_of()[0].fields[0].value == "Local Docs" && c.view_of()[0].focus > 0
+        assert develop_home_decline(mut st, .Settings) && !develop_home_decline(mut st, .Settings)
+        assert st.overlay.develop is .None
+    }
+}
+
+test "the Settings window builds a project in its own frame, and closing it meanwhile ends the build" {
+    provide { std.sys.Host, std.os.Libc, AppTest, ui.WindowHost, KsExpansionDefaults, std.tasks.PoolTasks, Arena } {
+        for closes in [false, true] {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-build-window")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.platform = .Linux
+            st.visible = false
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.rt.synthetic_catalog = true
+            st.rt.user_home = tmp.clone()
+            let k = kt_open(st)
+            ks_test_page(mut k, "extensions")
+            if closes { k.send(.Run { cmd: .Close }) }
+            let shell = KsShell { sh: ui.WindowShell.headless(.Dark), win: move k }
+            let slot = KsSlot { life: .Open, shell: .Some(move shell) }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            develop_window(mut st, true)
+            develop_home_create(mut st, .Settings)
+            develop_home_outcome(mut st, .Settings, 3)
+            develop_home_field(mut st, .Settings, 0, "Local Docs")
+            develop_home_field(mut st, .Settings, 2, "$tmp/project")
+            develop_home_field(mut st, .Settings, 4, "https://example.org/?q={arg}")
+            develop_home_build(mut st, .Settings)
+            develop_settings_frame(HostHandle { raw: 0 }, mut st, mut vs, mut events, mut clip, mut slot)
+            assert st.overlay.develop is .None
+            if closes {
+                assert slot.life is .Closed && !st.rt.settings_open && ses_phase(st, .Settings) is .None && st.rt.develop_recent.folder.is_empty()
+            } else {
+                let .Some(b) = st.rt.develop_settings else { assert false; return }
+                let d = b.view_of()[0]
+                assert d.page == .Tests && d.notice == "Created" && d.report.checks.len() == 2 && d.home == .Settings
+                assert std.sys.Fs.read_text("$tmp/project/switchblade.toml")?.contains("local-docs")
+                assert develop_home_decline(mut st, .Settings) && ses_phase(st, .Settings) is .Ready
+            }
+            ks_slot_drop(mut slot)
+        }
+    }
+}
+
+test "the recorded source decides whether an update can be checked from here" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-source")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let dest = "${host_extensions_dir(st.home)}/sample"
+            std.sys.Fs.make_dir_all(dest)?
+            for source in ["dev:$tmp", tmp.clone(), "github:owner/repo@v1"] {
+                assert ext_publish_install(dest, ext_manifest_starter("sample"), [], source)
+                st.catalog.exts = ExtRegistry.load(st.home, CatalogIndex.new())
+                develop_window(mut st, true)
+                develop_home_find(mut st, .Settings)
+                develop_home_choose(mut st, .Settings, "sample")
+                let .Some(b) = st.rt.develop_settings else { assert false; return }
+                let .Some(it) = delivery_current_item(b.view_of()[0]) else { assert false; return }
+                assert it.slug == "sample" && b.view_of()[0].opened && it.source == source
+                let dev = source.starts_with("dev:")
+                assert delivery_action_label(it) == (if dev { "" } else { "Check for Update" })
+                assert delivery_state(it).contains("keystack ext update sample") == dev
+                develop_home_act(mut st, .Settings, DELIVERY_REVIEW, "sample")
+                assert (ses_phase(st, .Settings) is .Browse) == dev
+            }
+        }
+    }
+}

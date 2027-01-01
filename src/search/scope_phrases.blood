@@ -1,0 +1,180 @@
+/// Local Root searches. Only a whole word at one edge scopes the rest. The raw
+/// query is not rewritten, including when an empty result offers a filtered view.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum ScopeSource { Help, View(SystemAction) }
+priv struct ScopePhrase { source: ScopeSource, term: str }
+
+@budget(max_heap_allocs: 0)
+priv fn scope_word(word: str) -> Option<ScopeSource> {
+    if browse_category(word) is .Some(action) { return .Some(.View(action)) }
+    if word == "find" { return .Some(.View(.SearchFiles)) }
+    if word == "help" { return .Some(.Help) }
+    .None
+}
+
+priv fn parse_scope(raw: str, q: str) -> Option<ScopePhrase> {
+    if q.len() < 5 || raw.len() != q.len() { return .None }
+    // A scope word is at most fifteen bytes. Avoid scanning long pasted bodies.
+    let first: u64 = 0
+    while first < q.len() && first <= 15 && !std.text.is_ascii_space(q.byte(first)) { first = first + 1 }
+    if first == q.len() { return .None }
+    // Common command phrases which are not literal command titles.
+    if q == "clipboard history" || q == "clipboard search" || q == "clipboard retention"
+        || q == "menu items" || q == "menu bar" || q == "hidden files" || q == "keystack window"
+        || q == "window gap" || q == "window gaps" || q == "new snippet" || q == "import snippets"
+        || q == "add snippet" { return .None }
+    if first <= 15 && scope_word(q[0..first]) is .Some(source) {
+        return .Some(ScopePhrase { source, term: std.text.trim(raw[first..raw.len()]) })
+    }
+    let last = q.len()
+    while last > 0 && q.len() - last <= 15 && !std.text.is_ascii_space(q.byte(last - 1)) { last = last - 1 }
+    if last == 0 || q.len() - last > 15 { return .None }
+    let source = scope_word(q[last..q.len()]) ?? return .None
+    .Some(ScopePhrase { source, term: std.text.trim(raw[0..last]) })
+}
+
+/// "snippet lib", "find m" and "windows security" start a command, an app or a settings page, not a place and a term.
+@budget(max_heap_allocs: 0)
+priv fn scope_types_a_title(cat: CatalogIndex, cmds: Vec<SystemCmd>, panes: Vec<SettingsPane>, ov: OverrideStore, q: str) -> bool {
+    // "window layouts" names Saved Layouts. Do not search open windows for "layouts".
+    let layouts = q == "window layouts"
+    for c in cmds { if (c.title_lower.starts_with(q) || (layouts && c.action is .WindowLayouts)) && !OverrideStore.is_hidden(ov, c.slug) { return true } }
+    for a in cat.apps { if a.title_lower.starts_with(q) && !OverrideStore.is_hidden(ov, a.uri_key) { return true } }
+    for p in panes { if p.title_lower.starts_with(q) && !OverrideStore.is_hidden(ov, p.slug) { return true } }
+    false
+}
+
+/// Injected providers run after ranking. Mark exclusive results (or a scoped miss)
+/// so no unrelated source or fallback sees a private argument.
+priv fn scope_rows(
+    phrase: ScopePhrase, idx: SearchIndex, cmds: Vec<SystemCmd>, emojis: Vec<EmojiEntry>,
+    snippets: Vec<Snippet>, usage: UsageStore, ov: OverrideStore, ctx: RootQueryContext,
+) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    let term = phrase.term
+    let low = std.text.lower(term)
+    let terms = std.text.split_whitespace(low)
+    if terms.len() == 0 { return [] }
+    let min_lex: i64 = 0
+    for t in terms { min_lex = min_lex + 210 * t.len().to_i64() }
+    if phrase.source is .Help {
+        for i: u64 in 0..cmds.len() {
+            let c = cmds[i]
+            if OverrideStore.is_hidden(ov, c.slug) { continue }
+            let mr = cmd_receipt(c, terms)
+            if mr.lexical_cb < min_lex { continue }
+            let cand = RankCandidate { mr, prior_cb: 1150, tie: 50000 - i }
+            if res_rank_candidate(rows, usage, c.slug, low, cand, ctx) is .Some(rc) {
+                res_insert_ranked(mut rows, row_from_cmd_rc(cmds, CmdId { raw: i.to_u32() }, OverrideStore.is_pinned(ov, c.slug), rc), ctx.limit)
+            }
+        }
+    } else if phrase.source is .View(action) {
+        let key = cmd_slug(action)
+        let id = visible_phrase_command(cmds, ov, key) ?? return []
+        if action is .SearchFiles {
+            if !ov.files_in_search { return [] }
+            rank_file_rows(mut rows, idx, [], usage, ov, low, terms, true, true, 0, ctx)
+        } else if action is .OpenClipboard {
+            if !root_clips_on(ov) || !ov.clip_enabled { return [] }
+        } else if action is .OpenEmoji {
+            if part_off(ov.parts, PART_EMOJI) { return [] }
+            for h in search_emojis(emojis, term, usage, ctx.now_s, ctx.limit) {
+                let row = row_from_emoji(emojis[h.emoji_idx], ov.emoji_skin_tone)
+                if !OverrideStore.is_hidden(ov, row.uri_key) { rows.push(move row) }
+            }
+        } else if action is .OpenSnippets {
+            if part_off(ov.parts, PART_SNIPPETS) { return [] }
+            let _ = rank_root_snippets(mut rows, snippets, usage, ov, term, low, terms, min_lex, ctx)
+        }
+        if rows.len() == 0 {
+            let base = row_from_cmd_rc(cmds, id, false, RankReceipt {})
+            return [DisplayRow { command_words: .Scope(term.clone()), sensitive: action is .OpenBookmarks, title: "${base.title}: “$term”", run_label: "Search", ..base }]
+        }
+    }
+    if rows.len() > 0 { rows[0].command_words = .ScopedHit }
+    rows
+}
+
+priv fn rank_file_rows(
+    mut ranked: Vec<DisplayRow>, idx: SearchIndex, scripts: Vec<ScriptCmd>, usage: UsageStore,
+    overrides: OverrideStore, q_low: str, terms: Vec<str>, in_files: bool, explicit_file: bool,
+    catalog_hits: u64, ctx: RootQueryContext,
+) {
+    let limit = ctx.limit
+    let file_cap: u64 = if in_files || explicit_file || catalog_hits == 0 { std.num.max(limit, 24) } else { 24 }
+    let fres = search_files_two_phase(idx, terms, overrides.hidden_file_paths, overrides.file_ignore_patterns, platform: ctx.platform, limit: file_cap, in_files_scope: in_files, catalog_strong_hits: catalog_hits)
+    let has_scripts = !in_files && scripts.len() > 0
+    let cold_file_state = usage.stats.len() == 0 && usage.affs.len() == 0 && overrides.hidden.len() == 0 && overrides.aliases.len() == 0
+    let shift = source_shift(overrides.values, 3)
+    if cold_file_state {
+        for fh in fres.hits {
+            let slot = fh.id.raw.to_u64()
+            if has_scripts && res_scripts_has_slot(scripts, idx, slot) { continue }
+            let lpen = std.num.min(idx_name_len(idx, slot), 40).to_i64()
+            let lex = if fh.lexical_cb > 0 { fh.lexical_cb } else { 2000 }
+            let post = fh.prior_cb + shift + lex - lpen
+            let rk = pack_rank_key(3, post, lex, 0, 0)
+            if !res_would_enter_entry(ranked, rk, fh.id, ctx.limit) { continue }
+            let uk = idx_usage_key(idx, slot)
+            let is_pin = OverrideStore.is_pinned(overrides, uk)
+            let rc = RankReceipt {
+                rank_key: rk,
+                stratum: 3,
+                prior_cb: fh.prior_cb + shift,
+                lexical_cb: lex,
+                hl_mask64: fh.hl_mask64,
+                class: fh.class,
+            }
+            res_insert_ranked(mut ranked, row_from_slot_rc(idx, fh.id, move uk, is_pin, rc), limit)
+        }
+    } else {
+        res_rank_file_hits(mut ranked, idx, fres, terms, in_files, file_cap, scripts, has_scripts, usage, overrides, q_low, ctx)
+    }
+}
+
+/// Scope rows are complete except for clipboard, which is intentionally only available
+/// at callers allowed to read history. Disabled sources return no rows at all.
+priv fn finish_scope_rows(mut rows: Vec<DisplayRow>, history: ClipboardHistory, q: str, now_s: i64, limit: u64) -> bool {
+    // A blank search is never a scope phrase, even when the beginner row (a scoped hit) leads it.
+    if std.text.trim(q).is_empty() { return false }
+    if rows.len() == 0 {
+        let raw = std.text.trim(q)
+        if q.len() < 3 { return localized_intent(raw) is .Some }
+        let low = std.text.lower(raw)
+        if browse_category(low) is .Some || localized_intent(low) is .Some { return true }
+        let key = resolve_command_words(low)
+        return key == cmd_slug(.OpenClipboard) || key == cmd_slug(.OpenBookmarks) || parse_scope(raw, low) is .Some
+    }
+    if rows[0].command_words is .ScopedHit | .ReviewClear | .Volume | .BadVolume | .Stopwatch | .Awake | .WifiOff | .WifiOn | .WifiSettings | .SetState { return true }
+    if rows[0].command_words is .Scope(term) {
+        if rows[0].uri_key == cmd_slug(.OpenClipboard) {
+            let query = term.clone()
+            if query.len() == 0 { category_recent_clips(mut rows, history, now_s, limit) }
+            else { inject_root_clipboard_hits(mut rows, history, true, query, now_s, limit) }
+        }
+        return true
+    }
+    false
+}
+
+/// Save the parent before the regular command enters a view. Files and screenshots
+/// share Root mode and normally drop that snapshot on entry.
+priv fn enter_phrase_scope(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: SystemAction, term: str, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let parent = root_back_capture(st, .Root)
+    app_run_system_action(mut st, mut vs, host, action, now_ns)
+    if st.mode is .Root && st.scope is .Root { return () }
+    if parent is .Some(back) {
+        st.panel.root_back = .Some(RootBackState { phrase_query: term.clone(), ..back.clone() })
+    }
+    app_set_query_plain(mut st, term)
+    app_refresh_results(mut st, mut vs, host)
+}
+
+priv fn phrase_scope_back(st: LauncherState) -> bool {
+    if st.panel.root_back is .Some(back) {
+        return back.phrase_query.len() > 0 && st.query == back.phrase_query
+    }
+    false
+}

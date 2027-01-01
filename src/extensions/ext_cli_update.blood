@@ -1,0 +1,298 @@
+/// Every generation has its own immutable source record. A single private manifest
+/// replacement publishes both the module and its provenance; rollback restores both.
+namespace switchblade
+
+priv const EXT_GENERATION: str = "# keystack-generation: "
+
+/// Both the writer and the sweeper reject files outside this package format.
+priv fn ext_stage_file(name: str) -> bool {
+    match name {
+        ".ks-stage" | "source.json" | "previous.toml" | "main.ts" | "main.js" | "main.raycast" | "recipe.txt" | "plugin.wasm" => true
+        _ => false
+    }
+}
+
+priv fn ext_stage_write(stage: str, name: str, text: str) -> bool needs { Store } {
+    ext_stage_file(name) && Store.write_private("$stage/$name", text)
+}
+
+priv struct ExtGeneration { dir: str, text: str }
+
+priv fn ext_stage_generation(dest: str, text: str, wasm: Vec<u8>, source: str) -> Option<ExtGeneration> needs { std.os.Libc, std.sys.Fs, Store } {
+    let stage = std.os.temp_dir(dest, "module") ?? return .None
+    let ready = false
+    defer { if !ready { let _ = std.sys.Fs.remove_tree(stage) ?? () } }
+    let id = stage[dest.len() + 1..stage.len()]
+    if !ext_stage_write(stage, ".ks-stage", id) { return .None }
+    let installed = if wasm.len() > 0 {
+        let parsed = parse_ext_manifest(text, true)
+        if !parsed.ok { return .None }
+        let script = parsed.manifest.script
+        if ext_raycast(script) && ext_raycast_commit(wasm.view_of()) is .None { return .None }
+        let name = if ext_raycast(script) { "main.raycast" } else if ext_recipe(script) { "recipe.txt" } else if script.ends_with(".ts") { "main.ts" } else if script.ends_with(".js") { "main.js" } else { "plugin.wasm" }
+        let module = "$stage/$name"
+        if !ext_stage_file(name) || module.len() >= 4096 || !(try std.sys.Fs.write(module, wasm)).is_ok() { return .None }
+        ext_installed_manifest(text, "$id/$name") ?? return .None
+    } else { text.clone() }
+    if source.len() > 0 {
+        if !ext_stage_write(stage, "source.json", jstr(source)) { return .None }
+        // A generation carries its predecessor. The one manifest rename makes
+        // both the new version and its undo record visible at the same time.
+        match delivery_snapshot(dest) {
+            .Missing => ()
+            .Failed => return .None
+            .Text { text: previous } => if !ext_stage_write(stage, "previous.toml", previous) { return .None }
+        }
+        installed.push("\n$EXT_GENERATION$id\n")
+        if installed.len() > 262_144 { return .None }
+    }
+    ready = true
+    .Some(ExtGeneration { dir: stage.clone(), text: installed })
+}
+
+priv fn ext_publish_install(dest: str, text: str, wasm: Vec<u8>, source: str) -> bool needs { std.os.Libc, std.sys.Fs, Store } {
+    ext_publish_text(dest, text, wasm, source) is .Some(_)
+}
+
+/// The same, with the manifest as it was written.
+priv fn ext_publish_text(dest: str, text: str, wasm: Vec<u8>, source: str) -> Option<str> needs { std.os.Libc, std.sys.Fs, Store } {
+    // The first version in this folder names the installation; every update keeps the name.
+    let first = delivery_snapshot(dest) is .Missing
+    let stage = ext_stage_generation(dest, text, wasm, source) ?? return .None
+    if first && !Store.write_private("$dest/$EXT_INSTALL_MARK", stage.dir[dest.len() + 1..stage.dir.len()]) {
+        let _ = std.sys.Fs.remove_tree(stage.dir) ?? ()
+        return .None
+    }
+    if Store.write_private("$dest/switchblade.toml", stage.text) {
+        Store.unlink("${stage.dir}/.ks-stage")
+        return .Some(stage.text.clone())
+    }
+    let _ = std.sys.Fs.remove_tree(stage.dir) ?? ()
+    .None
+}
+
+priv const EXT_INSTALL_MARK: str = ".ks-install"
+/// The disk did not say: neither "removed" nor "another one".
+priv const EXT_INSTALL_UNKNOWN: str = "?"
+
+/// Which installation stands at the package with this description: the same after an update, another after a removal
+/// and a new install. "" when none is there. The mark is needed where a new folder can get the old one's number (ext4);
+/// packages from before the mark have the number alone.
+priv fn ext_installation(manifest: str) -> str needs { std.sys.Fs } {
+    if !file_absolute(manifest) { return "" }
+    let dir = path_parent_dir(manifest)
+    try {
+        let _ = std.sys.Fs.lstat(manifest)?
+        let folder = std.sys.Fs.lstat(dir)?
+        match store_read_private_checked("$dir/$EXT_INSTALL_MARK") {
+            .Text { text } => "${folder.inode_hi}:${folder.inode}:$text"
+            .Missing => "${folder.inode_hi}:${folder.inode}:"
+            .Failed => EXT_INSTALL_UNKNOWN
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { "" } else { EXT_INSTALL_UNKNOWN }
+    }
+}
+
+priv fn ext_generation_dir(dest: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    let lines = std.text.split(std.text.trim(text), "\n")
+    if lines.len() == 0 { return .None }
+    let line = lines[lines.len() - 1]
+    if !line.starts_with(EXT_GENERATION) { return .None }
+    let id = line[EXT_GENERATION.len()..line.len()]
+    if !(id.starts_with(".module.") || id.starts_with("module")) || !ext_github_part_valid(id) { return .None }
+    let dir = "$dest/$id"
+    let meta = std.sys.Fs.lstat(dir) ?? return .None
+    if !(meta.kind is std.sys.FileKind.Dir) { return .None }
+    .Some(dir)
+}
+
+priv fn ext_recorded_source(dest: str, text: str) -> Option<str> needs { Store, std.sys.Fs } {
+    let dir = ext_generation_dir(dest, text) ?? return .None
+    let raw = Store.read_private("$dir/source.json")
+    (try std.json.decode<str>(raw)).ok()
+}
+
+@derive(std.Json)
+priv struct ExtChange { slug: str, old: str, next: str }
+
+@derive(std.Json)
+priv struct ExtBatch { entries: Vec<ExtChange> = [] }
+
+priv fn ext_journal(home: str) -> str { host_config_path(home, ".ext-rollback.json") }
+
+/// Recover on the next mutating CLI command. Never roll back an unrelated edit.
+priv fn ext_restore_batch(home: str, batch: ExtBatch) -> bool needs { Store, std.sys.Fs } {
+    let root = host_extensions_dir(home)
+    let meta = std.sys.Fs.lstat(root) ?? return false
+    if !(meta.kind is std.sys.FileKind.Dir) { return false }
+    let ok = true
+    for change in batch.entries {
+        if !ext_slug_valid(change.slug) { ok = false; continue }
+        let dir = "$root/${change.slug}"
+        let meta = std.sys.Fs.lstat(dir) ?? { ok = false; continue }
+        if !(meta.kind is std.sys.FileKind.Dir) { ok = false; continue }
+        let path = "$dir/switchblade.toml"
+        let live = Store.read_private(path)
+        if live == change.old { continue }
+        if live != change.next || !Store.write_private(path, change.old) { ok = false }
+    }
+    if ok { ok = Store.write_private(ext_journal(home), "{}") }
+    ok
+}
+
+priv fn ext_author_lock(home: str) -> Option<std.os.Fd> needs { Store, std.sys.Fs, std.os.Libc } {
+    let lock = host_try_commit_lock(home, "extensions") ?? {
+        let _ = ext_test_error("extension directory busy or unavailable", false)
+        return .None
+    }
+    let recovered = match Store.read_private_checked(ext_journal(home)) {
+        .Missing => true
+        .Failed => false
+        .Text { text } => if text == "{}" { true } else {
+            match (try std.json.decode<ExtBatch>(text)).ok() {
+                .Some(batch) => ext_restore_batch(home, batch)
+                .None => false
+            }
+        }
+    }
+    if !recovered {
+        std.sys.Fs.close_quiet(move lock)
+        let _ = ext_test_error("could not restore interrupted extension update; check ${ext_journal(home)}", false)
+        return .None
+    }
+    delivery_sweep(home)
+    .Some(move lock)
+}
+
+/// Own the stages from here. Before the first manifest write, or after a clean
+/// rollback, none is live. An incomplete rollback must keep them for recovery.
+priv fn ext_commit_batch(home: str, batch: ExtBatch, stages: Vec<str>) -> bool needs { Store, std.sys.Fs, std.os.Libc } {
+    let path = ext_journal(home)
+    let intent = std.json.encode<ExtBatch>(batch)
+    if intent.len() > STORE_PRIVATE_MAX_BYTES {
+        ext_discard_stages(stages)
+        let _ = ext_test_error("update journal exceeds 16 MiB; update one id at a time", false)
+        return false
+    }
+    if !Store.write_private(path, intent) { ext_discard_stages(stages); return false }
+    let complete = for change in batch.entries {
+        let target = "${host_extensions_dir(home)}/${change.slug}/switchblade.toml"
+        if Store.read_private(target) != change.old || !Store.write_private(target, change.next) { break false }
+    } else { true }
+    if complete && Store.write_private(path, "{}") {
+        for dir in stages { Store.unlink("$dir/.ks-stage") }
+        return true
+    }
+    if ext_restore_batch(home, batch) {
+        ext_discard_stages(stages)
+    } else {
+        let _ = ext_test_error("rollback incomplete; retained recovery journal $path", false)
+    }
+    false
+}
+
+priv fn ext_update_package(source: str, home: str, slug: str) -> Option<ExtPackage> needs { AppServices, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if !source.starts_with("dev:") { return ext_load_package(source) }
+    let folder = source[4..source.len()].clone()
+    let p = match ext_project(folder) {
+        .Ok(project) => project
+        .Err(reason) => { let _ = ext_test_error(reason, false); return .None }
+    }
+    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-update") ?? return .None
+    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+    if p.manifest.slug != slug { return .None }
+    if p.build {
+        let sdk = std.os.env("KEYSTACK_SDK") ?? Store.read_private(ext_sdk_path(home, slug))
+        if !sdk.starts_with("/") && !windows_path_absolute(sdk) {
+            let _ = ext_test_error("set KEYSTACK_SDK to the absolute checkout path before updating $slug", false)
+            return .None
+        }
+        if ext_compile_project(p.folder, tmp, sdk) is .Err(reason) {
+            let _ = ext_test_error(reason, false)
+            return .None
+        }
+    }
+    let wasm = ext_project_module(p, tmp).ok() ?? return .None
+    if ext_project_check(p, wasm.view_of(), false) != 0 { return .None }
+    .Some(ExtPackage { text: move p.text, manifest: move p.manifest, wasm: move wasm })
+}
+
+priv fn ext_discard_stages(stages: Vec<str>) needs { std.sys.Fs } {
+    for dir in stages { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+}
+
+priv fn ext_update(args: Vec<str>, home: str) -> u8 needs { AppServices, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let id = ""
+    let yes = false
+    for i in 2..args.len() {
+        let arg = args[i]
+        if arg == "--yes" || arg == "-y" { yes = true }
+        else if arg == "--demo" { continue }
+        else if id.len() == 0 && ext_slug_valid(arg) { id = arg.clone() }
+        else { return ext_test_error("usage: keystack ext update [id] [--yes]", false) }
+    }
+    if home.len() == 0 { return ext_test_error("missing Keystack home", false) }
+    let initial = ext_author_lock(home) ?? return 1
+    std.sys.Fs.close_quiet(move initial)
+    let root = host_extensions_dir(home)
+    if !ext_cli_ensure_real_dir(root) { return ext_test_error("unsafe extensions directory", false) }
+    let slugs: Vec<str> = []
+    let entries = std.sys.Fs.list(root) ?? return ext_test_error("cannot list installed extensions", false)
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.Dir && ext_slug_valid(entry.name) && (id.len() == 0 || id == entry.name) {
+            slugs.push(entry.name.clone())
+        }
+    }
+    slugs.sort()
+    let reviews: Vec<DeliveryReview> = []
+    let total: u64 = 0
+    for slug in slugs {
+        let dest = "$root/$slug"
+        let old = host_ext_read_manifest("$dest/switchblade.toml")
+        let source = ext_recorded_source(dest, old) ?? {
+            if old.contains(EXT_GENERATION) { return ext_test_error("invalid source record for $slug; reinstall it first", false) }
+            if id.len() > 0 { return ext_test_error("no source recorded for $slug; reinstall it first", false) }
+            let _ = std.os.print("Skipping $slug: no recorded source.\n") ?? ()
+            continue
+        }
+        let review = match delivery_update(home, DeliveryFetch { slug: slug.clone(), source, current: old.clone() }) {
+            .Ok(plan) => plan
+            .Err(reason) => return ext_test_error(reason, false)
+        }
+        if review.change is .Publish { text, module, .. } { total += text.len() + module.len() + old.len() }
+        if total > 67_108_864 { return ext_test_error("Update one extension at a time (64 MiB review limit)", false) }
+        let _ = std.os.print(review.summary) ?? ()
+        reviews.push(move review)
+    }
+    if reviews.len() == 0 {
+        if id.len() > 0 { return ext_test_error("$id is not installed", false) }
+        let _ = std.os.print("No extensions with recorded sources.\n") ?? ()
+        return 0
+    }
+    if !yes {
+        if !std.sys.Stdio.is_tty(0) { return ext_test_error("Pass --yes to approve all updates.", false) }
+        let _ = std.os.print("Apply all ${reviews.len()} updates? [y/N] ") ?? ()
+        let answer = std.text.lower(std.text.trim(ControlSocket.stdin_readline() ?? ""))
+        if answer != "yes" && answer != "y" { return ext_test_error("Cancelled.", false) }
+    }
+    let lock = ext_author_lock(home) ?? return 1
+    defer std.sys.Fs.close_quiet(move lock)
+    let batch = ExtBatch {}
+    let stages: Vec<str> = []
+    let attempted = false
+    defer { if !attempted { ext_discard_stages(stages) } }
+    for review in reviews {
+        let slug = review.slug
+        let .Ok(current) = delivery_current(home, slug) else { return ext_test_error("Cannot read $slug", false) }
+        if current != review.current { return ext_test_error("$slug changed during review", false) }
+        let .Publish { text, module, source } = review.change else { return 1 }
+        let stage = ext_stage_generation("$root/$slug", text, module, source) ?? return ext_test_error("Cannot stage $slug", false)
+        stages.push(stage.dir.clone())
+        batch.entries.push(ExtChange { slug: slug.clone(), old: current, next: move stage.text })
+    }
+    attempted = true
+    if !ext_commit_batch(home, batch, stages) { return ext_test_error("extension update failed", false) }
+    for change in batch.entries { let _ = std.os.print("Updated ${change.slug}.\n") ?? () }
+    0
+}

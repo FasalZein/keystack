@@ -1,0 +1,163 @@
+namespace switchblade
+
+priv fn place_ids() -> Vec<str> {
+    ["calculator.history", "dictionary.screen", "timers.screen", "ports.screen", "activity.screen", "processes.screen", "weather.screen", "storage.screen",
+        "audio.screen", "quicklinks.screen", "bookmarks.screen", "notes.screen", "schedule.screen", "contacts.screen", "tabs.screen",
+        "app.row.actions", "file.row.actions", "clipboard.row.actions", "quicklinks.row.actions", "ports.row.actions", "processes.row.actions",
+        "snippets.row.actions", "notes.row.actions", "contacts.row.actions", "tabs.row.actions", "bookmarks.row.actions", "timers.row.actions",
+        "events.row.actions", "windows.row.actions", "emoji.row.actions"]
+}
+
+/// A placed command and, with `own`, one without a place.
+priv fn place_manifest(at: str, needs: str, own: bool) -> str {
+    let other = if own { "[[commands]]\nname='find'\ntitle='Find'\nmode='view'\n" } else { "" }
+    "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n${needs}[[commands]]\nname='copy'\ntitle='Copy'\n$other[[places]]\nat='$at'\ncommand='copy'\n"
+}
+
+priv fn place_why(p: ExtParseResult) -> str {
+    let why = ""
+    for d in p.diagnostics { why.push("${d.message}; ") }
+    why
+}
+
+test "what the description is refused for is what the run is refused, in the same words, at every place" {
+    for at in place_ids() {
+        let .Some(rule) = place_rule(at) else { assert at == "a known place"; return }
+        for (text, need) in [("internet=['a.org']", plugin.Need.Internet), ("clipboard='read_write'", .ClipboardRead), ("store=true", .Store),
+            ("secrets=true", .Passwords), ("open=['https://']", .Links)] {
+            let p = parse_ext_manifest(place_manifest(at, "[needs]\n$text\n", false), true)
+            assert !p.ok && rule.bars.contains(need)
+            assert place_why(p).contains(plugin.need_words(need)) && place_why(p).contains("gives the command 'copy' this: ${rule.gives}")
+        }
+        let free = parse_ext_manifest(place_manifest(at, "", false), true)
+        assert place_why(free) == ""
+        assert free.manifest.wasm_grants.places == [plugin.PlacedCommand { place: at.clone(), command: "copy", bars: rule.bars.clone() }]
+    }
+}
+
+test "internet beside a place is for the command without one: the placed command never holds it" {
+    for at in place_ids() {
+        let p = parse_ext_manifest(place_manifest(at, "[needs]\ninternet=['a.org']\n", true), true)
+        assert place_why(p) == ""
+        let g = p.manifest.wasm_grants
+        assert g.http == ["a.org"]
+        for place in [at.clone(), ""] { assert g.for_run(plugin.RunFrom { command: "copy", place: place.clone() }).http.is_empty() }
+        assert g.for_run(plugin.RunFrom { command: "find" }).http == ["a.org"]
+        // Only the command without a place can be started from search or a link.
+        let reg = ExtRegistry.new()
+        let seen: Map<str, bool> = Map.new()
+        assert reg.register_manifest(mut seen, p.manifest, .UserExt, "/demo/switchblade.toml", "", "")
+        assert reg.items.len() == 1 && reg.find_uri("ext:fixture/find").is_some() && reg.find_uri("ext:fixture/copy") is .None
+        // What could carry the rows from one command to the other stays refused for the whole package.
+        for need in ["clipboard='read_write'", "store=true", "secrets=true", "open=['https://']", "selection=true", "programs=['/usr/bin/printf']"] {
+            assert !parse_ext_manifest(place_manifest(at, "[needs]\ninternet=['a.org']\n$need\n", true), true).ok
+        }
+    }
+    // Schema 2 keeps its rule.
+    let two = std.text.replace(row_test_manifest("clipboard.row.actions", "fixture"), "[[commands]]", "[capabilities]\nhttp=['a.org']\n[[commands]]\nname='find'\ntitle='Find'\nmode='view'\n[[commands]]")
+    assert !parse_ext_manifest(two, true).ok
+}
+
+test "a command on a private row that asks a site is refused with the place's sentence, and the record names the site" {
+    provide { plugin.host.Entropy.Deterministic } {
+        let p = parse_ext_manifest(place_manifest("clipboard.row.actions", "[needs]\ninternet=['a.org']\n", true), true)
+        assert p.ok
+        let pack = ExtPackSummary { slug: "fixture", title: "Demo", title_lower: "demo", source: .UserExt, manifest_path: "", app_bundle_id: "", app_path: "",
+            cmd_count: 1, wasm_path: "main.wasm", wasm_grants: p.manifest.wasm_grants.clone(), adds: p.manifest.adds.clone() }
+        let call = plugin.HostCall.HttpSend(plugin.HttpRequest { url: "https://a.org/?q=private" })
+        let words = "the place clipboard.row.actions gives this command your own data, so it cannot contact a site"
+        // The module traps unless the answer is exactly this one.
+        let code = pt_checked_call(call, .Err(plugin.Error { kind: .Denied, detail: words }))
+        let notes: Vec<plugin.UseNote> = []
+        let result = row_wasm(pack, "copy", code.view_of(), "{\"text\":\"private\"}", mut notes, "clipboard.row.actions")
+        assert result is .Ok(out) && out.effects.is_empty()
+        assert notes == [plugin.UseNote { what: "site a.org", refused: true }]
+        // The same module as the other command of the package gets its request, so there it traps.
+        assert row_wasm(pack, "find", code.view_of(), "", mut notes) is .Err
+    }
+}
+
+test "a package of every older form holds the same rights as before in every run" {
+    let head = "slug='old'\ntitle='Old'\n"
+    let view = "[[commands]]\nname='open'\ntitle='Open'\nmode='view'\n"
+    for (raw, want) in [
+        ("schema=2\nabi=1\n${head}wasm='main.wasm'\n[capabilities]\nhttp=['a.org']\nstore=true\nclipboard='read_write'\n$view", plugin.Grants { http: ["a.org"], store: true, clipboard: .ReadWrite }),
+        ("schema=2\nabi=1\nfeatures=1\n${head}script='main.ts'\n[capabilities]\nhttp=['a.org']\nprograms=['/usr/bin/printf']\n$view",
+            plugin.Grants { features: 1, http: ["a.org"], rights: [.Program], programs: ["/usr/bin/printf"] }),
+        ("schema=3\n${head}run='main.wasm'\n[needs]\ninternet=['a.org']\nnotices=true\n$view", plugin.Grants { http: ["a.org"], notify: true }),
+        ("schema=1\n${head}[[commands]]\nname='open'\ntitle='Open'\nurl='https://a.org'\n", plugin.Grants {})] {
+        let p = parse_ext_manifest(raw, true)
+        assert place_why(p) == ""
+        for command in ["open", ""] { assert p.manifest.wasm_grants.for_run(plugin.RunFrom { command: command.clone() }) == want }
+    }
+    // A package with places keeps what its row action had: text on the clipboard and a notice, nothing more.
+    let row = parse_ext_manifest(std.text.replace(row_test_manifest("clipboard.row.actions", "old"), "[[commands]]", "[capabilities]\nclipboard='write'\nnotify=true\n[[commands]]"), true)
+    assert place_why(row) == ""
+    let held = row.manifest.wasm_grants.for_run(plugin.RunFrom { command: "copy", place: "clipboard.row.actions" })
+    assert held.clipboard is .Write && held.notify && held == row.manifest.wasm_grants
+}
+
+test "an ordinary command beside a place is refused by name, with what it asked and why" {
+    let own = "[[commands]]\nname='find'\ntitle='Find'\n"
+    for (shape, asked, why) in [("mode='view'\n[[commands.arguments]]\nname='q'\n", "take arguments", "ask in the command's own view"),
+        ("url='https://a.org/?q={clipboard}'\n", "open an address", "goes around the rights"),
+        ("argv=['/bin/echo','{selection}']\n", "run a program", "goes around the rights"),
+        ("applescript='beep'\n", "run AppleScript", "goes around the rights"),
+        ("prompt='Say {clipboard}'\n", "send a prompt", "goes around the rights"),
+        ("mode='inline'\n", "answer in the search list", "start by itself")] {
+        for at in ["clipboard.row.actions", "notes.screen", "root.footer"] {
+            let p = parse_ext_manifest("${place_manifest(at, "", false)}$own$shape", true)
+            assert !p.ok
+            let said = place_why(p)
+            assert said.contains("command 'find' has no place, but its package has: it cannot $asked") && said.contains(why) && !said.contains("row command")
+        }
+    }
+    // The same shapes in a package of their own stay as they were, and a command with or without a view stands beside a place.
+    assert parse_ext_manifest("schema=3\nslug='fixture'\ntitle='Demo'\n${own}url='https://a.org/?q={clipboard}'\n", true).ok
+    for mode in ["view", "no-view"] { assert parse_ext_manifest("${place_manifest("clipboard.row.actions", "", false)}${own}mode='$mode'\n", true).ok }
+}
+
+test "a script with a footer has several ordinary commands, a recipe one" {
+    for (run, several) in [("main.ts", true), ("recipe.txt", false)] {
+        let one = std.text.replace(place_manifest("root.footer", "", true), "main.wasm", run)
+        assert place_why(parse_ext_manifest(one, true)) == ""
+        let two = parse_ext_manifest("${one}[[commands]]\nname='other'\ntitle='Other'\nmode='view'\n", true)
+        assert two.ok == several && (several || place_why(two).contains("the command 'other' cannot stand here"))
+    }
+}
+
+/// Every place of the table: what it hands over, and which needs it lets through.
+test "one table says for every place what it hands over and what it may use, and the run holds no more" {
+    let all = plugin.Grants { http: ["a.org"], talk: ["ws://localhost:4455"], clipboard: .ReadWrite, store: true, secrets: true, notify: true, open_schemes: ["https"], selection: true,
+        rights: [.Program], programs: ["/usr/bin/printf"], settings: [plugin.InputSpec { name: "tone" }] }
+    let places = place_ids()
+    for id in PLACES_OWN { places.push(id.clone()) }
+    for id in ["root.footer", "root.groups", "snippets.placeholders", "clipboard.transforms", "ai.tools"] { places.push(id.clone()) }
+    for at in places {
+        let .Some(rule) = place_rule(at) else { assert at == "a known place"; return }
+        let free = at == PLACE_CARD || at == PLACE_ANSWER
+        let lone = at == PLACE_SHOWN || at == PLACE_HIDDEN
+        // No place that hands over rows, and no panel event, may use the internet, programs or settings.
+        assert free == !rule.bars.contains(.Internet) && free == !rule.bars.contains(.Launcher) && free == !rule.bars.contains(.Settings)
+        assert !(rule.hands is .Rows) || rule.bars.contains(.Internet)
+        assert (free || lone) == !rule.bars.contains(.Store) && place_own(at) == (free || lone)
+        assert (rule.hands is .Typed) == (at == PLACE_ANSWER)
+        let entry = plugin.PlacedCommand { place: at.clone(), command: "copy", bars: rule.bars.clone() }
+        let from = if place_own(at) { plugin.RunFrom { command: "copy", own: .Some(entry.clone()) } } else { plugin.RunFrom { command: "copy", place: at.clone() } }
+        let g = all.clone()
+        if !place_own(at) { g.places = [entry.clone()] }
+        let held = g.for_run(from)
+        if free { assert held == all; continue }
+        assert held.http.is_empty() && held.talk.is_empty() && !held.secrets && held.open_schemes.is_empty() && held.rights.is_empty()
+            && held.programs.is_empty() && held.settings.is_empty() && !held.selection && held.store == lone
+        for need in plugin.needs_all() { assert g.barred_by(from, need).is_some() == rule.bars.contains(need) }
+    }
+}
+
+test "a turn of a panel event holds the same rights as before the table" {
+    for store in [false, true] {
+        let asked = plugin.Grants { features: 1, http: ["a.org"], clipboard: .ReadWrite, store, secrets: true, notify: true, open_schemes: ["https"], selection: true, sensitive: true, memory_mb: 32,
+            rights: [.Program, .Background], programs: ["/usr/bin/printf"], settings: [plugin.InputSpec { name: "tone" }] }
+        assert plugin_hook_grants(asked) == plugin.Grants { features: 1, store, sensitive: true, memory_mb: 32 }
+    }
+}

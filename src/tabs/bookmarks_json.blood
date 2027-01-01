@@ -1,0 +1,117 @@
+/// Chromium roots and Firefox JSON backup. Cursor iteration avoids a second,
+/// much larger in-memory DOM. Bound even skipped metadata before entering Cursor.
+namespace switchblade
+
+priv fn bookmark_json_depth(raw: [u8]) -> bool {
+    let quoted = false
+    let escaped = false
+    let depth: u64 = 0
+    for b in raw {
+        if escaped { escaped = false; continue }
+        if quoted && b == '\\' { escaped = true; continue }
+        if b == '"' { quoted = !quoted; continue }
+        if quoted { continue }
+        if b == '{' || b == '[' {
+            depth += 1
+            // A folder occupies a dictionary and a children array. Allow four
+            // additional containers for the root and browser metadata.
+            if depth > 2 * BOOKMARK_DEPTH + 4 { return false }
+        } else if b == '}' || b == ']' {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+    }
+    !quoted && depth == 0
+}
+
+priv fn bookmark_branch(mut batch: BookmarkBatch, node: std.json.Cursor, parent: str, depth: u64, firefox: bool) -> bool fails { std.json.Bad } {
+    if depth > BOOKMARK_DEPTH || !(node.kind()? is .Object) { return false }
+    let title = ""
+    let url = ""
+    let children: Option<std.json.Cursor> = .None
+    let fields = node
+    while fields.next_field()? is .Some(field) {
+        if field.key_eq("children") {
+            if children is .Some || !(field.value.kind()? is .Array) { return false }
+            children = .Some(field.value)
+        } else if field.key_eq(if firefox { "uri" } else { "url" }) {
+            url = field.value.as_str()?
+        } else if field.key_eq(if firefox { "title" } else { "name" }) && field.value.kind()? is .Str {
+            title = field.value.as_str()?
+        }
+    }
+    if children is .Some(list) {
+        if url.len() != 0 || parent.len() + title.len() > 4096 { return false }
+        let path = bookmark_folder(parent, title)
+        let iter = list
+        while iter.next_elem()? is .Some(child) {
+            if !bookmark_branch(mut batch, child, path, depth + 1, firefox)? { return false }
+        }
+        return true
+    }
+    if firefox && url.len() == 0 && node.get_field("type")? is .Some(t) && t.kind()? is .Str && t.as_str()? == "text/x-moz-place-separator" { return true }
+    bookmark_leaf(mut batch, title, url, parent)
+}
+
+priv fn bookmark_json(mut batch: BookmarkBatch, raw: [u8], firefox: bool) -> bool fails { std.json.Bad } {
+    if raw.len() > BOOKMARK_BYTES || !bookmark_json_depth(raw) { return false }
+    let stream = std.json.Cursor.new(raw)
+    let .Some(root) = stream.next_doc()? else { return false }
+    if !(root.kind()? is .Object) || stream.next_doc()? is .Some { return false }
+    if firefox {
+        if root.get_field("children")? is .None { return false }
+        return bookmark_branch(mut batch, root, "", 0, true)?
+    }
+    let .Some(roots) = root.get_field("roots")? else { return false }
+    if !(roots.kind()? is .Object) { return false }
+    let iter = roots
+    while iter.next_field()? is .Some(field) {
+        if !bookmark_branch(mut batch, field.value, "", 0, false)? { return false }
+    }
+    true
+}
+
+priv fn bookmark_lz_length(raw: [u8], mut pos: u64, nibble: u8) -> Option<u64> {
+    let n = nibble.to_u64()
+    if n == 15 {
+        loop {
+            if pos >= raw.len() { return .None }
+            let extra = raw[pos]
+            pos += 1
+            n += extra.to_u64()
+            if extra != 255 { break () }
+        }
+    }
+    .Some(n)
+}
+
+/// Mozilla's eight-byte signature, little-endian size, then one raw LZ4 block.
+/// Back-references can overlap: copy forward from the already decoded prefix.
+priv fn bookmark_firefox(raw: [u8]) -> Option<Vec<u8>> {
+    let magic: [u8; 8] = ['m', 'o', 'z', 'L', 'z', '4', '0', 0]
+    if raw.len() < 13 || raw.len() > BOOKMARK_BYTES || !std.bytes.eq(raw[0..8], magic) { return .None }
+    let size = std.bytes.load_u32_le(raw, 8).to_u64()
+    if size == 0 || size > BOOKMARK_BYTES { return .None }
+    let data: Vec<u8> = Vec.with_capacity(size)
+    let pos: u64 = 12
+    while pos < raw.len() {
+        let token = raw[pos]
+        pos += 1
+        let literals = bookmark_lz_length(raw, mut pos, token >> 4) ?? return .None
+        if literals > raw.len() - pos || literals > size - data.len() { return .None }
+        for i in pos..pos + literals { data.push(raw[i]) }
+        pos += literals
+        if pos == raw.len() && data.len() == size { return .Some(data) }
+        if raw.len() - pos < 2 { return .None }
+        let distance = std.bytes.load_u16_le(raw, pos).to_u64()
+        if distance == 0 || distance > data.len() { return .None }
+        pos += 2
+        let count = bookmark_lz_length(raw, mut pos, token & 0x0f) ?? return .None
+        if count + 4 > size - data.len() { return .None }
+        for _ in 0..count + 4 {
+            let b = data[data.len() - distance]
+            data.push(b)
+        }
+    }
+    .None
+}

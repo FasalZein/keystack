@@ -1,0 +1,203 @@
+/// OpenCode URL and password control surface extracted from control.blood.
+namespace switchblade
+
+priv fn ctl_opencode_url_reply(ov_url: str) -> str {
+    let is_def = ov_url.len() == 0 || ov_url == OPENCODE_DEFAULT_URL
+    let eff = opencode_effective_url(ov_url)
+    let cfg = if is_def { "" } else { ov_url }
+    ctl_ok_json("{\"url\":${jstr(eff)},\"configured\":${jstr(cfg)},\"is_default\":${jbool(is_def)}}")
+}
+
+priv fn ctl_opencode_url_req_json(action: str, url: str) -> str {
+    if url.len() == 0 {
+        "{\"op\":\"opencode_url\",\"action\":${jstr(action)}}"
+    } else {
+        "{\"op\":\"opencode_url\",\"action\":${jstr(action)},\"url\":${jstr(url)}}"
+    }
+}
+
+priv fn ctl_apply_opencode_url(
+    mut ov: OverrideStore,
+    req: std.json.Value,
+    home: str,
+) -> (bool, bool, str) needs { Store } {
+    let act = std.text.lower(json_trimmed(req, "action"))
+    let has_url = json_has(req, "url")
+    let url_in = json_trimmed(req, "url")
+    if act == "get" || (act.len() == 0 && !has_url) {
+        return (true, false, ctl_opencode_url_reply(ov.opencode_url))
+    }
+    let is_reset = act == "reset" || act == "clear" || act == "default"
+        || ((act == "set" || act.len() == 0) && has_url && (url_in.len() == 0 || url_in == "reset" || url_in == "default"))
+    if is_reset {
+        ov.opencode_url = ""
+        if !try_save_override_store(home, mut ov) {
+            return (false, false, ctl_err_json("failed to persist overrides"))
+        }
+        return (true, true, ctl_opencode_url_reply(ov.opencode_url))
+    }
+    if act == "set" || act.len() == 0 {
+        if url_in.len() == 0 { return (false, false, ctl_err_json("url is required")) }
+        if opencode_url_has_userinfo(url_in) { return (false, false, ctl_err_json("invalid OpenCode URL: credentials in URL are rejected; use opencode-password")) }
+        let norm = normalize_opencode_url(url_in) ?? return (false, false, ctl_err_json("invalid OpenCode URL: expected http:// or https:// host"))
+        ov.opencode_url = if norm == OPENCODE_DEFAULT_URL { "" } else { norm }
+        if !try_save_override_store(home, mut ov) {
+            return (false, false, ctl_err_json("failed to persist overrides"))
+        }
+        return (true, true, ctl_opencode_url_reply(ov.opencode_url))
+    }
+    (false, false, ctl_err_json("unknown opencode-url action: $act (expected get, set, or reset)"))
+}
+
+/// Offline `opencode-url` handler: serializes mutations with other `overrides.tsv` writers.
+priv fn ctl_opencode_url_offline(home: str, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
+    let act = std.text.lower(json_trimmed(req, "action"))
+    let is_get = act == "get" || (act.len() == 0 && !json_has(req, "url"))
+    ctl_config_with_overrides_offline(home, !is_get, { mut ov: OverrideStore =>
+        let (_, _, reply) = ctl_apply_opencode_url(mut ov, req, home)
+        reply
+    })
+}
+
+priv fn ctl_opencode_password_reply(configured: bool) -> str {
+    ctl_ok_json("{\"configured\":${jbool(configured)}}")
+}
+
+priv fn ctl_apply_opencode_password(
+    home: str,
+    req: std.json.Value,
+    persist: bool,
+) -> (bool, bool, bool, str) needs { Store, std.sys.Fs } {
+    let act = std.text.lower(json_trimmed(req, "action"))
+    let has_pw = json_has(req, "password") || json_has(req, "value")
+    let pw = if json_has(req, "password") { json_str(req, "password") } else { json_str(req, "value") }
+    let want_clear = act == "clear" || act == "reset" || json_bool(req, "clear", false)
+        || ((act == "set" || act.len() == 0) && has_pw && pw.len() == 0)
+    if act == "get" || act == "status" || (act.len() == 0 && !has_pw && !want_clear) {
+        let cfg = if persist { app_oc_has_password_for(home) } else { false }
+        return (true, false, cfg, ctl_opencode_password_reply(cfg))
+    }
+    if want_clear {
+        if persist && !app_oc_set_password_for(home, "") {
+            return (false, false, false, ctl_err_json("failed to clear OpenCode password"))
+        }
+        return (true, true, false, ctl_opencode_password_reply(false))
+    }
+    if act == "set" || act.len() == 0 {
+        if !has_pw || pw.len() == 0 { return (false, false, false, ctl_err_json("password is required")) }
+        if persist && !app_oc_set_password_for(home, pw) {
+            return (false, false, false, ctl_err_json("invalid OpenCode password"))
+        }
+        return (true, true, true, ctl_opencode_password_reply(true))
+    }
+    (false, false, false, ctl_err_json("unknown opencode-password action: $act (expected get, set, or clear)"))
+}
+
+/// Build the JSON control request for `switchblade [ctl] opencode-url [get | set <url> | <url> | reset]`,
+/// returning `Err` usage message on invalid CLI arguments.
+priv fn ctl_parse_opencode_url_cli(tail: Vec<str>) -> Result<str, str> {
+    if tail.len() == 0 || (tail.len() == 1 && tail[0] == "get") {
+        return .Ok(ctl_opencode_url_req_json("get", ""))
+    }
+    let first = tail[0]
+    if first == "reset" || first == "default" || first == "clear" {
+        if tail.len() == 1 { return .Ok(ctl_opencode_url_req_json("reset", "")) }
+        return .Err("usage: keystack opencode-url [get | set <url> | <url> | reset]")
+    }
+    if first == "set" {
+        if tail.len() == 2 { return .Ok(ctl_opencode_url_req_json("set", tail[1])) }
+        return .Err("usage: keystack opencode-url [get | set <url> | <url> | reset]")
+    }
+    if tail.len() == 1 && !first.starts_with("-") {
+        return .Ok(ctl_opencode_url_req_json("set", first))
+    }
+    .Err("usage: keystack opencode-url [get | set <url> | <url> | reset]")
+}
+
+/// Build the JSON control request for `switchblade [ctl] opencode-password [VALUE | --clear]`,
+/// returning `Err` usage message on invalid CLI arguments without echoing any secret.
+priv fn ctl_parse_opencode_password_cli(tail: Vec<str>) -> Result<str, str> {
+    if tail.len() == 0 {
+        return .Ok("{\"op\":\"opencode_password\",\"action\":\"get\"}")
+    }
+    let first = tail[0]
+    if tail.len() == 1 {
+        if first == "--clear" || first == "--reset" || first.len() == 0 {
+            return .Ok("{\"op\":\"opencode_password\",\"action\":\"clear\"}")
+        }
+        if first.starts_with("-") {
+            return .Err("usage: keystack opencode-password [<password> | --clear]")
+        }
+        return .Ok("{\"op\":\"opencode_password\",\"action\":\"set\",\"password\":${jstr(first)}}")
+    }
+    if tail.len() == 2 && (first == "set" || first == "--") {
+        let val = tail[1]
+        if val.len() == 0 { return .Ok("{\"op\":\"opencode_password\",\"action\":\"clear\"}") }
+        return .Ok("{\"op\":\"opencode_password\",\"action\":\"set\",\"password\":${jstr(val)}}")
+    }
+    .Err("usage: keystack opencode-password [<password> | --clear]")
+}
+
+priv fn ctl_is_opencode_cli_word(w: str) -> u8 {
+    if w == "opencode-url" || w == "opencode_url" { 1 }
+    else if w == "opencode-password" || w == "opencode_password" { 2 }
+    else { 0 }
+}
+
+/// Intercept `switchblade [ctl] [--socket PATH] opencode-url | opencode-password ...` before GUI launch.
+priv fn cli_try_opencode_url_subcommand(args: Vec<str>, home: str) -> Option<u8> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    if args.len() == 0 { return .None }
+    let sock_ix: Option<u64> = .None
+    let rest_ix: Vec<u64> = []
+    let missing_sock = false
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--socket" {
+            if i + 1 < args.len() {
+                if std.text.trim(args[i + 1]).len() == 0 { missing_sock = true; sock_ix = .None }
+                else { sock_ix = .Some(i + 1) }
+                i = i + 2
+            } else { missing_sock = true; i = i + 1 }
+        } else {
+            rest_ix.push(i)
+            i = i + 1
+        }
+    }
+    if rest_ix.len() == 0 { return .None }
+    let w0 = args[rest_ix[0]]
+    let k0 = ctl_is_opencode_cli_word(w0)
+    let (cmd_pos, kind): (u64, u8) = if k0 != 0 {
+        (0, k0)
+    } else if w0 == "ctl" && rest_ix.len() >= 2 && ctl_is_opencode_cli_word(args[rest_ix[1]]) != 0 {
+        (1, ctl_is_opencode_cli_word(args[rest_ix[1]]))
+    } else {
+        return .None
+    }
+    if missing_sock {
+        let _ = std.os.eprint("keystack: --socket needs a value (try --help)\n") ?? ()
+        return .Some(2)
+    }
+    let sock = match sock_ix { .Some(si) => args[si], .None => "" }
+    let tail = [args[rest_ix[k]].clone() for k: u64 in (cmd_pos + 1)..rest_ix.len()]
+    if tail.len() == 1 && (tail[0] == "--help" || tail[0] == "-h" || (kind == 1 && tail[0] == "help")) {
+        let usage = if kind == 1 {
+            "usage: keystack opencode-url [get | set <url> | <url> | reset]\n"
+        } else {
+            "usage: keystack opencode-password [<password> | --clear]\n"
+        }
+        let _ = std.os.print(usage) ?? ()
+        return .Some(0)
+    }
+    let parsed = if kind == 1 { ctl_parse_opencode_url_cli(tail) } else { ctl_parse_opencode_password_cli(tail) }
+    match parsed {
+        .Err(error) => {
+            let _ = std.os.eprint("$error\n") ?? ()
+            .Some(2)
+        }
+        .Ok(req_json) => {
+            let resp = ctl_send_to_or_offline(home, sock, req_json)
+            let _ = std.os.print("$resp\n") ?? ()
+            .Some(if ctl_response_is_ok(resp) { 0 } else { 1 })
+        }
+    }
+}

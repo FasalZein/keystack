@@ -1,0 +1,173 @@
+/// Apps as a right (plugin_app.blood). A made-up runner stands in for osascript: no test tells an app anything.
+namespace switchblade
+
+priv const APP_DIGEST: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+test "apps are read below [needs], by exact name, and another app is a new right" {
+    let good = folder_manifest("apps = ['Music', 'Terminal', 'Safari']", "")
+    assert good.ok && good.manifest.wasm_grants.apps == ["Music", "Terminal", "Safari"] && good.manifest.wasm_grants.sensitive
+    for needs in ["apps = 'Music'", "apps = ['']", "apps = ['Music', 'Music']", "apps = ['Music.app']", "apps = ['../Music']", "apps = ['/Applications/Music']", "apps = ['Mu\u{200b}sic']",
+        "apps = ['A” B']", "apps = [\"It's\"]", "apps = ['.Music']", "apps = ['a', 'b', 'c', 'd', 'e']"] { assert !folder_manifest(needs, "").ok }
+    assert plugin_needs_confirmation(good.manifest.wasm_grants)
+    // Another app is a new right.
+    let one = folder_manifest("apps = ['Music']", "").manifest
+    assert ext_rights_grew(ext_rights_compare(ext_rights(one), ext_rights(good.manifest)))
+    assert !ext_grants_within(one.wasm_grants, good.manifest.wasm_grants) && ext_grants_within(good.manifest.wasm_grants, one.wasm_grants)
+}
+
+priv fn said(name: str) -> Vec<ExtRight> { ext_rights(folder_manifest("apps = ['$name']", "").manifest) }
+
+test "every app gets the strong sentence but a few of Apple's own" {
+    for name in ["Rex", "Mail", "Music", "Safari", "Google Chrome", "Helium", "Some New App", "notes", "Notes Two"] {
+        assert said(name).any(|r: ExtRight| -> bool { r.words.contains("“$name”") && r.words.contains("can do everything you can do") && r.weight is .RunsAsYou })
+    }
+    for (name, words) in [("TV", "everything that app offers"), ("Podcasts", "everything that app offers"), ("Notes", "read and change everything in it"), ("Calendar", "read and change everything in it"),
+        ("Reminders", "read and change everything in it"), ("Contacts", "read and change everything in it"), ("Photos", "read and change your pictures")] {
+        assert said(name).any(|r: ExtRight| -> bool { r.words.contains("“$name”") && r.words.contains(words) && r.weight is .SendsOut })
+    }
+    // Until the owner tried it with a real app the page says so, and the question changes when it opens.
+    assert APPS_OPEN || ks_rights_grouped(said("TV")).any(|r: KsRightLine| -> bool { r.text == APPS_CLOSED })
+    // It works other apps for the person: never.
+    for name in ["VoiceOver", "voiceover", "VoiceOver Utility"] { assert !folder_manifest("apps = ['$name']", "").ok }
+}
+
+test "the commands of an extension with apps are offered on macOS only, and not before the owner's try" {
+    let g = plugin.Grants { apps: ["Music"] }
+    assert ext_apps_here(g, true, true) && !ext_apps_here(g, false, true) && !ext_apps_here(g, true, false) && ext_apps_here(plugin.Grants {}, false, false)
+    let reg = ExtRegistry.new()
+    let seen: Map<str, bool> = Map.new()
+    let m = folder_manifest("apps = ['Music']", "").manifest
+    let _ = ExtRegistry.register_manifest(mut reg, mut seen, m, .UserExt, "/tmp/demo/switchblade.toml", "", "")
+    assert reg.items.is_empty() == !(std.os.macos() && APPS_OPEN) && reg.packs.len() == 1
+}
+
+priv fn apple_pin(id: str) -> str {
+    let need = std.bytes.of_str("identifier \"$id\" and anchor apple")
+    "$id ${ext_digest(need.view_of())} /System/Applications/X.app"
+}
+
+test "a milder sentence counts only for the app of Apple, and a refusal says why" {
+    assert app_refused_why("Notes", apple_pin("com.apple.Notes"), .Some("<command name=\"show\"")).is_empty()
+    // The same id with another author, the same name with another id.
+    for pin in ["com.apple.Notes $APP_DIGEST /Applications/Notes.app", apple_pin("com.apple.Terminal"), apple_pin("com.example.notes")] { assert app_refused_why("Notes", pin, .Some("")).contains("not that app") }
+    for words in ["<command name='do script' code='x'>", "<command name = \"do script\">", "<command name=\"doscript\">"] { assert app_refused_why("Notes", apple_pin("com.apple.Notes"), .Some(words.clone())).contains("runs scripts") }
+    assert app_refused_why("Notes", apple_pin("com.apple.Notes"), .None).contains("cannot be read")
+    // The strong sentence hides nothing, so such an app is taken, whoever made it and whatever it offers.
+    for name in ["Rex", "Mail", "Safari", "Notes Two"] { assert app_refused_why(name, "com.google.Chrome $APP_DIGEST /Applications/X.app", .Some("name=\"do script\"")).is_empty() }
+    assert !app_refused_why("Screen Reader", apple_pin("com.apple.VoiceOver"), .Some("")).is_empty()
+    let grants = plugin.Grants { features: 1, rights: [.Apps], apps: ["Notes"] }
+    let review = ExtApproval { id: "demo", manifest_digest: "", module_digest: "", permissions: [], approved: true, programs: ["${APP_REFUSED}it is called like an app of Apple and is not that app"] }
+    assert plugin_app_job(review, grants, "Notes", "x") is .None
+    assert plugin_app_missing(review, grants, "Notes") is .Err(e) && e.kind is .Denied && e.detail.contains("not that app")
+    review.programs = [""]
+    assert folder_kind(plugin_app_missing(review, grants, "Notes")) == .Some(.NotFound)
+}
+
+test "only the approved app becomes a job, and nothing in an id or a path ends its rule" {
+    let grants = plugin.Grants { features: 1, rights: [.Apps, .Program], programs: ["/usr/bin/wc"], tools: ["git"], apps: ["Music", "Google Chrome"] }
+    let review = ExtApproval { id: "demo", manifest_digest: "", module_digest: "", permissions: [], approved: true,
+        programs: ["d", "d /usr/bin/git", "com.apple.Music $APP_DIGEST /System/Applications/Music.app", "com.google.Chrome $APP_DIGEST /Applications/Google Chrome.app"] }
+    let .Some(job) = plugin_app_job(review, grants, "Google Chrome", "return 1") else { assert false; return }
+    assert job.id == "com.google.Chrome" && job.path == "/Applications/Google Chrome.app" && job.runner == "/usr/bin/sandbox-exec"
+    assert plugin_app_job(review, grants, "Finder", "x") is .None
+    assert plugin_approved_program(review, grants, "git") == .Some(("/usr/bin/git", "d")) && plugin_approved_program(review, grants, "Music") is .None
+    for pin in ["", "com.apple.Music", "com.apple.Music $APP_DIGEST /Applications/Other.app", "a\"b $APP_DIGEST /Applications/Google Chrome.app"] {
+        let bad = review.clone()
+        bad.programs[3] = pin.clone()
+        assert plugin_app_job(bad, grants, "Google Chrome", "x") is .None
+    }
+    let taken = review.clone()
+    taken.approved = false
+    assert plugin_app_job(taken, grants, "Music", "x") is .None
+    let rules = app_profile("com.apple.Music", "/System/Applications/Music.app")
+    assert std.text.split(rules, "appleevent-send").len() == 2 && rules.contains("(appleevent-destination \"com.apple.Music\")") && rules.starts_with("(version 1)(deny default)")
+    // Through this service a script reads which programs run.
+    assert !rules.contains("launchservicesd")
+    for id in ["", "a\"", "a)", "a b", "a\nb", "a\\"] { assert app_profile(id, "/A.app").is_empty() }
+    assert app_profile("a", "/A\".app").is_empty() && app_profile("a", "/A\\.app").is_empty()
+}
+
+test "what the runner says comes back as an answer or a plain reason" {
+    assert app_answer(6, std.bytes.of_str("hello\nxx")) == .OptText(.Some("hello"))
+    assert app_answer(0, []) == .OptText(.Some("")) && folder_kind(app_answer(1, [255u8])) == .Some(.Io)
+    assert folder_kind(app_answer(-2, [])) == .Some(.Timeout) && folder_kind(app_answer(-3, [])) == .Some(.Quota) && folder_kind(app_answer(-1, [])) == .Some(.Io)
+    let noisy = std.bytes.of_str("2026 osascript[1] note\n0:5: execution error: Not allowed. (-1743)\n\0rest")
+    assert folder_kind(app_answer(-5, noisy)) == .Some(.Denied)
+    assert app_answer(-5, std.bytes.of_str("note\n0:5: No such track. (-1728)\n\0")) is .Err(e) && e.detail == "0:5: No such track. (-1728)"
+}
+
+test "the script goes to the runner with the rules for one app, and an app that changed gets nothing" {
+    // Extensions reach apps through AppleScript, on macOS; the runner of this test is a shell script.
+    if std.os.windows() { return }
+    if !std.os.macos() { return () }
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-app")?
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let runner = "$tmp/runner"
+        std.sys.Fs.write(runner, std.bytes.of_str("#!/bin/sh\necho ran >> $tmp/ran\necho \"$$1 $$3 $$4 $$#\"\nprintf '%s' \"$$2\" | grep -c 'appleevent-destination \"com.apple.Music\"'\ncat\n"))?
+        assert shell_exec_ok("/bin/chmod", ["755", runner.clone()])
+        ScriptImage.app_stop(0)
+        // Only read: who signed the app.
+        let pin = plugin_find_app("Music")
+        assert pin.starts_with("com.apple.Music ") && pin.ends_with(" /System/Applications/Music.app")
+        for name in ["TV", "Podcasts", "Photos", "Notes", "Calendar", "Reminders", "Contacts", "Mail"] { assert plugin_find_app(name).starts_with("com.apple.") }
+        assert plugin_find_app("VoiceOver").starts_with(APP_REFUSED) && !(plugin_find_app("music").starts_with("com.")) && plugin_find_app("No Such App").is_empty() && !plugin_find_app("Terminal").is_empty() && plugin_find_app("Safari").starts_with("com.apple.Safari ")
+        let job = AppJob { pin, path: "/System/Applications/Music.app", id: "com.apple.Music", script: "return 1", runner }
+        assert plugin_app_call(1, job) == .OptText(.Some("-p /usr/bin/osascript - 4\n1\nreturn 1"))
+        // The real one is not started before the owner's try.
+        let real = job.clone()
+        real.runner = APP_RUNNER
+        assert APPS_OPEN || (plugin_app_call(1, real) is .Err(e) && e.detail == APPS_CLOSED)
+        let other = job.clone()
+        other.pin = std.text.replace(job.pin, "com.apple.Music ", "com.apple.Musik ")
+        assert folder_kind(plugin_app_call(1, other)) == .Some(.Denied)
+        let hidden = job.clone()
+        hidden.id = "com.apple.Music\")(allow default"
+        assert folder_kind(plugin_app_call(1, hidden)) == .Some(.Denied)
+        assert std.sys.Fs.read_text("$tmp/ran")? == "ran\n"
+    }
+}
+
+test "an app is told something once per key, in a lane of its own, and its script ends with the extension" {
+    if !std.os.macos() { return () }
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } { provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        let host = HostHandle { raw: 0 }
+        let disk = std.sync.Shared.new_mutex<SlowDisk>(SlowDisk {})
+        defer std.sync.Shared.release_mutex<SlowDisk>(move disk)
+        provide { SlowLater(disk) } {
+            let st = test_launcher(.Root, false)
+            let vs = LauncherViewState.new()
+            later_setup(mut st, mut vs, h, "apps = ['Music']", .AppScript { app: "Music", script: "return 1" })?
+            let n = later_events(st)
+            // The start and a typed query ask for nothing: neither is a key for this app.
+            app_plugin_send_event(mut st, host, .Query { text: "x", composing: false }, LATER_T0)
+            assert st.live.plugin.req_map.is_empty() && later_events(st) == n + 1
+            later_go(mut st, LATER_T0)
+            app_plugin_later_tick(mut st, host, LATER_T0)
+            assert st.live.plugin_root.later[0].out is .None && st.live.plugin_root.later[1].out is .Some(out) && out.kind is .App
+            std.sync.Shared.with_mutex<SlowDisk, ()>(disk, { mut d: SlowDisk =>
+                assert d.given == 1 && d.held[0].app is .Some(app) && app.script == "return 1" && app.path == "/System/Applications/Music.app" && app.runner == APP_RUNNER
+            })
+            app_plugin_later_tick(mut st, host, LATER_T0 + 34 * LATER_S)
+            assert later_events(st) == n + 2
+            // The answer is no key: the guest asks again at once and is refused.
+            app_plugin_later_tick(mut st, host, LATER_T0 + 36 * LATER_S)
+            assert later_events(st) == n + 3 && st.live.plugin.req_map.is_empty() && slow_given(disk) == 1
+            let .Some(out) = st.live.plugin_root.later[1].out else { assert false; return }
+            app_plugin_close(mut st, host)
+            app_plugin_later_tick(mut st, host, LATER_T0 + 37 * LATER_S)
+            assert std.sync.Shared.with_mutex<SlowDisk, u64>(disk, { mut d: SlowDisk => d.stopped }) == out.router_id
+        }
+        // Without the workers no app is told anything.
+        let st = test_launcher(.Root, false)
+        let vs = LauncherViewState.new()
+        later_setup(mut st, mut vs, h, "apps = ['Music']", .AppScript { app: "Music", script: "return 1" })?
+        let n = later_events(st)
+        later_go(mut st, LATER_T0)
+        app_plugin_later_tick(mut st, host, LATER_T0)
+        assert later_events(st) == n + 2 && st.live.plugin.req_map.is_empty() && st.live.plugin_root.later[1].out is .None
+        app_plugin_close(mut st, host)
+    } }
+}

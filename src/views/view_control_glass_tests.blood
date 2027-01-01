@@ -1,0 +1,169 @@
+namespace switchblade
+
+priv fn control_rect(vs: LauncherViewState, slot: u64) -> ui.Rect {
+    let i = slot * CONTROL_GLASS_STRIDE
+    ui.Rect.new(vs.control_rects[i], vs.control_rects[i + 1], vs.control_rects[i + 2], vs.control_rects[i + 3])
+}
+
+priv fn smoke_test_rect(vs: LauncherViewState, width: f32) -> ui.Rect {
+    for q in vs.buffers.quads {
+        let r = vt_rect(q.rect)
+        if q.kind == ui.QUAD_GRADIENT && q.flags & ui.QUAD_FROST != 0 && r.w >= width {
+            assert std.simd.f16x4.to_array(q.border)[1].to_f32() > 1.79
+            return r
+        }
+    }
+    ui.Rect.zero()
+}
+
+test "both render paths enclose the same hint targets in a single floating capsule" {
+    provide { TextMeasure.Fixed } {
+        let hints: Vec<FooterHint> = [FooterHint { label: "Open", caption: "Visit", keys: ["↵"], primary: true }, footer_actions_hint()]
+        let old = LauncherViewState.new()
+        let vs = LauncherViewState.new()
+        view_begin_controls(mut vs)
+        let x = view_emit_footer_hints(mut old, hints, vt_full())
+        assert view_emit_footer_hints(mut vs, hints, vt_full()) == x
+        assert old.control_rects.is_empty() && vs.control_rects.is_empty()
+        let pane = smoke_test_rect(vs, 100.0)
+        assert pane.h == 36.0 && pane.bottom() == PANEL_H - 8.0 && pane.right() == PANEL_W - 8.0
+        assert vs.footer_hits.len() == 2 && vs.footer_hits[1].rect.x == pane.x
+        assert vs.footer_hits[0].rect.right() == pane.right()
+        for i: u64 in 0..2 {
+            let r = vs.footer_hits[i].rect
+            assert r == old.footer_hits[i].rect && r.h == pane.h
+            assert hit_test_footer_hint(vs, r.x + 1.0, r.y + 1.0) is .Some(label) && label == vs.footer_hits[i].label
+        }
+        assert vt_find_run(vs, "Visit") is .Some && vs.buffers.runs.len() == old.buffers.runs.len()
+        for run in vs.buffers.runs { assert (run.align & RUN_OV) != 0 }
+    }
+}
+
+test "the longest app caption leaves the menu and message clear on both key maps" {
+    provide { std.sys.Host, AppTest } {
+        for platform in [Platform.MacOS, .Windows, .Linux] {
+            let st = lit_test_root()
+            st.demo = true
+            st.headless = true
+            st.platform = platform
+            lit_fixture(mut st, "lit-long")
+            let vs = LauncherViewState.new()
+            vs.linux_keys = !platform.is_macos()
+            render_launcher(mut vs, st, FrameOptions { mode: .Root, platform, headless: true }, SNAP_NOW_S, SNAP_T0_NS)
+            let .Some(msg) = vt_find_run(vs, "Copied") else { assert false; return }
+            assert vs.footer_hits.len() == 2
+            let main = vs.footer_hits[1]
+            assert main.label.starts_with("Open ") && main.label.ends_with("…")
+            assert footer_menu_rect().right() < vt_rect(msg.rect).x && vt_rect(msg.rect).right() <= main.rect.x
+            assert hit_test_footer_hint(vs, main.rect.x + 1.0, main.rect.y + 1.0) is .Some(hit) && hit == main.label
+        }
+    }
+}
+
+test "the round menu and actions float clear of the last result without a visible count" {
+    provide { TextMeasure.Fixed } {
+        let st = lit_test_root()
+        let vs = LauncherViewState.new()
+        render_launcher(mut vs, st, FrameOptions { mode: .Root }, 1000, SNAP_T0_NS)
+        assert vt_find_run(vs, "23 results") is .None
+        let lv = root_viewport(st)
+        assert lv.row_y(lv.max_scroll(), 22) + lv.row_height(22) <= PANEL_H - 44.0
+        assert vs.buffers.quads.any(|q: ui.QuadInst| -> bool { vt_rect(q.rect) == ui.Rect.new(8.0, PANEL_H - 44.0, 36.0, 36.0) })
+    }
+}
+
+test "native footer uses the preset and Knobs click rectangles and clears them on host refusal" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
+        provide { OnbPanelSpy } {
+            let st = test_launcher(.Root, true)
+            let vs = LauncherViewState.new()
+            st.headless = false
+            st.platform = .MacOS
+            st.panel.knobs_open = true
+            st.panel.control_glass = true
+            st.panel.reduced_motion = true
+            app_present(HostHandle { raw: 1 }, mut st, mut vs, 1000)
+            assert vs.control_rects.len() >= 12
+            assert control_rect(vs, 0) == footer_glass_pill_rect() && control_rect(vs, 1) == footer_knobs_pill_rect()
+            assert vt_find_run(vs, glass_footer_pill_text(st.panel.glass_slots.preset_name(st.panel.glass.preset))) is .Some(t) && (t.align & RUN_OV) != 0
+            assert vs.icons.any(|ic: ui.IconRun| -> bool { (ic.kind & ICON_OVERLAY) != 0 && vt_rect(ic.rect).y == FOOTER_CAP_Y + 3.0 })
+            assert OnbPanelSpyControl.glass_calls() == 2
+            app_present(HostHandle { raw: 1 }, mut st, mut vs, 2000)
+            assert OnbPanelSpyControl.glass_calls() == 3
+            app_present(HostHandle { raw: 0 }, mut st, mut vs, 3000)
+            assert vs.control_rects.is_empty() && !vs.native_controls
+            for q in vs.buffers.quads { assert q.kind != ui.QUAD_VIBRANCY }
+        }
+    }
+}
+
+test "warm glass emission is bounded and never allocates or punches a hole beyond the host limit" {
+    let vs = LauncherViewState.new()
+    view_begin_controls(mut vs)
+    let before = std.perf.heap_allocs()
+    for i in 0..CONTROL_GLASS_LIMIT + 2 {
+        let accepted = view_control_glass(mut vs, footer_knobs_pill_rect(), vt_full(), 10.0, 1.0)
+        assert accepted == (i < CONTROL_GLASS_LIMIT)
+    }
+    assert std.perf.heap_allocs() == before && vs.buffers.quads.len() == CONTROL_GLASS_LIMIT
+}
+
+test "the Actions pane opens on the first frame and Escape never holds the next Command K" {
+    provide { std.sys.Host, OnbPanelSpyStore, AppTest } {
+        provide { OnbPanelSpy } {
+            let host = HostHandle { raw: 1 }
+            let st = test_launcher(.Root, true)
+            let vs = LauncherViewState.new()
+            st.headless = false
+            st.visible = true
+            st.platform = .MacOS
+            st.panel.control_glass = true
+            st.catalog.cat = CatalogIndex.demo()
+            st.query = "saf"
+            st.rows = [row_from_app(st.catalog.cat.apps[0], 0, false, RankReceipt {})]
+            app_present(host, mut st, mut vs, 1000000000)
+            let button = vt_find_footer_hit(vs, "Actions") ?? ui.Rect.zero()
+            assert button.w > 0.0 && smoke_test_rect(vs, 100.0).right() == button.right()
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 1010000000)
+            assert st.overlay.actions.open
+            app_present(host, mut st, mut vs, 1010000000)
+            let end = actions_popover_rect(st.overlay.actions)
+            assert smoke_test_rect(vs, POP_W) == end && st.overlay.actions.open
+            assert vt_find_run(vs, ACTIONS_SEARCH_PLACEHOLDER) is .Some(t) && (t.align & RUN_OV) != 0
+            for q in vs.buffers.quads { assert q.kind != ui.QUAD_VIBRANCY }
+            st.panel.reduced_motion = true
+            app_handle_key(mut st, mut vs, host, KEY_ESCAPE, 0, 1610000000)
+            app_present(host, mut st, mut vs, 1610000000)
+            assert smoke_test_rect(vs, 100.0).right() == button.right() && !st.overlay.actions.open
+            app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 1620000000)
+            app_present(host, mut st, mut vs, 1620000000)
+            assert smoke_test_rect(vs, POP_W) == end && st.overlay.actions.open
+        }
+    }
+}
+
+test "native menu glass holds still as the rows scroll; the filter stays pinned" {
+    provide { TextMeasure.Fixed } {
+        let m = ActionsMenuState {}
+        ActionsMenuState.open_with(mut m, build_camera_actions(CameraState { devices: ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"] }))
+        let frame = actions_popover_rect(m)
+        let vs = LauncherViewState.new()
+        view_begin_controls(mut vs)
+        vs.actions_open = m.open
+        let _ = view_emit_footer_hints(mut vs, [footer_actions_hint()], vt_full())
+        view_emit_localized_popover(mut vs, m, vt_full(), InterfaceTexts {})
+        assert vs.control_rects.is_empty()
+        assert vt_find_run(vs, ACTIONS_SEARCH_PLACEHOLDER) is .Some
+        assert smoke_test_rect(vs, POP_W) == frame
+        ui.FrameBuffers.clear(mut vs.buffers)
+        vs.text.clear()
+        vs.icons.clear()
+        let row = actions_row_rect(m, 0)
+        assert ActionsMenuState.scroll_by(mut m, -2.5)
+        assert actions_row_rect(m, 0).h == row.h - 2.5
+        view_begin_controls(mut vs)
+        let _ = view_emit_footer_hints(mut vs, [footer_actions_hint()], vt_full())
+        view_emit_localized_popover(mut vs, m, vt_full(), InterfaceTexts {})
+        assert smoke_test_rect(vs, POP_W) == frame
+    }
+}

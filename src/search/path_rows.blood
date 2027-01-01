@@ -1,0 +1,202 @@
+/// A typed path, walked folder by folder in the search.
+namespace switchblade
+
+/// Out-of-index file rows carry their own paths, like recent screenshots. Their
+/// empty URI prevents both pinning and recording the typed path as usage.
+priv const BROWSE_ENTRY: u32 = 0xffff_fffeu32
+
+priv fn folder_actions(row: DisplayRow) -> Vec<RowAction> {
+    let items = build_entry_actions(if row.find is .Folder { .Dir } else { .File })
+    items.retain(|action: RowAction| -> bool { !(action.kind is .OpenInTerminal) })
+    items
+}
+
+priv fn folder_status(title: str, pending: bool) -> DisplayRow {
+    DisplayRow {
+        kind: .Command, title: title.clone(), subtitle: "", kind_label: "Files", copy_text: "",
+        find: if pending { .Loading } else { .Status }, command_words: .ScopedHit, sf_symbol: "folder",
+    }
+}
+
+priv fn folder_push(mut rows: Vec<DisplayRow>, ov: OverrideStore, name: str, move path: str, folder: bool) {
+    if OverrideStore.is_hidden(ov, "file:$path") { return }
+    rows.push(DisplayRow {
+        kind: .Entry, title: name.clone(), subtitle: if folder { "Tab to browse" } else { "" },
+        kind_label: if folder { "Folder" } else { "File" }, copy_text: path,
+        entry_id: EntryId { raw: BROWSE_ENTRY }, find: if folder { .Folder } else { .File }, command_words: .ScopedHit,
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn folder_start(items: Vec<FolderChild>, key: str) -> u64 {
+    let first: u64 = 0
+    let last = items.len()
+    while first < last {
+        let mid = first + (last - first) / 2
+        if items[mid].key.cmp(key) is .Less { first = mid + 1 } else { last = mid }
+    }
+    first
+}
+
+priv fn folder_rows(listing: FolderListing, query: str, ov: OverrideStore, limit: u64) -> Vec<DisplayRow> {
+    if limit == 0 || !ov.files_in_search || OverrideStore.is_hidden(ov, cmd_slug(.SearchFiles)) { return [] }
+    if listing.unavailable { return [folder_status("Can’t read folder. Check its location and permissions.", false)] }
+    let req = listing.request
+    let rows: Vec<DisplayRow> = []
+    if req.view is .Shortcut {
+        folder_push(mut rows, ov, req.prefix[2..req.prefix.len() - 1].clone(), listing.base.clone(), true)
+    } else {
+        let latest = req.view is .Latest
+        let term = if latest { "" } else { query[req.prefix.len()..query.len()] }
+        for folders in [true, false] {
+            let key = if latest { "" } else { folder_key(folders, term.starts_with("."), term) }
+            let start = if latest { 0 } else { folder_start(listing.items, key) }
+            for i in start..listing.items.len() {
+                let item = listing.items[i]
+                if !item.key.starts_with(key) { break () }
+                folder_push(mut rows, ov, item.name, path_join_child(listing.base, item.name), item.folder)
+                if rows.len() == limit { break () }
+            }
+            if latest || rows.len() == limit { break () }
+        }
+    }
+    if rows.len() == 0 { return [folder_status(if req.view is .Latest { "No completed downloads" } else { "No matching files or folders" }, false)] }
+    rows
+}
+
+/// Browser file rows use the typed directory, not the expanded private path.
+@budget(max_heap_allocs: 0)
+priv fn folder_file_needs_completion(query: str, row: DisplayRow) -> bool {
+    if !(row.find is .File) { return false }
+    let n = row.title.len()
+    query.len() <= n || query.byte(query.len() - n - 1) != '/' || !query.ends_with(row.title)
+}
+
+priv fn folder_tab(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, shift: bool) -> bool needs { AppServices, std.sys.Clock } {
+    if !root_files_on(st.overrides.parts) || !(st.scope is .Root) || st.input.active_arg is .Some || st.selected >= st.rows.len() { return false }
+    let row = st.rows[st.selected]
+    if !(row.find is .Folder | .File | .Loading | .Status) { return false }
+    let req = folder_request(st.query) ?? return false
+    let next = if shift {
+        let end = req.prefix.len() - 1
+        while end > 0 && req.prefix.byte(end - 1) != '/' { end -= 1 }
+        if end == 0 { return true }
+        req.prefix[0..end].clone()
+    } else if row.find is .Folder {
+        if req.view is .Shortcut { req.prefix.clone() } else { "${req.prefix}${row.title}/" }
+    } else if !(req.view is .Shortcut) && folder_file_needs_completion(st.query, row) {
+        "${req.prefix}${row.title}"
+    } else { return true }
+    app_set_query_plain(mut st, next)
+    app_refresh_results(mut st, mut vs, host)
+    true
+}
+
+/// Root owns requests: never expand a path in a staged argument or offline
+/// search. Exact aliases, titles and quicklink keywords use normal ranking.
+priv fn folder_rebuild(mut st: LauncherState) -> bool {
+    let request: Option<FolderRequest> = if root_files_on(st.overrides.parts) && st.scope is .Root { folder_request(st.query) } else { .None }
+    let req = match move request {
+        .Some(r) => r
+        .None => {
+            if st.input.folder is .Some { st.input.folder = .None }
+            return false
+        }
+    }
+    let q = std.text.lower(st.query)
+    let owner = OverrideStore.alias_owner(st.overrides, q)
+    if (owner.len() > 0 && !OverrideStore.is_hidden(st.overrides, owner)) || find_named_row(st.catalog.cat, st.catalog.cmds, st.overrides, q) is .Some || (!part_off(st.overrides.parts, PART_LINKS) && quicklink_find_idx(st.catalog.quicklinks, q) is .Some) { return false }
+    st.live.plugin_root.inline_pending_query = ""
+    st.live.plugin_root.inline_due_ns = 0
+    if !st.overrides.files_in_search || OverrideStore.is_hidden(st.overrides, cmd_slug(.SearchFiles)) {
+        st.input.folder = .None
+        st.rows = []
+    } else if st.demo {
+        st.rows = folder_rows(folder_demo(req), st.query, st.overrides, MAX_RESULTS)
+    } else if !st.is_live() {
+        st.rows = []
+    } else if st.input.folder is .Some(listing) && listing.request == req {
+        st.rows = folder_rows(listing, st.query, st.overrides, MAX_RESULTS)
+    } else {
+        st.input.folder = .None
+        st.rows = [folder_status("Reading folder…", true)]
+    }
+    true
+}
+
+priv fn folder_active(st: LauncherState) -> bool {
+    root_files_on(st.overrides.parts) && st.mode is .Root && st.scope is .Root && st.input.active_arg is .None && st.rows.len() > 0 && st.rows[0].find is .Loading
+}
+
+/// Exactly one scoped read. Keep pumping input, discard stale results and allow
+/// typing a longer leaf to reuse the same in-flight directory snapshot.
+priv fn folder_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    while st.is_live() && st.visible && !st.should_quit && folder_active(st) {
+        let req = folder_request(st.query) ?? return ()
+        let home = st_user_home(st)
+        let win = st.platform.is_windows()
+        let env = st.rt.win_env.clone()
+        let done = std.sync.WaitFlag.new()
+        let outcome = scope {
+            let worker = fork {
+                let listing = provide { std.sys.SystemFs } { folder_read(req, home, win, env) }
+                done.notify_all()
+                listing
+            }
+            join_pumping_reader(move worker, done, host, mut st, mut vs, mut events, mut clip)
+        }
+        std.sync.WaitFlag.close(move done)
+        if !st.visible || st.should_quit || !folder_active(st) { return }
+        match move outcome {
+            .Ok(listing) => if folder_request(st.query) == .Some(listing.request.clone()) {
+                st.input.folder = .Some(move listing)
+                app_refresh_results(mut st, mut vs, host)
+            }
+            .Err => {
+                st.rows = [folder_status("Can’t read folder", false)]
+                st.dirty = true
+                return
+            }
+        }
+    }
+}
+
+/// The folder listing through its reader mailbox: asks once per folder and lands only the answer for the folder the
+/// query still names. Never waits: a folder on a disk that does not answer keeps its "Reading folder…" row, typing
+/// and every other list go on, and a newer folder waits behind it. A list left meanwhile (also hidden) forgets its
+/// read: what was read before shows an older state of the folder, so it is read again.
+priv fn folder_mail_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut reads: ReadMailboxes, now: u64)
+    needs { AppServices, std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    let visit = screen_visit(st)
+    if reads.folder_visit != visit { reads.folder_visit = visit; reads.folder_req = .None }
+    let polled = read_mailbox_poll(mut reads.folder, now)
+    let wanted = reads.folder_req is .Some
+    let landed: Option<FolderListing> = match move polled {
+        .Nothing => .None
+        .Answer(.Folder(listing)) => if wanted { .Some(move listing) } else { .None }
+        .Answer(_) => .None
+        .Lost => {
+            // The read of a list that was left: this one asks anew.
+            if !wanted { return () }
+            reads.folder_req = .None
+            if st.is_live() && st.visible && folder_active(st) {
+                st.rows = [folder_status("Can’t read folder", false)]
+                st.dirty = true
+            }
+            return ()
+        }
+    }
+    if landed is .Some { reads.folder_req = .None }
+    // Hiding the panel forgets its listing: a late answer must not bring it back, the next show reads again.
+    if !st.is_live() || !st.visible || st.should_quit || !folder_active(st) { return () }
+    let req = folder_request(st.query) ?? return ()
+    if landed is .Some(listing) && listing.request == req {
+        st.input.folder = .Some(listing.clone())
+        app_refresh_results(mut st, mut vs, host)
+        return ()
+    }
+    if reads.folder_req == .Some(req.clone()) || !read_start_folder(mut reads.folder) { return () }
+    reads.folder_req = .Some(req.clone())
+    let _ = read_mailbox_ask(mut reads.folder, .Folder { req, home: st_user_home(st), win: st.platform.is_windows(), env: st.rt.win_env.clone() }, now)
+}

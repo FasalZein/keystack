@@ -1,0 +1,208 @@
+/// Find Extensions and Create Extension without a drawing: one session per window that shows them.
+/// The launcher draws its own (view_develop.blood) and gives it keys; the Settings tabs call the
+/// develop_home_ functions. Both take the same steps, so a review, a write or a build exists once.
+namespace switchblade
+
+@derive(Copy, Eq)
+priv enum DevelopHome { Launcher, Settings }
+
+/// Take the session out of its window's slot. Whoever takes it gives it back, or it ends.
+priv fn develop_take(mut st: LauncherState, home: DevelopHome) -> Option<Box<Develop>> {
+    match home {
+        .Launcher => std.mem.replace(mut st.overlay.develop, .None)
+        .Settings => std.mem.replace(mut st.rt.develop_settings, .None)
+    }
+}
+
+priv fn develop_give(mut st: LauncherState, move box: Box<Develop>) {
+    let home = box.view_of()[0].home
+    match home {
+        .Launcher => st.overlay.develop = .Some(move box)
+        .Settings => st.rt.develop_settings = .Some(move box)
+    }
+}
+
+/// Give back a session that changed: the launcher draws again, the Settings window sees a new number.
+priv fn develop_put(mut st: LauncherState, move box: Box<Develop>, move d: Develop) {
+    let home = d.home
+    box.set(move d)
+    develop_give(mut st, move box)
+    develop_changed_in(mut st, home)
+}
+
+priv fn develop_changed_in(mut st: LauncherState, home: DevelopHome) {
+    match home { .Launcher => st.dirty = true, .Settings => st.rt.develop_rev += 1 }
+}
+
+/// Only a window a person can see may write, download or build.
+@budget(max_heap_allocs: 0)
+priv fn develop_shown(st: LauncherState, home: DevelopHome) -> bool {
+    match home { .Launcher => st.visible, .Settings => st.rt.settings_open }
+}
+
+/// The Settings window opened or closed. Closing ends its session, with any work under way.
+priv fn develop_window(mut st: LauncherState, open: bool) {
+    st.rt.settings_open = open
+    if !open { develop_home_close(mut st, .Settings) }
+}
+
+priv fn develop_home_find(mut st: LauncherState, home: DevelopHome) needs { Extensions, Store, std.sys.Fs } {
+    let d = Develop { page: .Tests, home }
+    let _ = develop_step(mut d, .Browse)
+    delivery_rows(mut d, st)
+    develop_give(mut st, Box.new(move d))
+    develop_changed_in(mut st, home)
+}
+
+priv fn develop_home_create(mut st: LauncherState, home: DevelopHome) needs { Extensions, Store, std.sys.Fs } {
+    // A form that waits keeps its text: the tab starts at the outcomes again.
+    if develop_take(mut st, home) is .Some(box) {
+        let old = box.take()
+        if !old.finding && develop_editing(old) { develop_focus(mut old, 0); develop_put(mut st, move box, move old); return () }
+    }
+    let d = develop_fresh(st, .Create, home)
+    develop_give(mut st, Box.new(move d))
+    develop_changed_in(mut st, home)
+}
+
+/// Leave. A worker of this session is told to stop, and what it still brings finds nobody.
+priv fn develop_home_close(mut st: LauncherState, home: DevelopHome) {
+    if develop_take(mut st, home) is .Some { develop_changed_in(mut st, home) }
+}
+
+/// The words to look for, or a folder or github: address to review.
+priv fn develop_home_search(mut st: LauncherState, home: DevelopHome, words: str) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Browse && !d.opened && d.fields[3].value != words {
+        d.fields[3].set(develop_prefix(words, 4096))
+        d.notice = ""
+        develop_refilter(mut d)
+    }
+    develop_put(mut st, move box, move d)
+}
+
+priv fn develop_home_filter(mut st: LauncherState, home: DevelopHome, value: u64) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Browse && !d.opened && value < DELIVERY_SHOW.len() { delivery_choose(mut d, value) }
+    develop_put(mut st, move box, move d)
+}
+
+/// Open the page of a listed package.
+priv fn develop_home_choose(mut st: LauncherState, home: DevelopHome, slug: str) needs { TextMeasure } {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Browse {
+        delivery_select_slug(mut d, slug)
+        if delivery_current_item(d) is .Some(it) && it.slug == slug {
+            if d.opened { delivery_close_page(mut d) }
+            delivery_inspect(mut d, DELIVERY_PAGE)
+        }
+    }
+    develop_put(mut st, move box, move d)
+}
+
+/// Prepare a review of what the package `slug` offers, or with no slug of the folder or release that was typed.
+/// It writes nothing. The package is named by whoever asks, so a list that changed or did not have it never
+/// puts another one under the question.
+priv fn develop_home_act(mut st: LauncherState, home: DevelopHome, action: u64, slug: str) needs { TextMeasure } {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Browse {
+        if !slug.is_empty() { delivery_select_slug(mut d, slug) }
+        let offered = if slug.is_empty() { action == DELIVERY_REVIEW && !d.opened && delivery_typed_source(d) }
+            else if delivery_current_item(d) is .Some(it) && it.slug == slug {
+                match action { DELIVERY_REVIEW => true, DELIVERY_BACK => it.back, DELIVERY_REMOVE | DELIVERY_PURGE => it.installed, _ => false }
+            } else { d.notice = "This extension is no longer in the list. Nothing changed."; false }
+        if offered { delivery_inspect(mut d, action) }
+        if d.phase is .Inspect(_) && !st.is_live() {
+            let _ = develop_step(mut d, .Browse)
+            d.notice = "Preview only. No changes made."
+        }
+    }
+    develop_put(mut st, move box, move d)
+}
+
+priv fn develop_home_exact(mut st: LauncherState, home: DevelopHome) needs { TextMeasure } {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Browse && d.opened { delivery_inspect(mut d, DELIVERY_EXACT) }
+    develop_put(mut st, move box, move d)
+}
+
+/// The one way to a write: the person confirmed the review on screen. The write follows in the next frame.
+priv fn develop_home_confirm(mut st: LauncherState, home: DevelopHome, now: u64) -> bool {
+    if !develop_shown(st, home) { return false }
+    let box = develop_take(mut st, home) ?? return false
+    let d = box.take()
+    let sent = delivery_confirm(mut d, now)
+    develop_put(mut st, move box, move d)
+    sent
+}
+
+/// One step back: review or download, page, list; build or result, form, outcomes. False: nothing is left to go back from.
+priv fn develop_home_decline(mut st: LauncherState, home: DevelopHome) -> bool needs { Extensions, Store, std.sys.Fs, TextMeasure } {
+    let box = develop_take(mut st, home) ?? return false
+    let d = box.take()
+    let went = true
+    if delivery_browsing(d) { went = delivery_back(mut d) }
+    else if d.phase is .Queued(_) | .Running { let _ = develop_step(mut d, .Cancel); d.notice = "Cancelled" }
+    else if d.page != .Create { d = develop_fresh(st, .Create, home) }
+    else if d.focus > 0 { develop_focus(mut d, 0) }
+    else { went = false }
+    develop_put(mut st, move box, move d)
+    went
+}
+
+/// Choose what the new extension does, which opens its form. What was typed stays.
+priv fn develop_home_outcome(mut st: LauncherState, home: DevelopHome, kind: u64) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_editing(d) && kind < DEV_KIND_COUNT {
+        if d.kind != kind { d.error_field = 0; d.notice = "" }
+        d.kind = kind
+        develop_focus(mut d, 1)
+        d.preview = 0
+    }
+    develop_put(mut st, move box, move d)
+}
+
+priv fn develop_editing(d: Develop) -> bool { d.page == .Create && d.phase is .Ready }
+
+/// The whole new text of a field: 0 name, 1 short name, 2 folder, 4 the outcome's one field, 5 site.
+priv fn develop_home_field(mut st: LauncherState, home: DevelopHome, index: u64, text: str) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_editing(d) && index < d.fields.len() && index != 3 && d.fields[index].value != text {
+        d.fields[index].set(develop_prefix(text, 4096))
+        develop_edited(mut d, index)
+    }
+    develop_put(mut st, move box, move d)
+}
+
+/// Rights by the index of DEV_CAP_KINDS.
+priv fn develop_home_right(mut st: LauncherState, home: DevelopHome, index: u64, on: bool) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_editing(d) && index < d.caps.len() && !develop_no_code(d.kind) { d.caps[index].value = if on { 1 } else { 0 } }
+    develop_put(mut st, move box, move d)
+}
+
+priv fn develop_home_file(mut st: LauncherState, home: DevelopHome, shown: bool) {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_editing(d) && d.file != shown { develop_toggle_file(mut d) }
+    develop_put(mut st, move box, move d)
+}
+
+/// Create and build from the form, or build and test again from the result. A missing field is named instead.
+priv fn develop_home_build(mut st: LauncherState, home: DevelopHome) {
+    let user = st_user_home(st)
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if d.phase is .Ready && !d.finding && !develop_choosing(d) {
+        if st.is_live() { develop_queue(mut d, user) } else { d.notice = "Builds are disabled in preview." }
+    }
+    develop_put(mut st, move box, move d)
+}

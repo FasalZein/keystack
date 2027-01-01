@@ -1,0 +1,66 @@
+/// Both the initial and the post-decision pass reconstruct a plan from the
+/// app's own home, policy and inventory. Nothing on the wire is a path.
+namespace switchblade
+
+priv enum CleanReply { Ready(CleanReview), Message(str) }
+
+priv fn clean_check(ask: CleanAsk, approved: bool, store: str, home: str) -> CleanReply needs { CleanDisk, std.sys.Fs } {
+    let refused = CleanReply.Message("Storage changed or access was denied. List the files again.")
+    if home.len() < 2 || store.len() == 0 || !clean_permission(store, ask.client) { return refused }
+    let raw = CleanDisk.run(home, "review") ?? return refused
+    let .Ok(source) = settings_read(store) else { return refused }
+    let .Ok(keep) = clean_keep_list(source ?? "") else { return refused }
+    let rows = clean_rows(home, raw, keep, "scan")
+    let review = clean_selected(rows, ask.ids, .Trash) ?? return refused
+    if !approved { return .Ready(review) }
+    let plan = review.confirm("trash") ?? return refused
+    if !clean_permission(store, ask.client) { return refused }
+    let failed = CleanReply.Message("Some files may not have moved. Check Storage history.")
+    let result = CleanDisk.run(home, "panel:$plan") ?? return failed
+    let .Some(std.json.Value.List { items }) = json_parse(result) else { return failed }
+    if items.len() != ask.ids.len() { return failed }
+    for i: u64 in 0..items.len() {
+        if json_str(items[i], "status") != "trashed" { return failed }
+    }
+    .Message("Moved the reviewed files to Trash.")
+}
+
+priv fn clean_frame(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { CleanIo, AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let (ask, approved) = match st.clean_panel {
+        .Checking(a) => (a.clone(), false)
+        .Approved(a) => (a.clone(), true)
+        _ => return ()
+    }
+    if !st.is_live() || !st.platform.is_macos() || screen_off(st.overrides.parts, .Storage) {
+        st.clean_panel = .Idle
+        return
+    }
+    let home = st_user_home(st)
+    let store = st.home.clone()
+    let request = ask.clone()
+    let done = std.sync.WaitFlag.new()
+    let result = scope {
+        let job = fork {
+            let reply = provide { std.sys.SystemFs, CleanIo, CleanDiskWorker } { clean_check(request, approved, store, home) }
+            done.notify_all()
+            reply
+        }
+        join_pumping(move job, done, host, mut st, mut vs, mut events, mut clip)
+    }
+    std.sync.WaitFlag.close(move done)
+    st.clean_panel = .Idle
+    if st.should_quit || !st.is_live() { return }
+    let now = std.sys.Clock.now()
+    // Never summoned over other work: a hidden question waits for the next open.
+    match result {
+        .Ok(.Ready(review)) => {
+            if clean_question(ask, review) is .Some(q) { st.clean_panel = .Question(q) }
+            else { app_set_toast(mut st, "The full list does not fit. Choose fewer or shorter paths.", now) }
+        }
+        .Ok(.Message(message)) => app_set_toast(mut st, message, now)
+        .Err(_) => app_set_toast(mut st, "Storage check failed. Check history.", now)
+    }
+    st.dirty = true
+    app_present(host, mut st, mut vs, now)
+}

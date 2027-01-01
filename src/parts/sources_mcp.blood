@@ -1,0 +1,46 @@
+/// Tools of extensions offered to a named MCP client.
+namespace switchblade
+
+/// One named MCP client, selected by the launcher command line (not by JSON).
+/// No offline calls, no bearer approval in the protocol, no agent reply verb.
+priv fn source_access(level: McpAccess) -> bool { level is .Act | .Manage }
+
+priv fn source_send(sock: str, client: str, fields: str) -> Option<std.json.Value> needs { ControlSocket } {
+    let request = "{\"op\":\"mcp.extension\",\"client\":${jstr(client)},$fields}"
+    let reply = ControlSocket.call(sock, request) ?? return .None
+    if !ctl_response_is_ok(reply) { return .None }
+    json_get(json_parse(reply) ?? return .None, "data")
+}
+
+priv fn source_catalog(home: str, sock: str, level: McpAccess, client: str) -> str needs { AppServices, std.sys.Env } {
+    let base = mcp_catalog(level)
+    if !source_access(level) || client.is_empty() { return base }
+    let path = if sock.is_empty() { ctl_socket_path(home) } else { sock.clone() }
+    let .Some(.List { items }) = source_send(path, client, "\"method\":\"list\"") else { return base }
+    if items.len() == 0 { return base }
+    let parts: Vec<str> = []
+    for i in 0..items.len() { parts.push(std.json.encode<std.json.Value>(items[i])) }
+    let prefix = base[0..base.len() - 2]
+    "$prefix,${std.text.join(parts, ",")}]}"
+}
+
+priv fn source_call(home: str, sock: str, level: McpAccess, client: str, name: str, args: std.json.Value) -> Result<str, str>
+    needs { AppServices, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if client.is_empty() || !source_access(level) || !source_named(name) { return .Err("Unknown tool") }
+    let input = source_input(args) ?? return .Err("Expected one short text argument")
+    let path = if sock.is_empty() { ctl_socket_path(home) } else { sock.clone() }
+    let ask = "\"method\":\"ask\",\"name\":${jstr(name)},\"arguments\":$input"
+    let queued = source_send(path, client, ask) ?? return .Err("Open an idle Ask AI panel and check extension approval")
+    let ticket = json_str(queued, "ticket")
+    if ticket.is_empty() { return .Err("Tool unavailable") }
+    let poll = "\"method\":\"result\",\"ticket\":${jstr(ticket)}"
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < SOURCE_TIMEOUT_NS {
+        std.sys.Clock.sleep(std.time.millis(200))
+        let data = source_send(path, client, poll) ?? return .Err("Tool denied or unavailable")
+        if json_bool(data, "waiting", false) { continue }
+        if !source_access(agent_access(home, client)) { return .Err("Permission denied") }
+        return .Ok(ctl_ok_json(std.json.encode<std.json.Value>(data)))
+    }
+    .Err("Permission request expired")
+}

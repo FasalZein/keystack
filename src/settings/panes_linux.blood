@@ -1,0 +1,229 @@
+/// Linux settings pages read from the installed desktop files of GNOME Settings panels, KDE System Settings
+/// modules, XFCE settings dialogs and Cinnamon Settings modules. Files are only read here; a page opens through
+/// the desktop-file launcher (`Apps.open_url` with the file path), which splits `Exec` into argv and never runs a shell.
+namespace switchblade
+
+/// The fields of one `[Desktop Entry]` group that decide whether it is a settings page.
+priv struct LinuxDesktopEntry {
+    name: str = ""
+    keywords: str = ""
+    exec: str = ""
+    categories: str = ""
+    only_show_in: str = ""
+    not_show_in: str = ""
+    hidden: bool = false
+    is_app: bool = false
+}
+
+/// Programs whose argument names one page of the desktop's settings.
+priv const LINUX_SETTINGS_PROGRAMS: [str; 6] = ["gnome-control-center", "systemsettings", "systemsettings5", "kcmshell5", "kcmshell6", "cinnamon-settings"]
+
+/// Largest desktop file read; real ones are a few kilobytes.
+priv const LINUX_DESKTOP_FILE_MAX: u64 = 262_144
+
+/// Parse the unlocalized keys of the `[Desktop Entry]` group; other groups (actions) are skipped.
+priv fn linux_desktop_entry_parse(text: str) -> LinuxDesktopEntry {
+    let e = LinuxDesktopEntry {}
+    let in_entry = false
+    for raw in text.split("\n") {
+        let line = std.text.trim(raw)
+        if line.len() == 0 || line.byte(0) == '#' { continue }
+        if line.byte(0) == '[' {
+            in_entry = line == "[Desktop Entry]"
+            continue
+        }
+        if !in_entry { continue }
+        let eq = for i: u64 in 0..line.len() { if line.byte(i) == '=' { break i } } else { line.len() }
+        if eq == line.len() { continue }
+        let key = std.text.trim(line[0..eq])
+        let value = std.text.trim(line[eq + 1..line.len()]).clone()
+        if key == "Name" { e.name = value } else if key == "Keywords" { e.keywords = value } else if key == "Exec" { if e.exec.len() == 0 { e.exec = value } } else if key == "Categories" { e.categories = value } else if key == "OnlyShowIn" { e.only_show_in = value } else if key == "NotShowIn" { e.not_show_in = value } else if key == "Hidden" { e.hidden = value == "true" } else if key == "Type" { e.is_app = value == "Application" }
+    }
+    e
+}
+
+/// `Exec` split into argv as the Desktop Entry spec says: double quotes group, a backslash escapes in quotes,
+/// field codes (`%f`, `%U`, ...) drop out and `%%` stays one `%`. No shell ever sees the line.
+priv fn linux_exec_argv(raw: str) -> Vec<str> {
+    let exec = linux_desktop_string(raw)
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    let quoted = false
+    let have = false
+    let i: u64 = 0
+    while i < exec.len() {
+        let c = exec.byte(i)
+        if quoted && c == '\\' && i + 1 < exec.len() {
+            cur.push(exec.byte(i + 1))
+            i = i + 2
+            continue
+        }
+        if c == '"' {
+            quoted = !quoted
+            have = true
+        } else if !quoted && (c == ' ' || c == '\t') {
+            if have { out.push(std.text.from_utf8_lossy(cur)) }
+            cur = []
+            have = false
+        } else if c == '%' && i + 1 < exec.len() {
+            let n = exec.byte(i + 1)
+            if n == '%' { cur.push('%'); have = true }
+            i = i + 2
+            continue
+        } else {
+            cur.push(c)
+            have = true
+        }
+        i = i + 1
+    }
+    if have { out.push(std.text.from_utf8_lossy(cur)) }
+    out
+}
+
+/// The value of a Desktop Entry string key: \s, \n, \t, \r and \\ unescaped, before Exec quoting is read.
+priv fn linux_desktop_string(v: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < v.len() {
+        let c = v.byte(i)
+        if c == '\\' && i + 1 < v.len() {
+            let n = v.byte(i + 1)
+            // Any other pair stays for the Exec quoting below (lenient with \" written once).
+            if n == 's' { out.push(' ') } else if n == 'n' { out.push('\n') } else if n == 't' { out.push('\t') } else if n == 'r' { out.push('\r') } else if n == '\\' { out.push('\\') } else { out.push(c); out.push(n) }
+            i = i + 2
+            continue
+        }
+        out.push(c)
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// True for a program in a system bin folder, where only the system installs.
+priv fn linux_in_system_bin(path: str) -> bool {
+    for dir in ["/usr/bin/", "/bin/", "/usr/local/bin/", "/run/current-system/sw/bin/"] {
+        if path.starts_with(dir) && !path[dir.len()..path.len()].contains("/") { return true }
+    }
+    false
+}
+
+/// The last path part of `path`.
+priv fn linux_base_name(path: str) -> str {
+    let cut = for i: u64 in 0..path.len() { let j = path.len() - 1 - i; if path.byte(j) == '/' { break j + 1 } } else { 0 }
+    path[cut..path.len()].clone()
+}
+
+/// True when one `;`-separated name of `list` is one of `desktops` (compared without case).
+priv fn linux_desktop_list_has(list: str, desktops: Vec<str>) -> bool {
+    for name in list.split(";") {
+        let low = std.text.lower(std.text.trim(name))
+        if low.len() == 0 { continue }
+        for d in desktops { if std.text.lower(d) == low { return true } }
+    }
+    false
+}
+
+/// `$XDG_CURRENT_DESKTOP` as its names, such as `["ubuntu", "gnome"]`.
+priv fn linux_desktops_from(xdg_current_desktop: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in xdg_current_desktop.split(":") {
+        let t = std.text.trim(n)
+        if t.len() > 0 { out.push(std.text.lower(t)) }
+    }
+    out
+}
+
+/// True when `e` opens one page of the settings of a desktop in `desktops`. The bare settings app (no page) is
+/// left to the app catalog.
+priv fn linux_entry_is_page(e: LinuxDesktopEntry, desktops: Vec<str>) -> bool {
+    if !e.is_app || e.hidden || e.name.len() == 0 || e.exec.len() == 0 { return false }
+    if e.only_show_in.len() > 0 && !linux_desktop_list_has(e.only_show_in, desktops) { return false }
+    if linux_desktop_list_has(e.not_show_in, desktops) { return false }
+    let argv = linux_exec_argv(e.exec)
+    if argv.len() == 0 { return false }
+    // The program the launcher runs: the first Exec, by name on PATH or from a system bin folder.
+    let prog = linux_base_name(argv[0])
+    if prog != argv[0] && !linux_in_system_bin(argv[0]) { return false }
+    for p in LINUX_SETTINGS_PROGRAMS { if prog == p { return argv.len() >= 2 } }
+    // XFCE ships one program per dialog and marks it in its categories.
+    linux_desktop_list_has(e.categories, ["x-xfce-settingsdialog"]) || (prog.starts_with("xfce4-") && prog.ends_with("-settings"))
+}
+
+/// A settings page for the desktop file at `path`; `.None` when it is not one for `desktops`.
+priv fn linux_settings_pane_from(path: str, text: str, desktops: Vec<str>) -> Option<SettingsPane> {
+    let e = linux_desktop_entry_parse(text)
+    if !linux_entry_is_page(e, desktops) { return .None }
+    let file = linux_base_name(path)
+    let stem = if file.ends_with(".desktop") { file[0..file.len() - 8].clone() } else { file }
+    let words = std.text.join(e.keywords.split(";"), " ")
+    let low = std.text.lower("${e.name} ${words}")
+    .Some(pane_make(PaneSpec { slug: "linux-${stem}", title: e.name.clone(), keywords: "${words} settings", symbol: linux_pane_symbol(low), url: path.clone() }))
+}
+
+/// A symbol for a page from words in its name and keywords; a gear when none fits.
+priv fn linux_pane_symbol(low: str) -> str {
+    let table: [(str, str)] = [
+        ("wi-fi", "wifi"), ("wifi", "wifi"), ("wireless", "wifi"), ("bluetooth", "dot.radiowaves.left.and.right"),
+        ("network", "network"), ("sound", "speaker.wave.2.fill"), ("audio", "speaker.wave.2.fill"),
+        ("display", "display"), ("monitor", "display"), ("power", "battery.100"), ("battery", "battery.100"),
+        ("keyboard", "keyboard"), ("mouse", "computermouse.fill"), ("touchpad", "hand.point.up.left.fill"),
+        ("printer", "printer.fill"), ("notification", "bell.badge.fill"), ("privacy", "hand.raised.fill"),
+        ("user", "person.2.fill"), ("date", "clock.fill"), ("time", "clock.fill"), ("background", "photo.fill"),
+        ("wallpaper", "photo.fill"), ("appearance", "paintbrush.fill"), ("theme", "paintbrush.fill"),
+        ("region", "globe"), ("language", "globe"), ("accessibility", "accessibility"), ("sharing", "person.2.fill"),
+    ]
+    for t in table { if low.contains(t.0) { return t.1.clone() } }
+    "gearshape"
+}
+
+/// The `applications` folders in XDG order: the user's data home first, then `$XDG_DATA_DIRS`.
+priv fn linux_application_dirs(home: str, data_home: str, data_dirs: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(if data_home.len() > 0 { "${data_home}/applications" } else { "${home}/.local/share/applications" })
+    let dirs = if data_dirs.len() > 0 { data_dirs.clone() } else { "/usr/local/share:/usr/share" }
+    for d in dirs.split(":") {
+        if d.starts_with("/") { out.push("${d}/applications") }
+    }
+    out
+}
+
+/// The settings pages of the running desktop, read once from the installed desktop files. A file id seen in an
+/// earlier folder hides later ones, as the XDG spec says. Sorted by title.
+priv fn linux_settings_panes_live() -> Vec<SettingsPane> needs { std.sys.Fs, std.sys.Env } {
+    let desktops = linux_desktops_from(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
+    let dirs = linux_application_dirs(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("XDG_DATA_HOME") ?? "", std.sys.Env.var("XDG_DATA_DIRS") ?? "")
+    linux_settings_panes_in(dirs, desktops)
+}
+
+/// The settings pages for `desktops` in the desktop files of `dirs`, earlier folders first.
+priv fn linux_settings_panes_in(dirs: Vec<str>, desktops: Vec<str>) -> Vec<SettingsPane> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<SettingsPane> = []
+    for dir in dirs {
+        for ent in (std.sys.Fs.list(dir) ?? []) {
+            if !ent.name.ends_with(".desktop") || seen.contains(ent.name) { continue }
+            seen.insert(ent.name.clone())
+            let path = "${dir}/${ent.name}"
+            let meta = std.sys.Fs.stat(path) ?? continue
+            if !(meta.kind is std.sys.FileKind.File) || meta.len > LINUX_DESKTOP_FILE_MAX { continue }
+            let text = std.sys.Fs.read_text(path) ?? continue
+            if linux_settings_pane_from(path, text, desktops) is .Some(p) { out.push(p) }
+        }
+    }
+    out.sort_by(|a: SettingsPane, b: SettingsPane| -> std.Ordering { std.Ord.cmp(a.title_lower, b.title_lower) })
+    out
+}
+
+/// Open an OS settings page row. On Linux only a desktop file found at start opens, through the desktop-file
+/// launcher; elsewhere the URL goes through the scheme allowlist of `open_url`.
+priv fn open_settings_pane(panes: Vec<SettingsPane>, url: str) -> bool needs { Apps, Shell, std.sys.Fs } {
+    if std.os.linux() { return linux_settings_url_allowed(url, panes) && host_open_app_url_ok(url) }
+    open_url_opened(url)
+}
+
+/// True when `url` is the desktop file of one of `panes`: only pages found at start may open.
+priv fn linux_settings_url_allowed(url: str, panes: Vec<SettingsPane>) -> bool {
+    if !url.starts_with("/") || !url.ends_with(".desktop") { return false }
+    for p in panes { if p.url == url { return true } }
+    false
+}

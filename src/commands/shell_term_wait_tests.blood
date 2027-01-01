@@ -1,0 +1,86 @@
+/// Run in Terminal never blocks the loop: the turn that starts the terminal returns with the file
+/// pending, and the frames look (at most every 100 ms) whether the script removed itself.
+namespace switchblade
+
+/// The terminal opens (`open`, `chmod`), every other program fails: a process wait would fail.
+priv layer Shell.TermOpensOnly: Shell {
+    fn open_url(url: str) -> bool { let _ = url; false }
+    fn open_path(path: str, reveal: bool) -> bool { let _ = path; let _ = reveal; false }
+    fn open_in_editor(path: str) { let _ = path }
+    fn open_in_terminal(path: str) -> bool { let _ = path; false }
+    fn run_process(prog: str, proc_args: Vec<str>) -> bool { let _ = proc_args.len(); prog == "/usr/bin/open" || prog == "/bin/chmod" }
+    fn run_process_timeout(program: str, arguments: Vec<str>, timeout_ms: u64) -> bool { let _ = program; let _ = arguments.len(); let _ = timeout_ms; false }
+    fn quicklook(host: HostHandle, path: str) -> bool { let _ = host; let _ = path; false }
+    fn pick_color(host: HostHandle) -> bool { let _ = host; false }
+    fn pick_import(host: HostHandle) -> str { let _ = host; "" }
+    fn review_import(host: HostHandle, plan: ImportPlan, expanding: bool) -> bool { let _ = host; let _ = plan; let _ = expanding; false }
+    fn open_dialog_target(host: HostHandle) -> OpenDialogTarget { let _ = host; OpenDialogTarget {} }
+    fn open_dialog_use(host: HostHandle, expected_seq: u64, path: str) -> bool { let _ = host; let _ = expected_seq; let _ = path; false }
+    fn image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool { let _ = host; let _ = req_id; let _ = data.len(); let _ = max_w; let _ = max_h; let _ = dest_path; false }
+}
+
+test "the turn that starts Run in Terminal waits for no process and returns with the file pending" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-shell-tw")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, Shell.TermOpensOnly } {
+            let st = test_launcher(.Root, false)
+            st.home = home.clone()
+            st.platform = .MacOS
+            st.overrides.shell_on = true
+            app_shell_terminal(mut st, true, HostHandle { raw: 0 }, "echo hi", 1_000)
+            assert st.overlay.toast == "Opening in the terminal…"
+            assert st.shell.term_waits.len() == 1 && (std.sys.Fs.exists(st.shell.term_waits[0].path) ?? false)
+            // A second Run in Terminal while the first waits: both wait.
+            app_shell_terminal(mut st, true, HostHandle { raw: 0 }, "echo two", 2_000)
+            assert st.shell.term_waits.len() == 2 && st.shell.term_waits[0].path != st.shell.term_waits[1].path
+            assert st.shell.term_check_ns == 1_000 + SHELL_TERM_POLL_NS
+        }
+    }
+}
+
+test "the frames look at most every 100 ms: a removed file is started, one still there at its deadline is removed" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-shell-tw2")?
+        let dir = td.path().clone()
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        let a = "${dir}/run-1.command"
+        let b = "${dir}/run-2.command"
+        for p in [a.clone(), b.clone()] { let _ = (try std.sys.Fs.write(p, std.bytes.of_str("x"))).ok() }
+        let st = test_launcher(.Root, true)
+        st.shell.term_waits = [ShellTermWait { path: a.clone(), until_ns: 5_000 + SHELL_TERM_START_NS }, ShellTermWait { path: b.clone(), until_ns: 9_000 + SHELL_TERM_START_NS }]
+        st.shell.term_check_ns = 1_000 + SHELL_TERM_POLL_NS
+        // Before the next look nothing is checked, but the loop is told to wake for it.
+        let _ = (try std.sys.Fs.remove(a)).ok()
+        let early = shell_term_look(mut st, 1_000)
+        assert early.started == 0 && st.shell.term_waits.len() == 2
+        assert shell_term_wait_ms(st, 60_000, 1_000) == 100 && shell_term_wait_ms(st, 60_000, 1_000 + SHELL_TERM_POLL_NS) == 1
+        // The removed one is started; the other keeps waiting.
+        let t1 = 1_000 + SHELL_TERM_POLL_NS
+        let one = shell_term_look(mut st, t1)
+        assert one.started == 1 && one.failed == 0 && st.shell.term_waits.len() == 1 && st.shell.term_waits[0].path == b
+        assert st.shell.term_check_ns == t1 + SHELL_TERM_POLL_NS
+        // At its deadline the other is removed and said as a failure.
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            shell_term_frame(HostHandle { raw: 0 }, mut st, 9_000 + SHELL_TERM_START_NS)
+        }
+        assert st.shell.term_waits.len() == 0 && !(std.sys.Fs.exists(b) ?? true)
+        assert st.overlay.toast == "The terminal didn't start the command"
+    }
+}
+
+test "with nothing waiting the frames do no terminal work and the loop sleeps as before, hidden or not" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.shell.term_check_ns = 7
+        let look = shell_term_look(mut st, 1_000_000_000)
+        assert look.started == 0 && look.failed == 0 && st.shell.term_check_ns == 7
+        assert shell_term_wait_ms(st, 60_000, 1_000_000_000) == 60_000
+        st.visible = false
+        let idle = app_wait_ms_for(st, WaitActivity {}, 1000, 1_000_000)
+        st.shell.term_waits = [ShellTermWait { path: "/nonexistent/run-1.command", until_ns: 9 }]
+        st.shell.term_check_ns = 1_000_000 + SHELL_TERM_POLL_NS
+        assert idle > 100 && app_wait_ms_for(st, WaitActivity {}, 1000, 1_000_000) == 100
+    }
+}

@@ -1,0 +1,214 @@
+namespace switchblade
+
+test "script turn supersession drops late HTTP and close never reopens a guest" {
+    let ps = PluginState {}
+    let late = plugin.Event.HttpDone { id: plugin.ReqId { raw: 1 }, result: .Ok(plugin.HttpResponse { status: 200 }) }
+    for i in 0..32 {
+        script_step(mut ps, .Open)
+        script_step(mut ps, .Begin)
+        script_step(mut ps, .Event(late.clone()))
+        assert ps.script is .Reply(_)
+        script_step(mut ps, .Event(.Query { text: "$i", composing: false }))
+        script_step(mut ps, .Event(late.clone()))
+        script_step(mut ps, .Finish)
+        assert ps.script is .Queued(.Query { text, .. }) && text == "$i"
+        script_step(mut ps, .Close)
+        script_step(mut ps, .Event(late.clone()))
+        script_step(mut ps, .Resume)
+        assert !script_active(ps)
+    }
+}
+
+test "registry launch needs exact approved script bytes and rechecks before spawning" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-script-test")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/Users/demo", tmp)
+            let st = test_launcher(.Root, false)
+            st.home = home.clone()
+            st.visible = true
+            st.rt.synthetic_catalog = true
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let raw = std.text.replace(ext_script_manifest("demo"), "[[commands]]", "[capabilities]\nstore=true\nsnippets_read=true\n[[commands]]")
+            let code = "$tmp/main.ts"
+            let manifest = "$tmp/switchblade.toml"
+            let source = "function main(): View { host(90,{kind:'snippetRead',keyword:'demo-missing'}); host('set','last',query); return {kind:'list',items:[{id:'demo',title:'Result '+query}]}; }"
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            std.sys.Fs.write(code, std.bytes.of_str(source))?
+            let parsed = parse_ext_manifest(raw, true)
+            assert parsed.ok
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, manifest, "", "")
+            let cmd = st.catalog.exts.items[0].clone()
+            let pack = st.catalog.exts.packs[0].clone()
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 1)
+            // Since 5bd0e76a the one start gate refuses first and says where to review.
+            assert st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL && !script_active(st.live.plugin)
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 2)
+            assert st.live.plugin.script is .Queued(_)
+            std.sys.Fs.write(code, std.bytes.of_str("function main() { return 'changed' }"))?
+            let dir = std.os.env("KS_WORKER_TEST_DIR") ?? ""
+            script_run_at(host, mut st, mut vs, mut events, mut clip, if dir.is_empty() { "" } else { "$dir/worker" })
+            assert st.live.plugin.last_trap.is_some() && !script_active(st.live.plugin)
+            app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 3)
+            assert !script_active(st.live.plugin) && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+            std.sys.Fs.write(code, std.bytes.of_str(source))?
+            assert app_extension_reload(mut st, host, "demo") is .Ok
+            assert st.live.plugin.script is .Queued(_)
+            assert !Extensions.script_worker_path().is_empty()
+            // The native test script supplies a built worker and disposable process fault fixtures.
+            if dir.is_empty() { test_left_out("scripts in a real worker: run src/exthost/launcher.sh") } else {
+                for binary in ["crash", "hang", "worker"] {
+                    app_launch_ext_cmd(mut st, mut vs, host, cmd, "demo", 4)
+                    let started = std.sys.Clock.now()
+                    script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/$binary")
+                    if binary == "hang" { assert std.sys.Clock.now() - started >= 8_000_000_000 }
+                    if binary != "worker" {
+                        assert st.live.plugin.last_trap.is_some() && !st.should_quit
+                    } else {
+                        assert st.live.plugin.last_trap is .None && st.live.plugin.flat_items.len() == 1
+                        assert st.live.plugin.flat_items[0].title == "Result demo"
+                        assert plugin_load_kv(plugin_kv_path(home, "demo")).get("last") == .Some(std.bytes.of_str("demo"))
+                        st.query = "next"
+                        app_plugin_on_query(mut st, host, 5)
+                        script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/$binary")
+                        assert st.live.plugin.flat_items[0].title == "Result next"
+                    }
+                    st.demo = true
+                    st.headless = true
+                    provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "script-$binary") }
+                    st.demo = false
+                    st.headless = false
+                }
+                // Reload moves from the TypeScript starter to a JS action in the same registry slot.
+                for js in [false, true] {
+                    let next = if js { std.text.replace(ext_script_manifest("demo"), "main.ts", "main.js") } else { ext_script_manifest("demo") }
+                    let body = if js { "function main() { if (action) return 'Confirmed'; return {kind:'detail',markdown:'Demo',actions:[{id:'confirm',title:'Confirm demo',destructive:true}]}; }" }
+                        else { ext_typescript_starter("demo") }
+                    std.sys.Fs.write(manifest, std.bytes.of_str(next))?
+                    std.sys.Fs.write(if js { "$tmp/main.js" } else { code }, std.bytes.of_str(body))?
+                    assert app_extension_reload(mut st, host, "demo") is .Ok
+                    assert !script_active(st.live.plugin) && st.live.plugin.error_msg.contains("approve")
+                    let fresh = st.catalog.exts.packs[0].clone()
+                    let .Some(review) = ext_approval_review(home, fresh) else { assert false; return }
+                    assert ext_approval_approve(home, fresh, review)
+                    assert app_extension_reload(mut st, host, "demo") is .Ok
+                    script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/worker")
+                    if js {
+                        assert st.live.plugin.view is .Detail(detail) && detail.markdown == "Demo"
+                        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6)
+                        assert st.live.plugin.pending_confirm is .None && st.live.plugin.script is .Idle
+                        app_handle_key(mut st, mut vs, host, 'k', MOD_CMD, 6)
+                        assert st.overlay.actions.open
+                        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 6)
+                        assert st.live.plugin.pending_confirm.is_some()
+                        app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 7)
+                        assert st.live.plugin.pending_confirm.is_some() && st.live.plugin.script is .Idle
+                        st.demo = true
+                        st.headless = true
+                        provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, "script-confirm") }
+                        st.demo = false
+                        st.headless = false
+                        app_handle_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, 8)
+                        assert st.live.plugin.script is .Queued(.Action { .. })
+                        script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/worker")
+                        assert st.live.plugin.view is .Detail(result) && result.markdown == "Confirmed"
+                    } else {
+                        assert st.live.plugin.view is .Detail(detail) && detail.markdown.starts_with("Hello, ")
+                    }
+                    st.demo = true
+                    st.headless = true
+                    let proof = if js { "script-js" } else { "script-starter" }
+                    provide { ui.WindowHost, Panel.Live } { plugin_demo_proof(st, proof) }
+                    st.demo = false
+                    st.headless = false
+                }
+                // Http.None refuses the send. The synchronous error must resume the VM, not wait for the watchdog.
+                let denied = std.text.replace(ext_script_manifest("demo"), "[[commands]]", "[capabilities]\nhttp=['example.invalid']\n[[commands]]")
+                std.sys.Fs.write(manifest, std.bytes.of_str(denied))?
+                std.sys.Fs.write(code, std.bytes.of_str("function main() { return host('http', 'https://example.invalid/'); }"))?
+                assert app_extension_reload(mut st, host, "demo") is .Ok
+                let http_pack = st.catalog.exts.packs[0].clone()
+                let .Some(http_review) = ext_approval_review(home, http_pack) else { assert false; return }
+                assert ext_approval_approve(home, http_pack, http_review)
+                assert app_extension_reload(mut st, host, "demo") is .Ok
+                let previous = st.live.http.next_id
+                script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/worker")
+                assert st.live.http.next_id > previous && st.live.plugin.req_map.is_empty()
+                assert st.live.plugin.last_trap is .Some(trap) && trap.reason.contains("HostError")
+            }
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "a real script waits for a taken lock before it shows its screen, and past the limit its change is still saved" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        // src/exthost/launcher.sh supplies the built worker.
+        let dir = std.os.env("KS_WORKER_TEST_DIR") ?? ""
+        if dir.is_empty() { test_left_out("a real script and a taken lock: run src/exthost/launcher.sh"); return }
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for late in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-script-wait")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let home = resolve_store_home("/Users/demo", tmp)
+                std.sys.Fs.make_dir_all(host_data_dir(home))?
+                let st = test_launcher(.Root, false)
+                st.home = home.clone()
+                st.visible = true
+                st.rt.synthetic_catalog = true
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                let raw = std.text.replace(ext_script_manifest("demo"), "[[commands]]", "[capabilities]\nstore=true\n[[commands]]")
+                let manifest = "$tmp/switchblade.toml"
+                std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+                std.sys.Fs.write("$tmp/main.ts", std.bytes.of_str("function main(): View { host('set','last',query); return {kind:'list',items:[{id:'demo',title:'Saved '+query}]}; }"))?
+                let parsed = parse_ext_manifest(raw, true)
+                let seen: Map<str, bool> = Map.new()
+                assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, manifest, "", "")
+                let pack = st.catalog.exts.packs[0].clone()
+                let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+                assert ext_approval_approve(home, pack, shown)
+                app_launch_ext_cmd(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "demo", 1)
+                let path = plugin_kv_path(home, "demo")
+                let .Some(fd) = host_try_commit_lock(home, plugin_kind_file("demo", .Values)) else { assert false; return }
+                let held = rlt_channel(move fd)
+                let ended = std.sync.WaitFlag.new()
+                let started = std.sys.Clock.now()
+                scope {
+                    let free = fork {
+                        // Late: held until the script has ended.
+                        let _ = ended.wait_timeout(if late { 5_000_000_000 } else { 120_000_000 })
+                        match held.try_recv() { .Ok(own) => std.sys.Fs.close_quiet(move own), .Err(_) => () }
+                    }
+                    script_run_at(host, mut st, mut vs, mut events, mut clip, "$dir/worker")
+                    let took = std.sys.Clock.now() - started
+                    if late {
+                        assert took >= PLUGIN_LOCK_WAIT_NS && took < 4_000_000_000
+                        assert st.live.plugin.last_trap is .Some(trap) && trap.reason == PLUGIN_NOT_YET_SAVED
+                        assert Store.read_private_checked(path) is .Missing && st.live.plugin_root.pending_saves.len() == 1
+                    } else {
+                        assert took >= 100_000_000 && st.live.plugin.last_trap is .None
+                        assert st.live.plugin.flat_items.len() == 1 && st.live.plugin.flat_items[0].title == "Saved demo"
+                    }
+                    ended.notify_all()
+                    let _ = std.tasks.Task.join(move free)
+                }
+                std.sync.WaitFlag.close(move ended)
+                std.sync.Channel.close_drain(move held) { move own => std.sys.Fs.close_quiet(move own) }
+                plugin_saves_step(mut st, host, std.sys.Clock.now() + PLUGIN_SAVES_STEP_NS)
+                assert plugin_load_kv(path).get("last") == .Some(std.bytes.of_str("demo")) && st.live.plugin_root.pending_saves.is_empty()
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}

@@ -1,0 +1,229 @@
+/// The full window driven by key events alone, over the demo launcher.
+namespace switchblade
+
+priv fn kt_step(mut k: KsWindow) {
+    let sh = ui.slab.FakeShell {}
+    for _ in 0..12u64 {
+        let _ = k.win.step(k.app, mut sh, ui.slab.OutlineText {})
+        if !k.after_step() { break }
+    }
+}
+
+priv fn kt_key(mut k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods) {
+    k.input(.Key { key, mods })
+    kt_step(mut k)
+}
+
+/// Tests that exercise the selected row start with the same reveal as a keyboard user.
+priv fn kt_reveal(mut k: KsWindow) {
+    let id = k.win.eph.focus
+    assert ks_quiet(k.app)
+    kt_key(mut k, .Down, ui.slab.Mods {})
+    assert k.win.eph.focus == id && k.app.ringed(id)
+}
+
+priv fn kt_cmd(mut k: KsWindow, c: KsCmd) { kt_key(mut k, c.chord().key, c.chord().mods) }
+
+priv fn kt_type(mut k: KsWindow, s: str) {
+    for ch: u32 in s.chars() { k.input(.Commit { text: std.text.from_scalar(ch) }); kt_step(mut k) }
+}
+
+priv fn kt_open(st: LauncherState) -> KsWindow {
+    let m = KsModel {}
+    ks_sync(mut m, st)
+    let _ = ks_go(mut m, KsRoute { page: "settings" })
+    let k = KsWindow.new(move m)
+    kt_step(mut k)
+    k
+}
+
+test "the shortcut table has no duplicate chord and prints each system's caps" {
+    for i: u64 in 0..KS_CMDS.len {
+        for j: u64 in 0..i { assert KS_CMDS[i].chord() != KS_CMDS[j].chord() }
+    }
+    assert KsCmd.Filter.chord().text(Platform.MacOS) == "⌘⇧F"
+    assert KsCmd.Filter.chord().text(Platform.Windows) == "Ctrl+Shift+F"
+    assert KsCmd.Actions.chord().text(Platform.Linux) == "Ctrl+K"
+}
+
+test "routes keep history, refuse what the system lacks, and ask before losing changes" {
+    let legacy = KsModel { platform: Platform.MacOS }
+    assert ks_go(mut legacy, KsRoute { page: "settings", sub: "updates" }) && legacy.route.sub == "general"
+    assert ks_go(mut legacy, KsRoute { page: "settings", sub: "permissions" }) && legacy.route.sub == "labs"
+    let m = KsModel { platform: Platform.Linux }
+    assert ks_go(mut m, KsRoute { page: "settings" }) && m.route.sub == "general"
+    assert !ks_go(mut m, KsRoute { page: "settings", sub: "permissions" }) && !ks_go(mut m, KsRoute { page: "nope" })
+    assert ks_go(mut m, KsRoute { page: "settings", sub: "clipboard" })
+    ks_on(mut m, .Run { cmd: .Back })
+    assert m.route.sub == "general" && m.ahead.len() == 1
+    ks_on(mut m, .Run { cmd: .Forward })
+    assert m.route.sub == "clipboard" && m.ahead.len() == 0
+    let ask = KsAsk { title: "Discard?", body: "", yes: "Discard", leaving: true, msg: .Run { cmd: .Close } }
+    ks_on(mut m, .Ask { ask: ask.clone() })
+    ks_on(mut m, .Escape)
+    assert !m.closed && m.overlay is .None
+    ks_on(mut m, .Ask { ask })
+    ks_on(mut m, .Agree)
+    assert m.closed
+}
+
+test "Settings works by keyboard alone and changes the launcher's own setting" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        let k = kt_open(st)
+        assert k.win.eph.focus == ks_set_row_id(.SummonHotkey)
+        kt_reveal(mut k)
+        // Tab traverses even pop-ups, where Down opens the choices.
+        let rows = ks_set_rows(k.app)
+        // The Typing card (keyboard layout, macOS) stands after the Start group.
+        let stops: Vec<ui.Id> = []
+        for i: u64 in 0..rows.len() {
+            stops.push(ks_set_row_id(rows[i]))
+            let start = ks_group(SettingRow.SummonHotkey)
+            if ks_layout_visible(k.app) && ks_group(rows[i]) == start && (i + 1 == rows.len() || ks_group(rows[i + 1]) != start) {
+                stops.push(ks_set_list_id().child("Typing").child("card").child("layout").child("hit"))
+            }
+        }
+        for i: u64 in 1..stops.len() {
+            kt_key(mut k, .Tab, ui.slab.Mods {})
+            assert k.win.eph.focus == stops[i]
+        }
+        // The last row stays the last stop, and End lands on it from anywhere in the page.
+        let last = ks_set_row_id(rows[rows.len() - 1])
+        kt_key(mut k, .Down, ui.slab.Mods {})
+        assert k.win.eph.focus == last
+        kt_key(mut k, .Up, ui.slab.Mods {})
+        kt_key(mut k, .End, ui.slab.Mods {})
+        assert k.win.eph.focus == last
+        // ← goes to the current section, → comes back; the action menu speaks of the focused row.
+        kt_key(mut k, .Left, ui.slab.Mods {})
+        assert k.win.eph.focus == ks_nav_id(k.app.route)
+        kt_key(mut k, .Right, ui.slab.Mods {})
+        assert k.win.eph.focus == ks_set_row_id(rows[0])
+        kt_cmd(mut k, .Actions)
+        let items = ks_menu_items(k.app)
+        assert items[0].title.contains("Open Keystack")
+        kt_key(mut k, .Escape, ui.slab.Mods {})
+        assert k.win.eph.focus == ks_set_row_id(rows[0])
+        // A dialog opened from the menu gives focus back to the row, however it is answered.
+        for yes in [false, true] {
+            if setting_is_default(.MenuBarIcon, st, settings_default_overrides(st.platform)) is .Some(true) {
+                app_settings_activate_row(mut st, mut vs, host, .MenuBarIcon, 1)
+                ks_sync(mut k.app, st)
+                k.win.invalidate()
+                kt_step(mut k)
+            }
+            kt_cmd(mut k, .Actions)
+            kt_type(mut k, "defaults")
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            assert k.app.overlay is .Ask { .. }
+            kt_key(mut k, .Tab, ui.slab.Mods {})
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: yes })
+            if !yes { assert k.app.wants.len() == 0 }
+            assert k.app.overlay is .None && k.win.eph.focus == ks_set_row_id(rows[0])
+        }
+        assert ks_apply(mut k, mut st, mut vs, host, 1) && k.app.note == "General settings reset to defaults"
+        kt_step(mut k)
+        assert k.win.eph.focus == ks_set_row_id(rows[0])
+        // A switch row is a switch to a screen reader; holding Return acts once.
+        assert k.win.a11y.node(ks_set_row_id(.MenuBarIcon)) is .Some(sw) && ((sw.flags & ui.slab.CHECKED) != 0u8) == st.overrides.show_menu_bar_icon
+        assert k.host_key(.Enter, ui.slab.Mods {}, true) && k.app.wants.len() == 0
+        // Tab visits every control once and comes back to where it began.
+        let seen: u64 = 0
+        for _ in 0..80u64 {
+            kt_key(mut k, .Tab, ui.slab.Mods {})
+            seen += 1
+            if k.win.eph.focus == ks_set_row_id(rows[0]) { break }
+        }
+        assert seen > rows.len() && seen < rows.len() * 2 + 6
+        // Search finds a clipboard switch from General; Return flips the launcher's value.
+        kt_cmd(mut k, .Find)
+        assert k.app.editing
+        kt_type(mut k, "link previews")
+        assert ks_set_rows(k.app) == [SettingRow.LinkPreviews]
+        kt_key(mut k, .Down, ui.slab.Mods {})
+        assert k.win.eph.focus == ks_set_row_id(.LinkPreviews)
+        let was = st.overrides.link_previews
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        assert st.overrides.link_previews != was
+        assert k.app.pages.settings.items[ks_set_focused(k.app) ?? { assert false; return }].is_default is .Some(false)
+        // Its reset chord puts it back.
+        kt_key(mut k, .Backspace, ui.slab.Mods { cmd: true })
+        assert ks_apply(mut k, mut st, mut vs, host, 2)
+        kt_step(mut k)
+        assert st.overrides.link_previews == was
+        // The action menu runs a command by name and gives focus back.
+        kt_cmd(mut k, .Actions)
+        assert k.app.overlay is .Actions { .. } && k.app.editing
+        kt_type(mut k, "next sidebar")
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        assert k.app.overlay is .None && k.app.route.sub == "search"
+    }
+}
+
+test "a choice steps with the arrows and every resettable setting returns to its default" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.overrides = settings_default_overrides(st.platform)
+        let k = kt_open(st)
+        assert ks_go(mut k.app, KsRoute { page: "settings", sub: "appearance" })
+        k.win.invalidate()
+        kt_step(mut k)
+        kt_reveal(mut k)
+        kt_key(mut k, .Right, ui.slab.Mods {})
+        assert ks_apply(mut k, mut st, mut vs, host, 1) && st.overrides.appearance != AppearanceMode.System
+        let d = settings_default_overrides(st.platform)
+        for row in settings_visible_rows_for("", st.platform) {
+            if setting_is_default(row, st, d) is .None || row is .AutoUpdates | .LoginItem { continue }
+            // The launcher opens a page for the app icon, so choose the other one there.
+            if row is .AppIcon { app_settings_set_app_icon(mut st, host, "white-ember", 1) }
+            // Which actions are hidden is written in the file; the line only brings them back.
+            if row is .Own { key: .HiddenActions } { st.overrides.values.hidden = ["new-note"] }
+            if setting_is_default(row, st, d) is .Some(true) { app_settings_activate_row(mut st, mut vs, host, row, 2) }
+            assert setting_is_default(row, st, d) is .Some(false)
+            app_settings_reset_row(mut st, mut vs, host, row, 3)
+            assert setting_is_default(row, st, d) is .Some(true)
+        }
+    }
+}
+
+test "General reset names the number of changes and keeps the safety sentence together" {
+    let st = test_launcher(.Root, true)
+    let k = kt_open(st)
+    let rows = ks_set_rows(k.app)
+    for count in [1u64, 2] {
+        for item in mut k.app.pages.settings.items {
+            item.is_default = .Some(item.row != rows[0] && (count == 1 || item.row != rows[1]))
+        }
+        kt_cmd(mut k, .Actions)
+        kt_type(mut k, "defaults")
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        let .Ask { ask } = k.app.overlay else { assert false; return }
+        let s = if count == 1 { "" } else { "s" }
+        assert ask.title == "Reset $count General setting$s?"
+        assert ask.body == "This restores the default value$s.\nLists and shortcuts stay."
+        kt_key(mut k, .Escape, ui.slab.Mods {})
+    }
+}
+
+test "a fitted value never outgrows its room and an address keeps its end" {
+    provide { ui.WindowHost } {
+        let sh = ui.WindowShell.open(600, 480, "Settings", .Dark, .Headless {})
+        assert sh.is_open()
+        defer sh.close()
+        let font = ks_type_body()
+        assert ks_measure_bound(sh, "3 Months", 120.0, font, false) == "3 Months"
+        let url = ks_measure_bound(sh, "https://opencode.internal.example.com:49374/a/server", 150.0, font, false)
+        assert url.starts_with("https://") && url.ends_with("/server") && url.contains("…")
+        for s in ["設定設定設定設定設定設定設定設定設定", "Benutzerdefinierte Einstellung (12.000.000)", "/a/very/long/path/that/goes/on/and/on", "WWWWWWWWWWWWWWWWW", "👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻👩🏽‍💻"] {
+            let shown = ks_measure_bound(sh, s, 120.0, font, false)
+            assert sh.measure_text(shown, font.size_pt, font.face, "") <= 120.0
+        }
+    }
+}

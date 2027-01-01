@@ -1,0 +1,105 @@
+namespace switchblade
+
+priv fn place_test_manifest(slug: str) -> str {
+    "schema=2\nabi=1\nfeatures=2\nslug='$slug'\ntitle='Demo'\nwasm='main.wasm'\n[[commands]]\nname='list'\ntitle='Starters'\n[[commands]]\nname='copy'\ntitle='Copy'\n[[adds]]\npart='root.groups'\ncommand='list'\nactions=['copy']\n"
+}
+
+test "groups have one renderer, bounded own actions and a review right in both manifest modes" {
+    let raw = place_test_manifest("cards")
+    for strict in [true, false] {
+        let ok = parse_ext_manifest(raw, strict)
+        assert ok.ok && ext_right_words(ext_rights(ok.manifest)) == ["Add a group of commands to the empty launcher"]
+        for invalid in ["[]", "['list']", "['other']", "['copy','copy']", "true"] {
+            assert !parse_ext_manifest(std.text.replace(raw, "['copy']", invalid), strict).ok
+        }
+        for suffix in ["dangerous=true", "snippet_text=true", "[[adds]]\npart='root.groups'\ncommand='list'\nactions=['copy']"] {
+            assert !parse_ext_manifest("$raw$suffix", strict).ok
+        }
+    }
+}
+
+test "only the displayed group command can run, never a stale or late response" {
+    provide { std.os.Libc, std.sys.Host, AppTest, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-place")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let home = resolve_store_home("/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let path = "$tmp/switchblade.toml"
+            let raw = place_test_manifest("cards")
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            std.sys.Fs.write("$tmp/main.wasm", std.bytes.of_str("broken"))?
+            let parsed = parse_ext_manifest(raw, true)
+            assert parsed.ok
+            for platform in [Platform.MacOS, .Linux, .Windows] {
+                let st = test_launcher(.Root, false)
+                st.visible = true
+                st.platform = platform
+                st.home = home.clone()
+                st.catalog.exts = ExtRegistry.new()
+                let vs = LauncherViewState.new()
+                let seen: Map<str, bool> = Map.new()
+                assert st.catalog.exts.register_manifest(mut seen, parsed.manifest, .UserExt, path, "", "")
+                let pack = st.catalog.exts.packs[0].clone()
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                place_run(host, mut st, mut vs, mut events, mut clip)
+                assert !st.rows.any(|r: DisplayRow| -> bool { place_group_row(r) })
+                let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+                assert ext_approval_approve(home, pack, review)
+                place_watch(mut st, host)
+                place_run(host, mut st, mut vs, mut events, mut clip)
+                assert Store.read_private(plugin_log_path(home, "cards")).contains("Invalid module") && !st.rows.any(|r: DisplayRow| -> bool { place_group_row(r) })
+                // A turn waits for an open menu, and a refresh keeps the alias being typed.
+                screen_step(mut st.catalog.exts.places[0].phase, .Reset)
+                app_open_alias_editor(mut st, AliasTarget { key: "app:demo", title: "Demo", icon_path: "", symbol: "" })
+                st.overlay.actions.alias_ed.draft = "dem"
+                place_run(host, mut st, mut vs, mut events, mut clip)
+                assert st.catalog.exts.places[0].phase is .BuiltIn
+                place_refresh(mut st, host)
+                app_refresh_catalog_targets(mut st, host, 1)
+                assert alias_editor_open(st) && st.overlay.actions.alias_ed.draft == "dem"
+                app_close_alias_editor(mut st)
+                let offer = pack.adds[0]
+                let .Ok(body) = screen_body(place_offer(offer), plugin.list(items: [plugin.item("copy", "Copy")]), 0) else { assert false; return }
+                assert place_body(offer, body) && !place_body(offer, .Rows([plugin.item("unknown", "Copy")]))
+                for revoke in [false, true] {
+                    screen_step(mut st.catalog.exts.places[0].phase, .Reset)
+                    screen_step(mut st.catalog.exts.places[0].phase, .Begin)
+                    if revoke { assert app_extension_revoke(mut st, host, "cards") }
+                    screen_step(mut st.catalog.exts.places[0].phase, .Finish { id: "root.groups", slug: "cards", approval: ext_review_digest(review), input: "", body: body.clone() })
+                    app_rebuild_rows(mut st, host)
+                    if revoke { assert !st.rows.any(|r: DisplayRow| -> bool { place_group_row(r) }); continue }
+                    // The same version keeps its copy through a rescan; another version does not.
+                    let copy = st.catalog.exts.places.clone()
+                    for same in [false, true] {
+                        let rescan = ExtRegistry.new()
+                        let known: Map<str, bool> = Map.new()
+                        let next = parsed.manifest.clone()
+                        if !same { next.adds[0].order = 7 }
+                        assert rescan.register_manifest(mut known, next, .UserExt, path, "", "")
+                        st.catalog.exts.places = copy.clone()
+                        app_replace_extensions(mut st, host, rescan)
+                        assert (st.catalog.exts.places[0].phase is .Shown { .. }) == same
+                    }
+                    st.selected = for i in 0..st.rows.len() { if place_group_row(st.rows[i]) { break i } } else { assert false; return }
+                    let shown = st.rows[st.selected].clone()
+                    assert shown.kind_label == "Demo" && !row_can_pin(shown) && !row_takes_alias(shown) && !row_has_binding_key(shown)
+                    app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 1)
+                    let .Queued(pick) = st.overlay.actions.row_run.clone() else { assert false; return }
+                    let code = Extensions.read_wasm(pack.wasm_path)
+                    assert pick.target == "copy" && row_input(st, pick, pack, code.view_of()) == .Some("")
+                    let _ = st.overrides.set_ext_on("ext:cards", false)
+                    assert row_approved(st, pick) is .None
+                    st.rt.turn_grace_ns = 5_000_000_000
+                    row_run(host, mut st, mut vs, mut events, mut clip)
+                    assert st.overlay.actions.row_run is .Idle
+                    place_watch(mut st, host)
+                    assert !st.rows.any(|r: DisplayRow| -> bool { place_group_row(r) })
+                    let _ = st.overrides.set_ext_on("ext:cards", true)
+                }
+            }
+        }
+    }
+}

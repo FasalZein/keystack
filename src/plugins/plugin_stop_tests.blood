@@ -1,0 +1,110 @@
+/// What the person switched off is not run again: not by an answer that was under way, not by a reload.
+namespace switchblade
+
+/// How many events this copy heard: the guest logs each one.
+priv fn pstop_heard(st: LauncherState, id: u64) -> u64 {
+    match plugin_copy_find(st, id) {
+        .Some(.Active) => ptt_log_count(st.live.plugin.inst)
+        .Some(.Inline(i)) => ptt_log_count(st.live.plugin_root.inline_providers[i].inst)
+        .Some(.Widget(i)) => ptt_log_count(st.live.plugin_root.plugin_widgets[i].inst)
+        _ => 0
+    }
+}
+
+test "a widget whose extension the setting switches off hears no answer that was under way" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            let id = pwp_root_instance(mut st, true)
+            // The panel is hidden: no refresh looks at the widgets.
+            st.visible = false
+            let before = pstop_heard(st, id)
+            assert OverrideStore.set_ext_on(mut st.overrides, "ext:demo", false)
+            app_apply_extensions_disabled(mut st, host)
+            app_plugin_on_http(mut st, host, id, 2, pwp_small_answer(2), 3_000_000)
+            assert pstop_heard(st, id) <= before
+            assert plugin_copy_find(st, id) is .None
+        }
+    }
+}
+
+test "a widget whose card is switched off hears no answer that was under way" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            let id = pwp_root_instance(mut st, true)
+            st.visible = false
+            let before = pstop_heard(st, id)
+            WidgetConfig.sync_plugins(mut st.live.widgets_cfg, st.live.plugin_root.plugin_widgets)
+            let key = st.live.plugin_root.plugin_widgets[0].key.clone()
+            for i in 0..st.live.widgets_cfg.slots.len() { if st.live.widgets_cfg.slots[i].plugin_key == key { st.live.widgets_cfg.slots[i].enabled = false } }
+            assert !st.live.widgets_cfg.plugin_enabled(key)
+            app_plugin_on_http(mut st, host, id, 2, pwp_small_answer(2), 3_000_000)
+            assert pstop_heard(st, id) <= before
+            assert plugin_copy_find(st, id) is .None
+        }
+    }
+}
+
+test "a command switched off in the list of the launcher stops its hidden view and its search answers" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let raw = "${feature_manifest("")}\n[[commands]]\nname = \"find\"\ntitle = \"Find\"\nmode = \"inline\"\n"
+            let parsed = parse_ext_manifest(raw, false)
+            assert parsed.ok
+            for key in ["ext:demo/open", "ext:demo/find"] {
+                let st = test_launcher(ViewMode.Settings, true)
+                st.panel.settings.tab = .Extensions
+                st.catalog.exts = ExtRegistry.new()
+                let seen: Map<str, bool> = Map.new()
+                assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, "/demo/switchblade.toml", "", "")
+                // A search guest with two requests under way; for the view the same guest is the open extension, hidden.
+                let id = pwp_root_instance(mut st, false)
+                if key == "ext:demo/open" {
+                    let guest = std.mem.replace(mut st.live.plugin_root.inline_providers[0].inst, .None)
+                    st.live.plugin_root.inline_providers.clear()
+                    st.live.plugin = PluginState { slug: "demo", command: "open", instance_id: id, suspended: true, inst: move guest }
+                } else { st.live.plugin_root.inline_providers[0].uri_key = key.clone() }
+                let before = pstop_heard(st, id)
+                let rows = settings_ext_rows(st)
+                let at = for i in 0..rows.len() { if rows[i].key == key { break i } } else { assert false; return }
+                app_toggle_ext_row(mut st, mut vs, host, at, 3_000_000)
+                assert !OverrideStore.ext_allows(st.overrides, key)
+                app_plugin_on_http(mut st, host, id, 2, pwp_small_answer(2), 4_000_000)
+                assert pstop_heard(st, id) <= before
+                assert plugin_copy_find(st, id) is .None
+            }
+        }
+    }
+}
+
+test "a reload of an extension that is switched off takes the new version and runs nothing of it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reload-stopped")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let host = HostHandle { raw: 0 }
+            let manifest = "$tmp/switchblade.toml"
+            let raw = feature_manifest("")
+            std.sys.Fs.write(manifest, std.bytes.of_str(raw))?
+            // Its start traps: whoever runs it gets an error.
+            std.sys.Fs.write("$tmp/plugin.wasm", pt_build_wasm([0], [0x41, 0], []))?
+            let parsed = parse_ext_manifest(raw, false)
+            for key in ["ext:demo", "ext:demo/open"] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.home = resolve_store_home("/Users/demo", tmp)
+                st.catalog.exts = ExtRegistry.new()
+                let seen: Map<str, bool> = Map.new()
+                assert ExtRegistry.register_manifest(mut st.catalog.exts, mut seen, parsed.manifest, .UserExt, manifest, "", "")
+                assert app_extension_reload(mut st, host, "demo") is .Err(_)
+                assert OverrideStore.set_ext_on(mut st.overrides, key, false)
+                assert app_extension_reload(mut st, host, "demo") is .Ok(said) && said.contains("switched off")
+                assert st.catalog.exts.packs.len() == 1 && plugin_running_slugs(st).is_empty()
+            }
+        }
+    }
+}

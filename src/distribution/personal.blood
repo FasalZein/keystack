@@ -1,0 +1,142 @@
+/// Personal icons live outside immutable extension generations. The renderer
+/// gets a separate path; a picture must never become an app launch target.
+namespace switchblade
+
+priv enum PersonalChoice { Symbol { name: str, tint: ExtTint }, Png(str), Reset }
+
+@derive(std.Json)
+priv struct PersonalIcon {
+    slug: str
+    command: str
+    symbol: str = ""
+    tint: str = "accent"
+    digest: str = ""
+}
+
+@derive(std.Json)
+priv struct PersonalIcons { entries: Vec<PersonalIcon> = [] }
+
+priv fn personal_path(home: str) -> str { host_data_path(home, "extension-icons.json") }
+
+priv fn personal_asset(home: str, digest: str) -> str {
+    if !release_is_valid_sha256(digest) { return "" }
+    host_data_path(home, "extension-icon-$digest.png")
+}
+
+priv fn personal_read(home: str) -> Option<PersonalIcons> needs { std.sys.Fs } {
+    let path = personal_path(home)
+    let meta = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Some(PersonalIcons {}) } else { .None }
+    }
+    if !(meta.kind is .File) || meta.len > 262_144 { return .None }
+    let raw = develop_read(path, 262_144).to_str() ?? return .None
+    let icons = (try std.json.decode<PersonalIcons>(raw)).ok() ?? return .None
+    if icons.entries.len() > 1024 { return .None }
+    .Some(move icons)
+}
+
+priv fn personal_publish(home: str, bytes: Vec<u8>, digest: str) -> bool needs { Store, std.sys.Fs } {
+    let dest = personal_asset(home, digest)
+    if dest.is_empty() { return false }
+    let existing = develop_read(dest, PERSONAL_PNG_MAX)
+    if existing.len() == bytes.len() && ext_digest(existing.view_of()) == digest { return true }
+    host_file_or_missing(dest) && Store.write_private_bytes(dest, bytes.view_of())
+}
+
+/// Pass an empty command for a pack. Only this call reads the chosen file.
+priv fn personal_set(home: str, slug: str, command: str, move choice: PersonalChoice) -> Result<(), str>
+    needs { Store, std.sys.Fs, std.os.Libc } {
+    if home.is_empty() || !ext_slug_valid(slug) || command.len() > 256 || command.contains("/") || plugin.sanitize_text(command, false) != command {
+        return .Err("Invalid extension or command")
+    }
+    let next = PersonalIcon { slug: slug.clone(), command: command.clone() }
+    let image: Vec<u8> = []
+    let reset = choice is .Reset
+    match move choice {
+        .Symbol { name, tint } => {
+            if !ext_icon_known(name) { return .Err("Unknown symbol. See keystack ext icons.") }
+            next.symbol = name.clone()
+            next.tint = ext_tint_name(tint)
+        }
+        .Png(path) => {
+            if !develop_absolute(path) || !std.text.lower(path).ends_with(".png") { return .Err("Choose a local PNG file") }
+            let raw = develop_read(path, PERSONAL_PNG_MAX).into_vec()
+            image = personal_png(raw) ?? return .Err("Use a static RGB or RGBA PNG up to 512 × 512 and 256 KiB")
+            next.digest = ext_digest(image.view_of())
+        }
+        .Reset => ()
+    }
+    let lock = ext_author_lock(home) ?? return .Err("Extension folder busy")
+    defer std.sys.Fs.close_quiet(move lock)
+    if !ext_cli_ensure_real_dir(host_data_dir(home)) { return .Err("Missing data folder") }
+    let icons = personal_read(home) ?? return .Err("Cannot read personal icons")
+    let removed: Vec<str> = []
+    for entry in icons.entries {
+        if entry.slug == slug && entry.command == command && !entry.digest.is_empty() { removed.push(entry.digest.clone()) }
+    }
+    icons.entries.retain(|e: PersonalIcon| -> bool { e.slug != slug || e.command != command })
+    if !reset {
+        if icons.entries.len() >= 1024 { return .Err("Personal icon limit reached") }
+        if !image.is_empty() && !personal_publish(home, image, next.digest) { return .Err("Cannot save picture") }
+        icons.entries.push(move next)
+    }
+    personal_save(home, icons, removed)
+}
+
+priv fn personal_save(home: str, icons: PersonalIcons, removed: Vec<str>) -> Result<(), str> needs { Store } {
+    let text = std.json.encode<PersonalIcons>(icons)
+    if text.len() > 262_144 || !Store.write_private(personal_path(home), text) { return .Err("Cannot save personal icons") }
+    for digest in removed {
+        if !icons.entries.any(|e: PersonalIcon| -> bool { e.digest == digest }) {
+            let path = personal_asset(home, digest)
+            if !path.is_empty() { Store.unlink(path) }
+        }
+    }
+    .Ok(())
+}
+
+priv fn personal_purge_locked(home: str, slug: str) -> Result<(), str> needs { Store, std.sys.Fs } {
+    let icons = personal_read(home) ?? return .Err("Cannot read personal icons")
+    let removed: Vec<str> = []
+    for entry in icons.entries { if entry.slug == slug { removed.push(entry.digest.clone()) } }
+    if removed.is_empty() { return .Ok(()) }
+    icons.entries.retain(|e: PersonalIcon| -> bool { e.slug != slug })
+    personal_save(home, icons, removed)
+}
+
+priv fn personal_apply(home: str, mut reg: ExtRegistry) needs { std.sys.Fs } {
+    if home.is_empty() { return }
+    let icons = personal_read(home) ?? return
+    // Apply the pack to all commands first, then more specific choices.
+    for specific in [false, true] {
+        for icon in icons.entries {
+            if specific == icon.command.is_empty() || !ext_slug_valid(icon.slug) { continue }
+            let tint = ext_tint_parse(icon.tint) ?? continue
+            let png = personal_asset(home, icon.digest)
+            if png.is_empty() {
+                if !ext_icon_known(icon.symbol) { continue }
+            } else {
+                let raw = develop_read(png, PERSONAL_PNG_MAX)
+                if raw.len() == 0 || ext_digest(raw.view_of()) != icon.digest { continue }
+            }
+            let key = "ext:${icon.slug}/${icon.command}"
+            if !specific {
+                for i in 0..reg.packs.len() {
+                    if reg.packs[i].slug != icon.slug { continue }
+                    reg.packs[i].symbol = icon.symbol.clone()
+                    reg.packs[i].tint = tint
+                    reg.packs[i].personal_png = png.clone()
+                    reg.packs[i].personal_icon = true
+                }
+            }
+            for i in 0..reg.items.len() {
+                if specific && reg.items[i].uri_key != key { continue }
+                if !specific && !reg.items[i].uri_key.starts_with(key) { continue }
+                reg.items[i].symbol = icon.symbol.clone()
+                reg.items[i].tint = tint
+                reg.items[i].personal_png = png.clone()
+                reg.items[i].personal_icon = true
+            }
+        }
+    }
+}

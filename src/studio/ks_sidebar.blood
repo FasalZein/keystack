@@ -1,0 +1,271 @@
+/// Settings sections and installed packages form one keyboard list. The catalog
+/// index changes on sync, the projection on search, the slice on scroll.
+namespace switchblade
+
+priv const KS_SIDE_GAP: f32 = 2.0
+priv const KS_SIDE_STEP: f32 = KS_NAV_ROW_H + KS_SIDE_GAP
+priv const KS_SIDE_TOP: f32 = 4.0
+/// Below the filter's field.
+priv const KS_FILTER_FOOT: f32 = 8.0
+priv const KS_REVEAL_PAD: f32 = KS_CAP_H
+
+priv struct KsSideItem {
+    nav: KsNavItem
+    extension: Option<u64> = .None
+    hit: ui.Id
+    lower: str
+}
+
+@derive(Copy)
+priv struct KsSideSlot { item: u64, top: f32, heading: bool }
+
+priv struct KsSidebar {
+    items: Vec<KsSideItem> = []
+    packages: Map<str, u64> = Map.new()
+    visible: Vec<KsSideSlot> = []
+    query: str = ""
+    filter: str = ""
+    scroll: KsScroll = KsScroll {}
+    origin: ui.Id = ui.NO_KEY
+    selected: ui.Id = ui.NO_KEY
+}
+
+priv fn ks_side_list() -> ui.Id { ks_side_id().child("viewport").child("nav") }
+
+priv fn ks_side_route(key: str) -> KsRoute { KsRoute { page: "settings", sub: "extensions", extension: key.clone() } }
+
+priv fn ks_side_current(m: KsModel) -> ui.Id {
+    if ks_ext_tabbed(m) && !m.sidebar.origin.is_none() { return m.sidebar.origin }
+    if ks_ext_inside(m) {
+        // A built-in tool has no side row of its own: Extensions stands for it.
+        let id = if m.pages.settings.ext.page is .Package { page } { ks_nav_id(ks_side_route(page.row.key)) } else { ks_nav_id(ks_side_route("tool:snippets")) }
+        if m.sidebar.items.any(|it: KsSideItem| -> bool { it.hit == id }) { return id }
+        return ks_nav_id(KsRoute { page: "settings", sub: "extensions" })
+    }
+    ks_nav_id(m.route)
+}
+
+priv fn ks_side_open(mut m: KsModel, route: KsRoute) {
+    let id = ks_nav_id(route)
+    // Built-in tools keep their route (links and the launcher open them) without a side row.
+    if m.sidebar.packages.lookup(route.extension) is .None { return () }
+    m.sidebar.origin = id
+    ks_on(mut m, ks_ext_msg(.Open { key: route.extension.clone() }))
+}
+
+priv fn ks_sidebar_index(mut m: KsModel) {
+    let items: Vec<KsSideItem> = []
+    let packages: Map<str, u64> = Map.new()
+    for it in move ks_nav(m) {
+        let lower = std.text.lower(it.title)
+        let hit = ks_nav_id(it.route)
+        items.push(KsSideItem { nav: move it, lower, hit })
+    }
+    for i: u64 in 0..m.pages.settings.ext.all.len() {
+        let row = m.pages.settings.ext.all[i]
+        // Orphaned files and system parts are not packages. Their list
+        // action reveals a file or flips a part, never a page arrival.
+        if !row.parent.is_empty() || row.key.starts_with("part:") || ks_disk_row(row) { continue }
+        packages.insert(row.key.clone(), i)
+        // Built-in tools live in the list only; the side list is what the
+        // person installed, so it may hold no extension at all.
+        if !row.installed { continue }
+        let nav = KsNavItem { route: ks_side_route(row.key), title: row.title.clone(), symbol: row.symbol.clone(), group: "Your extensions", tint: KS_TINT_SETTINGS }
+        let hit = ks_nav_id(nav.route)
+        items.push(KsSideItem { nav, lower: std.text.lower(row.title), hit, extension: .Some(i) })
+    }
+    m.sidebar.items = move items
+    m.sidebar.packages = move packages
+    ks_review_sync_switch(mut m)
+    ks_sidebar_filter(mut m)
+}
+
+/// Application and command tables have local filters. Else the one search
+/// field matches both settings in the body and page names in the sidebar.
+priv fn ks_side_query(m: KsModel) -> str {
+    if m.filtering { return m.filter.value.clone() }
+    if ks_apps_active(m) || ks_ext_tabbed(m) { return "" }
+    m.find.value.clone()
+}
+
+priv fn ks_sidebar_filter(mut m: KsModel) {
+    let query = ks_side_query(m)
+    let q = std.text.lower(std.text.trim(query))
+    let rows: Vec<KsSideSlot> = []
+    let y = KS_SIDE_TOP
+    let group = ""
+    for i: u64 in 0..m.sidebar.items.len() {
+        let it = m.sidebar.items[i]
+        if !q.is_empty() && !(m.filtering && it.extension is .None) && !it.lower.contains(q) { continue }
+        let heading = group != it.nav.group
+        if heading { group = it.nav.group.clone(); y += KS_SIDE_STEP }
+        rows.push(KsSideSlot { item: i, top: y, heading })
+        y += KS_SIDE_STEP
+    }
+    m.sidebar.visible = move rows
+    m.sidebar.query = move query
+    m.sidebar.filter = m.filter.value.clone()
+}
+
+/// What the search field and the window buttons take at the top. The list runs
+/// behind them to the window's edge; at rest its first row stands below.
+@budget(max_heap_allocs: 0)
+priv fn ks_side_head(m: KsModel) -> f32 {
+    let h = ks_side_lead(m)
+    // Asked on every pointer move: Settings is the one page with a search field.
+    if m.route.page == "settings" { h += ks_tools_top(m) + KS_FIELD_H + KS_SIDE_TOP }
+    if m.filtering { h += KS_FIELD_H + KS_FILTER_FOOT }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ks_side_lead(m: KsModel) -> f32 { if m.platform.is_macos() { if m.vh < 540.0 { 32.0 } else { KS_MAC_BUTTONS_H } } else { 11.0 } }
+
+/// The fixed pitch includes group headings. Both the measuring pass and
+/// Slab visit only the intersecting rows, with one spare at either end.
+priv fn ks_side_range(m: KsModel) -> (u64, u64) {
+    let s = m.sidebar.scroll
+    let rows = m.sidebar.visible
+    let from = s.y - ks_side_head(m)
+    let start = std.num.max(0.0, from - KS_SIDE_STEP)
+    let end = from + (if s.height > 0.0 { s.height } else { m.vh }) + KS_SIDE_STEP
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid].top + KS_NAV_ROW_H <= start { lo = mid + 1 } else { hi = mid }
+    }
+    hi = lo
+    while hi < rows.len() && rows[hi].top < end { hi += 1 }
+    (lo, hi)
+}
+
+priv fn ks_side_off(m: KsModel, item: KsSideItem) -> bool {
+    item.extension is .Some(i) && i < m.pages.settings.ext.all.len() && !m.pages.settings.ext.all[i].on
+}
+
+priv fn ks_side_room(m: KsModel, item: KsSideItem) -> f32 {
+    let status = if ks_side_off(m, item) { KS_GAP_TILE + KS_CHOICE_H } else { 0.0 }
+    ks_side_w(m) - (KS_SIDE_PLATE_X + KS_SIDE_PAD) * 2.0 - KS_NAV_TILE - KS_GAP_TILE - status
+}
+
+priv fn ks_side_fits(m: KsModel, mut out: Vec<KsFit>) {
+    if ks_ext_inside(m) { ks_detail_fits(m, mut out) }
+    let (lo, hi) = ks_side_range(m)
+    for i: u64 in lo..hi {
+        let it = m.sidebar.items[m.sidebar.visible[i].item]
+        out.push(KsFit { text: it.nav.title.clone(), width: ks_side_room(m, it), font: ks_type_strong() })
+    }
+}
+
+/// The sidebar holds the entire filtered list. Repeat the first matches
+/// beside settings results so a tool never looks like a failed search.
+priv fn ks_side_found(m: KsModel) -> bool {
+    !m.filtering && !settings_query_is_blank(m.find.value) && m.sidebar.query == m.find.value && !m.sidebar.visible.is_empty()
+}
+
+priv fn ks_side_results(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    let (group, card) = ks_detail_named_card(c, mut v, "Pages", ks_say(m, "Pages"))
+    for i: u64 in 0..std.num.min(3u64, m.sidebar.visible.len()) {
+        let item = m.sidebar.items[m.sidebar.visible[i].item]
+        let it = item.nav
+        if i > 0 { ks_set_divider(c, mut v, i) }
+        let (row, inks) = ks_control_row(m, c, mut v, it.route.key(), it.title, it.group, .Go { route: it.route.clone() })
+        let line = v.aligned("line", .Fill, .Hug, KS_GAP_TILE, .Center)
+        v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_PAD_ROW_X, KS_PAD_ROW_Y) })
+        v.decorative()
+        if item.extension is .Some(ix) && ix < m.pages.settings.ext.all.len() { ks_ext_tile(m, mut v, m.pages.settings.ext.all[ix], KS_CHOICE_H) }
+        else { ember_nav_tile(mut v, m, it) }
+        let words = v.col("words", .Fill, .Hug, 0.0)
+        v.style(ui.slab.Style { pad: ui.slab.Insets { left: 0.0, top: 0.0, right: KS_GAP_CONTROL - KS_GAP_TILE, bottom: 0.0 } })
+        v.text_box("title", it.title, .Fill, .Hug, ks_type_strong())
+        v.style(ui.slab.Style { ink_color: .Some(c.title) })
+        v.end(move words)
+        let label = if item.extension is .Some { "Extension" } else { "Settings" }
+        ks_open_control(inks, mut v, label, "")
+        v.end(move line)
+        v.end(move row)
+    }
+    v.end(move card)
+    v.end(move group)
+}
+
+priv fn ks_side_rows(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    let box = v.stack("viewport", .Fill, .Fill)
+    let list = v.scroll("nav", .Fill, .Fill, KS_SIDE_GAP)
+    v.style(ui.slab.Style { pad: ui.slab.Insets { left: KS_SIDE_PLATE_X, top: ks_side_head(m) + KS_SIDE_TOP, right: KS_SIDE_PLATE_X, bottom: KS_REVEAL_PAD }, clip_children: true })
+    let rows = m.sidebar.visible
+    if rows.is_empty() && m.filtering {
+        let empty = v.col("empty", .Fill, .Hug, KS_GAP_HEAD)
+        v.style(ui.slab.Style { pad: ui.slab.Insets.all(KS_SIDE_PAD) })
+        ks_text(mut v, "text", "No pages match “${m.sidebar.query}”", ks_type_small(), c.quiet)
+        ks_button(m, c, mut v, "clear", "Clear filter", c.control, c.ink, .ClearFilter)
+        v.end(move empty)
+    }
+    let (lo, hi) = ks_side_range(m)
+    if lo > 0 && lo < rows.len() {
+        let first = rows[lo]
+        let h = first.top - KS_SIDE_TOP - KS_SIDE_GAP - (if first.heading { KS_SIDE_STEP } else { 0.0 })
+        v.spacer("before", .Fill, .Fixed { pt: h })
+    }
+    let current = ks_side_current(m)
+    let roaming = m.ring && m.focus != current && (for i: u64 in lo..hi {
+        if m.sidebar.items[rows[i].item].hit == m.focus { break true }
+    } else { false })
+    for i: u64 in lo..hi {
+        let slot = rows[i]
+        let it = m.sidebar.items[slot.item]
+        if slot.heading {
+            let group = it.nav.group
+            let head = v.col("group $group", .Fill, .Fixed { pt: KS_NAV_ROW_H }, 0.0)
+            v.style(ui.slab.Style { pad: ui.slab.Insets { left: KS_SIDE_PAD, top: 12.0, right: KS_SIDE_PAD, bottom: 4.0 } })
+            ks_text(mut v, "text", if it.extension is .None { ks_say(m, group) } else { ks_plain(group) }, ks_type_small_strong(), c.quiet)
+            v.end(move head)
+        }
+        ks_nav_row(m, c, mut v, it, current, roaming)
+    }
+    if hi < rows.len() {
+        let first = rows[hi]
+        let h = rows[rows.len() - 1].top + KS_NAV_ROW_H - first.top + (if first.heading { KS_SIDE_STEP } else { 0.0 })
+        v.spacer("after", .Fill, .Fixed { pt: h })
+    }
+    v.end(move list)
+    v.end(move box)
+}
+
+priv fn ks_nav_row(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, item: KsSideItem, current: ui.Id, roaming: bool) {
+    let it = item.nav
+    let on = item.hit == current && (ks_apps_active(m) || ks_ext_tabbed(m) || m.find.value.is_empty())
+    let off = ks_side_off(m, item)
+    let row = ks_row_begin(m, KsColors { select: if on && roaming { c.hover } else if on && m.ringed(item.hit) { ks_reached(c.nav_select, m.th.mode == .Light) } else { c.nav_select }, hover: if on { c.nav_select } else { c.hover }, ..c }, mut v, it.route.key(), it.title, if off { "Off" } else { "" }, .Fixed { pt: KS_NAV_ROW_H }, ui.slab.Insets.zero(), on, .Go { route: it.route.clone() })
+    let lay = v.aligned("content", .Fill, .Fill, KS_GAP_TILE, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_SIDE_PAD, 0.0) })
+    v.decorative()
+    if item.extension is .Some(i) && i < m.pages.settings.ext.all.len() {
+        let icon = v.col("icon", .Fixed { pt: KS_NAV_TILE }, .Fixed { pt: KS_NAV_TILE }, 0.0)
+        if off && !m.more_contrast { v.style(ui.slab.Style { opacity: 0.55 }) }
+        ks_ext_tile(m, mut v, m.pages.settings.ext.all[i], KS_NAV_TILE)
+        v.end(move icon)
+    }
+    else { ember_nav_tile(mut v, m, it) }
+    v.text_box("title", ks_fit(m, it.title, ks_side_room(m, item), ks_type_strong()), .Fill, .Fixed { pt: KS_CAP_H }, ks_type_strong())
+    v.style(ui.slab.Style { ink_color: .Some(if on { c.title } else if off { c.secondary } else { c.ink }) })
+    if off { ks_label(mut v, "off", "Off", ks_type_small(), c.secondary) }
+    v.end(move lay)
+    v.end(move row)
+}
+
+priv fn ks_sidebar(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    let side = v.stack("side", .Fixed { pt: ks_side_w(m) }, .Fill)
+    v.style(ui.slab.Style { fill_color: .Some(c.side) })
+    ks_side_rows(m, c, mut v)
+    if m.page() is .Some(d) && !d.search.is_empty() { ks_tools(m, d, c, mut v) }
+    if m.filtering {
+        let above = ks_side_head(m) - KS_FIELD_H - KS_FILTER_FOOT
+        let field = v.row("tools", .Fill, .Fixed { pt: ks_side_head(m) }, 0.0)
+        v.style(ui.slab.Style { pad: ui.slab.Insets { left: KS_SIDE_PLATE_X, top: above, right: KS_SIDE_PLATE_X, bottom: 0.0 } })
+        ks_search_field(m, c, mut v, "filter", "Filter", m.filter, ks_send_filter)
+        v.end(move field)
+    }
+    v.end(move side)
+}

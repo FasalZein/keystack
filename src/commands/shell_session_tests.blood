@@ -1,0 +1,110 @@
+/// A real child through ChildPipe: lines stream in, the group ends on stop, and stdin is closed.
+namespace switchblade
+
+/// Waits for the end of the command by the clock, not by a number of reads: once the command has closed its
+/// output, a read returns at once, and on a busy computer its exit comes later than thousands of them.
+priv fn shell_test_pump(mut s: ShellSession) needs { std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    while !(s.run.phase is .Exited) && std.sys.Clock.now() - t0 < 20_000_000_000 {
+        if !shell_session_pump(mut s, 5_000_000) { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+test "a command that closed its output runs on until it ends, and its exit code counts" {
+    // Windows runs PowerShell and has no SIGTERM: see the last test.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let s = shell_session_start("t", shell_launch(.Linux, "/bin/sh", "/tmp", "echo ready; exec >&- 2>&-; sleep 0.5; exit 7"), [])
+        shell_test_pump(mut s)
+        assert s.run.lines == ["ready"] && s.run.phase is .Exited && s.run.exit_code == 7
+        shell_session_close(move s)
+    }
+}
+
+test "a command streams its lines and its exit code" {
+    // Windows runs PowerShell and has no SIGTERM: see the last test.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let l = shell_launch(.Linux, "/bin/sh", "/tmp", "printf 'one\\ntwo\\n'; read x || echo no-input; exit 3")
+        let s = shell_session_start("t", l, [])
+        assert s.pid != 0
+        shell_test_pump(mut s)
+        assert s.run.lines == ["one", "two", "no-input"] && s.run.exit_code == 3
+        shell_session_close(move s)
+    }
+}
+
+test "the first Cmd+. asks the group to end and lets it clean up; a second press ends it at once" {
+    // Windows runs PowerShell and has no SIGTERM: see the last test.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let s = shell_session_start("t", shell_launch(.Linux, "/bin/sh", "/tmp", "trap 'echo cleaned; exit 1' TERM; echo ready; while true; do sleep 0.05; done"), [])
+        let t0 = std.sys.Clock.now()
+        while s.run.lines.len() == 0 && std.sys.Clock.now() - t0 < 20_000_000_000 { let _ = shell_session_pump(mut s, 5_000_000) }
+        shell_session_stop(mut s, 10)
+        assert s.run.phase is .Stopping
+        shell_test_pump(mut s)
+        // The shell also reports the sleep it lost ("Terminated: 15"); the trap ran and chose the code.
+        assert s.run.lines[0] == "ready" && s.run.lines.contains("cleaned") && s.run.exit_code == 1
+        shell_session_close(move s)
+        let deaf = shell_session_start("t", shell_launch(.Linux, "/bin/sh", "/tmp", "trap '' TERM; sleep 30"), [])
+        let _ = shell_session_pump(mut deaf, 1_000_000)
+        shell_session_stop(mut deaf, 10)
+        assert deaf.run.phase is .Stopping
+        shell_session_stop(mut deaf, 20)
+        assert deaf.run.phase is .Exited && !shell_session_pump(mut deaf, 1_000_000)
+        shell_session_close(move deaf)
+    }
+}
+
+test "a stop the command ignores ends the group after SHELL_STOP_GRACE_NS" {
+    // Windows runs PowerShell and has no SIGTERM: see the last test.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let s = shell_session_start("t", shell_launch(.Linux, "/bin/sh", "/tmp", "trap '' TERM; sleep 30"), [])
+        let _ = shell_session_pump(mut s, 1_000_000)
+        shell_session_stop(mut s, 1_000)
+        shell_session_tick(mut s, 1_000 + SHELL_STOP_GRACE_NS - 1)
+        assert s.run.phase is .Stopping
+        shell_session_tick(mut s, 1_000 + SHELL_STOP_GRACE_NS)
+        assert s.run.phase is .Exited
+        shell_session_close(move s)
+    }
+}
+
+test "a program that is not there says so" {
+    provide { std.sys.Host } {
+        let s = shell_session_start("t", ShellLaunch { program: "/nonexistent/shell", argv: [], cwd: "" }, [])
+        assert s.run.phase is .Exited && s.run.lines == ["Could not start shell"]
+        shell_session_close(move s)
+    }
+}
+
+test "Linux takes $SHELL only when it is an absolute executable file" {
+    // Windows runs PowerShell and has no SIGTERM: see the last test.
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        assert shell_linux_program("/bin/sh") == "/bin/sh"
+        assert shell_linux_program("/bin/ls") == "/bin/ls"
+        assert shell_linux_program("zsh") == "/bin/sh"
+        assert shell_linux_program("") == "/bin/sh"
+        assert shell_linux_program("/nonexistent/fish") == "/bin/sh"
+        assert shell_linux_program("/tmp") == "/bin/sh"
+        assert shell_linux_program("/etc/hosts") == "/bin/sh"
+    }
+}
+
+test "Windows runs the line in PowerShell: its lines and exit code arrive, and the first stop ends it at once" {
+    provide { std.sys.Host } {
+        if !std.os.windows() { return }
+        let s = shell_session_start("t", shell_launch(.Windows, "", std.sys.temp_dir(), "Write-Output one; exit 3"), [])
+        assert s.pid != 0
+        shell_test_pump(mut s)
+        assert s.run.lines == ["one"] && s.run.exit_code == 3
+        shell_session_close(move s)
+        let long = shell_session_start("t", shell_launch(.Windows, "", std.sys.temp_dir(), "Start-Sleep 30"), [])
+        shell_session_stop(mut long, 10)
+        assert long.run.phase is .Exited && long.run.exit_code == 130
+        shell_session_close(move long)
+    }
+}

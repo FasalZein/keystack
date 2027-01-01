@@ -1,0 +1,165 @@
+/// The full window's life and the quit's unsaved-changes question, over every state and event.
+namespace switchblade
+
+priv fn ks_no_subs(m: KsModel) -> Vec<KsSub> { [] }
+priv fn ks_no_actions(m: KsModel) -> Vec<KsAction> { [] }
+priv fn ks_draft_unsaved(m: KsModel) -> bool { m.find.value.len() > 0 }
+priv fn ks_draft_discard(mut m: KsModel) { m.find.set("") }
+priv fn ks_draft_view(m: KsModel, mut v: ui.slab.View<KsMsg>) { () }
+priv fn ks_draft_update(mut m: KsModel, msg: KsPageMsg) { () }
+
+/// The fake page of the quit tests: its unsaved draft is the page's search text.
+priv fn ks_draft_page() -> KsPageDef {
+    KsPageDef {
+        id: "test-draft", title: "Draft", symbol: "doc", tint: 0, group: "Test", search: "Draft"
+        subs: ks_no_subs, view: ks_draft_view, update: ks_draft_update, actions: ks_no_actions
+        unsaved: ks_draft_unsaved, discard: ks_draft_discard
+    }
+}
+
+priv fn klt_events() -> Vec<KsLifeEv> {
+    let out: Vec<KsLifeEv> = [.Ask, .Opened, .Refused, .Closed, .QuitAgreed, .QuitKept]
+    for unsaved in [false, true] { for forced in [false, true] { out.push(.Quit { unsaved, forced }) } }
+    out
+}
+
+test "every state and event: one window at most, a forced quit always quits, closing leaves the app running" {
+    for s in [KsLife.Closed, .Open, .QuitHeld] {
+        for ev in klt_events() {
+            let step = ks_life_step(s, ev)
+            // A window that is there is raised, never opened a second time.
+            if step.act is .Open { assert s is .Closed && ev is .Ask }
+            if ev is .Ask && !(s is .Closed) { assert step.act is .Raise && step.to == s }
+            // The system's quit never waits for anyone.
+            if ev == (KsLifeEv.Quit { unsaved: false, forced: true }) || ev == (KsLifeEv.Quit { unsaved: true, forced: true }) { assert step.act is .Quit && step.to is .Closed }
+            // Closing the window closes only it.
+            if ev is .Closed { assert step.to is .Closed && !(step.act is .Quit) }
+            // Only a held quit lets the app quit on the user's answer.
+            if step.act is .Quit { assert ev is .Quit { .. } || (s is .QuitHeld && ev is .QuitAgreed) }
+            // A quit is held only when the window's page has unsaved changes and the user asked.
+            if step.to is .QuitHeld && !(s is .QuitHeld) { assert ev == (KsLifeEv.Quit { unsaved: true, forced: false }) && s is .Open }
+            if step.act is .AskPage { assert step.to is .QuitHeld }
+        }
+    }
+    // Open, close and reopen in any order.
+    let s = KsLife.Closed
+    for ev in [KsLifeEv.Ask, .Opened, .Ask, .Closed, .Closed, .Ask, .Opened] { s = ks_life_step(s, ev).to }
+    assert s is .Open
+    assert ks_life_step(.QuitHeld, .QuitKept).to is .Open
+}
+
+test "quitting asks a page with unsaved changes, and quits at once without them" {
+    let page = Option<KsPageDef>.Some(ks_draft_page())
+    let m = KsModel { platform: Platform.Linux }
+    ks_on_page(mut m, .QuitApp, page)
+    assert m.quit && m.overlay is .None
+    let m2 = KsModel { platform: Platform.Linux }
+    m2.find.set("half a sentence")
+    assert ks_page_unsaved(m2, page)
+    ks_on_page(mut m2, .QuitApp, page)
+    assert !m2.quit
+    let .Ask { ask } = m2.overlay else { assert false; return () }
+    assert ask.yes == "Discard and Quit" && ask.leaving
+    // Escape keeps the draft and the app.
+    ks_on_page(mut m2, .Escape, page)
+    assert !m2.quit && m2.overlay is .None && ks_page_unsaved(m2, page)
+    // Agreeing discards the draft first, then quits.
+    ks_on_page(mut m2, .QuitApp, page)
+    ks_on_page(mut m2, .Agree, page)
+    assert m2.quit && !ks_page_unsaved(m2, page) && !m2.closed
+}
+
+test "user quit waits for unsaved text; system quit wins even in a mixed batch" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            let user = klt_ev(ui.EV_QUIT, 0, 0, 2)
+            let system = klt_ev(ui.EV_QUIT, 0, 0, if platform.is_windows() { 1 } else { 0 })
+            app_dispatch_event(mut st, mut vs, host, user, 1)
+            assert st.should_quit && !st.rt.quit_forced
+            assert ks_life_step(.Open, .Quit { unsaved: true, forced: st.rt.quit_forced }).act is .AskPage
+            app_dispatch_event(mut st, mut vs, host, system, 2)
+            app_dispatch_event(mut st, mut vs, host, user, 3)
+            assert st.should_quit && st.rt.quit_forced
+            assert ks_life_step(.QuitHeld, .Quit { unsaved: true, forced: st.rt.quit_forced }).act is .Quit
+        }
+    }
+}
+
+test "a held panel quit shortcut cannot quit again after cancel" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            st.visible = true
+            app_dispatch_event(mut st, mut vs, host, klt_ev(ui.EV_KEY, 'q', 12, MOD_CMD), 1)
+            assert st.should_quit && !st.rt.quit_forced
+            st.should_quit = false
+            app_dispatch_event(mut st, mut vs, host, klt_ev(ui.EV_KEY, 'q', 12, MOD_CMD | MOD_REPEAT), 2)
+            assert !st.should_quit
+        }
+    }
+}
+
+test "held panel arrows move and Backspace deletes on each platform" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = platform
+            st.visible = true
+            st.catalog.cat = CatalogIndex.demo()
+            st.catalog.cmds = builtin_commands()
+            app_set_query_plain(mut st, "sa")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows.len() >= 2 && st.selected == 0
+            app_dispatch_event(mut st, mut vs, host, klt_ev(ui.EV_KEY, KEY_DOWN.to_i32(), 125, MOD_REPEAT), 1)
+            assert st.selected == 1
+            app_dispatch_event(mut st, mut vs, host, klt_ev(ui.EV_KEY, KEY_UP.to_i32(), 126, MOD_REPEAT), 2)
+            assert st.selected == 0
+            app_dispatch_event(mut st, mut vs, host, klt_ev(ui.EV_KEY, KEY_BACKSPACE.to_i32(), 51, MOD_REPEAT), 3)
+            assert st.query == "s"
+        }
+    }
+}
+
+priv const KLT_SPACE: i32 = ' '
+
+priv fn klt_ev(kind: u32, a: i32, b: i32, mods: u32) -> ui.HostEvent { ui.HostEvent { kind, mods, a, b, t_ns: 0 } }
+
+test "a held Return or Space acts once on every host; arrows and typed text repeat" {
+    provide { std.os.Libc, std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let k = kt_open(st)
+        kt_reveal(mut k)
+        kt_key(mut k, .Down, ui.slab.Mods {})
+        let row = k.win.eph.focus
+        assert row == ks_set_row_id(.LoginItem) && !k.app.editing
+        // macOS and Linux: Space arrives as text; Windows and named keys: as a key.
+        assert k.host_event(klt_ev(ui.EV_TEXT, 49, KLT_SPACE, MOD_REPEAT))
+        assert k.host_event(klt_ev(ui.EV_KEY, 32, 49, MOD_REPEAT))
+        assert k.host_event(klt_ev(ui.EV_KEY, 13, 36, MOD_REPEAT))
+        assert k.app.wants.len() == 0 && k.win.eph.focus == row
+        // The first press goes on to the engine.
+        assert !k.host_event(klt_ev(ui.EV_TEXT, 49, KLT_SPACE, 0))
+        assert !k.host_event(klt_ev(ui.EV_KEY, 13, 36, 0))
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        for _ in 0..12u64 { assert k.host_event(klt_ev(ui.EV_KEY, 13, 36, MOD_REPEAT)) }
+        assert k.app.wants.len() == 1
+        assert k.host_event(klt_ev(ui.EV_KEY, 'k', 40, MOD_CMD | MOD_REPEAT))
+        // A held arrow keeps moving.
+        assert k.host_event(klt_ev(ui.EV_KEY, 63233, 125, MOD_REPEAT))
+        kt_step(mut k)
+        assert k.win.eph.focus != row
+        // In a text field a held Space types spaces.
+        kt_cmd(mut k, .Find)
+        assert k.app.editing
+        assert !k.host_event(klt_ev(ui.EV_TEXT, 49, KLT_SPACE, MOD_REPEAT))
+    }
+}

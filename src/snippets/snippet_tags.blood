@@ -1,0 +1,126 @@
+/// Same v1 sidecar and unit-separator key as the existing native Snippet Library. Never put a
+/// fifth column in snippets.tsv: old readers would paste it as part of the snippet.
+namespace switchblade
+
+priv const SNIP_TAG_FILE: str = "snippets.studio.json"
+priv const SNIP_TAG_EMPTY: str = "{\"version\":1,\"tags\":{}}"
+
+priv fn snip_tag_key(s: Snippet) -> str {
+    "${s.keyword}${std.text.from_scalar(31)}${s.name}"
+}
+
+priv fn snip_tag_map(raw: str) -> Option<std.json.Value> {
+    let obj = json_parse(raw) ?? return .None
+    if !(obj is std.json.Value.Object { .. }) || json_u64(obj, "version", 1) != 1 { return .None }
+    let tags = json_get(obj, "tags") ?? return json_parse("{}")
+    if tags is std.json.Value.Object { .. } { .Some(tags) } else { .None }
+}
+
+priv fn snippet_load_tags(home: str, mut store: SnippetStore) needs { std.sys.Fs } {
+    store.tags_unreadable = false
+    store.tags_source = .None
+    for i in 0..store.items.len() { store.items[i].tags.clear() }
+    let raw = match host_read_config(home, SNIP_TAG_FILE) {
+        ConfigRead.Failed => { store.tags_unreadable = true; return () }
+        ConfigRead.Missing => return ()
+        ConfigRead.Text { text } => text
+    }
+    store.tags_source = .Some(raw.clone())
+    if snip_tag_map(raw) is .Some(map) {
+        for i in 0..store.items.len() {
+            let key = snip_tag_key(store.items[i])
+            if json_get(map, key) is .Some(std.json.Value.List { items }) {
+                for k in 0..items.len() {
+                    if items[k] is std.json.Value.Str { value } && value.len() > 0 { store.items[i].tags.push(value.clone()) }
+                }
+            }
+        }
+    } else { store.tags_unreadable = true }
+}
+
+/// Preserve keys the launcher doesn't own, including tags for rows an older parser skipped.
+priv fn snip_tag_update(before: SnippetStore, mut next: SnippetStore, change: SnippetChange, mut stage: Option<str>) -> bool {
+    let old_key = ""
+    let old_tags: Vec<str> = []
+    let new_key = ""
+    let tags: Vec<str> = []
+    if !(change is .Append | .InsertAfter { .. }) {
+        let i = match change { .Replace { index } => index, .Remove { index } => index, .Append | .InsertAfter { .. } => return false }
+        old_key = snip_tag_key(before.items[i])
+        old_tags = before.items[i].tags.clone()
+    }
+    if !(change is .Remove { .. }) {
+        let i = match change { .Replace { index } => index, .Append => next.items.len() - 1, .InsertAfter { index } => index + 1, .Remove { .. } => return false }
+        new_key = snip_tag_key(next.items[i])
+        tags = next.items[i].tags.clone()
+    }
+    if old_tags == tags && (tags.len() == 0 || old_key == new_key) { return true }
+    if before.tags_unreadable { return false }
+    let entries: Vec<str> = []
+    let removed: Vec<str> = []
+    let keep_old = old_key != new_key && next.items.any(|s: Snippet| -> bool { snip_tag_key(s) == old_key })
+    let obj = snip_tag_map(before.tags_source ?? SNIP_TAG_EMPTY) ?? return false
+    if obj is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == new_key { continue }
+            let entry = "${jstr(keys[i])}:${std.json.encode<std.json.Value>(values[i])}"
+            if keys[i] == old_key && !keep_old { removed.push(entry) } else { entries.push(entry) }
+        }
+    }
+    if tags.len() > 0 { entries.push("${jstr(new_key)}:${std.json.encode<Vec<str>>(tags)}") }
+    if new_key.len() > 0 {
+        for i in 0..next.items.len() {
+            if snip_tag_key(next.items[i]) == new_key { next.items[i].tags = tags.clone() }
+        }
+    }
+    next.tags_source = .Some("{\"version\":1,\"tags\":{${std.text.join(entries, ",")}}}")
+    // A delete already has its safe intermediate file on disk. A rename needs both keys.
+    if removed.len() > 0 {
+        if change is .Remove { .. } {
+            stage = before.tags_source.clone()
+        } else {
+            for entry in removed { entries.push(entry.clone()) }
+            stage = .Some("{\"version\":1,\"tags\":{${std.text.join(entries, ",")}}}")
+        }
+    }
+    true
+}
+
+priv fn snip_unchanged(home: str, file: str, expected: Option<str>) -> bool needs { std.sys.Fs } {
+    match host_read_config(home, file) {
+        ConfigRead.Failed => false
+        ConfigRead.Missing => expected is .None
+        ConfigRead.Text { text } => expected is .Some(v) && v == text
+    }
+}
+
+/// Under both locks, publish new tags before the body, retire old keys only afterwards.
+/// Keep the exact published version for the next compare, even if cleanup fails.
+priv fn snip_save_pair(home: str, mut before: SnippetStore, mut next: SnippetStore, raw: str, stage: Option<str>) -> bool needs { Store, std.sys.Fs } {
+    let body_lock = host_try_commit_lock(home, "snippets.tsv") ?? return false
+    defer std.sys.Fs.close_quiet(move body_lock)
+    if !snip_unchanged(home, "snippets.tsv", before.source) { return false }
+    let body = host_resolve_config_target(home, "snippets.tsv") ?? return false
+    // Tags that stay as they are never depend on their file.
+    if before.tags_source == next.tags_source { return host_write_private_path(body, raw) }
+    let tag_lock = host_try_commit_lock(home, SNIP_TAG_FILE) ?? return false
+    defer std.sys.Fs.close_quiet(move tag_lock)
+    if !snip_unchanged(home, SNIP_TAG_FILE, before.tags_source) { return false }
+    let side = host_resolve_config_target(home, SNIP_TAG_FILE) ?? return false
+    let tags = next.tags_source ?? SNIP_TAG_EMPTY
+    let first = stage.clone() ?? tags.clone()
+    let changed = before.tags_source != .Some(first.clone())
+    if body == side || (changed && !host_write_private_path(side, first)) { return false }
+    if !host_write_private_path(body, raw) {
+        if changed && snip_unchanged(home, SNIP_TAG_FILE, .Some(first.clone())) {
+            let prior = before.tags_source.clone() ?? SNIP_TAG_EMPTY
+            if host_write_private_path(side, prior) { before.tags_source = .Some(prior) }
+            else if stage is .Some { before.tags_source = .Some(first) }
+        }
+        return false
+    }
+    if first != tags && (!snip_unchanged(home, SNIP_TAG_FILE, .Some(first.clone())) || !host_write_private_path(side, tags)) {
+        next.tags_source = .Some(first)
+    }
+    true
+}

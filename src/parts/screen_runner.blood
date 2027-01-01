@@ -1,0 +1,84 @@
+/// Runs the extension of a replaced screen beside the loop.
+namespace switchblade
+
+/// Before sending a record and again before publishing: same part, current
+/// selection, enabled command, and exact approved manifest and module bytes.
+priv fn screen_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8])
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    if !screen_selected(st) || !(st.overlay.screen is .BuiltIn | .Off) { return }
+    let id = screen_id(st.mode, st.live.inspector.page)
+    let slug = screen_choice(st.settings_file.screens, id)
+    let (pack, offer) = match screen_package(st.catalog.exts, id, slug, st.overrides) {
+        .Ok(pair) => pair
+        .Err(reason) => return screen_failure(mut st, id, slug, reason)
+    }
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    let approval = match screen_review(st.home, pack, bytes.view_of()) {
+        .Ok(digest) => digest
+        .Err(reason) => {
+            plugin_used_refused(mut st, slug, plugin.host.USE_START)
+            return screen_failure(mut st, id, slug, reason)
+        }
+    }
+    let spec = screen_spec(id) ?? return
+    let input = screen_record(st)
+    if input.is_empty() { return screen_failure(mut st, id, slug, "Screen too large") }
+    let count_rows = spec.count
+    let count = count_rows(st)
+    screen_step(mut st.overlay.screen, .Begin)
+    let (open, kept) = screen_open_rows(st, id, input)
+    // With every row left out there is nothing to ask the package: the list stays as it is.
+    let answer = if !kept.is_empty() && kept.all(|k: bool| -> bool { k }) { Result<ScreenBody, str>.Ok(.Rows([])) }
+        else { screen_worker(host, mut st, mut vs, mut events, mut clip, pack, offer, bytes.view_of(), open, count) }
+    if !(st.overlay.screen is .Starting) { return }
+    if st.settings_file.enabled { parts_poll(mut st, mut vs, host, std.sys.Clock.now()) }
+    if !screen_selected(st) || screen_id(st.mode, st.live.inspector.page) != id || screen_choice(st.settings_file.screens, id) != slug {
+        screen_step(mut st.overlay.screen, .Reset)
+        st.dirty = true
+        return
+    }
+    if !(screen_check(st.home, st.catalog.exts, id, slug, st.overrides) is .Ok(current) && current == approval) {
+        plugin_used_refused(mut st, slug, plugin.host.USE_START)
+        return screen_failure(mut st, id, slug, "Approval or package changed")
+    }
+    match answer {
+        .Ok(body) => {
+            if screen_record(st) != input {
+                screen_step(mut st.overlay.screen, .Reset)
+                st.dirty = true
+                return
+            }
+            screen_set_choice(mut st.settings_file.screen_errors, id, "")
+            let whole = screen_fill_rows(move body, input, kept)
+            screen_step(mut st.overlay.screen, .Finish { id, slug, approval, input, body: move whole })
+            st.dirty = true
+        }
+        .Err(reason) => screen_failure(mut st, id, slug, reason)
+    }
+}
+
+priv fn screen_worker(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8],
+    pack: ExtPackSummary, offer: ScreenReplace, bytes: [u8], input: str, count: u64) -> Result<ScreenBody, str>
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let worker = if ext_script_path(pack.wasm_path) { Extensions.script_worker_path() } else { "" }
+    let done = std.sync.WaitFlag.new()
+    let start = std.sys.Clock.now()
+    let joined = scope {
+        let task = fork {
+            let notes: Vec<plugin.UseNote> = []
+            let result = provide { PluginStorageWorker, std.sys.SystemProcess } {
+                screen_turn(pack, offer, bytes, input, worker, count, mut notes)
+            }
+            done.notify_all()
+            (result, notes)
+        }
+        let _ = done.wait_timeout(st.rt.turn_grace_ns)
+        if st.is_live() { join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip) }
+        else { provide { Extensions.Demo } { join_pumping(move task, done, host, mut st, mut vs, mut events, mut clip) } }
+    }
+    std.sync.WaitFlag.close(move done)
+    if joined is .Ok((_, notes)) { plugin_used_turn(mut st, pack.slug, notes) }
+    let elapsed = std.sys.Clock.now() - start
+    if elapsed > PART_TURN_LIMIT_NS { return .Err("Timed out") }
+    match joined { .Ok((result, _)) => result, .Err => .Err("Worker failed") }
+}

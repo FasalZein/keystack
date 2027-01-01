@@ -1,0 +1,333 @@
+/// Imports you can take back after a restart: a private log in the data folder, newest first.
+/// Undo removes only the rows an import added and brings back the rows it replaced, so edits made
+/// since stay.
+namespace switchblade
+
+priv const IMPORT_UNDO_FILE: str = "import-undo.json"
+priv const IMPORT_UNDO_MAX: u64 = 10
+
+priv const IMPORT_UNDO_DAMAGED: str = "import-undo.json is damaged"
+priv const IMPORT_UNDO_NEWER: str = "import-undo.json is from a newer Keystack"
+
+@derive(std.Json, Eq)
+pub struct ImportUndoEntry {
+    pub file: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    pub time_s: u64 = 0
+    /// Set in the log before undo changes the file; such an entry is finished by the next undo.
+    pub undoing: bool = false
+    /// An import whose rows do not fit in the log. It keeps its place without them, so undo never
+    /// takes back the import before it instead.
+    pub too_big: bool = false
+}
+
+/// The file format: `version` 1 and the imports, newest first.
+@derive(std.Json)
+pub struct ImportUndoLog {
+    pub version: u64 = 1
+    pub imports: Vec<ImportUndoEntry> = []
+}
+
+/// The entries in `text` (empty text: none yet), or why the log cannot be used. A damaged log
+/// or one of a newer version is never overwritten.
+priv fn import_undo_parse(text: str) -> Result<Vec<ImportUndoEntry>, str> {
+    if text.len() == 0 { return .Ok([]) }
+    let root = json_parse(text) ?? return .Err(IMPORT_UNDO_DAMAGED)
+    let version = json_num_text(root, "version") ?? return .Err(IMPORT_UNDO_DAMAGED)
+    if version != "1" {
+        let digits = version.len() > 0
+        for i: u64 in 0..version.len() {
+            if !std.text.is_ascii_digit(version.byte(i)) { digits = false }
+        }
+        return .Err(if digits && version != "0" { IMPORT_UNDO_NEWER } else { IMPORT_UNDO_DAMAGED })
+    }
+    match (try std.json.decode<ImportUndoLog>(text)).ok() {
+        .Some(log) => .Ok(log.imports)
+        .None => .Err(IMPORT_UNDO_DAMAGED)
+    }
+}
+
+priv fn import_undo_encode(log: Vec<ImportUndoEntry>) -> str {
+    std.json.encode<ImportUndoLog>(ImportUndoLog { imports: log.clone() })
+}
+
+/// `log` with `entry` first, keeping the newest ten.
+priv fn import_undo_push(log: Vec<ImportUndoEntry>, move entry: ImportUndoEntry) -> Vec<ImportUndoEntry> {
+    let out: Vec<ImportUndoEntry> = [entry]
+    for e in log {
+        if out.len() >= IMPORT_UNDO_MAX { break () }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Index of the newest entry for `file`; none when that import was too large to log.
+priv fn import_undo_find(log: Vec<ImportUndoEntry>, file: str) -> Option<u64> {
+    for i: u64 in 0..log.len() {
+        if log[i].file == file { return if log[i].too_big { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+/// Remove one line equal to `line` from `pool`; true when one was there.
+priv fn import_undo_take(mut pool: Vec<str>, line: str) -> bool {
+    for i: u64 in 0..pool.len() {
+        if pool[i] == line {
+            let _ = (try pool.remove(i)).ok()
+            return true
+        }
+    }
+    false
+}
+
+/// `line` as a row: without the CR of a CRLF ending and without spaces at the end.
+priv fn import_undo_row(line: str) -> str {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '\r' || line.byte(end - 1) == ' ') { end -= 1 }
+    line[0..end].clone()
+}
+
+/// The non-empty rows of `text`.
+priv fn import_undo_rows(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let row = import_undo_row(line)
+        if std.text.trim(row).len() > 0 { out.push(row) }
+    }
+    out
+}
+
+/// Rows of `a` that `b` lacks, counted one for one.
+priv fn import_undo_diff(a: str, b: str) -> Vec<str> {
+    let pool = import_undo_rows(b)
+    let out: Vec<str> = []
+    for row in import_undo_rows(a) {
+        if !import_undo_take(mut pool, row) { out.push(row.clone()) }
+    }
+    out
+}
+
+/// The name field (second column) of a snippet or quicklink row.
+priv fn import_undo_name(line: str) -> str {
+    let cols = std.text.split(line, "\t")
+    if cols.len() > 1 { cols[1].clone() } else { "" }
+}
+
+/// `line` with its name renamed to "NAME before import".
+priv fn import_undo_renamed(line: str) -> str {
+    let cols = std.text.split(line, "\t")
+    if cols.len() < 2 { return line.clone() }
+    let out: Vec<str> = []
+    for i: u64 in 0..cols.len() {
+        out.push(if i == 1 { "${cols[i]} before import" } else { cols[i].clone() })
+    }
+    std.text.join(out, "\t")
+}
+
+/// `current` with one import taken back: rows it added go unless edited since; rows it replaced
+/// come back, as "NAME before import" when a row of that name is there now. Rows are compared
+/// as rows (CRLF, a missing last newline and spaces at the end are no change), and running it
+/// again on its own result changes nothing.
+priv fn import_undo_merge(entry: ImportUndoEntry, current: str) -> str {
+    if current == entry.after { return entry.before.clone() }
+    let added = import_undo_diff(entry.after, entry.before)
+    let replaced = import_undo_diff(entry.before, entry.after)
+    let kept: Vec<str> = []
+    let rows: Vec<str> = []
+    let names: Vec<str> = []
+    for line in std.text.split(current, "\n") {
+        let row = import_undo_row(line)
+        if std.text.trim(row).len() > 0 && import_undo_take(mut added, row) { continue }
+        names.push(import_undo_name(row))
+        rows.push(row.clone())
+        kept.push(line.clone())
+    }
+    let body = std.text.join(kept, "\n")
+    let back: Vec<str> = []
+    for row in replaced {
+        let renamed = import_undo_renamed(row)
+        if rows.contains(row) || rows.contains(renamed) || back.contains(row) || back.contains(renamed) { continue }
+        let name = import_undo_name(row)
+        back.push(if name.len() > 0 && names.contains(name) { renamed } else { row.clone() })
+    }
+    if back.len() == 0 { return body }
+    let eol = if current.contains("\r\n") { "\r\n" } else { "\n" }
+    let joined = std.text.join(back, eol)
+    if body.len() == 0 { return "${joined}${eol}" }
+    let sep = if body.ends_with("\n") { "" } else { eol }
+    "${body}${sep}${joined}${eol}"
+}
+
+/// Keep the log well under the 16 MiB private-file limit by dropping the oldest entries.
+priv const IMPORT_UNDO_MAX_BYTES: u64 = 8_388_608
+
+/// The log file as it is on disk.
+priv fn import_undo_read(home: str) -> ConfigRead needs { Store } {
+    if home.len() == 0 { return ConfigRead.Missing }
+    Store.read_private_checked(host_data_path(home, IMPORT_UNDO_FILE))
+}
+
+/// The log as read (`.None`: no file yet) and its entries, or why it cannot be used.
+priv fn import_undo_load(home: str) -> Result<(Option<str>, Vec<ImportUndoEntry>), str> needs { Store } {
+    let base = match import_undo_read(home) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return .Err("Couldn't read $IMPORT_UNDO_FILE")
+    }
+    match import_undo_parse(base.clone() ?? "") {
+        .Ok(log) => .Ok((base, log))
+        .Err(why) => .Err(why)
+    }
+}
+
+/// True when the log on disk holds an import of `file` to take back.
+priv fn import_undo_has(home: str, file: str) -> bool needs { Store } {
+    match import_undo_load(home) {
+        .Ok((_, log)) => import_undo_find(log, file) is .Some
+        .Err(_) => false
+    }
+}
+
+/// Write `log` (0600) only while the file still holds `base`.
+priv fn import_undo_write(home: str, base: Option<str>, log: Vec<ImportUndoEntry>) -> bool needs { Store } {
+    let kept = log.clone()
+    let next = import_undo_encode(kept)
+    while next.len() > IMPORT_UNDO_MAX_BYTES && kept.len() > 1 {
+        kept.truncate(kept.len() - 1)
+        next = import_undo_encode(kept)
+    }
+    host_commit_data(home, IMPORT_UNDO_FILE, base, next) is DataCommit.Saved
+}
+
+/// What the import preview says when an import is too large to keep in the log.
+priv const IMPORT_UNDO_TOO_BIG: str = "This import is too large to take back later. Undo Last Import won't be offered for it."
+
+/// True when `entry` alone would not fit in the log; such an import is not logged, and the
+/// person is told before it starts.
+priv fn import_undo_too_big(entry: ImportUndoEntry) -> bool {
+    entry.before.len() + entry.after.len() > IMPORT_UNDO_MAX_BYTES
+        || import_undo_encode([entry.clone()]).len() > IMPORT_UNDO_MAX_BYTES
+}
+
+/// `entry` as the log keeps it: one that is too large without its rows.
+priv fn import_undo_logged(entry: ImportUndoEntry) -> ImportUndoEntry {
+    if !import_undo_too_big(entry) { return entry.clone() }
+    ImportUndoEntry { file: entry.file.clone(), time_s: entry.time_s, too_big: true }
+}
+
+/// Add `entry` before its file is replaced; one that is too large is logged without its rows, so
+/// the log always stays readable. Another writer (the app or `switchblade import`)
+/// may change the log meanwhile: read it again and retry, so neither loses an entry.
+/// "" when saved, else why not; then nothing may be imported.
+priv fn import_undo_record(home: str, entry: ImportUndoEntry) -> str needs { Store } {
+    let kept = import_undo_logged(entry)
+    for _try: u64 in 0..4 {
+        let (base, log) = match import_undo_load(home) {
+            .Ok(v) => v
+            .Err(why) => return why
+        }
+        if import_undo_write(home, base, import_undo_push(log, kept.clone())) { return "" }
+    }
+    "Couldn't save $IMPORT_UNDO_FILE"
+}
+
+priv fn import_undo_same(a: ImportUndoEntry, b: ImportUndoEntry) -> bool {
+    a.file == b.file && a.time_s == b.time_s && a.too_big == b.too_big && a.after == b.after && a.before == b.before
+}
+
+/// Replace the logged `entry` with `change`, or take it out when `change` is `.None`. True when
+/// saved, or when the entry is no longer there.
+priv fn import_undo_update(home: str, entry: ImportUndoEntry, change: Option<ImportUndoEntry>) -> bool needs { Store } {
+    let logged = import_undo_logged(entry)
+    for _try: u64 in 0..4 {
+        let (base, log) = match import_undo_load(home) {
+            .Ok(v) => v
+            .Err(_) => return false
+        }
+        let at: Option<u64> = .None
+        for i: u64 in 0..log.len() {
+            if at is .None && import_undo_same(log[i], logged) { at = .Some(i) }
+        }
+        let i = at ?? return change is .None
+        match change {
+            .Some(next) => log[i] = next.clone()
+            .None => { let _ = (try log.remove(i)).ok() }
+        }
+        if import_undo_write(home, base, log) { return true }
+    }
+    false
+}
+
+/// Take `entry` out of the log, after its undo or when its import was not saved.
+priv fn import_undo_forget(home: str, entry: ImportUndoEntry) -> bool needs { Store } {
+    import_undo_update(home, entry, .None)
+}
+
+/// What the ⌘K menu needs from the log, kept in state: the files with an import to take back,
+/// and the size and time of the log they were read from. Opening the menu never reads the log.
+pub struct ImportUndoHint {
+    pub files: Vec<str> = []
+    pub len: u64 = 0
+    pub modified_ns: i64 = -1
+}
+
+/// Read the log again only when its size or time changed (an import or undo here, or a
+/// `switchblade import` from another process); otherwise this costs one stat.
+priv fn import_undo_hint_refresh(mut hint: ImportUndoHint, home: str) needs { std.sys.Fs } {
+    if home.len() == 0 { return () }
+    let (len, at): (u64, i64) = match (try std.sys.Fs.lstat(host_data_path(home, IMPORT_UNDO_FILE))).ok() {
+        .Some(meta) => (meta.len, meta.modified.ns)
+        .None => (0, 0)
+    }
+    if len == hint.len && at == hint.modified_ns { return () }
+    let files: Vec<str> = []
+    if len > 0 && host_read_data(home, IMPORT_UNDO_FILE) is ConfigRead.Text { text } {
+        if import_undo_parse(text) is .Ok(log) {
+            for e in log {
+                if !files.contains(e.file) && import_undo_find(log, e.file) is .Some { files.push(e.file.clone()) }
+            }
+        }
+    }
+    hint = ImportUndoHint { files, len, modified_ns: at }
+}
+
+/// What one Undo Last Import did: `done` when the file holds the import taken back.
+pub struct ImportUndoRun {
+    pub done: bool = false
+    pub text: str = ""
+}
+
+/// Take back the newest import of `file`. The entry is marked "being taken back" in the log
+/// before the file changes and removed after, so a stop in between is finished by the next
+/// undo: the merge changes nothing more the second time.
+priv fn import_undo_run(home: str, file: str) -> ImportUndoRun needs { Store, std.sys.Fs } {
+    let log = match import_undo_load(home) {
+        .Ok((_, entries)) => entries
+        .Err(why) => return ImportUndoRun { text: "$why, so nothing was undone" }
+    }
+    let i = import_undo_find(log, file) ?? return ImportUndoRun { text: "No import to undo" }
+    let entry = log[i].clone()
+    if !entry.undoing {
+        let marked = entry.clone()
+        marked.undoing = true
+        if !import_undo_update(home, entry, .Some(marked.clone())) {
+            return ImportUndoRun { text: "Couldn't save $IMPORT_UNDO_FILE, so nothing was undone" }
+        }
+        entry = marked
+    }
+    let current = match host_read_config(home, file) {
+        ConfigRead.Text { text } => Option<str>.Some(text)
+        ConfigRead.Missing => Option<str>.None
+        ConfigRead.Failed => return ImportUndoRun { text: "Couldn't read $file" }
+    }
+    let now = current.clone() ?? ""
+    let next = import_undo_merge(entry, now)
+    if next != now && !save_config_if_unchanged(home, file, current, next) {
+        return ImportUndoRun { text: "Couldn't save. Check for changes to $file" }
+    }
+    if !import_undo_forget(home, entry) {
+        return ImportUndoRun { done: true, text: "Import undone, but $IMPORT_UNDO_FILE couldn't be updated. Undo again to finish." }
+    }
+    ImportUndoRun { done: true, text: "Import undone" }
+}

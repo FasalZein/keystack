@@ -1,0 +1,205 @@
+/// A second agreement replaces the first, Cmd+Z takes the newest thing back, a limit
+/// changed elsewhere wins at the deadline, and a quit during the wait is told at the next start.
+namespace switchblade
+
+priv const CLO_WAIT: u64 = 8_000_000_000
+
+/// 20 clips 60 days old, 20 ten days old; Keep for a Year; the newest clip pinned.
+priv fn clo_fill_mixed(mut st: LauncherState) needs { std.sys.Clock } {
+    st.visible = true
+    st.overrides.clip_retention = ClipRetention.Year
+    let now = now_epoch_s()
+    let h = ClipboardHistory.new()
+    h.retention = ClipRetention.Forever
+    h.max_items = ClipMaxItems.Unlimited
+    h.max_bytes = ClipMaxBytes.Unlimited
+    for i: u64 in 0..20 { let _ = clip_record_text(mut h, "old $i", now - 60 * 86_400) }
+    for i: u64 in 0..20 { let _ = clip_record_text(mut h, "young $i", now - 10 * 86_400) }
+    st.clipboard = h
+    st.clipboard.items[0].pinned = true
+}
+
+priv fn clo_ask(mut st: LauncherState, host: HostHandle, r: ClipRetention, now: u64) -> Option<ClipReview> needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    clip_change_apply(mut st, host, .Select { row: SettingRow.ClipRetention, index: r.ix() }, .None, now)
+}
+
+test "a second agreement replaces the waiting one: only its clips go, after a new full Undo time" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clo_fill_mixed(mut st)
+        ssn_select_clip_row(mut st, mut vs, host, SettingRow.ClipRetention)
+        let week = clo_ask(mut st, host, .Week, 10) ?? { assert false; return }
+        assert week.victims.len() == 39
+        assert clip_review_agree(mut st, host, week, 20).is_none()
+        let month = clo_ask(mut st, host, .Month, 1_000_000_020) ?? { assert false; return }
+        assert month.victims.len() == 20
+        // The question says that the waiting change goes.
+        assert clip_review_text(month, undo_wait_open(st), .MacOS).summary.contains("earlier limits change")
+        assert !clip_review_text(month, false, .MacOS).summary.contains("earlier limits change")
+        assert clip_review_agree(mut st, host, month, 1_000_000_030).is_none()
+        assert undo_wait_open(st) && st.clipboard.items.len() == 40 && st.overrides.clip_retention == ClipRetention.Year
+        assert st.overlay.toast.contains("Deleting 20 clips")
+        // The first deadline passes: nothing of Week is done.
+        undo_run_due(mut st, host, 20 + CLO_WAIT)
+        undo_run_due(mut st, host, 1_000_000_030 + CLO_WAIT - 1)
+        assert st.clipboard.items.len() == 40 && undo_wait_open(st)
+        undo_run_due(mut st, host, 1_000_000_030 + CLO_WAIT)
+        assert st.overrides.clip_retention == ClipRetention.Month
+        assert st.clipboard.items.len() == 20 && !undo_wait_open(st)
+    }
+}
+
+test "Cmd+Z after a second agreement takes it back and nothing of the first is carried out" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clo_fill_mixed(mut st)
+        ssn_select_clip_row(mut st, mut vs, host, SettingRow.ClipRetention)
+        let week = clo_ask(mut st, host, .Week, 10) ?? { assert false; return }
+        assert clip_review_agree(mut st, host, week, 20).is_none()
+        let month = clo_ask(mut st, host, .Month, 30) ?? { assert false; return }
+        assert clip_review_agree(mut st, host, month, 40).is_none()
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 50)
+        assert !undo_wait_open(st) && st.overlay.toast.contains("Kept 20 clips")
+        undo_run_due(mut st, host, 40 + CLO_WAIT)
+        assert st.clipboard.items.len() == 40 && st.overrides.clip_retention == ClipRetention.Year
+    }
+}
+
+test "a second agreement whose count changed asks again and leaves the first waiting" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clo_fill_mixed(mut st)
+        ssn_select_clip_row(mut st, mut vs, host, SettingRow.ClipRetention)
+        let week = clo_ask(mut st, host, .Week, 10) ?? { assert false; return }
+        assert clip_review_agree(mut st, host, week, 20).is_none()
+        let month = clo_ask(mut st, host, .Month, 30) ?? { assert false; return }
+        // An old clip is pinned before the agreement: one fewer goes.
+        st.clipboard.items[39].pinned = true
+        let again = clip_review_agree(mut st, host, month, 40) ?? { assert false; return }
+        assert again.victims.len() == 19
+        assert undo_wait_open(st) && st.clipboard.items.len() == 40 && st.overrides.clip_retention == ClipRetention.Year
+    }
+}
+
+test "at its deadline a waiting change keeps everything when the limits were changed elsewhere" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clu_ask_week(mut st, mut vs, host)
+        assert undo_wait_open(st)
+        // Another copy or settings.toml sets Forever meanwhile; this copy took it in.
+        st.overrides.clip_retention = ClipRetention.Forever
+        undo_run_due(mut st, host, 20 + CLO_WAIT)
+        assert st.overrides.clip_retention == ClipRetention.Forever
+        assert st.clipboard.items.len() == 40 && !undo_wait_open(st)
+        assert st.overlay.toast.contains("Clipboard limits not changed: they were changed elsewhere")
+    }
+}
+
+test "Cmd+Z in the Settings window takes back a newer settings step before an older waiting delete" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clu_ask_week(mut st, mut vs, host)
+        st.overrides.appearance = .Dark
+        let k = kt_open(st)
+        ks_sync(mut k.app, st)
+        k.send(ks_set_msg(.Step { row: .Appearance, forward: true }))
+        let _ = ks_apply(mut k, mut st, mut vs, host, 1_000_000_000)
+        assert st.overrides.appearance != .Dark
+        ks_sync(mut k.app, st)
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, host, 2_000_000_000)
+        assert st.overrides.appearance == .Dark
+        assert undo_wait_open(st) && st.clipboard.items.len() == 40
+        ks_sync(mut k.app, st)
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, host, 3_000_000_000)
+        assert !undo_wait_open(st) && st.overlay.toast.contains("Kept 39 clips")
+        assert st.overrides.appearance == .Dark
+    }
+}
+
+test "on Ignored Patterns, Cmd+Z puts back the newer removal before the older waiting delete" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        clu_ask_week(mut st, mut vs, host)
+        app_open_ignored_patterns_page(mut st)
+        iu_add(mut st, mut vs, host, "1", 100)
+        iu_add(mut st, mut vs, host, "2", 110)
+        app_handle_key(mut st, mut vs, host, KEY_BACKSPACE, 0, 140)
+        assert st.overrides.ignored_patterns == ["1"]
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 170)
+        assert st.overrides.ignored_patterns == ["1", "2"]
+        assert undo_wait_open(st)
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 180)
+        assert !undo_wait_open(st) && st.overlay.toast.contains("Kept 39 clips")
+        assert st.overrides.ignored_patterns == ["1", "2"]
+    }
+}
+
+test "a quit during the Undo time is told once at the next start, without clip text" {
+    provide { std.sys.Host, AppTest } {
+        provide { Store.Live } {
+            let td = std.r#test.TempDir.with_prefix("sb-undo-mark")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            undo_wait_mark(home, true)
+            // The app quit here; the next start says it once.
+            let line = undo_wait_mark_take(home)
+            assert line.contains("Clipboard limits stayed as they were")
+            assert undo_wait_mark_take(home).is_empty()
+            undo_wait_mark(home, true)
+            undo_wait_mark(home, false)
+            assert undo_wait_mark_take(home).is_empty()
+            // The first frame of a live start shows the line, once.
+            undo_wait_mark(home, true)
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            // A hidden start says nothing and keeps the mark until the panel shows.
+            st.visible = false
+            undo_run_due(mut st, HostHandle { raw: 0 }, 4)
+            assert st.overlay.toast.is_empty()
+            st.visible = true
+            undo_run_due(mut st, HostHandle { raw: 0 }, 5)
+            assert st.overlay.toast.contains("Clipboard limits stayed as they were")
+            app_clear_toast(mut st)
+            undo_run_due(mut st, HostHandle { raw: 0 }, 6)
+            assert st.overlay.toast.is_empty()
+        }
+    }
+}
+
+test "after Redo in the Settings window, Cmd+Z takes back the redone step before an older waiting delete" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Root, true)
+        let vs = LauncherViewState.new()
+        st.overrides.appearance = .Dark
+        let k = kt_open(st)
+        ks_sync(mut k.app, st)
+        k.send(ks_set_msg(.Step { row: .Appearance, forward: true }))
+        let _ = ks_apply(mut k, mut st, mut vs, host, 1)
+        k.send(ks_set_msg(.Undo { redo: false }))
+        let _ = ks_apply(mut k, mut st, mut vs, host, 2)
+        assert st.overrides.appearance == .Dark
+        clu_ask_week(mut st, mut vs, host)
+        k.send(ks_set_msg(.Undo { redo: true }))
+        let _ = ks_apply(mut k, mut st, mut vs, host, 30)
+        assert st.overrides.appearance != .Dark && undo_wait_open(st)
+        ks_sync(mut k.app, st)
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, host, 40)
+        assert st.overrides.appearance == .Dark && undo_wait_open(st)
+    }
+}

@@ -1,0 +1,62 @@
+/// Differential against the compatible Chat Completions JSON schema. No socket or profile.
+namespace switchblade
+
+test "a direct model is opt-in, bounded to numeric loopback and cannot carry URL credentials" {
+    for invalid in ["http://localhost:11434/demo", "http://127.0.0.1:11434@host/demo", "http://127.0.0.1:0/demo", "http://127.0.0.1:65536/demo", "http://127.0.0.1:90/", "http://127.0.0.1:90/a?key=test", "http://127.0.0.1:80/a#frag", "http://127.0.0.1:90/a\nb"] {
+        assert direct_model(invalid) is .None
+    }
+    let ports: Vec<u64> = [1, 11434, 65535]
+    for port in ports {
+        let query = "http://127.0.0.1:$port/demo:v1"
+        let rows = chat_model_choices(ChatState.new(1), query)
+        assert rows.len() == 1 && rows[0].assistant == "local" && rows[0].ref_str == query
+        let spec = direct_spec(query) ?? { assert false; return }
+        assert spec.url == "http://127.0.0.1:$port/v1/chat/completions" && spec.method == "POST" && spec.flags == (HTTP_NO_REDIRECT)
+        assert !spec.headers.any(|h: HttpHeader| -> bool { h.name == "Authorization" })
+    }
+}
+
+test "a local chat uses one HTTP request only after submit and Stop removes its route" {
+    provide { std.sys.Host, HttpSimStore, AppTest } { provide { Http.Sim } {
+        let st = oct_launcher()
+        st.mode = ViewMode.Chat
+        st.demo = false
+        st.headless = false
+        st.overrides.ai_assistant = "pi"
+        let host = HostHandle { raw: 1 }
+        app_agent_select(mut st, host, 1)
+        app_chat_picker_open(mut st)
+        app_chat_picker_set_query(mut st, "http://127.0.0.1:11434/demo")
+        let choice = st.chat.picker.items[0].clone()
+        app_chat_picker_apply(mut st, host, choice, 2)
+        assert HttpSimControl.requests().len() == 0
+        app_chat_submit(mut st, host, "Hello", 3)
+        let reqs = HttpSimControl.requests()
+        assert reqs.len() == 1 && reqs[0].url == "http://127.0.0.1:11434/v1/chat/completions"
+        let id = reqs[0].req_id
+        assert HttpRouter.find(st.live.http, id) is .Some(.DirectChat)
+        app_chat_stop(mut st, host, 4)
+        assert HttpRouter.find(st.live.http, id) is .None && sim_http_has_id(HttpSimControl.cancelled_ids(), id)
+        assert st.chat.agent.direct_id == 0 && !ChatState.is_live(st.chat)
+    } }
+}
+
+test "direct turns serialize the exact submitted prompt and ignore stale or partial replies" {
+    let st = oct_launcher()
+    st.chat.assistant_choice = "local"
+    st.chat.model = .Some("http://127.0.0.1:11434/demo")
+    let _ = ChatState.begin_turn(mut st.chat, "Command", 1)
+    let prompt = "Rewrite \"text\"\nnext"
+    let body = direct_body(st.chat, prompt, "demo")
+    assert body == "{\"model\":\"demo\",\"messages\":[{\"role\":\"user\",\"content\":\"Rewrite \\\"text\\\"\\nnext\"}],\"stream\":false}"
+    st.chat.agent.direct_id = 42
+    let reply = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}"
+    direct_receive(mut st, sim_http_resp(41, 200, reply, 0), 2)
+    assert ChatState.is_live(st.chat) && !ChatState.has_assistant_text(st.chat)
+    direct_receive(mut st, sim_http_resp(42, 200, reply, HTTP_RFLAG_TRUNCATED), 3)
+    assert st.chat.phase == ChatPhase.Failed && !ChatState.has_assistant_text(st.chat)
+    assert ChatState.retry_last_turn(mut st.chat, 4) is .Some
+    st.chat.agent.direct_id = 43
+    direct_receive(mut st, sim_http_resp(43, 200, reply, 0), 5)
+    assert st.chat.phase == ChatPhase.Complete && ChatState.last_assistant_text(st.chat) == "Hi"
+}

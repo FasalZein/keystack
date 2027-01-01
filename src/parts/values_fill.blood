@@ -1,0 +1,149 @@
+/// Placeholders of a snippet that an extension fills.
+namespace switchblade
+
+priv const PART_PLACEHOLDERS: u64 = 76
+
+priv const FILL_PREFIX: str = "{{keystack:"
+
+/// Only a local template can request a fill. Never scan expanded text, fields,
+/// clipboard values, or a guest's answer. One turn per use, even for repeats.
+priv fn fill_token(content: str) -> Option<(str, str, str)> {
+    let slug = ""
+    let command = ""
+    let token = ""
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        if content.byte(i) != '{' { i += 1; continue }
+        if snippet_parse_placeholder(content, i) is .Some(p) { i = p.end; continue }
+        if tpl_parse_arg(content, i) is .Some(a) { i = a.end; continue }
+        if !snip_tag_at(content, i, FILL_PREFIX) { i += 1; continue }
+        let start = i + FILL_PREFIX.len()
+        let end = start
+        while end < content.len() && end - start <= 129 && content.byte(end) != '}' { end += 1 }
+        if end - start > 129 || !snip_tag_at(content, end, "}}") { return .None }
+        let names = std.text.split(content[start..end].clone(), "/")
+        if names.len() != 2 || !ext_slug_valid(names[0]) || !ext_slug_valid(names[1]) { return .None }
+        count += 1
+        if count > 16 || (count > 1 && token != content[i..end + 2]) { return .None }
+        slug = names[0].clone()
+        command = names[1].clone()
+        token = content[i..end + 2].clone()
+        i = end + 2
+    }
+    if count == 0 { .None } else { .Some((slug, command, token)) }
+}
+
+priv fn fill_body(view: plugin.View) -> Result<ScreenBody, str> {
+    if view is .Detail(d) && d.actions.is_empty() && !d.loading && d.error.is_empty() && d.markdown.len() <= 256
+        && !std.text.trim(d.markdown).is_empty() && plugin.sanitize_text(d.markdown, false) == d.markdown {
+        return .Ok(.Footer(d.markdown.clone()))
+    }
+    .Err("Expected a plain line of up to 256 bytes")
+}
+
+@derive(Eq)
+priv struct SnippetFill {
+    id: SnippetId
+    copy_only: bool
+    format: Option<RowActionKind> = .None
+    stamp: str
+    values: Vec<str>
+}
+
+priv fn fill_stamp(s: Snippet) -> str {
+    row_stamp(RowSubject { part: FILL_PART, fields: s.keyword.clone(), identity: s.name.clone(), body: s.content.clone() })
+}
+
+priv fn fill_queue(mut st: LauncherState, id: SnippetId, copy_only: bool, values: Vec<str>, now: u64) -> bool {
+    fill_queue_as(mut st, id, copy_only, values, now, .None)
+}
+
+priv fn fill_queue_as(mut st: LauncherState, id: SnippetId, copy_only: bool, values: Vec<str>, now: u64, format: Option<RowActionKind>) -> bool {
+    let i = st.catalog.snippets.index_of(id) ?? return false
+    let s = st.catalog.snippets.items[i]
+    if part_off(st.overrides.parts, PART_PLACEHOLDERS) || !s.content.contains(FILL_PREFIX) { return false }
+    if !st.visible || !(st.mode is .Root | .Snippets) || !(st.overlay.actions.row_run is .Idle) {
+        app_set_toast(mut st, "Use this placeholder from the launcher", now)
+        return true
+    }
+    let fill = SnippetFill { id, copy_only, format, stamp: fill_stamp(s), values: values.clone() }
+    let pick = RowPick { slug: "", target: "", approval: "", add: RowAdd { part: FILL_PART }, fill: .Some(move fill) }
+    let _ = row_step(mut st.overlay.actions, .Choose(move pick))
+    st.dirty = true
+    true
+}
+
+priv fn fill_cancel(mut menu: ActionsMenuState) {
+    if menu.row_run is .Filling || (menu.row_run is .Queued(pick) && pick.fill.is_some()) { let _ = row_step(mut menu, .Cancel) }
+}
+
+priv fn fill_current(st: LauncherState, fill: SnippetFill) -> Option<u64> {
+    if !st.visible || st.should_quit || !(st.mode is .Root | .Snippets) || !(st.overlay.actions.row_run is .Filling)
+        || part_off(st.overrides.parts, PART_PLACEHOLDERS) || screen_off(st.overrides.parts, .Snippets) || screen_off(st.overrides.parts, .Plugin)
+        || part_off(st.overrides.parts, PART_EXTENSIONS) { return .None }
+    let i = st.catalog.snippets.index_of(fill.id) ?? return .None
+    if fill_stamp(st.catalog.snippets.items[i]) == fill.stamp { .Some(i) } else { .None }
+}
+
+priv fn fill_error(mut st: LauncherState, slug: str, reason: str) needs { Store, std.sys.Clock } {
+    if !slug.is_empty() { place_fail(mut st, slug, FILL_PART, reason) }
+    app_set_toast(mut st, "Snippet not filled: $reason", std.sys.Clock.now())
+}
+
+priv fn fill_commit(mut st: LauncherState, host: HostHandle, fill: SnippetFill, index: u64, token: str, text: str) needs { AppServices, std.sys.Clock } {
+    let s = st.catalog.snippets.items[index].clone()
+    let ctx = app_snippet_live_ctx(mut st, host, s.content)
+    ctx.fill_token = token.clone()
+    ctx.fill_text = text.clone()
+    let fields = snip_fields(s.content, st.catalog.snippets.items).fields
+    let expanded = snippet_expand_with_args(s.content, ctx, fields, fill.values)
+    if expanded.too_long { return app_set_toast(mut st, SNIP_TOO_LONG, std.sys.Clock.now()) }
+    expanded.notify_paste = snip_notify_paste(s)
+    let now = std.sys.Clock.now()
+    let trimmed = app_snippet_reads_clip(st, s.content) && st.catalog.snippet_clip_truncated
+    if fill.copy_only {
+        if !host_write_clipboard(host, expanded.text) { return app_fail_toast(mut st, "Couldn’t copy to clipboard", now) }
+        app_report(mut st, snippet_clip_toast("Copied snippet", trimmed), now)
+    } else if fill.format is .Some(action) { app_paste_as(mut st, host, action, expanded.text, now) }
+    else { app_paste_back_snippet(mut st, host, expanded, "snippet", trimmed, now) }
+    snip_used(mut st, snippet_key(s), st.query.clone(), now_epoch_s())
+    save_usage_store(st.home, st.catalog.usage)
+}
+
+/// One shot: use the screen worker with an empty argument and no grants. A
+/// reload drops the registry's Starting phase. A user action cancels the pick.
+priv fn fill_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, mut events: [ui.HostEvent], mut clip: [u8], fill: SnippetFill)
+    needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.sys.Env } {
+    let i = fill_current(st, fill) ?? return fill_error(mut st, "", "Changed or disabled")
+    let (slug, command, token) = fill_token(st.catalog.snippets.items[i].content) ?? return fill_error(mut st, "", "Use one named placeholder, up to 16 times")
+    let index = for j in 0..st.catalog.exts.places.len() {
+        let p = st.catalog.exts.places[j]
+        if p.slug == slug && p.add.part == FILL_PART && p.add.command == command { break j }
+    } else { return fill_error(mut st, "", "Placeholder unavailable") }
+    let add = st.catalog.exts.places[index].add.clone()
+    let key = "ext:$slug/$command"
+    if !st.overrides.ext_allows(key) { return fill_error(mut st, "", "Placeholder disabled") }
+    let pack = place_pack(st, slug, add) ?? return fill_error(mut st, "", "Package changed")
+    let bytes = Extensions.read_wasm(pack.wasm_path)
+    let approval = match screen_review(st.home, pack, bytes.view_of()) {
+        .Ok(value) => value
+        .Err(why) => return fill_error(mut st, slug, why)
+    }
+    screen_step(mut st.catalog.exts.places[index].phase, .Reset)
+    screen_step(mut st.catalog.exts.places[index].phase, .Begin)
+    let answer = screen_worker(host, mut st, mut vs, mut events, mut clip, pack, place_offer(add), bytes.view_of(), "", 0)
+    if st.settings_file.enabled { parts_poll(mut st, mut vs, host, std.sys.Clock.now()) }
+    if index >= st.catalog.exts.places.len() || !(st.catalog.exts.places[index].phase is .Starting)
+        || st.catalog.exts.places[index].slug != slug || st.catalog.exts.places[index].add != add { return }
+    screen_step(mut st.catalog.exts.places[index].phase, .Reset)
+    let current = fill_current(st, fill) ?? return
+    if !st.overrides.ext_allows(key) { return }
+    let fresh = Extensions.read_wasm(pack.wasm_path)
+    if !(screen_review(st.home, pack, fresh.view_of()) is .Ok(stamp) && stamp == approval) { return fill_error(mut st, slug, "Approval changed") }
+    match answer {
+        .Ok(.Footer(text)) => fill_commit(mut st, host, fill, current, token, text)
+        .Err(why) => fill_error(mut st, slug, why)
+        _ => fill_error(mut st, slug, "Invalid reply")
+    }
+}

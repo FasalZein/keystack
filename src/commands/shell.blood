@@ -1,0 +1,184 @@
+/// `> command` in the search: run one command through the person's shell, show its lines as they come,
+/// stop it, and offer the last commands again. Off by default (it runs programs). The process itself is
+/// started by the script runner in src/extensions; this file only decides what to run and what it printed.
+/// Output is private text: it is never spoken, logged or shown in a fallback row.
+namespace switchblade
+
+/// The last commands kept in memory; never written to disk, because one can hold a password.
+priv const SHELL_HISTORY_MAX: u64 = 30
+/// Bytes of output kept before the run says "output cut".
+priv const SHELL_OUTPUT_MAX_BYTES: u64 = 1_048_576
+priv const SHELL_OUTPUT_CUT: str = "output cut"
+
+/// The command after a leading `>` in the search, or None when the search holds none.
+priv fn shell_typed(query: str) -> Option<str> {
+    let t = std.text.trim(query)
+    if t.len() == 0 || t.byte(0) != '>' { return .None }
+    .Some(std.text.trim(t[1..t.len()]))
+}
+
+/// What the row says instead of running a line whose first word is sudo. This is a help, not a
+/// protection: a command runs with no terminal and closed input, so any program that asks for a
+/// password fails there, however it is spelled.
+priv const SHELL_PASSWORD_HELP: str = "Commands that ask for a password don't work here. Use Run in Terminal (⌘T)."
+
+/// Why `cmd` is not run, in plain words, or None: an empty command, or a line whose first word is
+/// sudo (see SHELL_PASSWORD_HELP; no other spelling is looked for).
+priv fn shell_refusal(cmd: str) -> Option<str> {
+    let t = std.text.trim(cmd)
+    if t.len() == 0 { return .Some("Type a command after >") }
+    let end = 0
+    while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '\t' { end = end + 1 }
+    if shell_base_name(t[0..end].clone()) == "sudo" { return .Some(SHELL_PASSWORD_HELP) }
+    .None
+}
+
+/// The last path part of a program word: "/usr/bin/sudo" is "sudo".
+priv fn shell_base_name(word: str) -> str {
+    let parts = std.text.split(word, "/")
+    if parts.len() == 0 { return "" }
+    parts[parts.len() - 1].clone()
+}
+
+/// What the runner starts: a program and its arguments as a list (no string building), in `cwd`.
+priv struct ShellLaunch {
+    program: str
+    argv: Vec<str>
+    cwd: str
+}
+
+/// The person's shell for `cmd`: macOS the login zsh (or $SHELL), Linux $SHELL, Windows PowerShell.
+priv fn shell_launch(platform: Platform, env_shell: str, home: str, cmd: str) -> ShellLaunch {
+    match platform {
+        .Windows => ShellLaunch { program: "powershell.exe", argv: ["-NoProfile", "-Command", cmd.clone()], cwd: home.clone() }
+        .MacOS => {
+            let sh = if env_shell.len() > 0 && env_shell.byte(0) == '/' { env_shell.clone() } else { "/bin/zsh" }
+            ShellLaunch { program: sh, argv: ["-l", "-c", cmd.clone()], cwd: home.clone() }
+        }
+        .Linux => {
+            let sh = if env_shell.len() > 0 && env_shell.byte(0) == '/' { env_shell.clone() } else { "/bin/sh" }
+            ShellLaunch { program: sh, argv: ["-l", "-c", cmd.clone()], cwd: home.clone() }
+        }
+    }
+}
+
+/// The row text that names what Return does: "Run in zsh".
+priv fn shell_row_label(launch: ShellLaunch) -> str {
+    let name = shell_base_name(launch.program)
+    let short = if std.text.ends_with(name, ".exe") { name[0..name.len() - 4].clone() } else { name.clone() }
+    "Run in ${short}"
+}
+
+/// Plain Return runs only when the field shows the same command the row names.
+priv fn shell_return_runs(query: str, row_cmd: str) -> bool {
+    shell_typed(query) is .Some(cmd) && cmd == row_cmd && shell_refusal(cmd) is .None
+}
+
+/// Commands run before, newest first, at most SHELL_HISTORY_MAX. Memory only.
+priv struct ShellHistory {
+    items: Vec<str> = []
+}
+
+priv fn shell_remember(mut h: ShellHistory, cmd: str) {
+    let out: Vec<str> = [cmd.clone()]
+    for c in h.items { if c != cmd && out.len() < SHELL_HISTORY_MAX { out.push(c.clone()) } }
+    h.items = out
+}
+
+/// What a stop request does to the process.
+@derive(Copy, Eq)
+priv enum ShellSignal { Nothing, Stop, Force }
+
+@derive(Copy, Eq)
+priv enum ShellPhase { Running, Stopping, Forced, Exited }
+
+/// One run: its lines so far, a partial last line, and the stop steps.
+priv struct ShellRun {
+    cmd: str
+    phase: ShellPhase = .Running
+    lines: Vec<str> = []
+    partial: str = ""
+    bytes: u64 = 0
+    cut: bool = false
+    exit_code: u32 = 0
+}
+
+/// Add a chunk the process printed. Past SHELL_OUTPUT_MAX_BYTES the rest is dropped and the run
+/// ends with an "output cut" line; the caller stops the process when this returns Stop.
+priv fn shell_feed(mut run: ShellRun, chunk: str) -> ShellSignal {
+    if run.cut || run.phase is .Exited { return .Nothing }
+    let room = SHELL_OUTPUT_MAX_BYTES - run.bytes
+    let take = if chunk.len() <= room { chunk.clone() } else { chunk[0..utf8_floor(chunk, room)].clone() }
+    run.bytes = run.bytes + take.len()
+    let text = "${run.partial}${take}"
+    let parts = std.text.split(text, "\n")
+    for i in 0..parts.len() - 1 { run.lines.push(strip_cr(parts[i])) }
+    run.partial = parts[parts.len() - 1].clone()
+    if take.len() < chunk.len() {
+        run.cut = true
+        if run.partial.len() > 0 { run.lines.push(run.partial.clone()); run.partial = "" }
+        run.lines.push(SHELL_OUTPUT_CUT.clone())
+        if run.phase is .Running { run.phase = .Stopping; return .Stop }
+    }
+    .Nothing
+}
+
+/// The process ended with `code`.
+priv fn shell_exited(mut run: ShellRun, code: u32) {
+    if run.partial.len() > 0 { run.lines.push(strip_cr(run.partial)); run.partial = "" }
+    run.exit_code = code
+    run.phase = .Exited
+}
+
+/// Cmd+. : the first asks the process to stop, a second forces it. Esc is not a stop.
+priv fn shell_stop(mut run: ShellRun) -> ShellSignal {
+    match run.phase {
+        .Running => { run.phase = .Stopping; .Stop }
+        .Stopping => { run.phase = .Forced; .Force }
+        .Forced => .Force
+        .Exited => .Nothing
+    }
+}
+
+/// The indexes of the lines that hold `filter` (any case); all lines when it is empty.
+priv fn shell_filter(run: ShellRun, filter: str) -> Vec<u64> { shell_filter_lines(run.lines, filter) }
+
+/// The one rule for a typed filter (already lower case): what the view shows is what Return copies.
+priv fn shell_line_shown(line: str, f: str) -> bool {
+    if f.len() == 0 { return true }
+    if f.is_ascii() { shell_holds(line, f) } else { std.text.contains(std.text.lower(line), f) }
+}
+
+/// `line` holds the lower-case `f` in any case, without a copy for ASCII lines.
+@budget(max_heap_allocs: 0)
+priv fn shell_holds(line: str, f: str) -> bool {
+    if f.len() > line.len() { return false }
+    for s in 0..line.len() - f.len() + 1 {
+        let hit = for j in 0..f.len() {
+            let b = line.byte(s + j)
+            let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            if low != f.byte(j) { break false }
+        } else { true }
+        if hit { return true }
+    }
+    false
+}
+
+priv fn shell_filter_lines(lines: Vec<str>, filter: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let f = std.text.lower(std.text.trim(filter))
+    for i in 0..lines.len() {
+        if shell_line_shown(lines[i], f) { out.push(i) }
+    }
+    out
+}
+
+/// The lines that hold `filter`, joined: what the view shows and Cmd Return copies.
+priv fn shell_filtered_text(lines: Vec<str>, filter: str) -> str {
+    let kept: Vec<str> = []
+    for i in shell_filter_lines(lines, filter) { kept.push(lines[i].clone()) }
+    std.text.join(kept, "\n")
+}
+
+/// Cmd Return: every line, joined.
+priv fn shell_all_text(run: ShellRun) -> str { std.text.join(run.lines, "\n") }

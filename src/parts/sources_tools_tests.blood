@@ -1,0 +1,113 @@
+namespace switchblade
+
+priv fn source_tool_manifest() -> str {
+    let base = std.text.replace(row_test_manifest(SOURCE_TOOL, "counter"), "'copy'", "'ks-counter'")
+    "${base}input='text'\n"
+}
+
+test "assistant tools are namespaced and declare a single closed input shape" {
+    let raw = source_tool_manifest()
+    for strict in [true, false] {
+        let parsed = parse_ext_manifest(raw, strict)
+        assert parsed.ok && ext_right_words(ext_rights(parsed.manifest)) == ["Run a tool for a named assistant and return text only after you approve each input"]
+        for tool in MCP_TOOLS { assert !parse_ext_manifest(std.text.replace(raw, "ks-counter", tool.name), strict).ok }
+        for wrong in ["input='object'", "", "dangerous=true", "input='text'\n[capabilities]\nnotify=true"] {
+            assert !parse_ext_manifest(std.text.replace(raw, "input='text'", wrong), strict).ok
+        }
+    }
+    for invalid in ["{}", "[]", "{\"text\":7}", "{\"text\":\"test\",\"extra\":1}", "{\"text\":\"a\\nb\"}"] {
+        assert source_input(json_parse(invalid) ?? .Null) is .None
+    }
+}
+
+test "MCP Act requires an observed Allow once, bound to the exact tool input and current approval" {
+    provide { std.os.Libc, std.sys.Host, AppTest, switchblade_host.DesktopHost, ScriptImage, Arena, std.tasks.PoolTasks } {
+        provide { Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-assistant")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            let st = test_launcher(.Chat, false)
+            st.visible = true
+            st.home = resolve_store_home("/demo", tmp)
+            let raw = source_tool_manifest()
+            let path = "$tmp/switchblade.toml"
+            std.sys.Fs.write(path, std.bytes.of_str(raw))?
+            std.sys.Fs.write("$tmp/main.wasm", source_guest("counted"))?
+            let seen: Map<str, bool> = Map.new()
+            assert st.catalog.exts.register_manifest(mut seen, parse_ext_manifest(raw, true).manifest, .UserExt, path, "", "")
+            let pack = st.catalog.exts.packs[0].clone()
+            let .Some(review) = ext_approval_review(st.home, pack) else { assert false; return }
+            let vs = LauncherViewState.new()
+            let host = HostHandle { raw: 0 }
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            let prefix = "{\"op\":\"mcp.extension\",\"client\":\"studio\",\"method\":"
+            let list = "${prefix}\"list\"}"
+            let ask = "${prefix}\"ask\",\"name\":\"ks-counter\",\"arguments\":{\"text\":\"two words\"}}"
+            for level in ["read", "organize", "act"] {
+                assert agent_admin(st.home, ["agents", "allow", "studio", level.clone()]) is .Ok
+                assert !ctl_dispatch_live(mut st, mut vs, host, list, 1).contains("ks-counter")
+                assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ask, 1))
+            }
+            assert ext_approval_approve(st.home, pack, review)
+            assert ctl_dispatch_live(mut st, mut vs, host, list, 1).contains("ks-counter")
+            assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ask, std.sys.Clock.now()))
+            assert st.chat.source_call is .Some
+            assert settings_file_apply(mut st, host, "[parts]\nai.tools='off'", 2) is .Ok
+            assert st.chat.source_call is .None && st.chat.pending_perm_id.is_empty()
+            assert !ctl_dispatch_live(mut st, mut vs, host, list, 3).contains("ks-counter")
+            assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ask, 3))
+            assert settings_file_apply(mut st, host, "[parts]", 4) is .Ok
+            assert ctl_dispatch_live(mut st, mut vs, host, list, 5).contains("ks-counter")
+            for scenario in ["deny", "expired", "changed", "revoke", "hidden", "trap", "success"] {
+                if scenario == "trap" || scenario == "success" {
+                    let wasm = if scenario == "trap" { pt_build_wasm([0], [0x41, 0], []) } else { source_guest("counted") }
+                    std.sys.Fs.write("$tmp/main.wasm", wasm)?
+                    let .Some(next) = ext_approval_review(st.home, pack) else { assert false; return }
+                    assert ext_approval_approve(st.home, pack, next)
+                }
+                st.visible = true
+                let now = std.sys.Clock.now()
+                assert ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, ask, now))
+                let .Some(call) = st.chat.source_call.clone() else { assert false; return }
+                let poll = "${prefix}\"result\",\"ticket\":${jstr(call.ticket)}}"
+                assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, "${prefix}\"approve\"}", now))
+                assert ctl_dispatch_live(mut st, mut vs, host, poll, now).contains("waiting")
+                assert st.chat.question.command == "{\"text\":\"two words\"}" && st.chat.question.summary.contains(pack.title)
+                assert ai_panel_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD, now)
+                assert st.chat.source_call is .Some(before) && before.request.gate == .Pending
+                render_launcher(mut vs, st, FrameOptions { mode: .Chat, headless: true }, SNAP_NOW_S, now)
+                if scenario == "success" {
+                    let demo = test_launcher(.Chat, true)
+                    demo.chat = st.chat.clone()
+                    let dir = std.os.env("SB_PLUGIN_PROOF_DIR") ?? ""
+                    if !dir.is_empty() {
+                        provide { ui.WindowHost, Panel.Live, TextMeasure.Live } {
+                            let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+                            defer { host_close(panel) }
+                            let view = LauncherViewState.new()
+                            LauncherViewState.settle_motion(mut view)
+                            host_sync_glyphs(panel, demo, mut view)
+                            render_launcher(mut view, demo, FrameOptions { mode: .Chat, headless: true, reduced_motion: true }, SNAP_NOW_S, now)
+                            assert host_render_screenshot(panel, mut view.buffers, mut view.icons, mut view.text, "$dir/assistant.png")
+                        }
+                    }
+                }
+                now += 600_000_000
+                assert ai_panel_key(mut st, mut vs, host, KEY_RETURN, MOD_CMD | MOD_SHIFT, now)
+                assert st.chat.source_call is .Some(pending) && pending.request.gate == .Pending
+                if scenario == "changed" { st.chat.question.command = "changed" }
+                let at = if scenario == "expired" { now + SOURCE_TIMEOUT_NS } else { now }
+                assert ai_panel_key(mut st, mut vs, host, KEY_RETURN, if scenario == "deny" { 0 } else { MOD_CMD }, at)
+                if scenario == "revoke" { assert ext_approval_revoke(st.home, pack.slug) }
+                if scenario == "hidden" { app_hide(mut st, host) }
+                source_frame(host, mut st, mut vs, mut events, mut clip)
+                if scenario == "trap" { assert place_error(st.catalog.exts, pack.slug).contains("trap") }
+                let result = ctl_dispatch_live(mut st, mut vs, host, poll, std.sys.Clock.now())
+                assert result.contains("counted") == (scenario == "success")
+                assert !ctl_response_is_ok(ctl_dispatch_live(mut st, mut vs, host, poll, std.sys.Clock.now()))
+                if scenario == "revoke" { assert ext_approval_approve(st.home, pack, review) }
+            }
+        }
+    }
+}

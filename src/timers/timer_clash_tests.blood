@@ -1,0 +1,103 @@
+/// Two copies that both add a timer between saves, then act on their own timer: each copy's timer
+/// stays one timer under one number in both copies and the file.
+namespace switchblade
+
+priv fn tc_paused(id: u32, label: str, now_s: i64) -> TimerItem {
+    TimerItem { id, label: label.clone(), total_s: 300, started_s: now_s, ends_s: now_s + 300, left_s: 300, run: TimerRun.Paused }
+}
+
+priv fn tc_labels(t: TimersState) -> str {
+    let out: Vec<str> = []
+    for it in t.items { out.push(it.label.clone()) }
+    std.text.join(out, ",")
+}
+
+priv fn tc_disk_labels(home: str, now_s: i64) -> str needs { std.sys.Fs } {
+    tc_labels(TimersState.decode_tsv(std.sys.Fs.read_text(host_data_path(home, "timers.tsv")) ?? "", now_s))
+}
+
+test "after an id clash the other copy's next save neither loses nor doubles a timer" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_tc_clash")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let now_s: i64 = 1_764_590_400
+            for change in [false, true] {
+                assert host_write_private_data(home, "timers.tsv", "SWITCHBLADE_TIMERS_V1\nS\t0\n")
+                let a = timers_load_from_disk(home, now_s)
+                let b = timers_load_from_disk(home, now_s)
+                // Copy B adds Tea and saves; copy A, which has not read the file since, adds Pasta under the same number.
+                b.items.push(tc_paused(1, "Tea", now_s))
+                assert timers_commit_to_disk(home, mut b, now_s)
+                a.items.push(tc_paused(1, "Pasta", now_s))
+                assert timers_commit_to_disk(home, mut a, now_s)
+                assert tc_labels(a) == "Tea,Pasta" || tc_labels(a) == "Pasta,Tea"
+                // B saved first, so its Tea keeps the number.
+                for it in a.items { if it.label == "Tea" { assert it.id == 1 } else { assert it.id != 1 } }
+                // Only B touches Tea: it deletes or renames it.
+                if change { b.items[0].label = "Green tea" } else { TimersState.remove(mut b, 1) }
+                assert timers_commit_to_disk(home, mut b, now_s)
+                let want = if change { "Green tea,Pasta" } else { "Pasta" }
+                assert tc_disk_labels(home, now_s) == want
+                assert tc_labels(b) == want
+                // A learns it at its next save without doubling.
+                assert timers_commit_to_disk(home, mut a, now_s)
+                assert tc_labels(a) == want || (change && tc_labels(a) == "Pasta,Green tea")
+                assert tc_disk_labels(home, now_s) == tc_labels(a)
+            }
+        }
+    }
+}
+
+test "an alarm the other copy dismissed after this copy's start save does not come back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_tc_boot")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let now_s: i64 = 1_764_590_400
+            let wake = "1\tWake\t3600\t${now_s - 7200}\t${now_s - 3600}\t0\t0\t0\ta\t"
+            assert host_write_private_data(home, "timers.tsv", "SWITCHBLADE_TIMERS_V1\nS\t0\n$wake\n")
+            // Copy A starts: the alarm was missed while closed, so the start saves once.
+            let a = timers_load_from_disk(home, now_s)
+            assert a.missed.len() == 1
+            assert timers_commit_to_disk(home, mut a, now_s)
+            // Copy B starts later and dismisses the missed alarm.
+            let b = timers_load_from_disk(home, now_s + 60)
+            TimersState.remove(mut b, b.items[0].id)
+            assert timers_commit_to_disk(home, mut b, now_s + 60)
+            // Copy A starts a countdown: only B touched Wake.
+            a.items.push(tc_paused(7, "Eggs", now_s))
+            assert timers_commit_to_disk(home, mut a, now_s + 120)
+            assert tc_disk_labels(home, now_s + 120) == "Eggs"
+            assert tc_labels(a) == "Eggs"
+        }
+    }
+}
+
+test "a newer version's columns stay at every save, also when that timer changes" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_tc_cols")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let now_s: i64 = 1_764_590_400
+            let focus = "5\tFocus\t1500\t$now_s\t${now_s + 1500}\t1500\t1\t0\tp\t\t25m-5m-x4"
+            let watch = "6\tRun\t0\t$now_s\t0\t30\t1\t0\ts\t10\t\tlap-v2\tz"
+            assert host_write_private_data(home, "timers.tsv", "SWITCHBLADE_TIMERS_V1\nS\t0\n$focus\n$watch\n")
+            let a = timers_load_from_disk(home, now_s)
+            assert !a.read_failed
+            let _ = TimersState.start(mut a, 60, "Eggs", now_s)
+            assert timers_commit_to_disk(home, mut a, now_s)
+            let raw = std.sys.Fs.read_text(host_data_path(home, "timers.tsv"))?
+            assert raw.contains("$focus\n") && raw.contains("$watch\n")
+            // The timers themselves change: the extra columns stay.
+            for i: u64 in 0..a.items.len() { a.items[i].label = "${a.items[i].label}2" }
+            assert timers_commit_to_disk(home, mut a, now_s)
+            let next = std.sys.Fs.read_text(host_data_path(home, "timers.tsv"))?
+            assert next.contains("\tFocus2\t") && next.contains("\t0\tp\t\t25m-5m-x4\n")
+            assert next.contains("\tRun2\t") && next.contains("\ts\t10\t\tlap-v2\tz\n")
+        }
+    }
+}

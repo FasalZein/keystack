@@ -1,0 +1,155 @@
+/// One request per process. No OS-backed Psychoscript package, std globals or module loader.
+namespace exthost
+
+priv extern service Wire {
+    fn sandbox() -> u32 = "js_sandbox"
+    fn receive(mut buf: [u8], initial: u32) -> u32 = "js_receive"
+    fn send(op: u32, buf: [u8]) -> u32 = "js_send"
+}
+
+priv fn denied() -> ps.Failure { ps.failure("PermissionDenied", "Host call not granted") }
+
+priv layer Bridge: ps.Host needs { Wire } {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name == "host" { return broker_call(args) }
+        if name != "demoColors" || args.len() != 0 { return .Fail { failure: denied() } }
+        .Value { value: ps.Value.Array { items: [ps.str("Amber"), ps.str("Azure"), ps.str("Rose")] } }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Abort { failure: denied() } }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Abort { failure: denied() } }
+    fn resolve(_ns: str, _path: Vec<str>) -> ps.Resolved { .Missing { failure: denied() } }
+    fn module(_name: str) -> ps.ModuleSource { .Missing { failure: denied() } }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+priv fn label(value: ps.Value) -> Option<str> {
+    let s = value.text() ?? return .None
+    if s == "" || s.len() > 128 || plugin.sanitize_text(s, false) != s { return .None }
+    .Some(s)
+}
+
+priv fn render(value: ps.Value) -> Option<plugin.View> {
+    match value {
+        ps.Value.Object { .. } => object_view(value),
+        ps.Value.Str { value: body, .. } => .Some(plugin.detail(body)),
+        ps.Value.Array { items } => {
+            if items.len() > 128 { return .None }
+            let rows: Vec<plugin.ListItem> = []
+            for item in items {
+                match item {
+                    ps.Value.Array { items: cells } => {
+                        if cells.len() != 4 { return .None }
+                        let id = label(cells[0]) ?? return .None
+                        let title = label(cells[1]) ?? return .None
+                        let action = label(cells[2]) ?? return .None
+                        let caption = label(cells[3]) ?? return .None
+                        for row in rows { if row.id == id { return .None } }
+                        rows.push(plugin.item(id, title, actions: [plugin.action(action, caption)]))
+                    },
+                    _ => return .None,
+                }
+            }
+            .Some(plugin.list(items: rows))
+        },
+        _ => .None,
+    }
+}
+
+priv fn reject(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Extension: $message")
+    1
+}
+
+priv fn run(fields: Vec<str>, file: str, event: Option<plugin.Event>) -> u8 needs { std.sys.Stdio, std.sys.Clock, Wire } {
+    if fields[0] != "js" && fields[0] != "ts" { return reject("Unsupported language") }
+    if fields[1] != "" && fields[1] != "demoColors" { return reject("Unknown permission") }
+    let spec = ps.run_spec_default()
+    spec.typescript = fields[0] == "ts"
+    spec.purpose = .Plan
+    spec.mode = .Plan { no_clock: "Clock denied", no_random: "Random denied" }
+    spec.limits = ps.Limits {
+        // The launcher ends a run after its own 8 seconds; a minute more is for the devices it talks to (process.blood).
+        timeout_ms: .Some(if event.is_some() { 68_000 } else { 100 }), slice_ms: .None, max_steps: .Some(100_000),
+        max_source_bytes: .Some(if event.is_some() { 65_552 } else { 65_536 }), max_heap_bytes: .Some(4_194_304),
+        max_array_length: .Some(8192), max_objects: .Some(8192), max_strings: .Some(8192),
+        max_output_bytes: .Some(4096), max_result_bytes: .Some(32_768), max_value_depth: .Some(32),
+    }
+    spec.bindings = [
+        ps.Global.Value { name: "query", value: ps.str(fields[2]) },
+        ps.Global.Value { name: "action", value: ps.str(fields[3]) },
+        ps.Global.Value { name: "itemId", value: ps.str(fields[4]) },
+    ]
+    // Appending a fixed epilogue preserves every author line and UTF-16
+    // column. The trial's explicit top-level returns still take precedence.
+    let code = fields[5].clone()
+    if event.is_some() { code.push("\n;return main();") }
+    let script = ps.Script { name: file.clone(), code: move code }
+    let outcome = if event is .Some(ev) {
+        bind_event(mut spec, ev)
+        spec.globals.push(ps.Global.HostFn { name: "host" })
+        provide { Bridge, ps.InternalSecrets } { ps.run_pure(spec, script) }
+    } else if fields[1] == "demoColors" {
+        spec.globals.push(ps.Global.HostFn { name: "demoColors" })
+        provide { Bridge, ps.InternalSecrets } { ps.run_pure(spec, script) }
+    } else {
+        provide { ps.NoHost, ps.InternalSecrets } { ps.run_pure(spec, script) }
+    }
+    match outcome.result {
+        ps.RunResult.Failed { error } => {
+            if !error.located { return reject("$file:1:1: ${error.kind} (script limit; no source location)") }
+            reject("$file:${error.line}:${error.column}: ${error.kind}")
+        },
+        ps.RunResult.Done { value } => {
+            let view = render(value) ?? return reject("Invalid view")
+            let data = plugin.encode_view(plugin.sanitize_view(view))
+            if event.is_some() {
+                if Wire.send(0, data) == 0 { return reject("Write failed") }
+            } else {
+                std.sys.Stdio.write_out(data) ?? return reject("Write failed")
+            }
+            0
+        },
+    }
+}
+
+priv fn request() -> u8 needs { std.sys.Stdio, std.sys.Clock, Wire } {
+    if Wire.sandbox() != 1 { return reject("Cannot enter sandbox") }
+    let raw = Vec.zeroed_u8(131_072)
+    let len = Wire.receive(mut raw, 1).to_u64()
+    if len == 0 { return reject("Bad or oversized input") }
+    raw.truncate(len)
+    if raw[0] != 'j' && raw[0] != 't' {
+        let .Ok(.Array(parts)) = plugin.cbor_decode(raw) else { return reject("Invalid request") }
+        if parts.len() != 4 && parts.len() != 5 { return reject("Invalid request") }
+        let file = parts[0].as_str() ?? return reject("Invalid file")
+        let query = parts[1].as_str() ?? return reject("Invalid query")
+        let source = parts[2].as_str() ?? return reject("Invalid source")
+        let payload = parts[3].as_bytes() ?? return reject("Invalid event")
+        let .Ok(event) = plugin.decode_event(payload) else { return reject("Invalid event") }
+        if file == "recipe.txt" {
+            let now_s: i64 = if parts.len() == 5 && parts[4] is .Uint(n) && n < 1 << 40 { n.to_i64() } else { 0 }
+            return recipe_run(file, query, source, event, now_s)
+        }
+        let lang = if file.ends_with(".ts") { "ts" } else { "js" }
+        let action = match event { .Action { id, .. } | .Answer { id, .. } => id.clone(), _ => "" }
+        let item = match event { .Action { item_id, .. } | .Answer { item_id, .. } => item_id.clone(), _ => "" }
+        return run([lang, "", query, action, item, source], file, .Some(move event))
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(raw)
+    let fields: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..buf.len() {
+        if buf.byte(i) != 0 { continue }
+        if fields.len() >= 5 || i - start > 1024 { return reject("Invalid header") }
+        fields.push((try buf.to_str_range(start, i)).ok() ?? return reject("Invalid header"))
+        start = i + 1
+    }
+    if fields.len() != 5 { return reject("Incomplete header") }
+    fields.push((try buf.to_str_range(start, buf.len())).ok() ?? return reject("Invalid source"))
+    run(fields, "extension", .None)
+}
+
+pub fn main() -> u8 {
+    provide { Wire, std.sys.SystemStdio, std.sys.Clock.Live } { request() }
+}

@@ -1,0 +1,117 @@
+/// A Root row that another program runs with ctl run, while the panel shows something else.
+namespace switchblade
+
+/// Execute `row` through canonical `app_exec_root_action` for `ctl run`, preserving frecency, hide,
+/// and mode-transition semantics without polluting the active search field when staying in place.
+priv fn app_exec_ctl_root_row(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    move row: DisplayRow,
+    aff_query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !(row.find is .None) { return }
+    let prev_mode = st.mode
+    let prev_scope = st.scope
+    let prev_selected = st.selected
+    let prev_audio = app_audio_selection(st)
+    let prev_uri = root_selected_uri(st)
+    let prev_scroll_y = st.scroll_y
+    if row.kind is DisplayRowKind.Command && !row_is_cmd_fallback(row) && row.uri_key != DIRECT_PATH_URI_KEY && row.uri_key != WHATS_NEW_NOTICE_URI_KEY && row.uri_key != SHELL_URI_KEY {
+        let cmd = cmd_at(st.catalog.cmds, row.cmd_id)
+        if cmd.confirm || row.command_words is .ReviewClear {
+            app_show_confirm_command(mut st, mut vs, host, cmd.action, row.uri_key.clone(), row.title.clone(), now_ns)
+            if row.command_words is .ReviewClear {
+                if st.selected < st.rows.len() && st.rows[st.selected].command_words is .ReviewClear {
+                    app_exec_root_action(mut st, mut vs, host, st.selected, .RunCommand, now_ns)
+                }
+            } else if cmd.quit_scope is .Some {
+                app_ask_quit_all(mut st, mut vs, cmd, now_ns)
+            } else {
+                app_run_system_action(mut st, mut vs, host, cmd.action, now_ns)
+            }
+            LauncherViewState.settle_motion(mut vs)
+            return ()
+        }
+    } else if row.kind is DisplayRowKind.Script && row.script_id.raw.to_u64() < st.catalog.scripts.items.len() {
+        let sc = script_at(st.catalog.scripts, row.script_id)
+        if sc.needs_confirmation && !sc.takes_arg && !app_is_script_confirm_armed(st, sc.path, now_ns) {
+            app_show_confirm_script(mut st, mut vs, host, sc.uri_key, sc.title, now_ns)
+            app_run_script_cmd(mut st, mut vs, host, sc.id, now_ns)
+            LauncherViewState.settle_motion(mut vs)
+            return ()
+        }
+    }
+    let act = primary_action_for_row_for(row, false, st.overrides.clip_enter_action)
+    let asks_bluetooth = st.live.sys_cmds.bluetooth_direct && row.command_words is .SetState(ask) && ask.thing == StateThing.Bluetooth && !ask.on
+    if row.command_words is .WifiOff || asks_bluetooth || act is .QuitApp | .ForceQuitApp | .RestartApp {
+        // Unlike ordinary ctl results, this exact row must stay selected until the answer.
+        if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+        app_enter_mode(mut st, mut vs, host, .Root)
+        st.scope = .Root
+        st.live.strip_sel = .None
+        app_clear_staged_root_args(mut st)
+        app_set_query_plain(mut st, aff_query)
+        st.rows = [row]
+        st.selected = 0
+        st.scroll_y = 0.0
+        app_exec_root_action(mut st, mut vs, host, 0, act, now_ns)
+        LauncherViewState.settle_motion(mut vs)
+        return ()
+    }
+    // `ctl run` resolves `row` from an unstaged Root search, so hide any previously staged
+    // argument chip while running it (otherwise a staged quicklink swallows the new keyword).
+    let prev_active_arg = std.mem.replace(mut st.input.active_arg, Option<StagedRootArg>.None)
+    // Flush and detach Scratchpad before borrowing `st.query`, so leaving, hiding, or rebuilding
+    // inside `app_exec_root_action` never overwrites the note with `exec_q`.
+    if prev_mode is ViewMode.Scratchpad {
+        app_scratchpad_leave(mut st, host)
+        st.live.scratchpad.query_detached = true
+    }
+    // Taken after the flush: it may have joined what another copy saved into the text on screen.
+    let prev_query = st.query.clone()
+    let prev_cursor = st.input.query_cursor
+    let prev_anchor = st.input.query_anchor
+    let prev_sel_all = st.input.query_sel_all
+    let exec_q = if aff_query.len() > 0 { aff_query } else { " " }
+    st.query = exec_q.clone()
+    st.input.query_cursor = exec_q.len()
+    st.input.query_anchor = exec_q.len()
+    st.input.query_sel_all = false
+    st.rows = [row]
+    st.selected = 0
+    app_exec_root_action(mut st, mut vs, host, 0, act, now_ns)
+    let sp_detached = std.mem.replace(mut st.live.scratchpad.query_detached, false)
+    if st.input.active_arg is .Some {
+        app_storage_give_way(mut st, host, ViewMode.Root)
+    } else if st.mode == prev_mode && st.scope == prev_scope && (st.query == exec_q || sp_detached) {
+        if !template_form_open(st) { st.input.active_arg = prev_active_arg }
+        st.query = prev_query
+        st.input.query_cursor = prev_cursor
+        st.input.query_anchor = prev_anchor
+        st.input.query_sel_all = prev_sel_all
+        // A save that was refused before the run may have gone through while it ran, joined with another copy's text.
+        if prev_mode is ViewMode.Scratchpad && !st.live.scratchpad.read_failed && st.live.scratchpad.text != st.query {
+            st.query = st.live.scratchpad.text.clone()
+            st.input.query_cursor = ti_clamp(st.query, st.live.scratchpad.cursor)
+            st.input.query_anchor = st.input.query_cursor
+            st.input.query_sel_all = false
+        }
+        st.selected = prev_selected
+        st.scroll_y = prev_scroll_y
+        if prev_mode is ViewMode.Root {
+            app_refresh_root_selection(mut st, host, prev_uri)
+        } else {
+            st.rows = []
+            if prev_mode is ViewMode.Bluetooth {
+                BluetoothState.rebuild_filtered(mut st.live.bt, st.query)
+            } else if prev_mode is ViewMode.Audio {
+                AudioState.rebuild_filtered(mut st.live.audio, st.query)
+                app_audio_restore_selection(mut st, prev_audio)
+            }
+        }
+    }
+    if st.mode != prev_mode { app_clear_root_back(mut st) }
+    LauncherViewState.settle_motion(mut vs)
+}

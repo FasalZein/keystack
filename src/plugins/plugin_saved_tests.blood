@@ -1,0 +1,324 @@
+/// "Saved" is said only once it is on disk: a taken lock, a change for a revision that is gone, an empty file, Reset Data.
+namespace switchblade
+
+/// An open copy of "notes" that wrote one key, and its folder.
+priv fn psd_start(tmp: str) -> LauncherState needs { AppServices, std.sys.Fs } fails { std.sys.IoError } {
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.home = resolve_store_home("/Users/demo", tmp)
+    std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+    st.catalog.exts.packs = [pst_listed("notes")]
+    st.live.plugin.slug = "notes"
+    st.live.plugin.no_view = true
+    st.live.plugin.instance_id = plugin_alloc_instance_id(mut st.live.plugin_root)
+    st
+}
+
+priv fn psd_one(key: str, n: u8) -> Vec<plugin.StoreOp> { [plugin.StoreOp { key: key.clone(), value: .Some([n]) }] }
+
+priv fn psd_says(effects: Vec<plugin.host.Effect>) -> plugin.host.TurnOutcome { plugin.host.TurnOutcome { dirty: false, pending_events: [], effects: effects.clone() } }
+
+test "an extension's Saved waits for a taken lock, and past the limit the person reads that it could not be saved" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for late in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-saved")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                let path = plugin_kv_path(st.home, "notes")
+                let .Some(inst) = pst_spawn_noop("notes", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) else { assert false; return }
+                assert pst_put(mut inst, "token", "one", .None) == .Ok(1)
+                st.live.plugin.inst = .Some(move inst)
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                app_plugin_apply_outcome(mut st, host, psd_says([.StoreDirty, .Toast { message: "Saved" }]), 1, 0)
+                assert !st.overlay.toast.contains("Saved")
+                // Its screen may say so too.
+                app_plugin_refresh_view(mut st, host, 1)
+                assert st.live.plugin.view_waits
+                let now: u64 = 1_000_000_000
+                plugin_saves_step(mut st, host, now)
+                assert st.overlay.toast.is_empty() && Store.read_private_checked(path) is .Missing
+                if late {
+                    now += PLUGIN_LOCK_WAIT_NS
+                    plugin_saves_step(mut st, host, now)
+                    assert st.overlay.toast.contains("could not be saved") && st.live.plugin_root.pending_saves.len() == 1
+                    st.overlay.toast = ""
+                    now += PLUGIN_SAVES_STEP_NS
+                    plugin_saves_step(mut st, host, now)
+                    assert st.overlay.toast.is_empty()
+                }
+                std.sys.Fs.close_quiet(move held)
+                plugin_saves_step(mut st, host, now + PLUGIN_SAVES_STEP_NS)
+                assert plugin_load_kv(path).get("token") == .Some(std.bytes.of_str("one")) && st.live.plugin_root.pending_saves.is_empty()
+                assert st.overlay.toast.contains("Saved") == !late
+                // The next tick draws the screen that waited, and then nothing waits.
+                app_plugin_tick(mut st, host, now + 2 * PLUGIN_SAVES_STEP_NS)
+                assert !st.live.plugin.view_waits && plugin_saves_wait_ms(st) is .None
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}
+
+test "a Saved that waited is never said when the save is refused after all, or when its data is reset" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for reset in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-saved-no")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                let path = plugin_kv_path(st.home, "notes")
+                let .Some(inst) = pst_spawn_noop("notes", plugin.host.PluginKv.new(), plugin.host.PluginKv.new()) else { assert false; return }
+                assert pst_put(mut inst, "token", "one", .None) == .Ok(1)
+                st.live.plugin.inst = .Some(move inst)
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                app_plugin_apply_outcome(mut st, host, psd_says([.StoreDirty, .Toast { message: "Saved" }]), 1, 0)
+                if reset {
+                    std.sys.Fs.close_quiet(move held)
+                    let vs = LauncherViewState.new()
+                    app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 5)
+                } else {
+                    let _ = std.sys.Fs.make_dir_all(path) ?? ()
+                    std.sys.Fs.close_quiet(move held)
+                }
+                plugin_saves_step(mut st, host, 1_000_000_000)
+                assert !st.overlay.toast.contains("Saved")
+                if reset { assert plugin_load_kv(path).len() == 0 } else { assert st.overlay.toast.contains("not saved") }
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}
+
+test "a change made for a revision that is gone is dropped and said, and the other copies keep their store" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-gone-rev")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = psd_start(tmp)?
+            let host = HostHandle { raw: 0 }
+            let path = plugin_kv_path(st.home, "notes")
+            let first = plugin.host.PluginKv.new()
+            assert first.commit(psd_one("a", 1), .None) == .Ok(1)
+            assert Store.write_private(path, first.encode_text())
+            let .Some(inst) = pst_spawn_noop("notes", plugin_load_kv(path), plugin.host.PluginKv.new()) else { assert false; return }
+            let .Some(sibling) = pst_spawn_noop("notes", plugin_load_kv(path), plugin.host.PluginKv.new()) else { assert false; return }
+            // Another program saves between the read of the copy and its save.
+            assert first.commit(psd_one("b", 2), .None) == .Ok(2)
+            assert Store.write_private(path, first.encode_text())
+            assert pst_put(mut inst, "a", "x", .Some(1)) == .Ok(2)
+            st.live.plugin.inst = .Some(move inst)
+            app_plugin_apply_outcome(mut st, host, psd_says([.StoreDirty, .Toast { message: "Done" }]), 1, 0)
+            assert st.overlay.toast.contains("not saved") && plugin_load_kv(path) == first
+            plugin_prepare_stores(mut st, "notes", mut sibling)
+            assert !sibling.kv_is_corrupt() && st.live.plugin_root.pending_saves.is_empty()
+            // The copy itself goes on with the file as it is.
+            if st.live.plugin.inst is .Some(own) { assert own.kv_snapshot() == first } else { assert false }
+            sibling.close()
+            app_plugin_close(mut st, host)
+        }
+    }
+}
+
+test "a settings file of 0 bytes is saved over, an unreadable one never" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-empty")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = psd_start(tmp)?
+            let name = plugin_kind_file("notes", .Settings)
+            let path = host_data_path(st.home, name)
+            let next = plugin.host.PluginKv.new()
+            assert next.commit(psd_one("unit", 1), .None) == .Ok(1)
+            let unread: Vec<Vec<u8>> = [[0x7au8], [0xffu8, 0xfeu8]]
+            for bytes in unread {
+                std.sys.Fs.write(path, bytes)?
+                assert !(plugin_save_revision(st.home, plugin_manifest(st, "notes"), name, 0, next) is .Saved)
+                assert std.sys.Fs.read(path)? == bytes
+            }
+            let none: Vec<u8> = []
+            std.sys.Fs.write(path, none)?
+            assert plugin_save_revision(st.home, plugin_manifest(st, "notes"), name, 0, next) is .Saved
+            assert plugin_load_kv(path) == next
+        }
+    }
+}
+
+test "Reset Data waits for nobody: a taken lock leaves the data and is said, and no old revision passes for a new one" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-reset")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = psd_start(tmp)?
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let name = plugin_kind_file("notes", .Values)
+            let path = plugin_kv_path(st.home, "notes")
+            let old = plugin.host.PluginKv.new()
+            assert old.commit(psd_one("a", 1), .None) == .Ok(1)
+            assert Store.write_private(path, old.encode_text())
+            // Another running copy of Keystack read revision 1 and will save for it.
+            let other = plugin_load_kv(path)
+            assert other.commit(psd_one("a", 9), .Some(1)) == .Ok(2)
+            let .Some(held) = host_try_commit_lock(st.home, name) else { assert false; return }
+            app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 5)
+            assert plugin_load_kv(path) == old && st.overlay.toast.contains("not reset")
+            std.sys.Fs.close_quiet(move held)
+            st.live.plugin.slug = "notes"
+            app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 6)
+            assert plugin_load_kv(path).len() == 0
+            // The extension saves once more: on the base this was revision 1 again.
+            let fresh = plugin_load_kv(path)
+            assert fresh.commit(psd_one("b", 2), .None) is .Ok(_)
+            assert plugin_write_snapshot(st.home, plugin_manifest(st, "notes"), "notes", false, fresh) is .Ok(_)
+            assert plugin_save_revision(st.home, plugin_manifest(st, "notes"), name, 1, other) is .Conflict
+            let now = plugin_load_kv(path)
+            assert now.len() == 1 && now.get("b") == .Some([2u8]) && now.rev() > 2
+            // A file that cannot be read is what Reset Data is for.
+            std.sys.Fs.write(path, std.bytes.of_str("not a store"))?
+            st.live.plugin.slug = "notes"
+            app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 7)
+            let again = plugin_load_kv(path)
+            assert !again.is_corrupt() && again.len() == 0 && again.rev() > now.rev()
+            // Nor does a file that was cut to 0 bytes tell which revision it had.
+            let none: Vec<u8> = []
+            std.sys.Fs.write(path, none)?
+            st.live.plugin.slug = "notes"
+            app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 8)
+            assert plugin_load_kv(path).len() == 0 && plugin_load_kv(path).rev() > now.rev()
+            assert !(plugin_write_snapshot(st.home, plugin_manifest(st, "notes"), "notes", false, other) is .Ok(_))
+        }
+    }
+}
+
+test "a start beside the loop that finds the lock taken keeps what it changed for the loop, never for another installation" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for replaced in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-start-lock")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                // Out of the demo the package is read from the catalog.
+                st.demo = false
+                let wasm = pst_init_calls_wasm([pst_store_set_call("token", "one")])
+                let ctx = plugin.InitContext { trigger: .Command { name: "open", arg: "" }, plugin: plugin.Info { slug: "notes", version: "0.1.0" } }
+                st.live.plugin.grants = plugin.Grants { features: 1, store: true }
+                let job = plugin_start_job(st, wasm.view_of(), plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, plugin_make_turn(st, HostHandle { raw: 0 }, 1))
+                // On Windows such a start stays on the loop (plugin_start_on_worker): beside it nothing is ever saved.
+                if std.os.windows() {
+                    assert !plugin_start_on_worker(st, st.live.plugin.grants)
+                    assert provide { PluginStorageWorker } { plugin_storage_start(job) } is .Err(trap) && trap.reason == PLUGIN_NOT_SAVED
+                    assert Store.read_private_checked(plugin_kv_path(st.home, "notes")) is .Missing
+                    continue
+                }
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                let .Ok((inst, out)) = provide { PluginStorageWorker } { plugin_storage_start(job) } else { assert false; return }
+                assert out.effects.any(|e: plugin.host.Effect| -> bool { e is .StoreDirty })
+                std.sys.Fs.close_quiet(move held)
+                if replaced { st.catalog.exts.packs[0].installed = "another" }
+                plugin_start_left(mut st, HostHandle { raw: 0 }, job, move inst, out)
+                assert plugin_load_kv(plugin_kv_path(st.home, "notes")).get("token") == (if replaced { .None } else { .Some(std.bytes.of_str("one")) })
+            }
+        }
+    }
+}
+
+/// A script of "notes" that changed one key and says "Saved", at the end of its call.
+priv fn psd_script(st: LauncherState, pack: ExtPackSummary) -> (PluginAuthority, JsBroker, plugin.host.TurnOutcome) {
+    let grants = plugin.Grants { features: 1, store: true }
+    let auth = PluginAuthority { pack: pack.clone(), review: ExtApproval { id: "notes", manifest_digest: "", module_digest: "", permissions: [] }, command: "open", instance_id: st.live.plugin.instance_id, inline: false }
+    let broker = JsBroker.new(grants, grants, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), plugin.RunFrom { command: "open" })
+    assert broker.host.kv.commit(psd_one("token", 1), .None) == .Ok(1)
+    let out = psd_says([.StoreDirty, .Toast { message: "Saved" }])
+    out.store_base = .Some(0)
+    (move auth, move broker, move out)
+}
+
+@derive(Copy)
+priv enum PsdThen { Freed, Late, Refused, Ended }
+
+test "a script's Saved waits for a taken lock, and what it changed is kept, or its loss is known to it" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for then in [PsdThen.Freed, .Late, .Refused, .Ended] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-script-lock")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                let path = plugin_kv_path(st.home, "notes")
+                let (auth, broker, out) = psd_script(st, pst_listed("notes"))
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                assert script_settle(mut st, host, mut broker, auth, mut out) is .Busy
+                assert script_landed(mut st, host, mut broker, auth, mut out) is .Busy && plugin_save_waits(st, "notes")
+                assert st.overlay.toast.is_empty() && out.effects.len() == 2
+                let now: u64 = 1_000_000_000
+                if then is .Late {
+                    plugin_saves_step(mut st, host, now)
+                    now += PLUGIN_LOCK_WAIT_NS
+                    plugin_saves_step(mut st, host, now)
+                    let why = script_landed(mut st, host, mut broker, auth, mut out)
+                    assert why is .Busy && !plugin_save_waits(st, "notes") && st.overlay.toast.contains(PLUGIN_NOT_YET_SAVED)
+                    // The script ends with it: no later word may say that it was not saved.
+                    script_error(mut st, host, script_lost_words(why))
+                    assert st.overlay.toast.contains(PLUGIN_NOT_YET_SAVED)
+                }
+                // The script ends first: the panel was closed.
+                if then is .Ended { app_plugin_close(mut st, host) }
+                if then is .Refused { let _ = std.sys.Fs.make_dir_all(path) ?? () }
+                std.sys.Fs.close_quiet(move held)
+                plugin_saves_step(mut st, host, now + PLUGIN_SAVES_STEP_NS)
+                match then {
+                    .Freed => assert script_landed(mut st, host, mut broker, auth, mut out) is .Saved && out.effects.is_empty()
+                    .Refused => assert script_landed(mut st, host, mut broker, auth, mut out) is .Failed && out.effects.len() == 2
+                    _ => ()
+                }
+                assert st.overlay.toast.contains("Saved") == (then is .Freed) && st.live.plugin_root.pending_saves.is_empty()
+                if then is .Refused { assert st.overlay.toast.contains("not saved") } else { assert plugin_load_kv(path).get("token") == .Some([1u8]) }
+            }
+        }
+    }
+}
+
+test "what a script changed while it waits never comes back after Reset Data and never goes into another installation" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for reset in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-script-other")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                st.demo = false
+                let host = HostHandle { raw: 0 }
+                let manifest = "$tmp/pkg/switchblade.toml"
+                std.sys.Fs.make_dir_all("$tmp/pkg")?
+                std.sys.Fs.write(manifest, std.bytes.of_str("slug='notes'"))?
+                let now = ext_installation(manifest)
+                let pack = pst_listed("notes")
+                pack.manifest_path = manifest.clone()
+                pack.installed = if reset { now.clone() } else { "0:1:first" }
+                st.catalog.exts.packs = [pack.clone()]
+                let (auth, broker, out) = psd_script(st, pack)
+                let path = plugin_kv_path(st.home, "notes")
+                let theirs = plugin.host.PluginKv.new()
+                assert theirs.commit(psd_one("theirs", 2), .None) == .Ok(1)
+                assert Store.write_private(path, theirs.encode_text())
+                let .Some(held) = host_try_commit_lock(st.home, plugin_kind_file("notes", .Values)) else { assert false; return }
+                assert script_settle(mut st, host, mut broker, auth, mut out) is .Busy
+                std.sys.Fs.close_quiet(move held)
+                if reset {
+                    let vs = LauncherViewState.new()
+                    app_plugin_dispatch_action(mut st, mut vs, host, RowActionKind.PluginResetData, 5)
+                } else {
+                    // The catalog was read anew: it names the new installation, and the copy of the first one closes.
+                    st.catalog.exts.packs[0].installed = now.clone()
+                    app_plugin_close(mut st, host)
+                }
+                plugin_saves_step(mut st, host, 1_000_000_000)
+                let disk = plugin_load_kv(path)
+                assert disk.get("token") is .None && (disk.get("theirs") is .None) == reset
+                assert st.live.plugin_root.pending_saves.is_empty()
+            }
+        }
+    }
+}

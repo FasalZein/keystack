@@ -1,0 +1,103 @@
+/// The default shared by AI commands without an explicit model. Settings and both control
+/// dispatchers commit through the same path; only an explicit reset removes the AM record.
+namespace switchblade
+
+priv const AI_MODEL_INVALID: str = "Enter provider/model or provider/model#variant without spaces (up to 200 bytes)."
+priv const AI_MODEL_USAGE: str = "usage: keystack [ctl] ai-model [get | set provider/model[#variant] | reset]"
+
+priv fn ai_model_cli_help() -> str {
+    "$AI_MODEL_USAGE
+
+Inspect, set or reset the default AI command model in Settings > OpenCode.
+A command's own model wins. Without one, Keystack uses the configured default.
+After reset, built-in and file-backed AI commands use the OpenCode server default.
+
+  switchblade ai-model get
+  switchblade ai-model set 'provider/model#variant'
+  switchblade ai-model reset
+"
+}
+
+@derive(std.Json)
+priv struct CtlAiModelArgs {
+    action: str
+    @std.Json(omit_empty: true) model: str = ""
+}
+
+priv fn ctl_parse_ai_model_cli(args: Vec<str>) -> Result<str, str> {
+    if args.len() == 1 || (args.len() == 2 && args[1] == "get") {
+        return .Ok(ctl_req_json("ai_model", CtlAiModelArgs { action: "get" }))
+    }
+    if args.len() == 2 && args[1] == "reset" {
+        return .Ok(ctl_req_json("ai_model", CtlAiModelArgs { action: "reset" }))
+    }
+    if args.len() != 3 || args[1] != "set" { return .Err(AI_MODEL_USAGE) }
+    let model = std.text.trim(args[2])
+    if !ai_model_input_valid(model) { return .Err(AI_MODEL_INVALID) }
+    .Ok(ctl_req_json("ai_model", CtlAiModelArgs { action: "set", model }))
+}
+
+/// Reject malformed new input without changing how older AM records or manifest IDs decode.
+/// A model ID may itself contain a path (for example openrouter/vendor/model).
+priv fn ai_model_input_valid(model: str) -> bool {
+    if !ai_model_valid(model) || model.starts_with("-") || model.contains("//") { return false }
+    let hash = find_byte_at(model, '#', 0) ?? model.len()
+    if model.byte(hash - 1) == '/' { return false }
+    hash == model.len() || (find_byte_at(model, '#', hash + 1) is .None && find_byte_at(model, '/', hash + 1) is .None)
+}
+
+/// None means reset. A blank or malformed set is never a reset. Restore the live value on I/O error.
+priv fn ai_model_commit(mut ov: OverrideStore, input: Option<str>, home: str) -> str needs { Store } {
+    let next = match input {
+        .None => ""
+        .Some(value) => {
+            let model = std.text.trim(value)
+            if !ai_model_input_valid(model) { return AI_MODEL_INVALID }
+            model
+        }
+    }
+    if next == ov.ai_model { return "" }
+    let previous = ov.ai_model.clone()
+    ov.ai_model = next
+    if !try_save_override_store(home, mut ov) {
+        ov.ai_model = previous
+        return "Could not save the default AI command model."
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct AiModelReply {
+    configured: str
+    is_default: bool
+    builtin_model: str
+    builtin_fallback: str
+    file_pack_model: str
+}
+
+priv fn ctl_apply_ai_model(mut ov: OverrideStore, req: std.json.Value, home: str) -> str needs { Store } {
+    let action = if json_has(req, "action") { json_str(req, "action") } else { "get" }
+    if action == "set" {
+        let err = ai_model_commit(mut ov, .Some(json_str(req, "model")), home)
+        if err.len() > 0 { return ctl_err_json(err) }
+    } else if json_has(req, "model") || (action != "get" && action != "reset") {
+        return ctl_err_json(AI_MODEL_USAGE)
+    } else if action == "reset" {
+        let err = ai_model_commit(mut ov, .None, home)
+        if err.len() > 0 { return ctl_err_json(err) }
+    }
+    let unset = ov.ai_model.len() == 0
+    ctl_ok_json(std.json.encode<AiModelReply>(AiModelReply {
+        configured: ov.ai_model.clone(), is_default: unset,
+        builtin_model: if unset { AI_SERVER_DEFAULT_LABEL } else { ov.ai_model.clone() },
+        builtin_fallback: AI_SERVER_DEFAULT_LABEL,
+        file_pack_model: if unset { AI_SERVER_DEFAULT_LABEL } else { ov.ai_model.clone() },
+    }))
+}
+
+/// Offline `ai-model` handler: serializes `set` and `reset` with other `overrides.tsv` writers.
+priv fn ctl_ai_model_offline(home: str, req: std.json.Value) -> str needs { Store, std.sys.Fs } {
+    let action = if json_has(req, "action") { json_str(req, "action") } else { "get" }
+    let mutating = action == "set" || (action == "reset" && !json_has(req, "model"))
+    ctl_config_with_overrides_offline(home, mutating, { mut ov: OverrideStore => ctl_apply_ai_model(mut ov, req, home) })
+}

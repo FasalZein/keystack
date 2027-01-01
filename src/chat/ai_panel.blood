@@ -1,0 +1,642 @@
+/// Ask AI: inline confirmation and start-server recovery. An answer, at work or done, short or long, is always
+/// the scrollable Markdown transcript, so nothing on the page moves when it ends.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum AiPanel { Transcript, Permission, Offline }
+
+priv fn ai_panel(chat: ChatState) -> AiPanel {
+    if chat.pending_perm_id.len() > 0 || chat.adopted_status is OcStatus.Permission { return .Permission }
+    if chat.result_title.len() > 0 { return .Transcript }
+    if chat_uses_oc(chat) && chat.server.conn is OcConnState.OfflineInstalled && !ChatState.is_adopted(chat)
+        && (chat.turns.len() == 0 || chat.phase is ChatPhase.Failed) { return .Offline }
+    .Transcript
+}
+
+priv fn ai_session_question(st: LauncherState, sid: str) -> (str, str) {
+    let id = oc_sessions_perm_id_for(st.live.oc_sessions, sid)
+    if !oc_strict_perm_id_is_valid(id) { return ("", "") }
+    for row in st.live.oc_sessions {
+        if row.id == sid && row.status is OcStatus.Permission && row.perm_id == id {
+            return (row.perm_id.clone(), row.perm_action.clone())
+        }
+    }
+    ("", "")
+}
+
+/// Every answer goes out here, and every Allow passes ai_gate.
+priv fn ai_answer_permission(mut st: LauncherState, host: HostHandle, sid: str, label: str, decision: str, now_ns: u64, vs: LauncherViewState, aimed: bool = false) needs { Http, TextMeasure } {
+    let (row_id, row_tool) = ai_session_question(st, sid)
+    let chat_target = ChatState.session_id(st.chat) == sid
+    let in_chat = st.mode is ViewMode.Chat && chat_target
+    if decision == "reject" {
+        if in_chat && !ai_gate_deny(st, vs) { return () }
+    } else {
+        if !in_chat { return app_set_toast(mut st, "Review the request in Ask AI", now_ns) }
+        match ai_gate(st, vs, now_ns, aimed) {
+            .Yes => ()
+            .More => return ai_tell(mut st, ai_what_to_read(st.chat), now_ns)
+            // A key or click that came too early was meant for what stood there before: it says nothing.
+            .Unseen | .Soon => return ()
+        }
+    }
+    if in_chat && st.chat.source_call.is_some() { return source_decide(mut st, decision, now_ns) }
+    if in_chat && st.chat.agent.backend is .Some { return agent_answer(mut st, decision, now_ns) }
+    // The first answer is on its way: a second one changes nothing.
+    if in_chat && ai_checking(st) is .Some { return ai_tell(mut st, AI_CHECKING, now_ns) }
+    let id = if in_chat { st.chat.pending_perm_id.clone() } else { row_id.clone() }
+    let action = if in_chat { st.chat.pending_perm_action.clone() } else { row_tool.clone() }
+    let outdated = in_chat && st.chat.panel_fixture.len() == 0 && (now_ns < st.chat.pending_since_ns || now_ns - st.chat.pending_since_ns >= ACP_PERMISSION_TIMEOUT_NS)
+    if !oc_strict_perm_id_is_valid(id) || outdated || (in_chat && row_id.len() > 0 && (row_id != id || row_tool != action)) {
+        ai_tell(mut st, AI_STALE, now_ns)
+        return ()
+    }
+    if decision != "reject" && !ai_command_fits(st.chat) {
+        ai_tell(mut st, AI_DENY_ONLY, now_ns)
+        return ()
+    }
+    if decision == "always" && !ai_named_tool(action) {
+        app_set_toast(mut st, "This tool can’t be allowed permanently", now_ns)
+        return ()
+    }
+    let fake = st.demo && (host.raw == 0 || st.chat.panel_fixture.len() > 0)
+    if !fake {
+        let known = st.live.http.oc.permissions.any(|r: AiRequest| -> bool {
+            r.sid == sid && r.id == id && r.action == action && r.gate == AiGate.Pending && !ai_expired(r, now_ns)
+                && (decision == "reject" || r.question == st.chat.question)
+        })
+        if !known || !app_oc_reply_permission(mut st, host, sid, id, decision) {
+            ai_tell(mut st, AI_STALE, now_ns)
+            return ()
+        }
+        st.chat.ai_sent_row = if decision == "reject" { 0 } else if decision == "once" { 1 } else { 2 }
+        ai_tell(mut st, AI_CHECKING, now_ns)
+        return ()
+    }
+    if id == row_id { let _ = oc_sessions_resolve_permission(mut st.live.oc_sessions, sid, id) }
+    if chat_target && st.chat.pending_perm_id == id {
+        ChatState.resolve_permission(mut st.chat, id, decision != "reject", now_ns)
+    }
+    ai_tell_answer(mut st, label, if decision == "always" { "Always allowed" } else if decision == "once" { "Allowed once" } else { "Denied" }, now_ns)
+}
+
+/// A message about the question on the page. A screen reader is told too: these words are fixed.
+priv fn ai_tell(mut st: LauncherState, words: str, now_ns: u64) {
+    app_set_toast(mut st, words, now_ns)
+    st.chat.ai_aloud = words.clone()
+    st.dirty = true
+}
+
+/// An answer was given. The name behind it is for the eyes only.
+priv fn ai_tell_answer(mut st: LauncherState, label: str, verb: str, now_ns: u64) {
+    app_set_toast(mut st, if label.len() > 0 { "$verb · $label" } else { verb.clone() }, now_ns)
+    st.chat.ai_receipt = st.overlay.toast.clone()
+    st.chat.ai_aloud = verb.clone()
+    st.dirty = true
+}
+
+priv const AI_CHECKING: str = "Checking permission…"
+
+/// The row whose answer is on its way to the server. The gate of the request decides, so a failed reply gives the rows back.
+priv fn ai_checking(st: LauncherState) -> Option<u64> {
+    if st.chat.pending_perm_id.is_empty() || st.chat.agent.backend is .Some { return .None }
+    let sid = ChatState.session_id(st.chat)
+    for r in st.live.http.oc.permissions { if r.gate == AiGate.Checking && r.id == st.chat.pending_perm_id && r.sid == sid { return .Some(st.chat.ai_sent_row) } }
+    .None
+}
+
+/// Copy the whole command, whatever is selected.
+priv fn ai_copy_command(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Clipboard } {
+    let command = st.chat.question.command.clone()
+    app_copy_to_clipboard(mut st, host, command, "Command copied", now_ns)
+    st.chat.ai_aloud = "Command copied"
+}
+
+/// What is missing before it can be allowed, said on the page of the question itself.
+priv fn ai_what_to_read(chat: ChatState) -> str {
+    if chat.review_answer { "Go back to the question first" } else if ai_command_fits(chat) { AI_READ_MORE.clone() } else { AI_DENY_ONLY.clone() }
+}
+
+priv const AI_ANSWER_FIRST: str = "Answer the question first, or clear the field"
+
+/// A follow-up is typed. It can go out only after the question: sending would end the turn that asks it.
+priv fn ai_has_words(st: LauncherState) -> bool { !std.text.trim(st.query).is_empty() }
+
+/// `pressed` is a click on a row of the panel, which is an answer with words in the field too.
+priv fn ai_panel_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, mods: u32, now_ns: u64, pressed: bool = false) -> bool needs { AppServices, std.sys.Clock } {
+    if !(st.mode is ViewMode.Chat) || st.chat.picker.open { return false }
+    let kind = ai_panel(st.chat)
+    ai_drop_selection(mut st, vs)
+    let m = KeyMods.from_bits(mods)
+    let repeated = (mods & MOD_REPEAT) != 0
+    if st.headless && st.demo && (ai_fixture_index(st.chat.panel_fixture) is .Some) && m.only_cmd() && key >= '1' && key <= '5' {
+        ai_fixture_select(mut st, (key - '1').to_u64())
+        return true
+    }
+    if st.overlay.actions.open && key == KEY_RETURN && (kind == AiPanel.Permission || !st.overlay.actions.permission_key.is_empty()) && !ai_menu_current(st) {
+        ActionsMenuState.close(mut st.overlay.actions)
+        st.dirty = true
+        return true
+    }
+    if st.overlay.actions.open {
+        // Return does what the highlighted row says, as in every menu. The chords of the answers stay those of the page.
+        if kind != AiPanel.Permission || key != KEY_RETURN { return false }
+        if !m.cmd { return ai_menu_return(mut st, vs, host, mods, now_ns) }
+    }
+    if !st.overlay.actions.open && (kind == AiPanel.Transcript || kind == AiPanel.Offline) && !repeated {
+        if archive_keys(mut st, key, m, now_ns) { return true }
+        if app_ai_result_open(st) && m.only_cmd() && key == 'm' {
+            command_repick(mut st, host, now_ns)
+            return true
+        }
+    }
+    if ai_command_staged(st.chat) {
+        if key == KEY_RETURN {
+            if m.only_cmd() && st.visible && !repeated { app_ai_send(mut st, host, now_ns) }
+            return true
+        }
+    }
+    if kind == AiPanel.Permission && !st.chat.review_answer && vs.ai_review.total > AI_PAGE {
+        if NavStep.for_key_on(key, m, st.platform) is .Some(step) {
+            let delta: f32 = match step {
+                .Up => -AI_LINE, .Down => AI_LINE,
+                .PageUp => -AI_PAGE_STEP, .PageDown => AI_PAGE_STEP,
+                .Top => -vs.ai_review.scroll, .Bottom => AI_LINE * vs.ai_review.total.to_f32(),
+            }
+            if ai_review_scroll(mut st, mut vs, delta) { return true }
+        }
+    }
+    let transcript = kind == AiPanel.Transcript || (st.chat.review_answer && kind != AiPanel.Offline)
+    if transcript && m.cmd && m.alt && !m.ctrl && !m.shift && key == 'c' {
+        let sy = ChatState.shown_scroll_y(st.chat, now_ns)
+        if chat_first_copyable_fence(st.chat, sy) is .Some(idx) {
+            if !repeated { app_chat_copy_fence(mut st, host, idx, now_ns) }
+            return true
+        }
+    }
+    if kind == AiPanel.Permission {
+        // No answer is drawn on the full answer, so Return gives none there: it goes back to the question.
+        let back = st.chat.review_answer && (key == KEY_ESCAPE || (key == KEY_RETURN && !m.cmd))
+        if (m.only_cmd() && key == 'y') || back {
+            if !repeated {
+                st.chat.review_answer = !st.chat.review_answer
+                if st.chat.review_answer { ChatState.nav(mut st.chat, .Top, chat_viewport_h(st.chat)) }
+                else {
+                    // Text selected there is out of view here, where Cmd+C copies the command.
+                    st.chat.sel = ChatSelection {}
+                    ai_sight_step(mut vs, .Away)
+                    vs.ai_back_ns = if key == KEY_RETURN { now_ns } else { 0 }
+                    ChatState.jump_to_latest(mut st.chat, chat_viewport_h(st.chat))
+                }
+                st.dirty = true
+            }
+            return true
+        }
+        if st.chat.review_answer && key == KEY_RETURN && m.cmd {
+            if !repeated { ai_tell(mut st, ai_what_to_read(st.chat), now_ns) }
+            return true
+        }
+        // Selected text is what Cmd+C copies, here as everywhere.
+        if m.only_cmd() && key == 'c' && ai_command_cut(st.chat, vs.ai_review) && !chat_sel_non_empty(st.chat.sel) && !st.input.query_sel_all && st.input.query_cursor == st.input.query_anchor {
+            if !repeated {
+                ai_copy_command(mut st, host, now_ns)
+            }
+            return true
+        }
+    }
+    if key == KEY_RETURN && kind == AiPanel.Permission {
+        if repeated { return true }
+        // A second Return right after the one that came back from the full answer denies nothing unread.
+        if !m.cmd && !pressed && vs.ai_back_ns > 0 && now_ns >= vs.ai_back_ns && now_ns - vs.ai_back_ns < 500_000_000 { return true }
+        // Words in the field are a follow-up: Return never answers the question with them there, and keeps them.
+        if !m.cmd && !pressed && ai_has_words(st) {
+            // The line stands at Deny already: it lights up, and a screen reader is told.
+            vs.ai_refused = ai_refused_key(st)
+            st.dirty = true
+            chat_speak_refused(st, host)
+            return true
+        }
+        if !ai_gate_deny(st, vs) { return true }
+        if m.ctrl || m.alt || (m.shift && !m.cmd) {
+            let hint = if st.platform.is_macos() { "Deny ↵ · Once ⌘↵ · Always ⌘⇧↵" } else { "Deny Enter · Once Ctrl+Enter · Always Ctrl+Shift+Enter" }
+            app_set_toast(mut st, hint, now_ns)
+            return true
+        }
+        if st.overlay.actions.open { ActionsMenuState.close(mut st.overlay.actions) }
+        let decision = if !m.cmd { "reject" } else if m.shift { "always" } else { "once" }
+        let sid = ChatState.session_id(st.chat)
+        let label = st.chat.pending_perm_action.clone()
+        ai_answer_permission(mut st, host, sid, label, decision, now_ns, vs, pressed)
+        return true
+    }
+    if key == KEY_RETURN && (repeated || (m.cmd && m.shift && st.chat.review_original.len() == 0)) { return true }
+    if m.only_cmd() && key == '.' && (kind == AiPanel.Permission || ChatState.is_live(st.chat)) {
+        if repeated { return true }
+        if kind == AiPanel.Permission { app_exec_chat_action(mut st, host, RowActionKind.OcInterruptSession, now_ns) }
+        else {
+            // The same stop as Esc, with the same words.
+            app_chat_stop(mut st, host, now_ns)
+            app_set_toast(mut st, "Stopped", now_ns)
+        }
+        return true
+    }
+    if key == KEY_ESCAPE && kind != AiPanel.Transcript {
+        ai_sight_step(mut vs, .Gone)
+        app_back_step(mut st, mut vs, host)
+        return true
+    }
+    if kind != AiPanel.Offline { return false }
+    if key == KEY_RETURN {
+        if !m.cmd && !m.alt && !m.ctrl && !m.shift && !st.live.http.oc_pending_start && st.live.http.oc_reprobe_at_ns == 0 {
+            st.live.http.oc_pending_start = true
+            app_say(mut st, "Starting OpenCode…", now_ns)
+            st.dirty = true
+        }
+        return true
+    }
+    if m.only_cmd() && key == ',' {
+        app_return_to_settings(mut st, mut vs, host, SettingRow.OpenCodeUrl)
+        return true
+    }
+    false
+}
+
+/// Return in the open menu of a question. Only the rows Allow once and Deny answer. Every other row is the menu's own.
+priv fn ai_menu_return(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, mods: u32, now_ns: u64) -> bool needs { AppServices } {
+    if (mods & MOD_REPEAT) != 0 { return true }
+    let Option.Some(row) = ActionsMenuState.selected_action(st.overlay.actions) else { return false }
+    let allow = row.kind is RowActionKind.OcApprovePermission
+    if !allow && !(row.kind is RowActionKind.OcDenyPermission) { return false }
+    let m = KeyMods.from_bits(mods)
+    if m.ctrl || m.alt || m.shift { return true }
+    ActionsMenuState.close(mut st.overlay.actions)
+    st.dirty = true
+    let sid = ChatState.session_id(st.chat)
+    let label = st.chat.pending_perm_action.clone()
+    ai_menu_answer(mut st, vs, host, sid, label, allow, now_ns)
+    true
+}
+
+/// A row of the menu answers, by Return or click. Who chose Allow in a menu meant it, so a refusal says what to do.
+priv fn ai_menu_answer(mut st: LauncherState, vs: LauncherViewState, host: HostHandle, sid: str, label: str, allow: bool, now_ns: u64) needs { Http, TextMeasure } {
+    if allow && st.mode is .Chat && ChatState.needs_permission(st.chat) && ai_gate(st, vs, now_ns, false) is .Unseen | .Soon {
+        return ai_tell(mut st, AI_READ_FIRST, now_ns)
+    }
+    ai_answer_permission(mut st, host, sid, label, if allow { "once" } else { "reject" }, now_ns, vs)
+}
+
+priv const AI_READ_FIRST: str = "Read the request first, then allow it"
+
+/// The question and the words that a refused Return met: the line at Deny stays lit until one of them changes.
+priv fn ai_refused_key(st: LauncherState) -> u64 { std.hash.fnv1a("${ai_seen_key(st.chat)}:${st.query}") }
+
+@budget(max_heap_allocs: 0)
+priv fn ai_row_rect(review: AiReview, panel: AiPanel, i: u64) -> ui.Rect {
+    let top: f32 = if panel == AiPanel.Offline { 155.0 } else { review.row_top }
+    ui.Rect.new(ROOT_PILL_X, top + i.to_f32() * ROOT_ROW_H, ROOT_PILL_W, ROOT_ROW_H)
+}
+
+/// Where the model stands in the header, or nothing: a question shows it only where the answer before it did.
+priv fn ai_model_hit(chat: ChatState, kind: AiPanel, pc: bool) -> ui.Rect needs { TextMeasure } {
+    if kind == AiPanel.Offline { ai_model_rect(pc) } else { chat_model_pill_rect(chat) }
+}
+
+priv fn ai_model_rect(pc: bool) -> ui.Rect needs { TextMeasure } {
+    let extra = if pc { std.num.max(0.0, root_keycap_w(view_key_label(true, "⌘")) - root_keycap_w("⌘")) } else { 0.0 }
+    let w = 186.0 + extra
+    ui.Rect.new(PANEL_W - INSET_OUTER - w, 12.0, w, 34.0)
+}
+
+priv fn ai_panel_click(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, px: f32, py: f32, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let kind = ai_panel(st.chat)
+    if kind == AiPanel.Transcript || st.chat.review_answer { return false }
+    if kind == AiPanel.Permission && (hit_test_chat_attach_dismiss(px, py, st.chat) is .Some || hit_test_chat_chip_dismiss(px, py, st.chat)) { return false }
+    let toggle = ai_fixture_rect()
+    if ai_fixture_shown(vs.ai_review, kind) && (ai_fixture_index(st.chat.panel_fixture) is .Some) && hit_test_rect(toggle, 0.0, px, py) {
+        ai_fixture_select(mut st, ((px - toggle.x) * AI_DATA.len().to_f32() / toggle.w).to_u64())
+    } else if hit_test_rect(ai_model_hit(st.chat, kind, vs.linux_keys), 0.0, px, py) {
+        app_chat_picker_open(mut st)
+    } else {
+        for i in 0..3 {
+            if !hit_test_rect(ai_row_rect(vs.ai_review, kind, i), 0.0, px, py) { continue }
+            // The working text used to occupy this spot. A press aimed there
+            // must not authorize a request that just replaced the text.
+            if kind == AiPanel.Permission && i > 0 && ai_gate(st, vs, now_ns, true) is .Unseen | .Soon { return true }
+            if kind == AiPanel.Offline && i == 1 { app_chat_picker_open(mut st); break () }
+            let key = if kind == AiPanel.Offline && i == 2 { ',' } else { KEY_RETURN }
+            let mods = if i == 0 { 0 } else if i == 2 && kind == AiPanel.Permission { MOD_CMD | MOD_SHIFT } else { MOD_CMD }
+            let _ = ai_panel_key(mut st, mut vs, host, key, mods, now_ns, true)
+            break ()
+        }
+    }
+    true
+}
+
+/// Only the command associated with this ID may be presented. The summary is explanatory
+/// text of ours or the demo, never inferred from chat. The impact also holds the targets
+/// that stand beside a command.
+@derive(Eq)
+pub struct AiQuestion {
+    pub id: str = ""
+    pub summary: str = ""
+    pub command: str = ""
+    pub impact: str = ""
+    pub target: bool = false
+}
+
+priv fn ai_question(data: std.json.Value) -> AiQuestion {
+    let command = json_str(data, "command")
+    if command.len() == 0 && json_get(data, "metadata") is .Some(metadata) { command = json_str(metadata, "command") }
+    let detail = ""
+    if !ai_target_fields(data, command, mut detail) { return AiQuestion {} }
+    if json_get(data, "metadata") is .Some(meta) && !ai_target_fields(meta, command, mut detail) { return AiQuestion {} }
+    if command.len() > 0 { return AiQuestion { id: json_str(data, "id"), command, impact: if detail.is_empty() { "" } else { ". With $detail" } } }
+    if detail.is_empty() { return AiQuestion {} }
+    AiQuestion { id: json_str(data, "id"), command: detail, target: true }
+}
+
+/// Keep every target, including all patterns. Quoted values make boundaries
+/// unambiguous. Unknown prose such as a tool title is not an authorization scope.
+/// Beside a `command`, what it says already is left out (ai_said_by), and so is a field that says nothing.
+priv fn ai_target_fields(data: std.json.Value, command: str, mut detail: str) -> bool {
+    for key in ["file", "filePath", "filepath", "file_path", "path", "url", "address", "folder", "directory", "cwd", "workdir", "pattern", "patterns", "resources"] {
+        let field = json_get(data, key) ?? continue
+        if field is .Null && !command.is_empty() { continue }
+        let part = ""
+        if field is .List { items } {
+            if items.len() == 0 { continue }
+            for i in 0..items.len() {
+                let value = json_as_str(items[i]) ?? return false
+                if ai_said_by(command, key, value) { continue }
+                if std.text.trim(value).is_empty() || ai_command_lines(value).len() == 0 { return false }
+                if !part.is_empty() { part.push(", ") }
+                part.push(jstr(value))
+                if part.len() > 192 { return false }
+            }
+        } else {
+            let value = json_as_str(field) ?? return false
+            if ai_said_by(command, key, value) { continue }
+            if std.text.trim(value).is_empty() || ai_command_lines(value).len() == 0 { return false }
+            part = jstr(value)
+        }
+        if part.is_empty() { continue }
+        if !detail.is_empty() { detail.push("; ") }
+        detail.push("$key: $part")
+    }
+    true
+}
+
+/// Beside `command` this field says nothing new: it is empty, or a pattern that is one whole part of the command. Shown are
+/// a wildcard, which is wider than the command, and a resource that is not the command itself. What is too long for a line
+/// counts as said when the command, which is shown whole, holds it letter by letter.
+priv fn ai_said_by(command: str, key: str, value: str) -> bool {
+    if command.is_empty() { return false }
+    if value.is_empty() { return true }
+    if (key != "pattern" && key != "patterns" && key != "resources") || std.text.trim(value).is_empty() { return false }
+    if command == value { return true }
+    if value.len() > 192 { return command.contains(value) }
+    if key == "resources" || value.contains("*") || value.contains("?") { return false }
+    let from: u64 = 0
+    while std.text.find_sub_in(command, from, command.len(), value) is .Some(at) {
+        if ai_part_starts(command, at) && ai_part_ends(command, at + value.len()) { return true }
+        from = at + 1
+    }
+    false
+}
+
+priv fn ai_part_starts(command: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && command.byte(i - 1) == ' ' { i -= 1 }
+    i == 0 || ai_part_break(command.byte(i - 1))
+}
+
+priv fn ai_part_ends(command: str, at: u64) -> bool {
+    let i = at
+    while i < command.len() && command.byte(i) == ' ' { i += 1 }
+    i == command.len() || ai_part_break(command.byte(i))
+}
+
+priv fn ai_part_break(b: u8) -> bool { b == ';' || b == '&' || b == '|' || b == '\n' || b == '(' || b == ')' }
+
+/// The menu survives a session refresh. Never reinterpret a click or a Return
+/// against the request that replaced the one offered when it opened.
+priv fn ai_menu_key(st: LauncherState) -> str {
+    if st.mode is .Chat && ChatState.needs_permission(st.chat) { return ai_seen_key(st.chat) }
+    if st.mode is .Root && st.selected < root_visible_count(st) && st.rows[st.selected].kind is .OpenCodeSession {
+        let sid = st.rows[st.selected].copy_text
+        let (id, tool) = ai_session_question(st, sid)
+        if !id.is_empty() { return "root:${jstr(sid)}:${jstr(id)}:${jstr(tool)}" }
+    }
+    ""
+}
+
+priv fn ai_menu_current(st: LauncherState) -> bool {
+    !st.overlay.actions.permission_key.is_empty() && st.overlay.actions.permission_key == ai_menu_key(st)
+}
+
+priv fn ai_seen_key(chat: ChatState) -> str {
+    let q = chat.question
+    // Include the exact presentation, not just the server ID. Quoted
+    // fields keep a separator in the command from changing the boundary.
+    let sid = ChatState.session_id(chat)
+    let tool = chat.pending_perm_action
+    let cmd = if q.command.len() <= AI_REVIEW_BYTES { q.command.clone() } else { "" }
+    "${jstr(sid)}:${jstr(chat.pending_perm_id)}:${jstr(q.id)}:${jstr(tool)}:${chat.pending_since_ns}:${jbool(q.target)}:${jstr(q.summary)}:${jstr(cmd)}:${jstr(q.impact)}"
+}
+
+priv fn ai_has_command(chat: ChatState) -> bool {
+    chat.question.id == chat.pending_perm_id && chat.question.command.len() > 0
+}
+
+/// The page shows only a part of the command, or none of it.
+priv fn ai_command_cut(chat: ChatState, review: AiReview) -> bool {
+    ai_has_command(chat) && !chat.question.target && (!ai_command_fits(chat) || review.total > AI_PAGE)
+}
+
+/// Unicode 17 Default_Ignorable_Code_Point (including variation selectors and tags),
+/// controls, format marks, non-ASCII separators and the blank braille cell. Keep
+/// visible letters and combining accents in all scripts.
+@budget(max_heap_allocs: 0)
+priv fn ai_invisible(cp: u32) -> bool {
+    cp < 0x20 || (cp >= 0x7f && cp <= 0xa0) || cp == 0xad
+        || cp == 0x34f || (cp >= 0x600 && cp <= 0x605) || cp == 0x61c
+        || cp == 0x6dd || cp == 0x70f || (cp >= 0x890 && cp <= 0x891)
+        || cp == 0x8e2 || (cp >= 0x115f && cp <= 0x1160) || cp == 0x1680
+        || (cp >= 0x17b4 && cp <= 0x17b5) || (cp >= 0x180b && cp <= 0x180f) || (cp >= 0x2000 && cp <= 0x200f)
+        || (cp >= 0x2028 && cp <= 0x202f) || (cp >= 0x205f && cp <= 0x206f) || cp == 0x2800
+        || cp == 0x3000 || cp == 0x3164 || (cp >= 0xfe00 && cp <= 0xfe0f)
+        || cp == 0xfeff || cp == 0xffa0 || (cp >= 0xfff0 && cp <= 0xfffb)
+        || cp == 0x110bd || cp == 0x110cd || (cp >= 0x13430 && cp <= 0x1343f)
+        || (cp >= 0x1bca0 && cp <= 0x1bca3) || (cp >= 0x1d173 && cp <= 0x1d17a) || (cp >= 0xe0000 && cp <= 0xe0fff)
+}
+
+/// Tool options and individual target fields retain the existing 192-byte limit.
+priv fn ai_command_lines(command: str) -> Vec<str> {
+    if command.len() > 192 || !ai_detail_fits(command) { return [] }
+    ai_review_lines(command)
+}
+
+priv const AI_REVIEW_BYTES: u64 = 4096
+
+/// Call only after validating every scalar. Prefer separators without splitting
+/// flags at a hyphen. Preserve every byte, including consecutive spaces.
+priv fn ai_review_lines(command: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start < command.len() {
+        let boundary = start
+        let i = start
+        for scalar in 0..64 {
+            if i == command.len() { break () }
+            let b = command.byte(i)
+            i = ti_next_char(command, i)
+            if b == ' ' || b == '/' { boundary = i }
+        }
+        if i < command.len() && boundary > start { i = boundary }
+        lines.push(command[start..i].clone())
+        start = i
+    }
+    lines
+}
+
+priv fn ai_command_fits(chat: ChatState) -> bool {
+    ai_has_command(chat) && ai_detail_fits(chat.question.command) && ai_hidden_name(chat) is .None
+}
+
+/// A character that cannot be seen in the name or the summary of the tool, which stand in the title.
+priv fn ai_hidden_name(chat: ChatState) -> Option<u32> {
+    if ai_first_hidden(chat.pending_perm_action) is .Some(cp) { return .Some(cp) }
+    ai_first_hidden(chat.question.summary)
+}
+
+priv fn ai_detail_fits(detail: str) -> bool {
+    detail.len() <= AI_REVIEW_BYTES && !std.text.trim(detail).is_empty() && ai_first_hidden(detail) is .None
+}
+
+priv fn ai_first_hidden(detail: str) -> Option<u32> {
+    let i: u64 = 0
+    while i < detail.len() {
+        let (cp, n) = combo_scalar_at(detail, i)
+        if n == 0 || ai_invisible(cp) { return .Some(cp) }
+        i += n
+    }
+    .None
+}
+
+/// Four complete lines below the title, plus a progress line when needed.
+priv const AI_LINE: f32 = 19.0
+priv const AI_PAGE: u64 = 4
+priv const AI_PAGE_STEP: f32 = AI_LINE * 3.0
+priv const AI_MORE_GAP: f32 = 5.0
+priv const AI_READ_MORE: str = "Scroll to the end to allow"
+
+/// Only a rendered frame advances the frontier. Do not grant on a wheel event,
+/// a key that has not yet painted, or a request behind an open menu.
+@derive(Copy)
+pub struct AiReview {
+    pub row_top: f32 = 255.0
+    pub total: u64 = 0
+    pub seen: u64 = 0
+    pub scroll: f32 = 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_review_ready(vs: LauncherViewState) -> bool {
+    vs.ai_review.total > 0 && vs.ai_review.seen == vs.ai_review.total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_review_first(review: AiReview) -> u64 {
+    (review.scroll / AI_LINE).round().to_u64()
+}
+
+/// The host reports 40 pt per standard wheel notch. Accumulate fractional
+/// drags, but always show whole command lines: no half-hidden authorization.
+priv fn ai_review_wheel(mut st: LauncherState, mut vs: LauncherViewState, dy: f32) -> bool {
+    ai_review_scroll(mut st, mut vs, -dy * (AI_LINE / 40.0))
+}
+
+priv fn ai_review_scroll(mut st: LauncherState, mut vs: LauncherViewState, delta: f32) -> bool {
+    if st.chat.review_answer || st.chat.picker.open || ai_panel(st.chat) != AiPanel.Permission
+        || vs.ai_review.total <= AI_PAGE || !ai_sight_holds(st, vs) { return false }
+    // Never fling past an unread line, even if several events precede the next frame.
+    let last = std.num.min(vs.ai_review.seen, vs.ai_review.total - AI_PAGE)
+    vs.ai_review.scroll = std.num.clamp(vs.ai_review.scroll + delta, 0.0, last.to_f32() * AI_LINE)
+    if st.overlay.toast == AI_READ_MORE { app_clear_toast(mut st) }
+    st.dirty = true
+    true
+}
+
+priv fn ai_review_counter(review: AiReview) -> str {
+    if review.total <= AI_PAGE { return "" }
+    let first = ai_review_first(review)
+    "Lines ${first + 1}–${first + AI_PAGE} of ${review.total}"
+}
+
+priv struct AiQuestionLayout {
+    title: str = ""
+    continuation: Vec<str> = []
+    command: Vec<str> = []
+    impact: Vec<str> = []
+    inline_impact: bool = false
+    total: u64 = 0
+}
+
+priv fn ai_question_heading(chat: ChatState) -> str {
+    if !oc_strict_perm_id_is_valid(chat.pending_perm_id) { return "Request unavailable" }
+    let named = ai_hidden_name(chat) is .None
+    let tool = if named && chat.pending_perm_action.len() > 0 { chat.pending_perm_action.clone() } else if chat.agent.backend is .Some { "Tool" } else { "OpenCode tool" }
+    "Needs your OK: ${if named && ai_has_command(chat) && chat.question.summary.len() > 0 { chat.question.summary.clone() } else { tool }}"
+}
+
+priv fn ai_question_layout(chat: ChatState) -> AiQuestionLayout needs { TextMeasure } {
+    let q = chat.question
+    let heading = ai_question_heading(chat)
+    let w = PANEL_W - ROOT_TEXT_X - ROOT_SPINE_X - 4.0
+    let headings = dialog_wrap(heading, TYPE_BODY, 2, w, heading.len())
+    let layout = AiQuestionLayout { title: headings[0].clone() }
+    for i in 1..headings.len() { layout.continuation.push(headings[i].clone()) }
+    if !ai_command_fits(chat) {
+        layout.impact.push(ai_deny_reason(chat))
+    } else {
+        // Fallback fonts (notably CJK) need not share the mono advance.
+        let mono = ui.FACE_MONO.to_u64()
+        for part in ai_review_lines(q.command) {
+            let start: u64 = 0
+            while start < part.len() {
+                let rest = part[start..part.len()]
+                let n = if view_text_w(rest, TYPE_CODE, mono) <= w - 64.0 { rest.len() } else { lc_fit_cut(rest, w - 64.0, TYPE_CODE, mono) }
+                let end = if n == 0 { ti_next_char(part, start) } else { start + n }
+                layout.command.push(part[start..end].clone())
+                start = end
+            }
+        }
+        if q.impact.len() > 0 {
+            let last = layout.command[layout.command.len() - 1]
+            let free = w - 44.0 - view_text_w(last, TYPE_CODE, ui.FACE_MONO.to_u64())
+            layout.inline_impact = layout.command.len() == 1 && !q.impact.contains("\n") && view_text_w(q.impact, TYPE_LABEL, 0) <= std.num.min(free, 470.0)
+            if !layout.inline_impact {
+                let prose = if q.impact.starts_with(". ") { q.impact[2..q.impact.len()].clone() } else { q.impact.clone() }
+                for para in std.text.split(prose, "\n") {
+                    for line in dialog_wrap(para, TYPE_LABEL, 0, 470.0, para.len()) { layout.impact.push(line.clone()) }
+                }
+            }
+        }
+    }
+    layout.total = layout.continuation.len() + layout.command.len() + layout.impact.len()
+    layout
+}
+
+/// The menu covers a long request, so that one is allowed on its page only.
+priv fn ai_menu_can_allow(chat: ChatState) -> bool needs { TextMeasure } {
+    chat.agent.backend is .None && !chat.review_answer && ai_command_fits(chat) && ai_question_layout(chat).total <= AI_PAGE
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ai_request_rect(review: AiReview) -> ui.Rect {
+    let total = review.total
+    // The progress line stands clear of the command above it.
+    let h = if total > AI_PAGE { (AI_PAGE + 2).to_f32() * AI_LINE + AI_MORE_GAP } else { (total + 1).to_f32() * AI_LINE }
+    let end = review.row_top - 8.0
+    ui.Rect.new(ROOT_TEXT_X, end - h, PANEL_W - ROOT_TEXT_X - ROOT_SPINE_X, h)
+}

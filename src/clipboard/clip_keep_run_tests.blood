@@ -1,0 +1,180 @@
+/// A random run of copy, pin, edit, delete, delete by time, change of choice, quit and start in two running
+/// copies on one home (Blood has no Hegel library: a seeded generator drives the run, each seed a case).
+/// Invariants: no row leaves a copy's memory unless someone deleted it or a deleted time span holds it, and
+/// after each quit the disk holds only what the choice allows.
+namespace switchblade
+
+priv struct KeepRun {
+    seed: u64 = 1
+    t: i64 = 1_790_000_000
+    n: u64 = 0
+    /// Per copy: the texts it copied itself, with their times.
+    mine: Vec<Vec<str>> = [[], []]
+    times: Map<str, i64> = Map.new()
+    deleted: Vec<str> = []
+    spans: Vec<(i64, i64)> = []
+    /// Per text: the time of its last pin or unpin. A span is applied once, to the rows a copy holds when
+    /// it first meets it: a row pinned there then (or in the deleting copy) and unpinned later may stay.
+    toggled: Map<str, i64> = Map.new()
+    /// The steps so far, printed when a check fails.
+    log: Vec<str> = []
+}
+
+priv fn kr_next(mut r: KeepRun, below: u64) -> u64 {
+    r.seed = (r.seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    (r.seed / 65_536) % below
+}
+
+/// True when `text` may have left memory: someone deleted it, or a deleted time span holds it.
+priv fn kr_may_go(r: KeepRun, text: str) -> bool {
+    if r.deleted.contains(text) { return true }
+    let at = (try r.times.get(text.clone())).ok() ?? return false
+    for s in r.spans {
+        if at >= s.0 && at <= s.1 { return true }
+    }
+    false
+}
+
+priv fn kr_check_memory(r: KeepRun, x: u64, h: ClipboardHistory) needs { std.sys.Stdio } {
+    let have = rk_mem(h)
+    for text in r.mine[x] {
+        if !(have.contains(text) || kr_may_go(r, text)) {
+            std.sys.Stdio.eprintln("KEEP_RUN lost $text in copy $x after: ${std.text.join(r.log, " | ")}; memory: ${std.text.join(have, ",")}")
+        }
+        assert have.contains(text) || kr_may_go(r, text)
+    }
+}
+
+/// After a quit under `keep`: Nothing leaves no row, Pinned only pinned rows, Everything every row in memory.
+priv fn kr_check_quit(home: str, enc: bool, keep: ClipKeep, h: ClipboardHistory) needs { std.sys.Fs, KeyStore, crypto.Crypto } {
+    let (disk, _) = load_clipboard_history_with_key(home, enc)
+    match keep {
+        .Nothing => assert disk.items.len() == 0
+        .Pinned => for e in disk.items { assert e.pinned }
+        .Everything => {
+            let on = rk_mem(disk)
+            for e in h.items { assert on.contains(e.text) }
+        }
+    }
+}
+
+priv fn kr_run(home: str, enc: bool, seed: u64) needs { Store, KeyStore, crypto.Crypto, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let r = KeepRun { seed: seed * 7 + 3 }
+    let copies: Vec<LauncherState> = [rk_first(home, enc)]
+    copies[0].overrides.clip_retention = ClipRetention.Forever
+    copies[0].clipboard.retention = ClipRetention.Forever
+    assert app_save_clipboard(mut copies[0])
+    copies.push(rk_second(home, enc))
+    copies[1].clipboard.retention = ClipRetention.Forever
+    // The run edits the history directly, without refreshing a view over it.
+    copies[0].mode = ViewMode.Root
+    copies[1].mode = ViewMode.Root
+    let keep = ClipKeep.Everything
+    // Few seeds, so half of them start under Pinned Copies: a random choice seldom lands there.
+    if seed % 2 == 1 {
+        keep = .Pinned
+        rk_set(home, keep)
+        for x: u64 in 0..2 { clip_keep_apply(mut copies[x]) }
+    }
+    for _step: u64 in 0..40 {
+        let x = kr_next(mut r, 2)
+        r.t = r.t + 10
+        let op = kr_next(mut r, 7)
+        r.log.push("op${op}")
+        match op {
+            0 | 1 => {
+                r.n = r.n + 1
+                let text = "synthetic c${r.n}"
+                if ClipboardHistory.record(mut copies[x].clipboard, text, r.t) {
+                    r.mine[x].push(text.clone())
+                    r.times.insert(text, r.t)
+                }
+                let _ = app_save_clipboard(mut copies[x])
+            }
+            2 => if copies[x].clipboard.items.len() > 0 {
+                let i = kr_next(mut r, copies[x].clipboard.items.len())
+                let id = copies[x].clipboard.items[i].id
+                r.toggled.insert(copies[x].clipboard.items[i].text.clone(), r.t)
+                assert ClipboardHistory.toggle_pin(mut copies[x].clipboard, id)
+                let _ = app_save_clipboard(mut copies[x])
+            }
+            3 => if copies[x].clipboard.items.len() > 0 {
+                let i = kr_next(mut r, copies[x].clipboard.items.len())
+                let old = copies[x].clipboard.items[i].text.clone()
+                r.n = r.n + 1
+                let text = "synthetic e${r.n}"
+                let id = copies[x].clipboard.items[i].id
+                if clip_edit_store(mut copies[x], id, text).is_empty() {
+                    // The edited row keeps its time; the copy that edited it must keep it. The other copy
+                    // learns of the edit only when it joins the file, so the old text may go there.
+                    r.deleted.push(old.clone())
+                    let at = (try r.times.get(old.clone())).ok() ?? r.t
+                    r.times.insert(text.clone(), at)
+                    // An edit keeps the old copy time: a row edited after a span is new to it.
+                    r.toggled.insert(text.clone(), r.t)
+                    r.mine[x].push(text.clone())
+                }
+            }
+            4 => if copies[x].clipboard.items.len() > 0 {
+                let i = kr_next(mut r, copies[x].clipboard.items.len())
+                r.deleted.push(copies[x].clipboard.items[i].text.clone())
+                let id = copies[x].clipboard.items[i].id
+                assert ClipboardHistory.delete(mut copies[x].clipboard, id)
+                let _ = app_save_clipboard(mut copies[x])
+            }
+            5 => {
+                let spans: [i64; 3] = [5, 15, 35]
+                let secs = spans[kr_next(mut r, 3)]
+                r.spans.push((r.t - secs + 1, r.t))
+                let _ = ClipboardHistory.delete_since(mut copies[x].clipboard, r.t, secs)
+                let _ = app_save_clipboard(mut copies[x])
+            }
+            _ => if kr_next(mut r, 2) == 0 {
+                keep = [ClipKeep.Everything, ClipKeep.Pinned, ClipKeep.Nothing][kr_next(mut r, 3)]
+                rk_set(home, keep)
+                clip_keep_apply(mut copies[x])
+            } else {
+                // Quit and start again: the disk holds only what the choice allows; rows kept only in
+                // memory end with the copy.
+                let _ = clip_keep_quit(mut copies[x])
+                kr_check_quit(home, enc, keep, copies[x].clipboard)
+                copies[x] = rk_second(home, enc)
+                copies[x].clipboard.retention = ClipRetention.Forever
+                copies[x].mode = ViewMode.Root
+                r.mine[x] = rk_mem(copies[x].clipboard)
+                for text in r.mine[x] { if (try r.times.get(text.clone())).ok() is .None { r.times.insert(text.clone(), 0) } }
+            }
+        }
+        r.log.push("${x}:${r.n}:${r.t}:${keep.slug()}:${rk_mem(copies[x].clipboard).len()}:${copies[x].clipboard.save_failed}")
+        kr_check_memory(r, 0, copies[0].clipboard)
+        kr_check_memory(r, 1, copies[1].clipboard)
+    }
+    let _ = clip_keep_quit(mut copies[0])
+    let _ = clip_keep_quit(mut copies[1])
+    kr_check_quit(home, enc, keep, copies[1].clipboard)
+    // Nothing a deleted span held comes back at the next start, unless it was ever pinned (see `toggled`).
+    let (disk, _) = load_clipboard_history_with_key(home, enc)
+    for e in disk.items {
+        let toggled = (try r.toggled.get(e.text.clone())).ok() ?? 0
+        for s in r.spans {
+            let ok = e.pinned || e.copied_at_s < s.0 || e.copied_at_s > s.1 || toggled > 0
+            if !ok { std.sys.Stdio.eprintln("KEEP_RUN span ${s.0}..${s.1} kept ${e.text} at ${e.copied_at_s} after: ${std.text.join(r.log, " | ")}") }
+            assert ok
+        }
+    }
+}
+
+test "a random run in two copies keeps every undeleted row in memory and only allowed rows on disk" {
+    provide { std.sys.Host, AppTest } {
+        // 8 fixed seeds, 2 of them sealed, in about 4 s on a busy machine (64 took 24 s and more of its 30 s).
+        for seed: u64 in 0..8 {
+            let enc = seed % 4 == 3
+            let td = std.r#test.TempDir.with_prefix("rk-run")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                kr_run(home, enc, seed)
+            }
+        }
+    }
+}

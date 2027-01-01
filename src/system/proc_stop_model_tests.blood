@@ -1,0 +1,125 @@
+/// Exhaust one review of a fixed process. The abstraction retains the actual phase,
+/// the difference between the OS table and the snapshot, and whether a signal was
+/// issued. It treats Fresh -> SendTerm as one step, not an atomic OS operation.
+namespace switchblade
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub enum StopAction { Review, Force, Confirm, Cancel, Exit, Reuse, ChangeUser, Exec, MovePort, Read, Sent, Denied }
+
+@derive(Copy, std.Eq)
+pub enum StopVariant { Fixed, NoRead, NumberOnly, ForceFirst }
+
+@derive(Copy)
+pub struct ProcStopModel { pub variant: StopVariant }
+
+@derive(Copy, std.Eq, std.Hash)
+pub struct StopWorld {
+    pub phase: StopPhase = .Listed,
+    // None means the reviewed process still owns its number and port.
+    pub change: Option<StopAction> = .None,
+    pub sent: bool = false,
+    pub unsafe_send: bool = false,
+    pub forced: bool = false,
+    // The flow forces the process to quit.
+    pub force: bool = false,
+}
+
+priv fn model_read(change: Option<StopAction>, base: ProcFacts) -> Option<ProcFacts> {
+    let p = base.clone()
+    match change {
+        .Some(.Exit) => return .None,
+        .Some(.Reuse) => p.start_us = .Some(201),
+        .Some(.ChangeUser) => p.uid = .Some(502),
+        .Some(.Exec) => p.exe = .Some("/opt/demo/other"),
+        .Some(.MovePort) => p.listeners = .Some([]),
+        _ => {},
+    }
+    .Some(p)
+}
+
+impl verify.Model<StopWorld, StopAction> for ProcStopModel {
+    fn init(_m: Self, mut out: Vec<StopWorld>) { out.push(StopWorld {}) }
+
+    fn actions(_m: Self, s: StopWorld, mut out: Vec<StopAction>) {
+        // Confirm is possible even before review, while waiting or after success.
+        out.push(.Confirm)
+        match s.phase {
+            .Listed => { out.push(.Review); out.push(.Force) },
+            .Failed | .Refused => out.push(.Force),
+            .Reviewed | .Confirming => {
+                out.push(.Cancel)
+                if s.phase == .Confirming { out.push(.Read) }
+                if s.change is .None {
+                    out.push(.Exit)
+                    out.push(.Reuse)
+                    out.push(.ChangeUser)
+                    out.push(.Exec)
+                    out.push(.MovePort)
+                }
+            },
+            .Sending => { out.push(.Sent); out.push(.Denied) },
+            .AskedToStop => { out.push(.Read); out.push(.Exit); out.push(.Force) },
+            _ => {},
+        }
+    }
+
+    fn step(m: Self, s: StopWorld, a: StopAction) -> Option<StopWorld> {
+        let next = s
+        let base = pm_ok(100, 200, 1)
+        let flow = StopFlow { phase: s.phase, snapshot: if s.phase == .Listed { .None } else { .Some(base.clone()) }, force: s.force }
+        let event = match a {
+            .Review => StopEvent.Review(base.clone()),
+            .Force => StopEvent.ReviewForce(base.clone()),
+            .Confirm => StopEvent.Confirm,
+            .Cancel => StopEvent.Cancel,
+            .Read => StopEvent.Fresh(model_read(s.change, base)),
+            .Sent => StopEvent.SendDone(.Sent),
+            .Denied => StopEvent.SendDone(.Denied),
+            _ => { next.change = .Some(a); return .Some(next) },
+        }
+        let (after, effect) = stop_step(flow, event, PM_ME)
+        next.phase = after.phase
+        next.force = after.force
+        // Back at the list, the next review starts a new cycle.
+        if next.phase == .Listed { next.change = .None; next.sent = false }
+        // Mutate the implementation's decision, never the oracle below.
+        if m.variant == .NoRead && effect is StopEffect.ReadAgain {
+            effect = StopEffect.SendTerm(100, 200)
+        }
+        if m.variant == .NumberOnly && a == .Read && s.phase == .Confirming && s.change != Option.Some(StopAction.Exit) {
+            effect = StopEffect.SendTerm(100, 200)
+        }
+        match effect {
+            StopEffect.SendTerm(pid, start) | StopEffect.SendKill(pid, start) => {
+                // A kill only out of a forced review, and a forced review never sends the graceful request.
+                // A second signal is only a kill the person confirmed after the first one failed or was ignored.
+                next.unsafe_send = (s.sent && !(effect is StopEffect.SendKill)) || s.phase != .Confirming || a != .Read || s.change is .Some || pid != 100 || start != 200 || (effect is StopEffect.SendKill) != s.force
+                next.sent = true
+                next.forced = m.variant == .ForceFirst
+            },
+            _ => {},
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: StopWorld, mut broken: Vec<verify.FailureId>) {
+        if s.unsafe_send { broken.push(verify.FailureId.invariant("identity", verify.FailureKind.Custom("unconfirmed"))) }
+        if s.forced { broken.push(verify.FailureId.invariant("signal", verify.FailureKind.Custom("forced"))) }
+    }
+}
+
+priv fn stop_proof(variant: StopVariant) -> verify.Proof<StopAction> {
+    verify.spec<ProcStopModel, StopWorld, StopAction>(ProcStopModel { variant }).try_explore(.{ name: "reviewed stop" }).verdict
+}
+
+test "exhaust reviewed stop steps and require three unsafe variants to fail" {
+    verify.breaks("skip recheck", stop_proof(.NoRead), op: .Some("identity")).assert_caught()
+    verify.breaks("pid only", stop_proof(.NumberOnly), op: .Some("identity")).assert_caught()
+    verify.breaks("force first", stop_proof(.ForceFirst), op: .Some("signal")).assert_caught()
+    // Reject a vacuous proof if a change removes reachable branches. The six
+    // table states (unchanged plus five changes) occur both before and after Confirm.
+    assert match stop_proof(.Fixed) {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => states >= 23 && edges >= 58 && depth >= 6,
+        _ => false,
+    }
+}

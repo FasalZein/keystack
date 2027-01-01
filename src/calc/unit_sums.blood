@@ -1,0 +1,364 @@
+/// Quantity arithmetic without a target unit (`3.5 m * 2`, `350 cm + 1.2 m`, `20% of 350 m2`,
+/// `3.5 m x 4.2 m`) and fraction literals before a unit (`3-1/2 in`, `2 3/4 in`, `½ cup`).
+/// The mixed-number reading follows Bloodcast's answers/mixed.blood (MIT License,
+/// Copyright (c) 2026 chloevpin): a dash joins a whole number and a fraction only before feet or inches.
+namespace switchblade
+
+/// A value in its own `unit`, raised to `pow` (0 for a plain number, 2 for an area); `pct` marks
+/// a bare percentage that only adjusts the quantity on its left.
+priv struct UnitSumQty {
+    v: f64,
+    unit: ConvUnit,
+    pow: u8,
+    pct: bool,
+}
+
+priv struct UnitSumParser {
+    s: str,
+    pos: u64,
+    depth: u64,
+    ops: u64,
+    style: NumberStyle,
+}
+
+priv const UNIT_SUM_MAX_DEPTH: u64 = 32
+
+priv fn unit_sum_plain(v: f64) -> UnitSumQty {
+    UnitSumQty { v, unit: conv_scale(ConvKind.Css, 1.0, ""), pow: 0, pct: false }
+}
+
+priv fn unit_sum_with(v: f64, q: UnitSumQty) -> UnitSumQty {
+    UnitSumQty { v, unit: q.unit.clone(), pow: q.pow, pct: q.pct }
+}
+
+/// The operator at `at` as `+ - * /` with its byte length, or `(0, 0)`. `×`, `÷` and a spaced
+/// `x` multiply and divide too.
+@budget(max_heap_allocs: 0)
+priv fn unit_sum_op(s: str, at: u64) -> (u8, u64) {
+    if at >= s.len() { return (0, 0) }
+    let b = s.byte(at)
+    if b == '+' || b == '-' || b == '*' || b == '/' { return (b, 1) }
+    if b == 0xC3 && at + 1 < s.len() {
+        if s.byte(at + 1) == 0x97 { return ('*', 2) }
+        if s.byte(at + 1) == 0xB7 { return ('/', 2) }
+    }
+    if b == 'x' && at + 1 < s.len() {
+        let c = s.byte(at + 1)
+        if std.text.is_ascii_space(c) || std.text.is_ascii_digit(c) || c == '(' { return ('*', 1) }
+    }
+    (0, 0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unit_sum_pow_scale(u: ConvUnit, pow: u8) -> f64 {
+    if pow == 2 { u.scale * u.scale } else if pow == 3 { u.scale * u.scale * u.scale } else { u.scale }
+}
+
+/// `m2`, `m²`, `m3` or `m³` right after a unit: the power and the bytes it takes.
+@budget(max_heap_allocs: 0)
+priv fn unit_sum_power(s: str, at: u64) -> (u8, u64) {
+    if at >= s.len() { return (1, 0) }
+    let b = s.byte(at)
+    if (b == '2' || b == '3') && (at + 1 >= s.len() || !(std.text.is_ascii_alnum(s.byte(at + 1)) || s.byte(at + 1) == '.')) {
+        return (if b == '2' { 2 } else { 3 }, 1)
+    }
+    if b == 0xC2 && at + 1 < s.len() {
+        if s.byte(at + 1) == 0xB2 { return (2, 2) }
+        if s.byte(at + 1) == 0xB3 { return (3, 2) }
+    }
+    (1, 0)
+}
+
+priv fn unit_sum_same(a: ConvUnit, b: ConvUnit) -> bool {
+    if a.kind != b.kind { return false }
+    !(a.kind is ConvKind.Money || a.kind is ConvKind.Crypto) || a.label == b.label
+}
+
+/// Money only takes a percent (`100 eur + 19%`); sums and scaling of amounts stay with the
+/// calculator and the currency converter as before.
+priv fn unit_sum_is_money(q: UnitSumQty) -> bool {
+    q.pow > 0 && (q.unit.kind is ConvKind.Money || q.unit.kind is ConvKind.Crypto)
+}
+
+priv fn unit_sum_add(a: UnitSumQty, b: UnitSumQty, sub: bool) -> Option<UnitSumQty> {
+    if a.pct { return .None }
+    if b.pct {
+        let f = b.v / 100.0
+        return .Some(unit_sum_with(if sub { a.v * (1.0 - f) } else { a.v * (1.0 + f) }, a))
+    }
+    if unit_sum_is_money(a) || unit_sum_is_money(b) { return .None }
+    if a.pow == 0 && b.pow == 0 { return .Some(unit_sum_plain(if sub { a.v - b.v } else { a.v + b.v })) }
+    if a.pow != b.pow || !unit_sum_same(a.unit, b.unit) { return .None }
+    let bv = b.v * unit_sum_pow_scale(b.unit, b.pow) / unit_sum_pow_scale(a.unit, a.pow)
+    .Some(unit_sum_with(if sub { a.v - bv } else { a.v + bv }, a))
+}
+
+/// A number scales a quantity; two lengths make an area (or a volume), in the left unit.
+priv fn unit_sum_mul(a: UnitSumQty, b: UnitSumQty) -> Option<UnitSumQty> {
+    if a.pct || b.pct || unit_sum_is_money(a) || unit_sum_is_money(b) { return .None }
+    if b.pow == 0 { return .Some(unit_sum_with(a.v * b.v, a)) }
+    if a.pow == 0 { return .Some(unit_sum_with(a.v * b.v, b)) }
+    if !(a.unit.kind is ConvKind.Length) || !(b.unit.kind is ConvKind.Length) || a.pow + b.pow > 3 { return .None }
+    let bv = b.v * unit_sum_pow_scale(b.unit, b.pow) / unit_sum_pow_scale(a.unit, b.pow)
+    .Some(UnitSumQty { v: a.v * bv, unit: a.unit.clone(), pow: a.pow + b.pow, pct: false })
+}
+
+priv fn unit_sum_div(a: UnitSumQty, b: UnitSumQty) -> Option<UnitSumQty> {
+    if a.pct || b.pct || b.pow != 0 || b.v == 0.0 || unit_sum_is_money(a) { return .None }
+    .Some(unit_sum_with(a.v / b.v, a))
+}
+
+priv fn unit_sum_sum(mut p: UnitSumParser, rates: RateTable) -> Option<UnitSumQty> {
+    let acc = unit_sum_prod(mut p, rates) ?? return .None
+    let more = true
+    while more {
+        let at = skip_spaces(p.s, p.pos)
+        let (op, len) = unit_sum_op(p.s, at)
+        if op == '+' || op == '-' {
+            p.pos = at + len
+            let rhs = unit_sum_prod(mut p, rates) ?? return .None
+            acc = unit_sum_add(acc, rhs, op == '-') ?? return .None
+            p.ops = p.ops + 1
+        } else {
+            more = false
+        }
+    }
+    .Some(acc)
+}
+
+priv fn unit_sum_prod(mut p: UnitSumParser, rates: RateTable) -> Option<UnitSumQty> {
+    let acc = unit_sum_factor(mut p, rates) ?? return .None
+    let more = true
+    while more {
+        let at = skip_spaces(p.s, p.pos)
+        let (op, len) = unit_sum_op(p.s, at)
+        if op == '*' || op == '/' {
+            p.pos = at + len
+            let rhs = unit_sum_factor(mut p, rates) ?? return .None
+            acc = if op == '*' { unit_sum_mul(acc, rhs) ?? return .None } else { unit_sum_div(acc, rhs) ?? return .None }
+            p.ops = p.ops + 1
+        } else {
+            more = false
+        }
+    }
+    .Some(acc)
+}
+
+/// The unit after a number, when one follows: `350 m2`, `60 km/h`, `3 kg`. A glued `k`/`m`/`b`/`t`
+/// stays the calculator's magnitude suffix (`1.5m * 2`); temperatures and data sizes are left out.
+priv fn unit_sum_unit(mut p: UnitSumParser, rates: RateTable, v: f64) -> Option<UnitSumQty> {
+    let at = skip_spaces(p.s, p.pos)
+    let tk = conv_parse_unit_token(p.s, at) ?? return .Some(unit_sum_plain(v))
+    if tk.text == "x" || tk.text == "of" { return .Some(unit_sum_plain(v)) }
+    if at == p.pos && (tk.text == "k" || tk.text == "m" || tk.text == "b" || tk.text == "t") { return .None }
+    let unit = conv_lookup_with(tk.text, rates) ?? return .None
+    if unit.kind is ConvKind.Temp || unit.kind is ConvKind.Data || unit.kind is ConvKind.Time { return .None }
+    let (pow, len) = unit_sum_power(p.s, tk.end)
+    if pow > 1 && !(unit.kind is ConvKind.Length) { return .None }
+    p.pos = tk.end + len
+    .Some(UnitSumQty { v, unit, pow, pct: false })
+}
+
+/// `5 ft 11` and `2 m 30 cm`: a smaller unit of the same kind (or bare inches after feet) adds on.
+priv fn unit_sum_juxtaposed(mut p: UnitSumParser, rates: RateTable, move q: UnitSumQty) -> Option<UnitSumQty> {
+    let at = skip_spaces(p.s, p.pos)
+    if q.pow != 1 || at == p.pos || at >= p.s.len() || !std.text.is_ascii_digit(p.s.byte(at)) { return .Some(q) }
+    let n = conv_parse_number_in(p.s, at, p.style) ?? return .None
+    p.pos = n.end
+    let next = unit_sum_unit(mut p, rates, n.value) ?? return .None
+    let unit = if next.pow == 0 {
+        if q.unit.label != "ft" { return .None }
+        conv_scale(ConvKind.Length, 0.0254, "in")
+    } else {
+        if next.pow != 1 || !unit_sum_same(q.unit, next.unit) || next.unit.scale >= q.unit.scale { return .None }
+        next.unit.clone()
+    }
+    .Some(unit_sum_with(q.v + n.value * unit.scale / q.unit.scale, q))
+}
+
+priv fn unit_sum_factor(mut p: UnitSumParser, rates: RateTable) -> Option<UnitSumQty> {
+    if p.depth >= UNIT_SUM_MAX_DEPTH { return .None }
+    let at = skip_spaces(p.s, p.pos)
+    if at >= p.s.len() { return .None }
+    let b = p.s.byte(at)
+    if (b == '-' || b == '+') && !(at + 1 < p.s.len() && std.text.is_ascii_digit(p.s.byte(at + 1))) {
+        p.pos = at + 1
+        p.depth = p.depth + 1
+        let q = unit_sum_factor(mut p, rates) ?? return .None
+        p.depth = p.depth - 1
+        return .Some(unit_sum_with(if b == '-' { -q.v } else { q.v }, q))
+    }
+    if b == '(' {
+        p.pos = at + 1
+        p.depth = p.depth + 1
+        let inner = unit_sum_sum(mut p, rates) ?? return .None
+        p.depth = p.depth - 1
+        let close = skip_spaces(p.s, p.pos)
+        if close >= p.s.len() || p.s.byte(close) != ')' { return .None }
+        p.pos = close + 1
+        if inner.pow > 0 || inner.pct { return .Some(inner) }
+        return unit_sum_unit(mut p, rates, inner.v)
+    }
+    if conv_parse_prefix_money(p.s, at, p.style) is .Some((code, num)) {
+        let unit = conv_match_with(code, rates) ?? return .None
+        p.pos = num.end
+        return .Some(UnitSumQty { v: num.value, unit, pow: 1, pct: false })
+    }
+    let num = conv_parse_number_in(p.s, at, p.style) ?? return .None
+    p.pos = num.end
+    if num.end < p.s.len() && p.s.byte(num.end) == '%' {
+        p.pos = num.end + 1
+        let of_at = skip_spaces(p.s, p.pos)
+        if of_at > p.pos && dt_starts_ci(p.s, of_at, "of ") {
+            p.pos = of_at + 3
+            p.depth = p.depth + 1
+            let base = unit_sum_prod(mut p, rates) ?? return .None
+            p.depth = p.depth - 1
+            if base.pct || unit_sum_is_money(base) { return .None }
+            p.ops = p.ops + 1
+            return .Some(unit_sum_with(base.v * num.value / 100.0, base))
+        }
+        return .Some(UnitSumQty { v: num.value, unit: conv_scale(ConvKind.Css, 1.0, ""), pow: 0, pct: true })
+    }
+    let q = unit_sum_unit(mut p, rates, num.value) ?? return .None
+    unit_sum_juxtaposed(mut p, rates, move q)
+}
+
+/// `3.5 m * 2` as `7 m`: arithmetic on quantities with no target unit, answered in the left unit
+/// with its symbol (`m²`, `h`) and the user's digit grouping. None for plain numbers and for a single
+/// quantity, which the converter answers.
+priv fn unit_sum_answer(raw: str, lower: str, rates: RateTable, style: NumberStyle) -> Option<ConvertAnswer> {
+    let end = std.text.rskip_bytes(lower, lower.len(), std.text.is_ascii_space)
+    if end > 0 && lower.byte(end - 1) == '=' { end = std.text.rskip_bytes(lower, end - 1, std.text.is_ascii_space) }
+    if end == 0 { return .None }
+    let p = UnitSumParser { s: lower[0..end].clone(), pos: 0, depth: 0, ops: 0, style }
+    let q = unit_sum_sum(mut p, rates) ?? return .None
+    if skip_spaces(p.s, p.pos) != p.s.len() || p.ops == 0 || q.pow == 0 || q.pct || !is_finite_f64(q.v) { return .None }
+    let source: str = if raw.len() == lower.len() { raw[0..end].clone() } else { lower[0..end].clone() }
+    .Some(unit_sum_format(q, move source, style))
+}
+
+priv fn unit_sum_format(q: UnitSumQty, move source: str, style: NumberStyle) -> ConvertAnswer {
+    if q.unit.kind is ConvKind.Money {
+        let copy_text = conv_money_precise(q.v)
+        return ConvertAnswer { title: conv_money_text_in(copy_text, q.unit.label, style), subtitle: source, copy_text, category: "Currency" }
+    }
+    if q.unit.kind is ConvKind.Crypto {
+        let copy_text = conv_crypto_amount(q.v)
+        return ConvertAnswer { title: "${locale_group_number(copy_text, style)} ${q.unit.label}", subtitle: source, copy_text, category: "Crypto" }
+    }
+    let copy_text = conv_format(q.v)
+    let power = if q.pow == 2 { "²" } else if q.pow == 3 { "³" } else { "" }
+    ConvertAnswer { title: "${locale_group_number(copy_text, style)} ${q.unit.label}$power", subtitle: source, copy_text, category: "Convert" }
+}
+
+/// A fraction glyph (`½ ¼ ¾ ⅓ ⅔ ⅛ ⅜ ⅝ ⅞`) at `at`: its value and byte length.
+@budget(max_heap_allocs: 0)
+priv fn unit_frac_glyph(s: str, at: u64) -> Option<(f64, u64)> {
+    if at + 1 < s.len() && s.byte(at) == 0xC2 {
+        let c = s.byte(at + 1)
+        if c == 0xBD { return .Some((0.5, 2)) }
+        if c == 0xBC { return .Some((0.25, 2)) }
+        if c == 0xBE { return .Some((0.75, 2)) }
+    }
+    if at + 2 < s.len() && s.byte(at) == 0xE2 && s.byte(at + 1) == 0x85 {
+        let c = s.byte(at + 2)
+        if c == 0x93 { return .Some((1.0 / 3.0, 3)) }
+        if c == 0x94 { return .Some((2.0 / 3.0, 3)) }
+        if c == 0x9B { return .Some((0.125, 3)) }
+        if c == 0x9C { return .Some((0.375, 3)) }
+        if c == 0x9D { return .Some((0.625, 3)) }
+        if c == 0x9E { return .Some((0.875, 3)) }
+    }
+    .None
+}
+
+/// `a/b` at `at` with a positive denominator, not part of a date like `1/2/2026` or a decimal.
+priv fn unit_frac_read(s: str, at: u64) -> Option<(f64, u64)> {
+    let top = dt_parse_digits(s, at) ?? return .None
+    if top.end == at || top.end >= s.len() || s.byte(top.end) != '/' { return .None }
+    let bottom = dt_parse_digits(s, top.end + 1) ?? return .None
+    if bottom.end == top.end + 1 || bottom.value == 0 { return .None }
+    if bottom.end < s.len() {
+        let c = s.byte(bottom.end)
+        if c == '/' || c == '.' || c == ',' || std.text.is_ascii_digit(c) { return .None }
+    }
+    .Some((top.value.to_f64() / bottom.value.to_f64(), bottom.end))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unit_frac_unit_follows(s: str, at: u64) -> bool {
+    let p = skip_spaces(s, at)
+    p < s.len() && (std.text.is_ascii_alpha(s.byte(p)) || s.byte(p) == '"')
+}
+
+/// A fraction amount starting at digit `at` and followed by a unit: `7/8 in`, `3 1/2 in`,
+/// `3-1/2"`, `3½`. A mixed number needs a proper fraction (`3 1/2`, not `3 5/2`).
+priv fn unit_frac_at(s: str, at: u64) -> Option<(f64, u64)> {
+    if unit_frac_read(s, at) is .Some((v, end)) {
+        return if unit_frac_unit_follows(s, end) { .Some((v, end)) } else { .None }
+    }
+    let whole = dt_parse_digits(s, at) ?? return .None
+    let j = whole.end
+    if j >= s.len() || j == at { return .None }
+    let w = whole.value.to_f64()
+    if unit_frac_glyph(s, j) is .Some((f, len)) { return .Some((w + f, j + len)) }
+    let c = s.byte(j)
+    if c == ' ' {
+        if unit_frac_glyph(s, j + 1) is .Some((f, len)) { return .Some((w + f, j + 1 + len)) }
+    }
+    if c != ' ' && c != '-' { return .None }
+    let (f, end) = unit_frac_read(s, j + 1) ?? return .None
+    if f >= 1.0 || !unit_frac_unit_follows(s, end) { return .None }
+    if c == '-' && !unit_frac_feet_or_inches(s, end) { return .None }
+    .Some((w + f, end))
+}
+
+/// After `3-1/2` only feet or inches make it a mixed number; `10-1/2 kg` stays a subtraction.
+priv fn unit_frac_feet_or_inches(s: str, at: u64) -> bool {
+    let p = skip_spaces(s, at)
+    if p < s.len() && (s.byte(p) == '"' || s.byte(p) == '\'') { return true }
+    let tk = conv_parse_token(s, p) ?? return false
+    let w = std.text.lower(tk.text)
+    w == "in" || w == "inch" || w == "inches" || w == "ft" || w == "foot" || w == "feet"
+}
+
+/// Rewrite fraction amounts before a unit as decimals in `style`, so `3-1/2 in to cm` reads
+/// `3.5 in to cm` and `½ cup` reads `0.5 cup`. Text without one comes back unchanged.
+priv fn unit_frac_normalize(text: str, style: NumberStyle) -> str {
+    let n = text.len()
+    let out: str = ""
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let starts = i == 0 || !(std.text.is_ascii_alnum(text.byte(i - 1)) || text.byte(i - 1) == '.' || text.byte(i - 1) == ',' || text.byte(i - 1) == '/')
+        if starts && std.text.is_ascii_digit(b) {
+            if unit_frac_at(text, i) is .Some((v, end)) {
+                out = "$out${text[last..i]}${conv_display_num(fmt_decimal_trimmed(v, 10), style)}"
+                last = end
+                i = end
+                // A lone inch mark (`3-1/2"`) becomes `in`; after feet (`5'3-1/2"`) the height reader keeps it.
+                if end < n && text.byte(end) == '"' && std.text.find_sub_in(text, 0, end, "'") is .None {
+                    out = "$out in"
+                    last = end + 1
+                    i = last
+                }
+            } else {
+                i = std.text.skip_bytes(text, i, std.text.is_ascii_digit)
+            }
+        } else if starts && b >= 0xC2 {
+            if unit_frac_glyph(text, i) is .Some((v, len)) {
+                out = "$out${text[last..i]}${conv_display_num(fmt_decimal_trimmed(v, 10), style)}"
+                last = i + len
+                i = last
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    if last == 0 { return text.clone() }
+    "$out${text[last..n]}"
+}

@@ -1,0 +1,172 @@
+/// Author-owned fixtures only. No host context, clipboard or external target is used.
+namespace switchblade
+
+priv struct ExtFixture {
+    arg: str = ""
+    arguments: Vec<plugin.SettingEntry> = []
+    events: Vec<plugin.Event> = []
+    expect: Option<str> = .None
+}
+
+/// What an app "said", or a folder: "text" of a file, "files" by name with a size or "folder", or none of these when
+/// a file was written.
+priv fn ext_fixture_answer(v: std.json.Value) -> Option<plugin.HostReply> {
+    if json_get(v, "text") is .Some(text) { return .Some(.Bytes(std.bytes.of_str(json_as_str(text)?))) }
+    if json_get(v, "said") is .Some(said) { return .Some(.OptText(.Some(json_as_str(said)?))) }
+    let .Some(files) = json_get(v, "files") else { return .Some(.Ok) }
+    let .Object { keys, values } = files else { return .None }
+    let entries: Vec<plugin.StoreEntry> = []
+    for i in 0..keys.len() { entries.push(plugin.StoreEntry { key: keys[i].clone(), value: std.bytes.of_str(json_as_str(values[i])?) }) }
+    .Some(.Entries(move entries))
+}
+
+priv fn ext_fixture_event(v: std.json.Value) -> Option<plugin.Event> {
+    let id = json_str(v, "id")
+    let number = json_u64(v, "id", 0)
+    match json_str(v, "type") {
+        "query" => .Some(.Query { text: json_as_str(json_get(v, "text") ?? return .None) ?? return .None, composing: false })
+        "action" if id.len() > 0 => .Some(.Action { id, item_id: json_str(v, "item") })
+        "select" if id.len() > 0 => .Some(.Select { id })
+        "back" => .Some(.Back)
+        "refresh" => .Some(.Refresh { reason: .User })
+        "tick" if number > 0 => .Some(.Tick { id: plugin.TimerId { raw: number }, now_ms: 1016, mono_ms: 17, dt_ms: 16 })
+        "paste" if number > 0 => .Some(.PasteDone { id: plugin.ReqId { raw: number }, result: .Ok(()) })
+        "answer" if number > 0 => .Some(.Answered { id: plugin.ReqId { raw: number }, reply: ext_fixture_answer(v) ?? return .None })
+        "http" if number > 0 => {
+            let status = json_u64(v, "status", 200)
+            if status < 100 || status > 599 { return .None }
+            let response = plugin.HttpResponse { status: status.to_u16(), body: std.bytes.of_str(json_str(v, "body")) }
+            .Some(.HttpDone { id: plugin.ReqId { raw: number }, result: .Ok(move response) })
+        }
+        "submit" => {
+            let obj = json_get(v, "fields") ?? return .None
+            let .Object { keys, values } = obj else { return .None }
+            let fields: Vec<plugin.FieldEntry> = []
+            for i in 0..keys.len() {
+                let value = json_as_str(values[i]) ?? return .None
+                fields.push(plugin.FieldEntry { id: keys[i].clone(), value: .Text(value) })
+            }
+            .Some(.Submit { fields })
+        }
+        _ => .None
+    }
+}
+
+priv fn ext_fixture(v: std.json.Value) -> Option<ExtFixture> {
+    let .Object { keys, values } = v else { return .None }
+    let fixture = ExtFixture {}
+    for i in 0..keys.len() {
+        let value = values[i]
+        match keys[i] {
+            "arg" => fixture.arg = json_as_str(value) ?? return .None
+            "expect" => fixture.expect = .Some(json_as_str(value) ?? return .None)
+            "arguments" => {
+                let .Object { keys: ids, values: args } = value else { return .None }
+                for j in 0..ids.len() {
+                    let arg = json_as_str(args[j]) ?? return .None
+                    fixture.arguments.push(plugin.SettingEntry { id: ids[j].clone(), value: arg })
+                }
+            }
+            "events" => {
+                let .List { items } = value else { return .None }
+                if items.len() > 128 { return .None }
+                for j in 0..items.len() { fixture.events.push(ext_fixture_event(items[j]) ?? return .None) }
+            }
+            _ => return .None
+        }
+    }
+    .Some(move fixture)
+}
+
+priv struct ExtObservation {
+    usage: plugin.host.ExerciseUsage = plugin.host.ExerciseUsage {}
+    expanded: str = ""
+}
+
+priv fn ext_exercise(m: ExtManifest, c: ExtCommandSpec, wasm: [u8], f: ExtFixture) -> Result<plugin.host.Exercise, str> {
+    let trace = ExtObservation {}
+    ext_observe(m, c, wasm, f, mut trace)
+}
+
+priv fn ext_observe(m: ExtManifest, c: ExtCommandSpec, wasm: [u8], f: ExtFixture, mut trace: ExtObservation) -> Result<plugin.host.Exercise, str> {
+    let target = ext_command_exec(c, m.wasm.len() > 0) ?? return .Err("no executable target")
+    if target is .Wasm { inline, .. } {
+        if f.expect is .Some { return .Err("expect is only for manifest targets") }
+        let trigger: plugin.Trigger = if inline { .Inline { name: c.name.clone() } }
+            else { .Command { name: c.name.clone(), arg: f.arg.clone() } }
+        let ctx = plugin.InitContext {
+            trigger, arguments: f.arguments.clone(), now_ms: 1000, mono_ms: 1,
+            plugin: plugin.Info { slug: m.slug.clone(), version: m.version.clone() },
+        }
+        let turn = plugin.host.TurnInput { now_ms: 1000, mono_ms: 1, command_scope: c.name.clone() }
+        return plugin.host.exercise_measured(wasm, m.wasm_grants, ctx, turn, f.events, mut trace.usage)
+    }
+    if f.events.len() > 0 || f.arguments.len() > 0 { return .Err("events and typed arguments require WASM") }
+    let ctx = ExtSubstContext { arg: f.arg.clone(), arg_name: if c.args.len() > 0 { c.args[0].name.clone() } else { "arg" } }
+    let dry = match target {
+        .Url { template } => ext_expand_url(template, ctx)
+        .Argv { argv } => std.json.encode<Vec<str>>(ext_expand_argv(argv, ctx, c.args.len() > 0 && c.args[0].optional))
+        .AppleScript { script } => ext_expand_applescript(script, ctx)
+        .Prompt { template, .. } => template.clone()
+        .Colors { .. } | .Wasm { .. } | .Script { .. } => return .Err("unexpected target")
+    }
+    trace.expanded = dry.clone()
+    if f.expect is .Some(want) && want != dry { return .Err("expanded target does not match fixture") }
+    .Ok(plugin.host.Exercise {})
+}
+
+priv fn ext_test_error(reason: str, json: bool) -> u8 needs { std.os.Libc } {
+    if json { let _ = std.os.print("{\"ok\":false,\"error\":${jstr(reason)}}\n") ?? () }
+    else { let _ = std.os.eprint("error: $reason\n") ?? () }
+    1
+}
+
+priv fn ext_fixture_root(m: ExtManifest, raw: str) -> Result<std.json.Value, str> {
+    let bad = "fixtures.json: expected an object keyed by command name"
+    let root = json_parse(raw) ?? return .Err(bad)
+    let .Object { keys, .. } = root else { return .Err(bad) }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let found = for c in m.commands { if c.name == key { break true } } else { false }
+        if !found { return .Err("fixtures.json: unknown command '${plugin.sanitize_text(key, false)}'") }
+    }
+    .Ok(move root)
+}
+
+priv fn ext_exercise_all(m: ExtManifest, wasm: [u8], raw: str, json: bool) -> u8 needs { std.os.Libc } {
+    let root = match ext_fixture_root(m, raw) {
+        .Ok(value) => value
+        .Err(why) => return ext_test_error(why, json)
+    }
+    let ok = true
+    let rows = std.bytes.Bytes.with_capacity(256)
+    for c in m.commands {
+        let f: Option<ExtFixture> = match json_get(root, c.name) {
+            .Some(value) => ext_fixture(value)
+            .None => .Some(ExtFixture {})
+        }
+        let result: Result<plugin.host.Exercise, str> = match f {
+            .Some(input) => ext_exercise(m, c, wasm, input)
+            .None => .Err("fixtures.json: invalid fixture or event")
+        }
+        let name = c.name
+        if json && rows.len() > 0 { rows.push_byte(',') }
+        match result {
+            .Ok(r) => {
+                if json {
+                    rows.push_str("{\"name\":${jstr(name)},\"ok\":true,\"turns\":${r.turns},\"actions\":${r.actions},\"effects\":${r.effects},\"restarts\":${r.restarts}}")
+                } else if r.turns == 0 { rows.push_str("PASS $name (manifest dry run)\n") }
+                else { rows.push_str("PASS $name: ${r.turns} turns, ${r.actions} actions, ${r.effects} effects, ${r.restarts} restarts\n") }
+            }
+            .Err(reason) => {
+                ok = false
+                if json { rows.push_str("{\"name\":${jstr(name)},\"ok\":false,\"error\":${jstr(reason)}}") }
+                else { rows.push_str("FAIL $name: $reason\n") }
+            }
+        }
+    }
+    let body = bytes_into_str(rows)
+    let _ = std.os.print(if json { "{\"ok\":${jbool(ok)},\"slug\":${jstr(m.slug)},\"commands\":[$body]}\n" }
+        else { "$body${m.slug}: ${m.commands.len()} commands\n" }) ?? ()
+    if ok { 0 } else { 1 }
+}

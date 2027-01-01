@@ -1,0 +1,161 @@
+/// Dry listings never accept a wildcard, threshold, client-selected path or
+/// shell command. Explicit review IDs bind each result to its original scan.
+namespace switchblade
+
+@derive(std.Json)
+priv struct CleanListing {
+    id: str
+    name: str
+    path: str
+    bytes: u64
+    changed: u64
+    reason: str
+    loss: str
+    can_trash: bool
+    can_delete_now: bool
+    bundle_id: str
+    related: Vec<str>
+}
+
+priv fn clean_decode(home: str, proof: str, keep: Vec<str>) -> Option<CleanCandidate> {
+    let f = std.text.split(proof, "\t")
+    if f.len() < 11 || (f.len() != 11 && (f[0] != "app" || f.len() > 14)) || f[10].len() == 0 || clean_kept(keep, f[10]) { return .None }
+    let path = f[10]
+    let parts = std.text.split(path, "/")
+    if parts.is_empty() { return .None }
+    for part in parts {
+        if part.len() == 0 || part == "." || part == ".." || part.contains("\\") { return .None }
+        for i: u64 in 0..part.len() { if part.byte(i) < ' ' || part.byte(i) > '~' { return .None } }
+    }
+    let item = StoragePart {
+        name: parts[parts.len() - 1].clone(), folder: f[0] == "app" || f[0].starts_with("store-"), bytes: std.num.parse_u64(f[9]) ?? return .None,
+        device: std.num.parse_u64(f[1]) ?? return .None, inode: std.num.parse_u64(f[2]) ?? return .None
+    }
+    let absolute = "$home/$path"
+    if f[0] == "app" && app_path_is_protected_for_uninstall(absolute, item.name) { return .None }
+    let row = clean_candidate(StorageMark { path: absolute, item }, f[0], std.num.parse_u64(f[7]) ?? return .None, proof) ?? return .None
+    if f.len() >= 12 {
+        let id = f[11]
+        if id.len() == 0 || id.contains("/") || id == "." || id == ".." { return .None }
+        row.bundle_id = id.clone()
+        // A kept directory must not leak through the base64 review ID.
+        let identity: Vec<str> = []
+        for i: u64 in 0..12 { identity.push(f[i].clone()) }
+        row.proof = std.text.join(identity, "\t")
+        for i: u64 in 12..f.len() {
+            let file = f[i]
+            if file != "Library/Caches/$id" && file != "Library/Logs/$id" { return .None }
+            if !clean_kept(keep, file) { row.related.push("$home/$file") }
+        }
+    }
+    .Some(row)
+}
+
+priv fn clean_rows(home: str, raw: str, keep: Vec<str>, group: str) -> Vec<CleanCandidate> {
+    let rows: Vec<CleanCandidate> = []
+    for line in std.text.split(raw, "\n") {
+        if clean_decode(home, line, keep) is .Some(row) && (group == "scan" || row.group == group) { rows.push(row.clone()) }
+    }
+    rows
+}
+
+/// These flags describe eligibility for review, never permission to execute.
+/// Check the encoded plan against the host's 1 MiB limit without sending it.
+priv fn clean_plan_fits(row: CleanCandidate, action: CleanAction) -> bool {
+    let review = clean_review([row.clone()], action) ?? return false
+    let verb = if action is .Trash { "trash" } else { "delete-final" }
+    let plan = review.confirm(verb) ?? return false
+    plan.len() <= 1_048_576
+}
+
+priv fn clean_list(rows: Vec<CleanCandidate>) -> str {
+    let items: Vec<CleanListing> = []
+    for row in rows {
+        items.push(CleanListing {
+            id: base64_encode_str(row.proof), name: row.name.clone(), path: row.mark.path.clone(),
+            bytes: row.mark.item.bytes, changed: row.changed, reason: row.reason.clone(),
+            bundle_id: row.bundle_id.clone(), related: row.related.clone(),
+            loss: row.loss.clone(), can_trash: clean_plan_fits(row, .Trash), can_delete_now: clean_plan_fits(row, .DeleteNow)
+        })
+    }
+    std.json.encode<Vec<CleanListing>>(items)
+}
+
+priv fn clean_selected(rows: Vec<CleanCandidate>, ids: Vec<str>, action: CleanAction) -> Option<CleanReview> {
+    if ids.is_empty() || ids.len() > STORAGE_LIMIT { return .None }
+    let selected: Vec<CleanCandidate> = []
+    let requested: Map<str, bool> = Map.new()
+    for id in ids {
+        if id.len() == 0 || requested.contains(id) { return .None }
+        requested.insert(id.clone(), true)
+    }
+    for row in rows {
+        if requested.contains(base64_encode_str(row.proof)) { selected.push(row.clone()) }
+    }
+    if selected.len() != ids.len() { return .None }
+    clean_review(selected, action)
+}
+
+priv const CLEAN_USAGE: str = "Usage: keystack storage scan|clean|leftovers|installers|apps|history --json\nAsk the running app: storage scan --json [--client ID] --review-trash ID ...\nWithout --client the question says: asked by an unnamed program (not verified). Any program of the same user can claim any name, so rights cannot be enforced here."
+
+priv fn clean_run(args: Vec<str>, store: str, home: str) -> Result<str, str> needs { CleanDisk, std.sys.Fs } {
+    if args.len() < 3 || args[2] != "--json" { return .Err(CLEAN_USAGE) }
+    let group = args[1]
+    if group != "scan" && group != "clean" && group != "leftovers" && group != "installers" && group != "apps" && group != "history" {
+        return .Err(CLEAN_USAGE)
+    }
+    // Confirmation flags are never a fallback for an unavailable panel.
+    if args.len() != 3 {
+        return .Err("Terminal storage commands only list files; open Keystack to review changes.")
+    }
+    let failed = "Cannot check storage. Check access to your home, history and Trash."
+    if group == "history" { return .Ok(CleanDisk.run(home, group) ?? return .Err(failed)) }
+    let keep = clean_keep_list(settings_read(store)? ?? "")?
+    let raw = CleanDisk.run(home, group) ?? return .Err(failed)
+    .Ok(clean_list(clean_rows(home, raw, keep, group)))
+}
+
+/// Neither a named grant nor a missing name is a signature: a caller without
+/// --client is "an unnamed program (not verified)". Any program of the same
+/// user can claim any name, so rights cannot be enforced here. No user-supplied
+/// socket, paths, permanent action, or answer crosses this channel.
+priv fn clean_request(args: Vec<str>, store: str, home: str) -> Result<str, str> needs { CleanDisk, std.sys.Fs, ControlSocket, std.os.Libc } {
+    let start: u64 = if args.len() > 2 && args[2] == "--json" { 3 } else { 2 }
+    let client = ""
+    if args.len() > start + 1 && args[start] == "--client" {
+        client = args[start + 1].clone()
+        if !agent_valid_id(client) { return .Err("Choose a named client.") }
+        start += 2
+    }
+    if args.len() <= start || args[start] != "--review-trash" { return clean_run(args, store, home) }
+    let usage = "Choose one to four review IDs: storage clean --json [--client ID] --review-trash ID ..."
+    if args.len() <= start + 1 || args.len() > start + 5 { return .Err(usage) }
+    if !clean_permission(store, client) { return .Err("A named client needs Manage to request review.") }
+    let group = args[1]
+    if group != "scan" && group != "clean" && group != "installers" && group != "leftovers" { return .Err(usage) }
+    let ids: Vec<str> = []
+    for i: u64 in start + 1..args.len() { ids.push(args[i].clone()) }
+    let keep = clean_keep_list(settings_read(store)? ?? "")?
+    let raw = CleanDisk.run(home, "review") ?? return .Err("Cannot check storage.")
+    let rows = clean_rows(home, raw, keep, group)
+    let review = clean_selected(rows, ids, .Trash) ?? return .Err("The selection changed or cannot go to Trash. List it again.")
+    let msg = std.json.encode<CleanAsk>(CleanAsk { client, ids })
+    if msg.len() > 4096 { return .Err(usage) }
+    if ControlSocket.call(ctl_default_socket_for_home(store), msg) is .Some(reply) {
+        if !ctl_response_is_ok(reply) { return .Err("Keystack refused the review. Finish any open question and check access.") }
+        if reply == ctl_ok_json("{\"checking\":true}") { return .Ok("{\"reviewRequested\":true}") }
+    }
+    let _ = std.os.eprint("Keystack is not running or cannot show a question. Listing only; no changes requested offline.\n") ?? ()
+    .Ok(clean_list(review.rows))
+}
+
+priv fn clean_cli(args: Vec<str>, store: str, home: str) -> u8 needs { CleanDisk, std.sys.Fs, ControlSocket, std.os.Libc } {
+    if !std.os.macos() {
+        let _ = std.os.eprint("Storage cleaning needs the macOS file and Trash checks.\n") ?? ()
+        return 2
+    }
+    match clean_request(args, store, home) {
+        .Ok(data) => { let _ = std.os.print("$data\n") ?? (); 0 }
+        .Err(message) => { let _ = std.os.eprint("$message\n") ?? (); 2 }
+    }
+}

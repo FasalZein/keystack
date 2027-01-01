@@ -1,0 +1,69 @@
+/// One explicit attachment, snapshotted by a keyboard action. The provider
+/// receives the bytes on Send, never a path or permission to read the file.
+namespace switchblade
+
+pub enum ChatFile { Text(str), Png(str) }
+
+priv fn chat_file_read(path: str, pi: bool) -> Option<ChatFile> needs { std.sys.Fs } {
+    if path.len() > 4096 || !(if std.os.windows() { file_preview_path_safe(path) } else { path.starts_with("/") }) { return .None }
+    if plugin.sanitize_text(path, false) != path { return .None }
+    let ext = file_preview_ext(path)
+    let image = pi && ext == "png"
+    if !image && ext != "txt" && ext != "md" && ext != "csv" && ext != "tsv" { return .None }
+    let cap: u64 = if image { 2_097_152 } else { 65_536 }
+    let bytes = (try std.sys.Fs.read_regular_bounded_nofollow(path, cap)).ok() ?? return .None
+    if image {
+        if bytes.len() < 24 || image_mime_from_magic(bytes.view_of()) != .Some("image/png") { return .None }
+        let encoded = ""
+        std.enc.push_base64(mut encoded, bytes.view_of(), bytes.len(), .Standard)
+        return .Some(.Png(encoded))
+    }
+    let text = bytes_into_str(bytes)
+    if std.text.trim(text).len() == 0 { return .None }
+    for i in 0..text.len() { if text.byte(i) == 0 { return .None } }
+    .Some(.Text(text))
+}
+
+priv fn chat_attach_file(mut st: LauncherState, host: HostHandle, now: u64) needs { Panel, std.sys.Fs } {
+    if !st.visible || !st.is_live() || !chat_can_pick_assistant(st.chat) || app_ai_result_open(st) || screen_off(st.overrides.parts, .Chat) { return () }
+    let pi = st.chat.agent.backend is .Some(AcpBackendId.Pi)
+    let file = chat_file_read(st.query, pi) ?? return app_set_toast(mut st, if pi { "Enter a full path to text up to 64 KB or a PNG up to 2 MB." } else { "Enter a full path to a TXT, MD, CSV or TSV file up to 64 KB." }, now)
+    st.chat.ctx = ContextAttachment { status: AxStatus.Ready, attached: true, file: .Some(file) }
+    app_set_query_plain(mut st, "")
+    app_sync_query_metrics(mut st, host)
+    app_set_toast(mut st, "Attached. Type your question to send with it.", now)
+}
+
+pub fn ContextAttachment.chip_label(ctx: ContextAttachment) -> str {
+    if ctx.attached && ctx.file is .Some(file) {
+        return match file {
+            .Text(text) => "Text file · ${text.len()} bytes"
+            .Png(_) => "PNG image"
+        }
+    }
+    let n: u64 = std.text.char_count(ctx.selected_text)
+    if ctx.attached && ctx.selected_text.len() > 0 {
+        let count = if n == 1 { "1 char" } else { "$n chars" }
+        if ctx.from_clipboard { "Clipboard · $count" }
+        else if ctx.app_name.len() > 0 { "Selection · ${ctx.app_name} · $count" }
+        else { "Selection · $count" }
+    } else if ctx.status == AxStatus.ExcludedSecure { "Secure field excluded" }
+    else { "" }
+}
+
+priv fn chat_xml_attr(s: str) -> str {
+    let amp: str = std.text.replace(s, "&", "&amp;")
+    let quot: str = std.text.replace(amp, "\"", "&quot;")
+    std.text.replace(quot, "<", "&lt;")
+}
+
+/// The prompt sent to the server: a compact context block ahead of the user's words when attached.
+pub fn ContextAttachment.build_prompt(ctx: ContextAttachment, user_prompt: str) -> str {
+    if ctx.attached && ctx.file is .Some(.Text(text)) { return "<context source=\"file\">\n$text\n</context>\n\n$user_prompt" }
+    if !ctx.attached || ctx.selected_text.len() == 0 { return user_prompt.clone() }
+    let app: str = chat_xml_attr(ctx.app_name)
+    let open: str = if ctx.from_clipboard { "<context source=\"clipboard\">" }
+        else if ctx.window_title.len() > 0 { "<context app=\"$app\" window=\"${chat_xml_attr(ctx.window_title)}\">" }
+        else { "<context app=\"$app\">" }
+    "$open\n${ctx.selected_text}\n</context>\n\n$user_prompt"
+}

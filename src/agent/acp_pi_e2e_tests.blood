@@ -1,0 +1,187 @@
+/// Pi over its own RPC, end to end against tools/pi_fake_rpc.blood, plus the Pi permission property.
+namespace switchblade
+
+priv fn acppe_start(scenario: str) -> (AcpSession, Vec<AcpOutput>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.tasks.Tasks } {
+    let root = std.sys.Env.var("PWD") ?? "."
+    let env = acp_clean_env(std.sys.Env.vars(), [(ACP_PI_GUARD_NONCE_ENV, "n-123")])
+    let launch = AcpLaunch { program: acpe_blood(root), args: ["run", "tools/pi_fake_rpc.blood", "--", scenario.clone()], env, cwd: root, proto: AcpProto.PiRpc, guard_nonce: "n-123" }
+    acp_session_start(launch, AcpOpen.New, "test")
+}
+
+priv fn acppe_has_notice(log: Vec<AcpOutput>, want: str) -> bool {
+    for o in log {
+        if o is AcpOutput.Notice { text } && std.text.find_sub_in(text, 0, text.len(), want) is .Some { return true }
+    }
+    false
+}
+
+test "pi e2e: handshake, then a streamed turn with unknown records" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acppe_start("stream")
+        assert acpe_until(mut s, mut log, "ready")
+        assert s.conn.session_id == "pi-session-1"
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "hi" })
+        assert acpe_until(mut s, mut log, "turn")
+        assert acpe_text(log) == "Hello" && acpe_stop(log) == "end_turn"
+        let saw = false
+        for o in log {
+            if o is AcpOutput.Update { kind, .. } && kind == "future_record" { saw = true }
+        }
+        assert saw
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "pi e2e: the guard's question becomes PermissionAsked; allow runs, reject blocks" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        for answer in ["allow", "reject"] {
+            let (s, log) = acppe_start("permit")
+            assert acpe_until(mut s, mut log, "ready")
+            let _ = acp_session_input(mut s, AcpInput.Prompt { text: "touch" })
+            assert acpe_until(mut s, mut log, "ask")
+            assert s.conn.asks.len() == 1 && s.conn.asks[0].tool_kind == "execute" && s.conn.asks[0].tool_call_id == "call_1"
+            let _ = acp_session_input(mut s, AcpInput.Answer { ask_id: "ui-1", option_id: answer.clone() })
+            assert acpe_until(mut s, mut log, "turn")
+            let want = if answer == "allow" { "tool:true" } else { "tool:false" }
+            assert acpe_text(log) == want
+            let _ = acp_session_close(move s)
+        }
+    }
+}
+
+test "pi e2e: cancel refuses the open question and aborts the run" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acppe_start("cancel")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert acpe_until(mut s, mut log, "ask")
+        let c = acp_session_input(mut s, AcpInput.Cancel)
+        assert c.len() == 1 && c[0] is AcpOutput.PermissionAnswered { allowed: false, by_user: false, .. }
+        assert acpe_until(mut s, mut log, "turn")
+        assert acpe_stop(log) == "cancelled" && acpe_text(log) == "workinganswer:cancelled"
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "pi e2e: without the guard's handshake no prompt is sent and the start fails plainly" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acppe_start("noguard")
+        s.start_timeout_ns = 3 * 1_000_000_000
+        let p = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert p.len() == 1 && p[0] is AcpOutput.Notice { .. }
+        assert !acpe_until(mut s, mut log, "ready")
+        assert s.conn.phase == AcpPhase.Failed
+        let r = s.conn.fail_reason.clone()
+        assert std.text.find_sub_in(r, 0, r.len(), "approval extension") is .Some
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "pi e2e: an error in the guard stops the session" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acppe_start("guarderror")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert !acpe_until(mut s, mut log, "turn")
+        assert s.conn.phase == AcpPhase.Failed
+        let _ = acp_session_close(move s)
+    }
+}
+
+test "pi e2e: not signed in gives SignInNeeded; a foreign dialog before the handshake is refused" {
+    provide { std.sys.Threads.Live, std.tasks.PoolTasks, std.sys.Host } {
+        let (s, log) = acppe_start("signin")
+        assert acpe_until(mut s, mut log, "ready")
+        let _ = acp_session_input(mut s, AcpInput.Prompt { text: "go" })
+        assert acpe_until(mut s, mut log, "turn")
+        let saw = false
+        for o in log {
+            if o is AcpOutput.SignInNeeded { saw = true }
+        }
+        assert saw && acpe_stop(log) == "error" && s.conn.phase == AcpPhase.Ready
+        let _ = acp_session_close(move s)
+        let (t, tlog) = acppe_start("trust")
+        assert acpe_until(mut t, mut tlog, "ready")
+        assert acppe_has_notice(tlog, "trust:false")
+        let _ = acp_session_close(move t)
+    }
+}
+
+priv fn acppt_ready() -> AcpConn {
+    let c = AcpConn.new_pi("N")
+    let _ = acp_step(mut c, AcpInput.Start { cwd: "/w", open: AcpOpen.New, client_version: "t" })
+    let _ = acp_step(mut c, AcpInput.Line { text: "{\"type\":\"extension_ui_request\",\"id\":\"s\",\"method\":\"setStatus\",\"statusKey\":\"keystack-guard\",\"statusText\":\"ready N\"}", now_ns: 0 })
+    let _ = acp_step(mut c, AcpInput.Line { text: "{\"id\":\"1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"sessionId\":\"P\"}}", now_ns: 0 })
+    c
+}
+
+test "pi state: a wrong nonce or another status key does not count as the handshake" {
+    let c = AcpConn.new_pi("N")
+    let _ = acp_step(mut c, AcpInput.Start { cwd: "/w", open: AcpOpen.New, client_version: "t" })
+    let a = acp_step(mut c, AcpInput.Line { text: "{\"type\":\"extension_ui_request\",\"id\":\"s\",\"method\":\"setStatus\",\"statusKey\":\"keystack-guard\",\"statusText\":\"ready X\"}", now_ns: 0 })
+    let b = acp_step(mut c, AcpInput.Line { text: "{\"type\":\"extension_ui_request\",\"id\":\"s\",\"method\":\"setStatus\",\"statusKey\":\"other\",\"statusText\":\"ready N\"}", now_ns: 0 })
+    assert a.len() == 0 && b.len() == 0 && c.phase == AcpPhase.Starting
+    assert acppt_ready().phase == AcpPhase.Ready
+    let args = acp_pi_args("/k/guard.ts")
+    assert args == ["--mode", "rpc", "--no-extensions", "-e", "/k/guard.ts"]
+}
+
+/// Property: with Pi, "confirmed":true goes out only for a guard question the user answered
+/// with allow, each question is answered at most once, and nothing is sent after the end.
+test "pi permission: no order of events confirms a tool without the user's allow" (seed: u64) {
+    let st: u64 = seed
+    let c = acppt_ready()
+    let user_allow: Vec<str> = []
+    let answered: Vec<str> = []
+    let next: u64 = 0
+    for _step in 0..60 {
+        st = snip_splitmix(st)
+        let pick = st % 10
+        let before = c.phase
+        let outs: Vec<AcpOutput> = if pick <= 2 {
+            let rid = "q$next"
+            next += 1
+            st = snip_splitmix(st)
+            let title = if st % 4 == 0 { "Something else?" } else { "keystack-guard bash c$next" }
+            acp_step(mut c, AcpInput.Line { text: "{\"type\":\"extension_ui_request\",\"id\":\"$rid\",\"method\":\"confirm\",\"title\":\"$title\",\"message\":\"m\"}", now_ns: 0 })
+        } else if pick <= 4 {
+            st = snip_splitmix(st)
+            let k = st % (next + 1)
+            let rid = "q$k"
+            st = snip_splitmix(st)
+            let opt = if st % 3 == 0 { "allow" } else if st % 3 == 1 { "reject" } else { "bogus" }
+            if opt == "allow" { user_allow.push(rid.clone()) }
+            acp_step(mut c, AcpInput.Answer { ask_id: rid, option_id: opt })
+        } else if pick == 5 {
+            acp_step(mut c, AcpInput.Prompt { text: "go" })
+        } else if pick == 6 {
+            acp_step(mut c, AcpInput.Cancel)
+        } else if pick == 7 {
+            acp_step(mut c, AcpInput.Line { text: "{\"type\":\"agent_settled\",\"aborted\":false}", now_ns: 0 })
+        } else if pick == 8 {
+            acp_step(mut c, AcpInput.PermissionTimeout)
+        } else {
+            st = snip_splitmix(st)
+            if st % 3 == 0 { acp_step(mut c, AcpInput.Close) } else if st % 3 == 1 { acp_step(mut c, AcpInput.ChildLost { reason: "x" }) } else { acp_step(mut c, AcpInput.Line { text: "junk", now_ns: 0 }) }
+        }
+        for o in outs {
+            if o is AcpOutput.Send { line } {
+                assert before != AcpPhase.Ended && before != AcpPhase.Failed
+                let v = (try std.json.decode<std.json.Value>(line)).ok() ?? std.json.Value.Null
+                if acp_get_str(v, "type") == "extension_ui_response" {
+                    let rid = acp_get_str(v, "id")
+                    for prev in answered { assert prev != rid }
+                    answered.push(rid.clone())
+                    if acp_get(v, "confirmed") is std.json.Value.Bool { value: true } {
+                        let ok = false
+                        for u in user_allow {
+                            if u == rid { ok = true }
+                        }
+                        assert ok
+                    }
+                }
+            }
+        }
+        assert (c.phase == AcpPhase.AwaitingPermission) == (c.asks.len() > 0)
+    }
+}

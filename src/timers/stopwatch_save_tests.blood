@@ -1,0 +1,83 @@
+/// The Root stopwatch survives a quit: saved as a wall-clock start, read back on the next start.
+namespace switchblade
+
+test "Stopwatch survives a save and load in every phase, and bad files read as idle" {
+    let wall: i64 = 1_800_000_000_000
+    for step in 0..40 {
+        let w = Stopwatch {}
+        let ms: u64 = 5000
+        for k in 0..step {
+            ms += 1000 + (k * 37 % 900)
+            watch_step(mut w, if k % 3 == 2 { WatchStep.Lap } else if k % 5 == 4 { WatchStep.Toggle } else if k == 0 { WatchStep.Toggle } else { WatchStep.Sample }, ms)
+        }
+        let before = watch_elapsed(w, ms)
+        let text = watch_encode(w, ms, wall)
+        // Quit, then start again 7 s of wall time later on a fresh monotonic clock.
+        let back = watch_decode(text, 100, wall + 7000)
+        assert back.laps == w.laps && back.split_ms == w.split_ms && back.lap_ms == w.lap_ms
+        match w.phase {
+            .Idle => assert back.phase is .Idle
+            .Paused(total) => assert back.phase is .Paused(t) && t == total
+            .Running { .. } => assert back.phase is .Running && watch_elapsed(back, 100) == before + 7000
+        }
+    }
+    let running = Stopwatch {}
+    watch_step(mut running, .Toggle, 10)
+    let saved = watch_encode(running, 2010, wall)
+    // A clock set back reads as zero elapsed, never a wrapped huge number.
+    assert watch_elapsed(watch_decode(saved, 0, wall - 60000), 0) == 0
+    for bad in ["", "garbage", "SWITCHBLADE_STOPWATCH_V2\nR\t1\t0\t0\t0\n", "$WATCH_HEADER\nX\t1\t0\t0\t0\n", "$WATCH_HEADER\nR\t1\n"] {
+        assert watch_decode(bad, 5, wall).phase is .Idle
+    }
+}
+
+test "Stopwatch file: saved and loaded through the store, never written over a newer version's file" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_watch_save")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let w = Stopwatch {}
+        watch_step(mut w, .Toggle, 1000)
+        assert watch_save(home, w, 4000, 1_800_000_000_000)
+        assert watch_file(home, 0, 1_800_000_010_000) is .Ours(back) && back.phase is .Running && watch_elapsed(back, 0) == 13000
+        assert host_write_private_data(home, WATCH_FILE, "SWITCHBLADE_STOPWATCH_V2\nnew\n")
+        assert !watch_save(home, Stopwatch {}, 0, 0)
+        assert watch_file(home, 0, 0) is .Newer
+        }
+    }
+}
+
+test "Stopwatch file: every saved number is checked, a damaged or newer file is told and never written over" {
+    let wall: i64 = 1_800_000_000_000
+    // Far-negative, decades-old or senseless numbers are damage, never a trap or a nonsense time.
+    for bad in ["R\t-9223372036854775000\t0\t0\t0", "R\t1\t0\t0\t0", "R\t99999999999999999999\t0\t0\t0", "P\t999999999999999\t0\t0\t0",
+        "P\t5\t-1\t0\t0", "P\t5\t2000000\t0\t0", "P\t5\t0\t+3\t0", "I\t0\t0\t0\t9999999999999999", "R\t \t0\t0\t0"] {
+        assert watch_read("$WATCH_HEADER\n$bad\n", 0, wall) is .Damaged
+        assert watch_decode("$WATCH_HEADER\n$bad\n", 0, wall).phase is .Idle
+    }
+    assert watch_read("$WATCH_HEADER\nR\t${wall - 3_600_000}\t2\t5\t3\n", 0, wall) is .Ours(w) && watch_elapsed(w, 0) == 3_600_000
+    // The version is a number: V10 and V2 are newer, V0 and V1x are damage, V1 and V01 are ours.
+    assert watch_read("SWITCHBLADE_STOPWATCH_V10\nnew\n", 0, wall) is .Newer
+    assert watch_read("SWITCHBLADE_STOPWATCH_V2\nR\t1\t0\t0\t0\n", 0, wall) is .Newer
+    assert watch_read("SWITCHBLADE_STOPWATCH_V0\nI\t0\t0\t0\t0\n", 0, wall) is .Damaged
+    assert watch_read("SWITCHBLADE_STOPWATCH_V1x\nI\t0\t0\t0\t0\n", 0, wall) is .Damaged
+    assert watch_read("SWITCHBLADE_STOPWATCH_V01\nI\t0\t0\t0\t0\n", 0, wall) is .Ours
+    assert watch_read(" \n", 0, wall) is .Missing
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+        let tmp = std.os.temp_dir(std.sys.temp_dir(), "sb_watch_damaged")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let home = resolve_store_home("/Users/demo", tmp)
+        let st = test_launcher(ViewMode.Root, false)
+        st.home = home.clone()
+        for (disk, told) in [("$WATCH_HEADER\nR\t-9223372036854775000\t0\t0\t0\n", "damaged"), ("SWITCHBLADE_STOPWATCH_V10\nnew format\n", "newer")] {
+            assert host_write_private_data(home, WATCH_FILE, disk)
+            assert std.text.contains(watch_boot(mut st, 0, wall), told) && st.live.watch.phase is .Idle
+            assert !watch_save(home, Stopwatch {}, 0, wall)
+            let now_disk = match Store.read_private_checked(host_data_path(home, WATCH_FILE)) { ConfigRead.Text { text } => text, _ => "" }
+            assert now_disk == disk
+        }
+        }
+    }
+}

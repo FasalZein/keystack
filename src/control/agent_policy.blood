@@ -1,0 +1,145 @@
+/// A named agent is a policy selected by the person launching the server. Never
+/// take its identity from a JSON-RPC message. Legacy is not a storable level.
+namespace switchblade
+
+@derive(Copy)
+priv enum McpAccess { Legacy, Stopped, Read, Organize, Act, Manage }
+
+priv fn agent_valid_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if std.text.is_ascii_alpha(b) || std.text.is_ascii_digit(b) { continue }
+        if i == 0 || (b != '-' && b != '_' && b != '.') { return false }
+    }
+    true
+}
+
+priv fn agent_parse_level(level: str) -> Option<McpAccess> {
+    match level {
+        "Read" => .Some(.Read)
+        "Organize" => .Some(.Organize)
+        "Act" => .Some(.Act)
+        "Manage" => .Some(.Manage)
+        "Stopped" => .Some(.Stopped)
+        _ => .None
+    }
+}
+
+/// Decoded keys catch equivalent spellings such as name and n\u0061me.
+priv fn mcp_unique_keys(v: std.json.Value) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let seen: Map<str, bool> = Map.new()
+            for i in 0..keys.len() {
+                if seen.contains(keys[i]) || !mcp_unique_keys(values[i]) { return false }
+                seen.insert(keys[i].clone(), true)
+            }
+        }
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { if !mcp_unique_keys(items[i]) { return false } }
+        }
+        _ => ()
+    }
+    true
+}
+
+priv struct AgentGrant { id: str, level: str }
+priv const AGENT_FILE_LIMIT: u64 = 65536
+
+priv fn agent_parse_grants(raw: str) -> Option<Vec<AgentGrant>> {
+    let root = json_parse(raw) ?? return .None
+    if !mcp_unique_keys(root) { return .None }
+    let std.json.Value.Object { keys, values } = root else { return .None }
+    let grants: Vec<AgentGrant> = []
+    for i in 0..keys.len() {
+        let std.json.Value.Str { value } = values[i] else { return .None }
+        if !agent_valid_id(keys[i]) || agent_parse_level(value) is .None { return .None }
+        grants.push(AgentGrant { id: keys[i].clone(), level: value.clone() })
+    }
+    .Some(grants)
+}
+
+/// Missing is an empty policy; every other failure, a file that others can read included, blocks
+/// both use and edits (never repair by overwriting).
+priv fn agent_grants(home: str) -> Option<Vec<AgentGrant>> needs { std.sys.Fs } {
+    if home.len() == 0 { return .None }
+    match host_read_bounded(host_data_path(home, "agents.json"), BoundedHow { limit: AGENT_FILE_LIMIT, owner_only: true }) {
+        .Text { text } => agent_parse_grants(text)
+        .Missing => .Some([])
+        _ => .None
+    }
+}
+
+priv fn agent_access(home: str, client: str) -> McpAccess needs { std.sys.Fs } {
+    if !agent_valid_id(client) { return .Stopped }
+    let grants = agent_grants(home) ?? return .Stopped
+    for grant in grants {
+        if grant.id == client { return agent_parse_level(grant.level) ?? .Stopped }
+    }
+    .Stopped
+}
+
+/// Closed allowlist: never forward arbitrary run targets, raw logs, screenshots,
+/// import paths, extension approvals, or quit (even for Manage). No undo exists
+/// for snippet or quicklink removal in the control handlers.
+priv fn agent_can_call(level: McpAccess, op: str) -> bool {
+    if level is .Legacy { return true }
+    if level is .Stopped { return false }
+    match op {
+        "status" | "current_view" | "search" | "quicklinks.list" | "snippets.list" | "config.get" => true
+        "quicklinks.add" | "snippets.add" => level is .Organize | .Act | .Manage
+        "mode" | "show" | "hide" | "toast" => level is .Act | .Manage
+        "quicklinks.remove" | "snippets.remove" | "config.set" | "config.reset" => level is .Manage
+        _ => false
+    }
+}
+
+priv fn agent_args_allowed(level: McpAccess, op: str, args: std.json.Value) -> bool {
+    if level is .Legacy { return true }
+    match op {
+        "config.get" | "config.set" | "config.reset" => {
+            if json_bool(args, "all", false) { return false }
+            match json_str(args, "key") {
+                "appearance" | "accent" | "ui_scale" | "default_currency" | "window_gaps" | "glass.preset" => true
+                _ => false
+            }
+        }
+        "quicklinks.add" => {
+            let url = json_str(args, "url")
+            json_str(args, "app") == "" && json_str(args, "orig_keyword") == "" && (url.starts_with("https://") || url.starts_with("http://"))
+        }
+        _ => true
+    }
+}
+
+/// Return only safe fields, even when the connected daemon allows private data.
+/// Snippet names can be auto-generated from the first line of their content.
+priv fn agent_reply(op: str, reply: str) -> str {
+    if op == "current_view" {
+        if !ctl_response_is_ok(reply) { return reply.clone() }
+        let msg = json_parse(reply) ?? return ctl_err_json("Invalid status")
+        let data = json_get(msg, "data") ?? return ctl_err_json("Missing status")
+        let mode = json_str(data, "mode")
+        let visible = json_bool(data, "visible", false)
+        let running = json_bool(data, "running", false)
+        return ctl_ok_json("{\"mode\":${jstr(mode)},\"visible\":${jbool(visible)},\"running\":${jbool(running)}}")
+    }
+    if op != "search" && op != "snippets.list" && op != "quicklinks.list" && op != "snippets.add" { return reply.clone() }
+    if !ctl_response_is_ok(reply) { return ctl_err_json("Agent operation failed") }
+    if op == "snippets.add" { return ctl_ok_json("{}") }
+    let msg = json_parse(reply) ?? return ctl_err_json("Invalid control reply")
+    let .Some(std.json.Value.List { items }) = json_get(msg, "data") else { return ctl_err_json("Invalid control reply") }
+    let safe: Vec<str> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        if op == "search" {
+            let kind = json_str(item, "kind")
+            if kind != "app" && kind != "command" && kind != "settings_pane" { continue }
+            safe.push("{\"kind\":${jstr(kind)},\"title\":${jstr(json_str(item, "title"))}}")
+        } else {
+            safe.push("{\"keyword\":${jstr(json_str(item, "keyword"))}}")
+        }
+    }
+    ctl_ok_json("[${std.text.join(safe, ",")}]")
+}

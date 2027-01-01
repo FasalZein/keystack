@@ -1,0 +1,181 @@
+/// The count and storage limits of the clipboard history, and which saved clips past them may go.
+///
+/// A copy may push out the oldest clips until it has made room for itself: one for its place, and as many as
+/// its own size needs under the storage limit. It does so only while the clips saved before it are within
+/// the limits. Every other surplus stands: a file an older version wrote, clips that Undo or another running
+/// copy brought back, a lower limit, an unpinned clip. The Clipboard view asks about it (clip_held_ask in
+/// clip_review.blood) and only a yes deletes. Nothing records that a surplus stands: it is read from the list
+/// each time, so no step that adds clips has to remember it. Clips past the time limit go as always.
+///
+/// The saved clips and those of this session or hour count apart, each against the same limits.
+namespace switchblade
+
+/// The count and storage limits that a No was the answer to; other limits are asked about anew.
+@derive(Eq, Copy)
+pub struct ClipKept {
+    pub items: ClipMaxItems
+    pub bytes: ClipMaxBytes
+}
+
+pub fn ClipKept.of(h: ClipboardHistory) -> ClipKept { ClipKept { items: h.max_items, bytes: h.max_bytes } }
+
+/// The last look that found every clip within the limits, so a still Clipboard view does not walk the
+/// history each frame. It only delays the question: a copy looks for itself.
+@derive(Copy)
+pub struct ClipFits {
+    pub limits: Option<ClipKept> = .None
+    pub rows: u64 = 0
+    pub next_id: u32 = 0
+    pub until_ns: u64 = 0
+}
+
+priv const CLIP_FITS_NS: u64 = 1_000_000_000
+
+/// Approximate unpinned `(count, bytes)` across text, OCR text, PNG file bytes, paths and cached link art.
+@budget(max_heap_allocs: 0)
+priv fn clip_pool_stats(items: Vec<ClipEntry>, temporary: bool) -> (u64, u64) {
+    let n: u64 = 0
+    let total: u64 = 0
+    for e in items {
+        if !e.pinned && e.temporary == temporary {
+            n = n + 1
+            total = clip_sat_add(total, clip_entry_bytes(e))
+        }
+    }
+    (n, total)
+}
+
+/// Where the limits cut the unpinned clips of one pool, newest first from row `from`: this row and every
+/// older one of the pool are past them. None when all fit. Row `from` itself always stays.
+@budget(max_heap_allocs: 0)
+priv fn clip_cut(h: ClipboardHistory, from: u64, temporary: bool) -> Option<u64> {
+    let cap = h.max_items.cap()
+    let byte_cap = h.max_bytes.cap()
+    if cap == 0 && byte_cap == 0 { return .None }
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for i: u64 in from..h.items.len() {
+        if h.items[i].pinned || h.items[i].temporary != temporary { continue }
+        n += 1
+        bytes = clip_sat_add(bytes, clip_entry_bytes(h.items[i]))
+        if i > from && (cap > 0 && n > cap || byte_cap > 0 && bytes > byte_cap) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether saved clips or clips of this session stand past the limits.
+@budget(max_heap_allocs: 0)
+priv fn clip_past_limits(h: ClipboardHistory) -> bool {
+    clip_cut(h, 0, false) is .Some || clip_cut(h, 0, true) is .Some
+}
+
+/// The clips past the limits, in the order of the history: what the question names.
+priv fn clip_past_rows(h: ClipboardHistory) -> Vec<u64> {
+    let none = h.items.len()
+    let saved = clip_cut(h, 0, false) ?? none
+    let session = clip_cut(h, 0, true) ?? none
+    let rows: Vec<u64> = []
+    for i: u64 in std.num.min(saved, session)..none {
+        if !h.items[i].pinned && i >= (if h.items[i].temporary { session } else { saved }) { rows.push(i) }
+    }
+    rows
+}
+
+/// How many clips there are, how many of them are pinned, and how many stand past the limits, in one walk.
+@budget(max_heap_allocs: 0)
+priv fn clip_saved_count(h: ClipboardHistory) -> (u64, u64, u64) {
+    let cap = h.max_items.cap()
+    let byte_cap = h.max_bytes.cap()
+    let pinned: u64 = 0
+    // Saved clips, then those of this session or hour: each pool against the same limits, as in [[clip_cut]].
+    let n: [u64; 2] = [0, 0]
+    let bytes: [u64; 2] = [0, 0]
+    let cut: [bool; 2] = [false, false]
+    let past: u64 = 0
+    for i: u64 in 0..h.items.len() {
+        if h.items[i].pinned { pinned += 1; continue }
+        let pool: u64 = if h.items[i].temporary { 1 } else { 0 }
+        n[pool] += 1
+        if byte_cap > 0 && !cut[pool] { bytes[pool] = clip_sat_add(bytes[pool], clip_entry_bytes(h.items[i])) }
+        if i > 0 && (cap > 0 && n[pool] > cap || byte_cap > 0 && bytes[pool] > byte_cap) { cut[pool] = true }
+        if cut[pool] { past += 1 }
+    }
+    (h.items.len(), pinned, past)
+}
+
+/// What Settings says of them: "801 clips, 3 pinned, 301 past the limit".
+priv fn clip_saved_label(h: ClipboardHistory) -> str {
+    let (n, pinned, past) = clip_saved_count(h)
+    let pins = if pinned == 0 { "" } else { ", ${format_u64_commas(pinned)} pinned" }
+    if past == 0 { "${clip_count(n)}$pins" } else { "${clip_count(n)}$pins, ${format_u64_commas(past)} past the limit" }
+}
+
+/// The label as Settings last counted it, so its frames do not walk the history.
+pub struct ClipSaved {
+    pub label: str = ""
+    priv of: ClipFits = ClipFits {}
+}
+
+/// Counts again when the history or its limits changed, and once a second for a changed pin.
+priv fn clip_saved_refresh(mut st: LauncherState, now: u64) {
+    if !(st.mode is .Settings) || !st.visible { st.panel.settings.clip_saved = .None; return () }
+    let limits: Option<ClipKept> = .Some(ClipKept.of(st.clipboard))
+    if st.panel.settings.clip_saved is .Some(s) && now < s.of.until_ns && s.of.limits == limits && s.of.rows == st.clipboard.items.len() && s.of.next_id == st.clipboard.next_id { return () }
+    let label = clip_saved_label(st.clipboard)
+    if st.panel.settings.clip_saved is .Some(s) && s.label != label { st.dirty = true }
+    st.panel.settings.clip_saved = .Some(ClipSaved { label, of: ClipFits { limits, rows: st.clipboard.items.len(), next_id: st.clipboard.next_id, until_ns: now + CLIP_FITS_NS } })
+}
+
+/// Delete the rows `gone` (in order) in one pass and queue their picture files.
+priv fn clip_drop_rows(mut h: ClipboardHistory, gone: Vec<u64>) {
+    if gone.is_empty() { return () }
+    let ids: Set<u64> = Set.new()
+    for i in gone {
+        let _ = ids.insert(h.items[i].id.raw.to_u64())
+        clip_queue_entry_files(mut h.evicted_image_paths, h.items[i])
+    }
+    h.items.retain(|e: ClipEntry| -> bool { !ids.contains(e.id.raw.to_u64()) })
+    clip_reconcile_paste_stack(mut h)
+}
+
+/// Deletes the oldest unpinned clips until the item and storage limits hold, and says how many. Pinned clips
+/// never count toward either and never go, and the newest row stays. Call it only for limits whose question
+/// named these clips.
+pub fn ClipboardHistory.enforce_limits(mut h: ClipboardHistory) -> u64 {
+    let gone = clip_past_rows(h)
+    let named: Vec<ClipEntry> = []
+    for i in gone { named.push(h.items[i].clone()) }
+    for e in named { clip_gone_note(mut h, e, false) }
+    clip_drop_rows(mut h, gone)
+    clip_reconcile_paste_stack(mut h)
+    gone.len()
+}
+
+/// The newest clip came in: it pushes out the oldest clips of its pool until it has room, when those before it
+/// were within the limits. Words copied again bring no clip, so they push none out.
+priv fn clip_make_room(mut h: ClipboardHistory) {
+    if h.items.is_empty() || h.previous_copy is .Some || clip_cut(h, 1, h.items[0].temporary) is .Some { return () }
+    clip_drop_past(mut h)
+}
+
+/// Whether every clip of the newest one's pool fits. Ask before the newest clip gets its formatting or the
+/// text read in it, and make room for that growth ([[clip_drop_past]]) only after a yes.
+@budget(max_heap_allocs: 0)
+priv fn clip_newest_fits(h: ClipboardHistory) -> bool {
+    !h.items.is_empty() && clip_cut(h, 0, h.items[0].temporary) is .None
+}
+
+/// Delete what is past the limits in the pool of the newest clip.
+priv fn clip_drop_past(mut h: ClipboardHistory) {
+    let temporary = h.items[0].temporary
+    let cut = clip_cut(h, 0, temporary) ?? return ()
+    let gone: Vec<u64> = []
+    for i: u64 in cut..h.items.len() { if !h.items[i].pinned && h.items[i].temporary == temporary { gone.push(i) } }
+    clip_drop_rows(mut h, gone)
+}
+
+/// What the question remembers of a clip beside its id, without its words: a clip that was renamed, edited,
+/// copied again, or deleted and brought back since is another one. It reads the whole text: an edit far down counts too.
+priv fn clip_named_mark(e: ClipEntry) -> u64 {
+    std.hash.fnv1a("${e.copied_at_s}\t${e.returns}\t${e.text.len()}\t${e.name}\t${e.image_path}\t${e.text}")
+}

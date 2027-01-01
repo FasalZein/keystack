@@ -1,0 +1,141 @@
+/// What may start a `> command`, who may see it, and how its view behaves.
+namespace switchblade
+
+test "ctl run with a > query is refused and starts nothing" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.overrides.shell_on = true
+        st.catalog.cmds = builtin_commands_for(.MacOS)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        let reply = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("run", CtlRunArgs { command: "> echo shellrep", reveal: false }), 100)
+        assert !ctl_response_is_ok(reply) && std.text.contains(reply, "press Return")
+        assert st.shell.ask == ""
+    }
+}
+
+test "only a key of the person in the launcher reaches the start; extensions and other callers get the plain refusal" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.overrides.shell_on = true
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.query = "> echo hi"
+        st.rows = [shell_make_row("echo hi", "Run in zsh", "Run in zsh")]
+        // ctl, MCP, links, hotkeys, "use in" and extensions run rows without app_handle_key.
+        app_shell_return(mut st, mut vs, host, 0, 1)
+        assert st.shell.ask == "" && st.overlay.toast == SHELL_KEY_ONLY
+        // The extension path (app_exec_ctl_root_row) with an empty catalog: no trap, nothing runs.
+        app_exec_ctl_root_row(mut st, mut vs, host, shell_make_row("echo hi", "Run in zsh", "Run in zsh"), "> echo hi", 2)
+        assert st.shell.ask == ""
+        vs.launcher_key = true
+        st.query = "> echo hi"
+        st.rows = [shell_make_row("echo hi", "Run in zsh", "Run in zsh")]
+        app_shell_return(mut st, mut vs, host, 0, 3)
+        assert st.shell.ask == "echo hi"
+    }
+}
+
+test "shell.enabled cannot be turned on by ctl, MCP or a settings import; off is allowed" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        let on = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.set\",\"key\":\"shell.enabled\",\"value\":true}", 10)
+        assert !ctl_response_is_ok(on) && !st.overrides.shell_on
+        let idx = config_lookup_idx("shell.enabled").ok() ?? 0
+        assert CONFIG_SPECS[idx].key == "shell.enabled"
+        let ov = OverrideStore.new()
+        assert config_set_on_overrides(mut ov, idx, std.json.Value.Bool { value: true }, .MacOS) is .Err && !ov.shell_on
+        st.overrides.shell_on = true
+        let off = ctl_dispatch_live(mut st, mut vs, host, "{\"op\":\"config.set\",\"key\":\"shell.enabled\",\"value\":false}", 20)
+        assert ctl_response_is_ok(off) && !st.overrides.shell_on
+    }
+}
+
+test "earlier commands never reach ctl search or an MCP agent, and the rows are private" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.overrides.shell_on = true
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        shell_remember(mut st.shell.history, "mysql -pHUNTER2 -e select")
+        let r = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("search", CtlSearchArgs { query: ">", limit: 10 }), 20)
+        assert !std.text.contains(r, "HUNTER2") && !std.text.contains(agent_reply("search", r), "HUNTER2")
+        let r2 = ctl_dispatch_live(mut st, mut vs, host, ctl_req_json("search", CtlSearchArgs { query: "> mysql", limit: 10 }), 30)
+        assert !std.text.contains(r2, "HUNTER2") && !std.text.contains(r2, "shell:run")
+        assert ui_root_row_redacts(shell_make_row("mysql -pHUNTER2", "Earlier command", "Use"))
+    }
+}
+
+test "the output view follows new lines at the end, stays when scrolled up, and wraps only new text" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.shell.cmd = "t"
+        st.shell.title = "t"
+        app_script_output_open(mut st, mut vs, host, "t", "terminal", "t", 0, false, 1)
+        st.overlay.script_out.lines = []
+        for i in 0..200 { st.shell.lines.push("line ${i}") }
+        shell_view_update(mut st)
+        let max1 = script_output_max_scroll(st.overlay.script_out)
+        assert st.overlay.script_out.lines.len() == 200 && max1 > 0.0 && st.overlay.script_out.scroll_y == max1
+        for i in 200..210 { st.shell.lines.push("line ${i}") }
+        shell_view_update(mut st)
+        assert st.overlay.script_out.lines.len() == 210 && st.overlay.script_out.scroll_y == script_output_max_scroll(st.overlay.script_out)
+        st.overlay.script_out.scroll_y = 40.0
+        for i in 210..220 { st.shell.lines.push("line ${i}") }
+        shell_view_update(mut st)
+        assert st.overlay.script_out.scroll_y == 40.0 && st.overlay.script_out.lines[219] == "line 219"
+        // Typing a filter shows only the lines that hold it.
+        st.shell.filter = "LINE 21"
+        shell_view_update(mut st)
+        assert st.overlay.script_out.lines.len() == 11 && st.overlay.script_out.title == "t · LINE 21"
+        // A filter with an accent: what the view shows is what Return copies.
+        st.shell.lines.push("CAFÉ open")
+        st.shell.filter = "é"
+        st.shell.refresh = true
+        shell_view_update(mut st)
+        assert st.overlay.script_out.lines == ["CAFÉ open"] && shell_filtered_text(st.shell.lines, st.shell.filter) == "CAFÉ open"
+    }
+}
+
+test "near 1 MB: a refresh with new lines and a filter key each stay small" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        st.visible = true
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.shell.cmd = "t"
+        st.shell.title = "t"
+        app_script_output_open(mut st, mut vs, host, "t", "terminal", "t", 0, false, 1)
+        st.overlay.script_out.lines = []
+        for i in 0..20000 { st.shell.lines.push("line ${i} ${std.text.repeat("x", 40)}") }
+        shell_view_update(mut st)
+        let t1 = std.perf.now_ns()
+        st.shell.lines.push("one more")
+        shell_view_update(mut st)
+        let t2 = std.perf.now_ns()
+        assert st.overlay.script_out.lines[st.overlay.script_out.lines.len() - 1] == "one more"
+        let _ = app_shell_text(mut st, 'l')
+        shell_view_update(mut st)
+        let _ = app_shell_text(mut st, '9')
+        shell_view_update(mut st)
+        assert (t2 - t1) < 16_000_000
+    }
+}
+
+test "the Settings row is the one place that turns it on, with its part; it turns off again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, false)
+        let host = HostHandle { raw: 0 }
+        part_set(mut st.overrides.parts, PART_SHELL, true)
+        assert SettingRow.ShellCommands.meta().title == "Run shell commands from search with >"
+        app_toggle_shell_commands(mut st, host, 1)
+        assert st.overrides.shell_on && shell_allowed(st.overrides.parts, st.overrides.shell_on)
+        app_toggle_shell_commands(mut st, host, 2)
+        assert !st.overrides.shell_on
+    }
+}

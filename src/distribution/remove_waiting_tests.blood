@@ -1,0 +1,232 @@
+/// What an open copy has not saved yet, when its extension is removed: here and refused, or in a terminal.
+namespace switchblade
+
+/// "sample" installed in a made-up home and listed by a launcher.
+priv fn rwt_start(tmp: str) -> LauncherState needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { std.sys.IoError } {
+    let st = test_launcher(.Root, false)
+    st.home = resolve_store_home("/Users/demo", tmp)
+    st.visible = true
+    std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+    rwt_install(st.home, tmp)?
+    app_reload_extensions(mut st, HostHandle { raw: 0 })
+    st
+}
+
+priv fn rwt_install(home: str, tmp: str) needs { Store, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dest = "${host_extensions_dir(home)}/sample"
+    std.sys.Fs.make_dir_all(dest)?
+    assert ext_publish_install(dest, ext_manifest_starter("sample"), [], "dev:$tmp")
+}
+
+priv fn rwt_values() -> plugin.host.PluginKv {
+    let values = plugin.host.PluginKv.new()
+    assert values.commit([plugin.StoreOp { key: "one", value: .Some([1]) }], .None) is .Ok
+    values
+}
+
+/// Removed by `keystack ext remove` in a terminal.
+priv fn rwt_terminal(home: str, slug: str, purge: bool) needs { AppServices, std.sys.Fs, std.os.Libc } {
+    let .Ok(review) = delivery_remove(home, slug, purge) else { assert false; return }
+    assert delivery_apply(home, review) is .Ok
+}
+
+priv fn rwt_approve(st: LauncherState) needs { Extensions, Store } {
+    for p in st.catalog.exts.packs {
+        if p.slug != "demo" { continue }
+        let .Some(review) = ext_approval_review(st.home, p) else { assert false; return }
+        assert ext_approval_approve(st.home, p, review)
+        return
+    }
+    assert false
+}
+
+priv fn rwt_demo_text() -> str { "${asn_manifest("[\"auth.example.test\", \"api.example.test\"]")}\n[[commands]]\nname = \"find\"\ntitle = \"Find\"\nmode = \"inline\"\n" }
+
+priv fn rwt_demo(home: str, tmp: str) needs { Store, std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let dest = "${host_extensions_dir(home)}/demo"
+    std.sys.Fs.make_dir_all(dest)?
+    assert ext_publish_install(dest, rwt_demo_text(), pt_build_wasm([0x42, 0x01], [0x41, 0x00], []), "dev:$tmp")
+}
+
+test "a refused removal loses nothing that waits: values, passwords and log are saved later" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for action in ["Remove:sample", "Purge:sample"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-refused")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = rwt_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                prun_open(mut st, rwt_values(), true)?
+                provide { Store.Refusing } { assert prun_apply(mut st, host, action) == "Cannot stage removal" }
+                assert st.live.plugin.inst is .Some && st.live.plugin_root.pending_saves.len() == 2 && st.live.plugin_root.removing.is_empty()
+                assert prun_left(st.home, "sample") == ""
+                // The disk works again: what waited is saved when the copy closes.
+                app_plugin_close(mut st, host)
+                assert prun_left(st.home, "sample") == "saved values, passwords, log"
+            }
+        }
+    }
+}
+
+test "a refused removal keeps new sign-in tokens that wait to be saved" {
+    provide { std.sys.Host, Arena, AppTest, std.os.Libc } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for action in ["Remove:demo", "Purge:demo"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-tokens")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = test_launcher(.Root, false)
+                st.home = resolve_store_home("/Users/demo", tmp)
+                st.visible = true
+                let host = HostHandle { raw: 1 }
+                std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+                rwt_demo(st.home, tmp)?
+                app_reload_extensions(mut st, host)
+                rwt_approve(st)
+                let tokens = plugin.host.PluginKv.new()
+                let got = AccountGot { access: "demo-access-1", refresh: "demo-refresh-1", life_ms: 3_600_000 }
+                assert tokens.commit(account_token_ops("open", "login", ["auth.example.test", "api.example.test"], got, account_wall_ms()), .None) is .Ok
+                assert Store.write_private(plugin_secrets_path(st.home, "demo"), tokens.encode_text())
+                asn_send(mut st, 8, "https://api.example.test/me")
+                asn_answer(mut st, host, 8, 200)
+                assert st.live.http.accounts.len() == 1 && st.live.http.accounts[0].tokens.signed_in
+                // A renewal gave new tokens and the disk refused them: they wait in memory.
+                st.live.http.accounts[0].held = .Some(AccountGot { access: "demo-access-2", refresh: "demo-refresh-2", life_ms: 3_600_000 })
+                st.live.http.accounts[0].tokens.renewing = true
+                provide { Store.Refusing } { assert prun_apply(mut st, host, action) == "Cannot stage removal" }
+                app_accounts_step(mut st, host, account_now_ms() + 1000)
+                assert account_kept_refresh(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", "login") == "demo-refresh-2"
+            }
+        }
+    }
+}
+
+test "purge and install again in a terminal: the open copy brings nothing back and closes" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            // What waited, or one more save before the next look at the catalog.
+            for waiting in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-again")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = rwt_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                prun_open(mut st, rwt_values(), waiting)?
+                rwt_terminal(st.home, "sample", true)
+                rwt_install(st.home, tmp)?
+                app_plugin_persist_store(mut st, false)
+                app_plugin_persist_store(mut st, true)
+                assert plugin_save_revision(st.home, plugin_manifest(st, "sample"), plugin_kind_file("sample", .Settings), 0, rwt_values()) is .Conflict
+                assert ray_values_save(st.home, plugin_manifest(st, "sample"), "sample", 0, rwt_values()) is .Conflict
+                assert prun_left(st.home, "sample") == ""
+                app_reload_extensions(mut st, host)
+                assert st.live.plugin.inst is .None && st.live.plugin_root.pending_saves.is_empty()
+                plugin_used_at_quit(mut st)
+                assert prun_left(st.home, "sample") == ""
+                // The new installation saves as usual.
+                assert plugin_save_revision(st.home, plugin_manifest(st, "sample"), plugin_kind_file("sample", .Values), 0, rwt_values()) is .Saved
+            }
+        }
+    }
+}
+
+test "installed again and approved elsewhere: the old copy closes, an update keeps the installation" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-elsewhere")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 1 }
+            std.sys.Fs.make_dir_all(host_data_dir(st.home))?
+            rwt_demo(st.home, tmp)?
+            app_reload_extensions(mut st, host)
+            let first = plugin_manifest(st, "demo").installed
+            rwt_demo(st.home, tmp)?
+            app_reload_extensions(mut st, host)
+            assert !first.is_empty() && plugin_manifest(st, "demo").installed == first
+            rwt_approve(st)
+            prun_open(mut st, rwt_values(), false)?
+            st.live.plugin.slug = "demo"
+            app_reload_extensions(mut st, host)
+            assert st.live.plugin.inst is .Some
+            rwt_terminal(st.home, "demo", true)
+            rwt_demo(st.home, tmp)?
+            let other = test_launcher(.Root, false)
+            other.home = st.home.clone()
+            app_reload_extensions(mut other, host)
+            rwt_approve(other)
+            app_plugin_persist_store(mut st, false)
+            app_reload_extensions(mut st, host)
+            assert st.live.plugin.inst is .None
+            assert prun_left(st.home, "demo") == "approval"
+        }
+    }
+}
+
+test "a first save whose extension was removed in a terminal is not counted as saved, and is said once" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for early in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-first")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = rwt_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                prun_open(mut st, rwt_values(), true)?
+                rwt_terminal(st.home, "sample", false)
+                if early {
+                    // The next turn tries again and says so.
+                    for secrets in [false, true] { assert plugin_retry_save(mut st, "sample", secrets) is .Some(kv) && kv.is_corrupt() }
+                    plugin_save_warning(mut st, host, "sample", 1)
+                    assert st.overlay.toast.contains("not saved")
+                    st.overlay.toast = ""
+                    plugin_save_warning(mut st, host, "sample", 2)
+                    assert st.overlay.toast == ""
+                }
+                app_reload_extensions(mut st, host)
+                assert st.live.plugin.inst is .None && st.live.plugin_root.pending_saves.is_empty()
+                assert st.overlay.toast.contains("not saved") != early
+                assert prun_left(st.home, "sample") == ""
+            }
+        }
+    }
+}
+
+test "every save of an extension waits while a removal holds its lock, also in another program" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, UsageDisk } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-wait-lock")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = rwt_start(tmp)?
+            let home = st.home.clone()
+            prun_open(mut st, rwt_values(), false)?
+            let package = plugin_manifest(st, "sample")
+            let used: Vec<PluginUsedEntry> = [PluginUsedEntry { slug: "sample", manifest: package.manifest.clone(), installed: package.installed.clone() }]
+            let lock = ext_author_lock(home) ?? { assert false; return }
+            app_plugin_persist_store(mut st, false)
+            app_plugin_persist_store(mut st, true)
+            let _ = plugin_write_log(st, "sample", "line")
+            for kind in [PluginDataKind.Values, .Settings, .Passwords] { assert plugin_save_revision(home, package, plugin_kind_file("sample", kind), 0, rwt_values()) is .Busy }
+            assert ray_values_save(home, package, "sample", 0, rwt_values()) is .Failed
+            // On Windows the worker never saves (plugin_start_on_worker): it refuses at once, lock or not.
+            provide { WorkerPersistence(home, package, "sample") } {
+                let saved = plugin.host.Persistence.save(false, 0, rwt_values())
+                assert if std.os.windows() { saved is .Failed } else { saved is .Busy }
+            }
+            assert provide { PluginUsedDiskWorker } { plugin_used_commit_all(home, used, 1) } == ["sample"]
+            assert prun_left(home, "sample") == ""
+            // An update signs out under its own lock: it changes a file that is there and makes none.
+            let own = PluginPackage { locked: true }
+            let settings = plugin_kind_file("sample", .Settings)
+            assert plugin_save_revision(home, own, settings, 0, rwt_values()) is .Conflict
+            assert Store.write_private(host_data_path(home, settings), rwt_values().encode_text())
+            let next = rwt_values()
+            assert next.commit([plugin.StoreOp { key: "one", value: .None }], .None) is .Ok
+            assert plugin_save_revision(home, own, settings, 1, next) is .Saved
+            std.sys.Fs.close_quiet(move lock)
+            // Saves share the lock: one does not refuse another.
+            let shared = plugin_save_lock(home) ?? { assert false; return }
+            assert plugin_retry_save(mut st, "sample", false) is .Some(kv) && !kv.is_corrupt()
+            if ext_author_lock(home) is .Some(second) { std.sys.Fs.close_quiet(move second); assert false }
+            std.sys.Fs.close_quiet(move shared)
+        }
+    }
+}

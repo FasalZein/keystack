@@ -1,0 +1,134 @@
+/// Only the encoded record crosses the guest boundary. The identity (including
+/// hidden fields like process start time) never leaves the host or enters logs.
+namespace switchblade
+
+priv struct RowSubject {
+    part: str
+    fields: str
+    identity: str = ""
+    body: str = ""
+    start: Option<i64> = .None
+}
+
+priv fn row_record(s: RowSubject, add: RowAdd) -> Option<str> {
+    if s.part != add.part || row_permission(s.part).is_empty() { return .None }
+    if add.part == SOURCE_TRANSFORM { return .Some(s.fields.clone()) }
+    let tail = if add.snippet_text && s.part == "snippets.row.actions" { ",\"text\":${jstr(s.body)}" } else { "" }
+    let record = "{\"version\":1,\"part\":${jstr(s.part)},${s.fields}$tail}"
+    if record.len() > 32768 || (!tail.is_empty() && address_opens(s.body)) { .None } else { .Some(record) }
+}
+
+priv fn row_stamp(s: RowSubject) -> str {
+    let data = std.bytes.of_str(std.json.encode<Vec<str>>([s.part.clone(), s.fields.clone(), s.identity.clone(), s.body.clone(), "${s.start ?? 0}"]))
+    ext_digest(data.view_of())
+}
+
+priv fn row_source_off(parts: PartStates, id: str) -> bool {
+    if !parts_any(parts) { return false }
+    for part in OTHER_PARTS { if part.id == id { return part_off(parts, part.slot) } }
+    false
+}
+
+priv fn row_file(path: str) -> Option<RowSubject> {
+    if path.is_empty() { return .None }
+    .Some(RowSubject { part: "file.row.actions", fields: "\"path\":${jstr(path)}" })
+}
+
+priv fn row_link(title: str, url: str, key: str) -> Option<RowSubject> {
+    if url.is_empty() || address_opens(url) || address_opens(title) { return .None }
+    .Some(RowSubject { part: "quicklinks.row.actions", identity: key.clone(), fields: "\"title\":${jstr(title)},\"address\":${jstr(url)}" })
+}
+
+priv fn row_clip(st: LauncherState, id: ClipId) -> Option<RowSubject> {
+    if screen_off(st.overrides.parts, .Clipboard) || st.overlay.paste_deck.open || st.screenshots.active { return .None }
+    let i = clip_find_id(st.clipboard.items, id) ?? return .None
+    let c = st.clipboard.items[i]
+    // History ingestion excludes concealed pasteboards. Never read the current pasteboard here.
+    if c.temporary || c.kind is .Image || c.text.is_empty() || c.text.len() > CLIP_SECRET_SCAN_MAX_BYTES || clip_contains_secret(c.text) || address_opens(c.text)
+        || clip_should_skip_source(st.overrides, c.src_bundle, c.src_name) || clip_should_ignore_text(c.text, st.overrides.ignored_patterns) { return .None }
+    .Some(RowSubject { part: "clipboard.row.actions", fields: "\"text\":${jstr(c.text)}", identity: "${id.raw}" })
+}
+
+priv fn row_snippet(st: LauncherState, id: SnippetId) -> Option<RowSubject> {
+    if screen_off(st.overrides.parts, .Snippets) || st.overlay.snip_ed.open { return .None }
+    let i = st.catalog.snippets.index_of(id) ?? return .None
+    let s = st.catalog.snippets.items[i]
+    .Some(RowSubject { part: "snippets.row.actions", identity: "${id.raw}", body: s.content.clone(),
+        fields: "\"keyword\":${jstr(s.keyword)},\"name\":${jstr(s.name)}" })
+}
+
+priv fn row_process(parts: PartStates, name: str, pid: u32, port: u16, start: Option<i64>) -> Option<RowSubject> {
+    if screen_off(parts, .Processes) || pid == 0 { return .None }
+    if port != 0 {
+        if part_state(parts, .Ports) == .Off { return .None }
+        return .Some(RowSubject { part: "ports.row.actions", start, identity: "$pid", fields: "\"number\":$port,\"process\":${jstr(name)}" })
+    }
+    .Some(RowSubject { part: "processes.row.actions", start, fields: "\"pid\":$pid,\"name\":${jstr(name)}" })
+}
+
+priv fn row_root(st: LauncherState) -> Option<RowSubject> {
+    if st.live.strip_sel.is_some() || st.selected >= root_visible_count(st) || root_has_staged_create_event(st) { return .None }
+    let r = st.rows[st.selected]
+    let parts = st.overrides.parts
+    if r.sensitive { return .None }
+    match r.kind {
+        .App if !row_source_off(parts, "root.apps") => {
+            let i = r.app_idx.to_u64()
+            if i >= st.catalog.cat.apps.len() { return .None }
+            let a = st.catalog.cat.apps[i]
+            if a.uri_key != r.uri_key || a.path != r.copy_text || a.title != r.title { return .None }
+            let id = if a.bundle_id.is_empty() { proc_base_name(a.path) } else { a.bundle_id.clone() }
+            .Some(RowSubject { part: "app.row.actions", identity: a.path.clone(), fields: "\"name\":${jstr(a.title)},\"id\":${jstr(id)}" })
+        }
+        .Entry if !row_source_off(parts, "root.files") => row_file(r.copy_text)
+        .Quicklink if !row_source_off(parts, "root.quicklinks") && !screen_off(parts, .Quicklinks) => {
+            let i = r.quicklink_id.raw.to_u64()
+            if i >= st.catalog.quicklinks.len() { return .None }
+            let key = if r.quicklink_key.is_empty() { r.uri_key.clone() } else { r.quicklink_key.clone() }
+            if key.is_empty() || key != quicklink_key(st.catalog.quicklinks[i]) { return .None }
+            row_link(r.title, r.url, key)
+        }
+        .Snippet if !row_source_off(parts, "root.snippets") => row_snippet(st, r.snippet_id)
+        .Clipboard if root_clips_on(st.overrides) => {
+            let i = clip_find_id(st.clipboard.items, r.clip_id) ?? return .None
+            if st.clipboard.items[i].text != r.copy_text { return .None }
+            row_clip(st, r.clip_id)
+        }
+        .Process if root_processes_on(parts) => {
+            for p in st.live.procs {
+                if p.pid == r.proc_pid && p.port == r.proc_port && p.start_us == r.proc_listing.start_us {
+                    return row_process(parts, p.name, p.pid, p.port, p.start_us)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn row_subject(st: LauncherState) -> Option<RowSubject> {
+    let parts = st.overrides.parts
+    if screen_off(parts, st.mode) || row_actions_off(st) { return .None }
+    match st.mode {
+        .Root => row_root(st)
+        .Clipboard => row_clip(st, app_selected_clip_id(st) ?? return .None)
+        .Snippets => row_snippet(st, app_selected_snippet_id(st) ?? return .None)
+        .Quicklinks if !st.overlay.ql_editor.editing => {
+            let q = app_selected_quicklink(st) ?? return .None
+            row_link(q.name, q.url, quicklink_key(q))
+        }
+        .FileTools if !st.files.folder_edit => row_file(file_selected(st.files, st.selected))
+        .Processes if proc_panel_active(st) => {
+            let panel = st.live.inspector
+            if part_state(parts, panel.page) == .Off { return .None }
+            let t = proc_target(panel, st.selected) ?? return .None
+            let p = panel.scan.procs[t.source]
+            row_process(parts, p.name, p.pid, if panel.page == .Ports { t.port } else { 0 }, p.start_us)
+        }
+        .Processes if st.selected < st.live.proc_indices.len() => {
+            let p = st.live.procs[st.live.proc_indices[st.selected]]
+            row_process(parts, p.name, p.pid, 0, p.start_us)
+        }
+        _ => row_screen(st)
+    }
+}

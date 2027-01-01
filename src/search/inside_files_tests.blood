@@ -1,0 +1,205 @@
+/// Tests for Inside Files: the Spotlight predicate, the hit filter, the one-in-flight debounce and
+/// cancel order, and the poll driver against host doubles (no real Spotlight, no real folders).
+namespace switchblade
+
+priv const IF_ROOT: str = "/Users/demo/Documents"
+
+priv layer InsideFilesAnswer: InsideFilesHost {
+    fn start(host: HostHandle, seq: u64, predicate: str, scopes: str) -> bool { let _ = host; let _ = seq; let _ = predicate; let _ = scopes; true }
+    fn read(host: HostHandle) -> str {
+        let _ = host
+        "OK\t1\t4\nR\t9\tnote.txt\t/Users/demo/Documents/note.txt\nR\t8\tcache.txt\t/Users/demo/Library/cache.txt\nR\t7\tsecret.txt\t/Users/demo/Documents/.hidden/secret.txt\nR\t6\tother.txt\t/Users/demo/Elsewhere/other.txt\n"
+    }
+}
+
+priv layer InsideFilesRefuse: InsideFilesHost {
+    fn start(host: HostHandle, seq: u64, predicate: str, scopes: str) -> bool { let _ = host; let _ = seq; let _ = predicate; let _ = scopes; false }
+    fn read(host: HostHandle) -> str { let _ = host; "" }
+}
+
+test "Inside Files builds one escaped kMDItemTextContent clause per word" {
+    assert inside_files_mac_predicate("invoice  2024") == "kMDItemTextContent == \"invoice*\"cdw && kMDItemTextContent == \"2024*\"cdw"
+    assert inside_files_mac_predicate("a\"b*") == "kMDItemTextContent == \"a\\\"b\\**\"cdw"
+    assert inside_files_mac_predicate("x\x01y") == "kMDItemTextContent == \"xy*\"cdw"
+    assert inside_files_words("a b c d e f g h").len() == 6
+    assert inside_files_mac_predicate("   ") == ""
+    assert !inside_files_query_ok("ab")
+    assert inside_files_query_ok("tax")
+}
+
+test "Inside Files keeps only hits in included folders, never hidden, Library or ignored" {
+    let roots: Vec<str> = [IF_ROOT]
+    let none = FileIgnoreFilter { platform: Platform.MacOS }
+    assert inside_files_path_allowed("/Users/demo/Documents/a/report.pdf", roots, none)
+    assert !inside_files_path_allowed("/Users/demo/Documents/.git/x.txt", roots, none)
+    assert !inside_files_path_allowed("/Users/demo/Documents/Library/x.txt", roots, none)
+    assert !inside_files_path_allowed("/Users/demo/DocumentsX/x.txt", roots, none)
+    assert !inside_files_path_allowed("/Users/demo/Documents/../x.txt", roots, none)
+    assert !inside_files_path_allowed("relative.txt", roots, none)
+    assert !inside_files_path_allowed("/Users/demo/Documents/a.txt", [], none)
+    let ignore = FileIgnoreFilter { patterns: ["*.pdf"], platform: Platform.MacOS }
+    assert !inside_files_path_allowed("/Users/demo/Documents/a/report.pdf", roots, ignore)
+    assert inside_files_path_allowed("/Users/demo/Documents/a/report.txt", roots, ignore)
+}
+
+test "Inside Files waits 150 ms, keeps one query in flight, and a key press cancels it" {
+    let s = InsideFilesState {}
+    let none = FileIgnoreFilter { platform: Platform.MacOS }
+    assert s.on_query("invoice", 1_000) is InsideFilesStep.Wait
+    assert s.on_tick(100_000_000) is InsideFilesStep.Wait
+    match s.on_tick(151_000_000) {
+        InsideFilesStep.Start { seq, predicate } => { assert seq == 1; assert predicate == "kMDItemTextContent == \"invoice*\"cdw" }
+        _ => assert false
+    }
+    assert s.in_flight
+    assert s.on_tick(400_000_000) is InsideFilesStep.Wait
+    assert s.on_query("invoices", 500_000_000) is InsideFilesStep.Cancel
+    assert !s.in_flight
+    assert !s.apply("OK\t1\t1\nR\t1\tlate.txt\t$IF_ROOT/late.txt\n", [IF_ROOT], none, IndexRules {})
+    assert s.hits.len() == 0
+    assert s.on_query("invoices 2", 550_000_000) is InsideFilesStep.Wait
+    assert s.on_tick(650_000_000) is InsideFilesStep.Wait
+    match s.on_tick(700_000_000) {
+        InsideFilesStep.Start { seq, .. } => {
+            assert seq == 3
+            assert s.apply("OK\t3\t1\nR\t1\tnew.txt\t$IF_ROOT/new.txt\n", [IF_ROOT], none, IndexRules {})
+        }
+        _ => assert false
+    }
+    assert s.hits.len() == 1
+    assert s.hits[0].name == "new.txt"
+    assert !s.in_flight
+    assert s.on_query("ab", 800_000_000) is InsideFilesStep.Wait
+    assert s.on_tick(2_000_000_000) is InsideFilesStep.Wait
+}
+
+test "Inside Files poll starts through the host, filters the answer and shows notes, not file text" {
+    let host = HostHandle { raw: 1 }
+    let s = InsideFilesState {}
+    let none = FileIgnoreFilter { platform: Platform.MacOS }
+    provide { InsideFilesAnswer } {
+        inside_files_type(mut s, host, "tax", 0)
+        assert !inside_files_poll(mut s, host, 200_000_000, [IF_ROOT], none, IndexRules {})
+        assert s.in_flight
+        assert inside_files_poll(mut s, host, 210_000_000, [IF_ROOT], none, IndexRules {})
+    }
+    assert s.hits.len() == 1
+    assert s.hits[0].path == "$IF_ROOT/note.txt"
+    let rows = inside_files_rows(s, "tax", OverrideStore.new())
+    assert rows.len() == 1
+    assert rows[0].subtitle == "Contains “tax”"
+    assert rows[0].copy_text == "$IF_ROOT/note.txt"
+    assert inside_files_rows(s, "taxes", OverrideStore.new()).len() == 0
+}
+
+test "Inside Files says unavailable when the host refuses or answers ERR" {
+    let host = HostHandle { raw: 1 }
+    let s = InsideFilesState {}
+    let none = FileIgnoreFilter { platform: Platform.MacOS }
+    provide { InsideFilesRefuse } {
+        inside_files_type(mut s, host, "tax", 0)
+        assert inside_files_poll(mut s, host, 200_000_000, [IF_ROOT], none, IndexRules {})
+    }
+    assert s.unavailable
+    assert !s.in_flight
+    let t = InsideFilesState {}
+    let _ = t.on_query("tax", 0)
+    let _ = t.on_tick(200_000_000)
+    assert t.apply("ERR\t1\tunavailable\n", [IF_ROOT], none, IndexRules {})
+    assert t.unavailable
+}
+
+test "Root adds the Inside Files section only when names find few rows" {
+    let s = InsideFilesState { shown_query: "tax", hits: [InsideFileHit { path: "$IF_ROOT/a.txt", name: "a.txt" }] }
+    let rows: Vec<DisplayRow> = []
+    inject_root_inside_files_rows(mut rows, s, "tax", OverrideStore.new(), 9)
+    assert rows.len() == 1
+    assert rows[0].kind_label == "Inside Files"
+    let three = InsideFilesState { shown_query: "tax", hits: [s.hits[0].clone(), s.hits[0].clone(), s.hits[0].clone()] }
+    let full: Vec<DisplayRow> = inside_files_rows(three, "tax", OverrideStore.new())
+    inject_root_inside_files_rows(mut full, s, "tax", OverrideStore.new(), 9)
+    assert full.len() == 3
+}
+
+test "Root shows Inside Files rows a frame after the answer, from home, and a key press clears them" {
+    let host = HostHandle { raw: 1 }
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.demo = false
+    st.headless = false
+    st.scope = SearchScope.Root
+    st.home = "/Users/demo"
+    st.rt.user_home = "/Users/demo"
+    st.query = "tax"
+    st.rows = []
+    provide { InsideFilesAnswer } {
+        app_inside_files_tick(mut st, host, 0)
+        assert st.live.inside_files.pending == "tax"
+        assert inside_files_wait_ms(st, 1000, 0) == 150
+        app_inside_files_tick(mut st, host, 200_000_000)
+        assert st.live.inside_files.in_flight
+        assert inside_files_wait_ms(st, 1000, 200_000_000) == 1000
+        app_inside_files_tick(mut st, host, 210_000_000)
+        assert st.rows.len() == 2
+        assert st.rows[0].copy_text == "/Users/demo/Documents/note.txt"
+        st.query = "taxi"
+        app_inside_files_tick(mut st, host, 300_000_000)
+        assert st.live.inside_files.hits.len() == 0
+        assert st.live.inside_files.pending == "taxi"
+    }
+}
+
+test "The Files view's Inside Files filter searches the words after type:inside and shows only those rows" {
+    let host = HostHandle { raw: 1 }
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = Platform.MacOS
+    st.demo = false
+    st.headless = false
+    st.scope = SearchScope.Files
+    st.home = "/Users/demo"
+    st.rt.user_home = "/Users/demo"
+    assert !inside_files_filter_on("type:insider")
+    assert inside_files_words_of("type:inside  tax ", true) == "tax"
+    st.query = "type:inside tax"
+    provide { InsideFilesAnswer } {
+        app_inside_files_tick(mut st, host, 0)
+        assert st.live.inside_files.pending == "tax"
+        app_inside_files_tick(mut st, host, 200_000_000)
+        app_inside_files_tick(mut st, host, 210_000_000)
+        assert st.rows.len() == 2
+        assert st.rows[0].subtitle == "Contains “tax”"
+        st.query = "tax"
+        app_inside_files_tick(mut st, host, 300_000_000)
+        assert st.live.inside_files.pending == ""
+        assert !st.live.inside_files.in_flight
+    }
+}
+
+test "Linux says how to get bgrep when it is missing" {
+    let host = HostHandle { raw: 1 }
+    let st = test_launcher(ViewMode.Root, true)
+    st.visible = true
+    st.platform = Platform.Linux
+    st.demo = false
+    st.headless = false
+    st.scope = SearchScope.Root
+    st.home = "/home/demo"
+    st.rt.user_home = "/home/demo"
+    st.rt.custom_roots = ["demo/missing"]
+    st.query = "invoice"
+    st.rows = []
+    let slot = Vec.new_linear<InsideJob>()
+    provide { std.sys.Host, InsideFilesRefuse, Tools.Test, Store.None } {
+        app_inside_files_tick(mut st, host, 0)
+        assert st.live.inside_files.linux_on
+        assert !st.live.inside_files.in_flight
+        inside_files_linux_frame(mut st, mut slot, 200_000_000)
+        inside_files_linux_frame(mut st, mut slot, 210_000_000)
+        for job in move slot { Tools.close(move job.session) }
+    }
+    assert st.live.inside_files.missing_tool
+    assert st.rows.len() == 1
+    assert st.rows[0].title == "Install bgrep to search inside files"
+}

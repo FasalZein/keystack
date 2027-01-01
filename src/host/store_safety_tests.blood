@@ -1,0 +1,508 @@
+/// Regression tests for fail-closed store reads, transient boot read errors, atomic config writes,
+/// and rollback/error-toast handling when saving fails.
+namespace switchblade
+
+/// Fail writes to a single config file, delegating everything else to the real test store.
+priv fn store_fault_target(path: str, target: str) -> bool {
+    path.ends_with("/$target") || path.ends_with("\\$target")
+}
+
+priv layer Store.FailNamedWrite(target: str): Store needs { Store } {
+    fn commit_overrides(home: str, base: str, text: str) -> bool {
+        OVERRIDES_FILE != target && Store.commit_overrides(home, base, text)
+    }
+    fn write_config(home: str, name: str, text: str) -> bool {
+        name != target && Store.write_config(home, name, text)
+    }
+    fn read_private(path: str) -> str { Store.read_private(path) }
+    fn read_private_checked(path: str) -> ConfigRead { Store.read_private_checked(path) }
+    fn read_private_bytes(path: str) -> BytesRead { Store.read_private_bytes(path) }
+    fn write_private_bytes(path: str, data: [u8]) -> bool { !store_fault_target(path, target) && Store.write_private_bytes(path, data) }
+    fn write_private(path: str, text: str) -> bool {
+        !store_fault_target(path, target) && Store.write_private(path, text)
+    }
+    fn create_private(path: str, text: str) -> bool {
+        !store_fault_target(path, target) && Store.create_private(path, text)
+    }
+    fn replace_private_if_equal(path: str, text: str, expected: str) -> bool {
+        !store_fault_target(path, target) && Store.replace_private_if_equal(path, text, expected)
+    }
+    fn rewrite_private_if_equal(path: str, text: str, expected: str) -> bool {
+        !store_fault_target(path, target) && Store.rewrite_private_if_equal(path, text, expected)
+    }
+    fn write_cache(path: str, text: str) -> bool {
+        !store_fault_target(path, target) && Store.write_cache(path, text)
+    }
+    fn unlink(path: str) { Store.unlink(path) }
+}
+
+/// Put a file others can read (0644) at `path`, with a second name `kept`. `kept` still has these bytes
+/// after a save only when the save put a new file in place instead of writing into this one.
+priv fn store_loose_file(path: str, text: str, kept: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.path.OsPath.from_str(path)
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd = std.sys.Fs.open_mode_os(from, std.sys.OpenHow.CreateNew, 420)?
+    let raw = std.bytes.of_str(text)
+    let wrote = try std.sys.Fs.write_all(fd, raw.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    assert wrote is .Ok && (std.sys.Fs.lstat(path)?.mode & 511) == 420
+    std.sys.Fs.link_os(from, std.path.OsPath.from_str(kept))?
+}
+
+test "private data stores fail closed on unreadable files and preserve bytes until reload" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-data-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_data_dir(home))?
+            let bad: Vec<u8> = [0xff, 0xfe, 0x01]
+
+            // Missing files are clean fresh installs.
+            assert !load_usage_store(home).read_failed
+            assert !timers_load_from_disk(home, 100).read_failed
+            let (g0, g0_fail) = load_chat_gen(home)
+            assert g0 == 1 && !g0_fail
+
+            // usage.tsv: invalid UTF-8 blocks saves, even after disk recovers, until reloaded.
+            let usage_path = host_data_path(home, "usage.tsv")
+            std.sys.Fs.write(usage_path, bad)?
+            let us = load_usage_store(home)
+            assert us.read_failed
+            save_usage_store(home, us)
+            assert std.sys.Fs.read(usage_path)? == bad
+            let recovered_usage = "S\tapp:demo\t3\t100\n"
+            std.sys.Fs.write(usage_path, std.bytes.of_str(recovered_usage))?
+            save_usage_store(home, us)
+            assert std.sys.Fs.read_text(usage_path)? == recovered_usage
+            let us_ok = load_usage_store(home)
+            assert !us_ok.read_failed
+
+            // timers.tsv: invalid UTF-8 and directory both fail closed.
+            let timers_path = host_data_path(home, "timers.tsv")
+            std.sys.Fs.write(timers_path, bad)?
+            let tm = timers_load_from_disk(home, 100)
+            assert tm.read_failed
+            let _ = TimersState.start(mut tm, 60, "tea", 100)
+            assert !timers_commit_to_disk(home, mut tm, 100)
+            assert std.sys.Fs.read(timers_path)? == bad
+            std.sys.Fs.remove_tree(timers_path)?
+            std.sys.Fs.make_dir_all(timers_path)?
+            let tm_dir = timers_load_from_disk(home, 100)
+            assert tm_dir.read_failed
+            assert !timers_commit_to_disk(home, mut tm_dir, 100)
+            assert std.sys.Fs.stat(timers_path)?.kind is std.sys.FileKind.Dir
+            std.sys.Fs.remove_tree(timers_path)?
+            assert !timers_load_from_disk(home, 100).read_failed
+
+            // calc-history.tsv: invalid UTF-8 switches the part off, and a failed history never saves.
+            let calc_path = host_data_path(home, "calc-history.tsv")
+            std.sys.Fs.write(calc_path, bad)?
+            let calc_off = PartStates {}
+            assert part_stores(home, false, parts_all_off(), mut calc_off).error.contains("calc-history.tsv")
+            let calc_bad = CalcHistory { read_failed: true }
+            assert !save_calc_history(home, mut calc_bad)
+            assert std.sys.Fs.read(calc_path)? == bad
+            std.sys.Fs.remove(calc_path)?
+            let calc_new = CalcHistory.new()
+            assert save_calc_history(home, mut calc_new)
+
+            // last-seen-version: unreadable file is neither overwritten on boot nor on mark_seen.
+            let wn_path = host_data_path(home, WHATS_NEW_STATE_FILE)
+            std.sys.Fs.write(wn_path, bad)?
+            assert app_init_whats_new(home, "0.1.17", UpdateRunMode.Live, false) == ""
+            assert std.sys.Fs.read(wn_path)? == bad
+            whats_new_mark_seen(home, "0.1.17", true)
+            assert std.sys.Fs.read(wn_path)? == bad
+
+            // rollout-seed: unreadable file returns a bucket without overwriting.
+            let seed_path = host_data_path(home, "rollout-seed")
+            std.sys.Fs.write(seed_path, bad)?
+            let bucket = load_or_init_rollout_bucket(home, 123_456_789)
+            assert bucket < 100
+            assert std.sys.Fs.read(seed_path)? == bad
+
+            // chat-gen.txt: unreadable file blocks direct and in-session saves, preserved across reset.
+            let gen_path = host_data_path(home, "chat-gen.txt")
+            std.sys.Fs.write(gen_path, bad)?
+            let (g1, g1_fail) = load_chat_gen(home)
+            assert g1 == 1 && g1_fail
+            save_chat_gen(home, 2)
+            assert std.sys.Fs.read(gen_path)? == bad
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.chat.gen_read_failed = g1_fail
+            std.sys.Fs.write(gen_path, std.bytes.of_str("42\n"))?
+            app_save_chat_gen(st, 2)
+            assert std.sys.Fs.read_text(gen_path)? == "42\n"
+            st.chat = app_chat_reset_state(st, 3)
+            assert st.chat.gen_read_failed
+            app_save_chat_gen(st, 3)
+            assert std.sys.Fs.read_text(gen_path)? == "42\n"
+            let (g2, g2_fail) = load_chat_gen(home)
+            assert g2 == 42 && !g2_fail
+        }
+    }
+}
+
+test "gif_load_library and gif_import_file fail closed on unreadable gifs.tsv and write 0600" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = "${std.sys.temp_dir()}/sb-store-safety-gif-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home("/fixture", tmp)
+        let lib = host_config_path(home, "gifs")
+        std.sys.Fs.make_dir_all("$lib/gifs")?
+        let idx_path = "$lib/$GIF_INDEX_FILE"
+        let bad: Vec<u8> = [0xff, 0xfe, 0x02]
+        std.sys.Fs.write(idx_path, bad)?
+
+        let g = GifState {}
+        gif_load_library(mut g, home, "/fixture")
+        assert g.index_read_failed && g.repo_layout
+
+        let src = "$tmp/new.gif"
+        std.sys.Fs.write(src, std.bytes.of_str("GIF89a-new"))?
+        let (dest, err) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: "new", src: src.clone(), tags: "hi", source: "" }, GifImportHow.Move)
+        assert dest == "" && err.contains(GIF_INDEX_FILE)
+        assert std.sys.Fs.read(idx_path)? == bad
+        assert std.sys.Fs.exists(src)?
+        assert !std.sys.Fs.exists("$lib/gifs/new.gif")?
+
+        // Once gifs.tsv is readable again, reload clears index_read_failed and import writes 0600.
+        std.sys.Fs.write(idx_path, std.bytes.of_str("$GIF_INDEX_HEADER\n"))?
+        gif_load_library(mut g, home, "/fixture")
+        assert !g.index_read_failed && g.repo_layout
+        let (dest2, err2) = gif_import_file(g.root, g.repo_layout, GifImportSpec { base: "new", src, tags: "hi", source: "" }, GifImportHow.Move)
+        assert err2 == "" && dest2 == "$lib/gifs/new.gif"
+        if !std.os.windows() {
+            assert (std.sys.Fs.lstat(idx_path)?.mode & 511u16) == 384u16
+        }
+        assert std.sys.Fs.read_text(idx_path)?.contains("gifs/new.gif\thi\t")
+    }
+}
+
+test "config stores keep read_failed after transient boot error until reloaded" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-cfg-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let bad: Vec<u8> = [0xff, 0xfe, 0x03]
+
+            // overrides.tsv
+            let ov_path = host_config_path(home, "overrides.tsv")
+            std.sys.Fs.write(ov_path, bad)?
+            let ov = load_override_store(home)
+            assert ov.read_failed
+            let ov_good = "# switchblade-overrides v2\nZ\tlarge\n"
+            std.sys.Fs.write(ov_path, std.bytes.of_str(ov_good))?
+            assert !try_save_override_store(home, mut ov)
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.overrides = ov
+            assert !app_save_bindings(mut st)
+            assert std.sys.Fs.read_text(ov_path)? == ov_good
+            let ov_ok = load_override_store(home)
+            assert !ov_ok.read_failed && ov_ok.ui_scale == "large"
+            assert try_save_override_store(home, mut ov_ok)
+
+            // widgets.tsv
+            let wg_path = host_config_path(home, "widgets.tsv")
+            std.sys.Fs.write(wg_path, bad)?
+            let wg = load_widget_config(home)
+            assert wg.read_failed
+            let wg_good = "PRICE\tMSFT\n"
+            std.sys.Fs.write(wg_path, std.bytes.of_str(wg_good))?
+            assert !save_widget_config(home, wg)
+            assert std.sys.Fs.read_text(wg_path)? == wg_good
+            let wg_ok = load_widget_config(home)
+            assert !wg_ok.read_failed
+
+            // weather.tsv
+            let wx_path = host_config_path(home, "weather.tsv")
+            std.sys.Fs.write(wx_path, bad)?
+            let wx = WeatherState.new()
+            load_weather_prefs(home, mut wx, "en_US")
+            assert wx.prefs_read_failed
+            let wx_good = "Portland\nunits\tF\n"
+            std.sys.Fs.write(wx_path, std.bytes.of_str(wx_good))?
+            assert !save_weather_prefs(home, wx)
+            assert std.sys.Fs.read_text(wx_path)? == wx_good
+            load_weather_prefs(home, mut wx, "en_US")
+            assert !wx.prefs_read_failed && wx.query_city == "Portland"
+
+            // glass.tsv, unreadable legacy glass-custom-1.tsv, and unreadable glass-presets.tsv
+            let g_path = host_config_path(home, "glass.tsv")
+            let s1_path = host_config_path(home, "glass-custom-1.tsv")
+            let gp_path = host_config_path(home, GLASS_PRESETS_FILE)
+            std.sys.Fs.write(g_path, bad)?
+            std.sys.Fs.write(s1_path, bad)?
+            let slots = load_glass_slots(home, false)
+            assert slots.presets_read_failed
+            let g = load_glass_config(home, 0, mut slots, false)
+            assert slots.config_read_failed
+            let g_good = GlassConfig.encode_tsv(GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark))
+            std.sys.Fs.write(g_path, std.bytes.of_str(g_good))?
+            std.sys.Fs.write(s1_path, std.bytes.of_str(g_good))?
+            let stepped = GlassSlots.step(slots, g, true)
+            assert !save_glass_config(home, slots, stepped)
+            assert !save_glass_presets(home, slots)
+            assert !std.sys.Fs.exists(gp_path)?
+            assert std.sys.Fs.read_text(g_path)? == g_good
+            assert std.sys.Fs.read_text(s1_path)? == g_good
+            assert GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Custom }) is .None
+            assert GlassSlots.save_current(mut slots, GlassConfig { preset: GlassPreset.Saved { id: 4 } }) is .None
+            // Reload after repair clears both flags and migrates legacy Custom 1.
+            let slots_ok = load_glass_slots(home, false)
+            assert !slots_ok.presets_read_failed && slots_ok.has_id(4)
+            let g_ok = load_glass_config(home, 0, mut slots_ok, false)
+            assert !slots_ok.config_read_failed && g_ok.preset == GlassPreset.Obsidian
+            assert save_glass_config(home, slots_ok, g_ok)
+            assert save_glass_presets(home, slots_ok)
+            // Unreadable glass-presets.tsv also fails closed without overwriting.
+            let gp_good = std.sys.Fs.read_text(gp_path)?
+            std.sys.Fs.write(gp_path, bad)?
+            let slots_bad = load_glass_slots(home, false)
+            assert slots_bad.presets_read_failed && slots_bad.has_presets_file
+            std.sys.Fs.write(gp_path, std.bytes.of_str(gp_good))?
+            assert !save_glass_presets(home, slots_bad)
+            assert std.sys.Fs.read_text(gp_path)? == gp_good
+        }
+    }
+}
+
+test "app_set_summon_hotkey rolls back and settings toggles report error when overrides save fails" {
+    provide { std.sys.Host, AppTest } {
+        provide { Store.Refusing } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Settings, false)
+            st.home = resolve_store_home("/fixture", "/tmp/sb-no-write")
+            st.platform = Platform.Linux
+            st.overrides.summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_summon_hotkey = SummonHotkey.OptSpace
+            st.panel.active_hotkey_registered = true
+
+            app_set_summon_hotkey(mut st, host, SummonHotkey.CmdSpace, 10)
+            assert st.overrides.summon_hotkey == SummonHotkey.OptSpace
+            assert st.panel.active_summon_hotkey == SummonHotkey.OptSpace
+            assert st.panel.active_hotkey_registered
+            assert st.overlay.toast == "Couldn’t save shortcuts"
+
+            app_toggle_ignore_secrets(mut st, host, 20)
+            assert st.overlay.toast == "Couldn't save settings"
+            app_clear_toast(mut st)
+            app_toggle_screen_share(mut st, host, 30)
+            assert st.overlay.toast == "Couldn't save settings"
+            app_clear_toast(mut st)
+            app_settings_step_appearance(mut st, host, true, 40)
+            assert st.overlay.toast == "Couldn't save settings"
+            app_clear_toast(mut st)
+            app_step_ui_scale(mut st, host, true, 50)
+            assert st.overlay.toast == "Couldn't save settings"
+            // The test system has no tray. Deliver its acknowledgement directly, before saving.
+            st.panel.settings.icon = .Changing { want: true, until: 100 }
+            app_clear_toast(mut st)
+            settings_icon_answer(mut st, host, .On, 60)
+            assert st.overlay.toast == "Couldn't save settings"
+            app_clear_toast(mut st)
+            app_step_labs_expand_motion(mut st, host, 70)
+            assert st.overlay.toast == "Couldn't save settings"
+            let old_action = st.overrides.clip_enter_action
+            app_settings_step_row(mut st, host, SettingRow.ClipEnterAction, true, 80)
+            assert st.overlay.toast == "Couldn’t save. Check access to the settings folder."
+            assert st.overrides.clip_enter_action == old_action
+            app_toggle_auto_updates(mut st, 90)
+            assert st.overlay.toast == "Couldn't save settings"
+        }
+    }
+}
+
+test "offline ctl config reset --all rolls back overrides.tsv when glass.tsv save fails" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-rst-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let ov_init = "# switchblade-overrides v2\nZ\tlarge\n"
+            let g_init = GlassConfig.encode_tsv(GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark))
+            assert host_write_config_text(home, "overrides.tsv", ov_init)
+            assert host_write_config_text(home, "glass.tsv", g_init)
+
+            provide { Store.FailNamedWrite("glass.tsv") } {
+                let reply = ctl_config_reset_all_offline(home, Platform.Linux)
+                assert !ctl_response_is_ok(reply) && reply.contains("failed to persist glass config")
+            }
+            assert std.sys.Fs.read_text(host_config_path(home, "overrides.tsv"))? == ov_init
+            assert std.sys.Fs.read_text(host_config_path(home, "glass.tsv"))? == g_init
+        }
+    }
+}
+
+test "offline and live ctl config reset --all roll back overrides and glass when gif.tsv save fails" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-gif-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let ov_init = "# switchblade-overrides v2\nZ\tlarge\n"
+            let g_init = GlassConfig.encode_tsv(GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark))
+            let gif_init = "# keep\nprovider\tklipy\n"
+            assert host_write_config_text(home, "overrides.tsv", ov_init)
+            assert host_write_config_text(home, "glass.tsv", g_init)
+            assert host_write_private_config(home, GIF_CONFIG_FILE, gif_init)
+
+            provide { Store.FailNamedWrite(GIF_CONFIG_FILE) } {
+                let off = ctl_config_reset_all_offline(home, Platform.Linux)
+                assert !ctl_response_is_ok(off) && off.contains("failed to persist gif config")
+            }
+            assert std.sys.Fs.read_text(host_config_path(home, "overrides.tsv"))? == ov_init
+            assert std.sys.Fs.read_text(host_config_path(home, "glass.tsv"))? == g_init
+            assert std.sys.Fs.read_text(host_config_path(home, GIF_CONFIG_FILE))? == gif_init
+
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, false)
+            st.home = home.clone()
+            st.platform = Platform.Linux
+            st.panel.system_dark = true
+            let f9 = SummonHotkey.Custom { mac_keycode: 101, mods: 0 }
+            st.overrides = OverrideStore.decode_tsv("K\tf9\nZ\tlarge\n")
+            st.panel.active_summon_hotkey = f9
+            st.panel.active_hotkey_registered = true
+            st.panel.glass = GlassConfig.for_preset_in(GlassPreset.Obsidian, Theme.Dark)
+            st.live.gif.config = gif_config_parse(gif_init)
+            let ov_live = OverrideStore.encode_tsv(st.overrides)
+            assert host_write_config_text(home, "overrides.tsv", ov_live)
+
+            provide { Store.FailNamedWrite(GIF_CONFIG_FILE) } {
+                let live = ctl_config_reset_all_live(mut st, host, 10)
+                assert !ctl_response_is_ok(live) && live.contains("failed to persist gif config")
+            }
+            assert st.overrides.summon_hotkey == f9 && st.panel.active_summon_hotkey == f9
+            assert st.overrides.ui_scale == "large" && st.panel.glass.preset == GlassPreset.Obsidian
+            assert st.live.gif.config.provider is GifProvider.Klipy
+            assert std.sys.Fs.read_text(host_config_path(home, "overrides.tsv"))? == ov_live
+            assert std.sys.Fs.read_text(host_config_path(home, "glass.tsv"))? == g_init
+            assert std.sys.Fs.read_text(host_config_path(home, GIF_CONFIG_FILE))? == gif_init
+        }
+    }
+}
+
+test "calc and rates stores refuse links, folders and files over 16 MiB and keep a missing file a first run" {
+    // A link needs a right of its own on Windows.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } { provide { switchblade_host.DesktopHost, Store.Live } {
+        let tmp = std.os.temp_dir("/tmp", "ks_store_part")?
+        defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+        let home = resolve_store_home("/Users/demo", tmp)
+        std.sys.Fs.make_dir_all(host_data_dir(home))?
+        let calc = screen_part(.CalcHistory).slot
+        let boot = parts_all_off()
+        let path = host_data_path(home, "calc-history.tsv")
+        let fresh = PartStates {}
+        let first = part_stores(home, false, boot, mut fresh)
+        assert first.error.is_empty() && !part_off(fresh, calc) && first.calculator.is_empty()
+        std.sys.write_text("$tmp/elsewhere.tsv", "1+1\t2\n")?
+        std.sys.Fs.symlink("$tmp/elsewhere.tsv", path)?
+        let linked = PartStates {}
+        let s1 = part_stores(home, false, boot, mut linked)
+        assert part_off(linked, calc) && s1.error.contains("Could not read calc-history.tsv") && s1.calculator.is_empty()
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        let folder = PartStates {}
+        assert part_stores(home, false, boot, mut folder).error.contains("Could not read calc-history.tsv") && part_off(folder, calc)
+        std.sys.Fs.remove_tree(path)?
+        let big = "x"
+        while big.len() <= STORE_PRIVATE_MAX_BYTES { big = "$big$big" }
+        std.sys.write_text(path, big)?
+        let huge = PartStates {}
+        assert part_stores(home, false, boot, mut huge).error.contains("Could not read calc-history.tsv") && part_off(huge, calc)
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(host_data_path(home, "rates-cache.tsv"), big)?
+        let rates = PartStates {}
+        assert part_stores(home, false, boot, mut rates).error.contains("Could not read rates-cache.tsv") && part_off(rates, PART_RATES)
+        std.sys.Fs.remove(host_data_path(home, "rates-cache.tsv"))?
+        assert host_write_private_data(home, "calc-history.tsv", "1+1\t2\n")
+        let good = PartStates {}
+        let s2 = part_stores(home, false, boot, mut good)
+        assert s2.error.is_empty() && !part_off(good, calc) && s2.calculator == "1+1\t2\n"
+    } }
+}
+
+test "Root Widgets toggle and reorder report failed saves instead of success (#2160)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-widgets-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+
+            let st = test_launcher(ViewMode.Widgets, false)
+            st.home = home.clone()
+            st.live.widgets_cfg = WidgetConfig.from_slug_list("weather,schedule")
+            assert save_widget_config(home, st.live.widgets_cfg)
+            let on_disk = std.sys.Fs.read_text(host_config_path(home, "widgets.tsv"))?
+
+            provide { Store.Refusing } {
+                app_toggle_widget(mut st, 0, 10)
+                assert st.overlay.toast == SAVE_KEPT_TOAST
+                // Told once: the list keeps working in memory until a save works again.
+                app_move_widget(mut st, 1, true, 20)
+            }
+            assert std.sys.Fs.read_text(host_config_path(home, "widgets.tsv"))? == on_disk
+            assert load_widget_config(home).is_enabled(WidgetKind.Weather)
+
+            // With a writable store, hiding persists and shows the normal confirmation.
+            st.live.widgets_cfg = load_widget_config(home)
+            app_toggle_widget(mut st, 0, 30)
+            assert st.overlay.toast == "Hidden Live Weather widget"
+            assert !load_widget_config(home).is_enabled(WidgetKind.Weather)
+        }
+    }
+}
+
+test "Weather unit toggle reports a failed save instead of confirming (#2161)" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-store-safety-weather-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/fixture", tmp)
+            let host = HostHandle { raw: 0 }
+
+            let st = test_launcher(ViewMode.Weather, false)
+            st.home = home.clone()
+            WeatherState.apply_prefs(mut st.weather, "Tokyo\nunits\tC\n", "en_US")
+            assert save_weather_prefs(home, st.weather)
+            let on_disk = std.sys.Fs.read_text(host_config_path(home, "weather.tsv"))?
+
+            provide { Store.Refusing } {
+                app_exec_weather_action(mut st, host, RowActionKind.WeatherToggleUnits, 10)
+            }
+            assert st.weather.units is WeatherUnits.Imperial
+            assert st.overlay.toast == SAVE_KEPT_TOAST
+            assert std.sys.Fs.read_text(host_config_path(home, "weather.tsv"))? == on_disk
+
+            // Reload still reflects Celsius; toggling with a writable store saves Fahrenheit.
+            load_weather_prefs(home, mut st.weather, "en_US")
+            assert st.weather.units is WeatherUnits.Metric
+            app_exec_weather_action(mut st, host, RowActionKind.WeatherToggleUnits, 20)
+            assert st.overlay.toast == "Switched to °F"
+            load_weather_prefs(home, mut st.weather, "en_US")
+            assert st.weather.units is WeatherUnits.Imperial
+
+            // Demo mode skips disk writes and still confirms the switch.
+            let dst = test_launcher(ViewMode.Weather, true)
+            WeatherState.apply_prefs(mut dst.weather, "Tokyo\nunits\tC\n", "en_US")
+            provide { Store.Refusing } {
+                app_exec_weather_action(mut dst, host, RowActionKind.WeatherToggleUnits, 30)
+            }
+            assert dst.overlay.toast == "Switched to °F"
+        }
+    }
+}

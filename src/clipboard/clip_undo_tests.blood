@@ -1,0 +1,225 @@
+/// A deleted clip and a cleared Paste Deck come back with Cmd+Z (clip_undo.blood).
+namespace switchblade
+
+priv fn cu_fill(mut st: LauncherState) needs { std.sys.Clock } {
+    st.visible = true
+    let now = now_epoch_s()
+    let h = ClipboardHistory.new()
+    h.retention = ClipRetention.Forever
+    h.max_items = ClipMaxItems.Unlimited
+    h.max_bytes = ClipMaxBytes.Unlimited
+    for i: u64 in 0..4 { let _ = clip_record_text(mut h, "clip $i", now - 100 + i.to_i64()) }
+    st.clipboard = h
+    let e = st.clipboard.items[2]
+    e.pinned = true
+    e.name = "Kept name"
+    e.rtf = "{\\rtf1 x}"
+    e.html = "<b>x</b>"
+    e.kind = ClipKind.Image
+    e.image_path = "/fixture/undo-pic.png"
+    st.clipboard.items[2] = e
+}
+
+test "a deleted clip comes back with Cmd+Z at its place with pin, name, picture, rich forms and deck place" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        let id = st.clipboard.items[2].id
+        let _ = clip_stack_push(mut st.clipboard, st.clipboard.items[0].id)
+        let _ = clip_stack_push(mut st.clipboard, id)
+        let before = st.clipboard.items[2].clone()
+        assert app_clip_delete_kept(mut st, id, 10)
+        assert st.clipboard.items.len() == 3 && clip_find_id(st.clipboard.items, id).is_none()
+        // The picture is not unlinked while Undo can bring it back; the message holds no clip text.
+        assert !st.clipboard.evicted_image_paths.contains("/fixture/undo-pic.png")
+        assert st.overlay.toast.contains("Deleted clip") && !st.overlay.toast.contains("Kept name") && !st.overlay.toast.contains("clip 1")
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.items.len() == 4
+        let back = st.clipboard.items[2]
+        assert back.id == id && back.pinned && back.name == before.name && back.rtf == before.rtf && back.html == before.html
+        assert back.kind is ClipKind.Image && back.image_path == "/fixture/undo-pic.png"
+        assert st.clipboard.paste_stack.len() == 2 && st.clipboard.paste_stack[1] == id
+        assert !st.clipboard.evicted_image_paths.contains("/fixture/undo-pic.png")
+    }
+}
+
+test "a deleted clip's picture is released once its Undo toast ends" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Clipboard, true)
+        cu_fill(mut st)
+        let id = st.clipboard.items[2].id
+        assert app_clip_delete_kept(mut st, id, 10)
+        app_set_toast(mut st, "Copied", 20)
+        assert st.clipboard.evicted_image_paths.contains("/fixture/undo-pic.png")
+    }
+}
+
+test "a deleted clip that the history would refuse now stays gone" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        let id = st.clipboard.items[2].id
+        let text = st.clipboard.items[2].text.clone()
+        assert app_clip_delete_kept(mut st, id, 10)
+        let _ = OverrideStore.ignore_clip_pattern(mut st.overrides, text)
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.items.len() == 3 && clip_find_id(st.clipboard.items, id).is_none()
+        assert st.overlay.toast.contains("refuses")
+        assert st.clipboard.evicted_image_paths.contains("/fixture/undo-pic.png")
+    }
+}
+
+test "a cleared Paste Deck comes back with Cmd+Z in its order" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        let a = st.clipboard.items[3].id
+        let b = st.clipboard.items[1].id
+        let _ = clip_stack_push(mut st.clipboard, a)
+        let _ = clip_stack_push(mut st.clipboard, b)
+        app_paste_deck_clear_kept(mut st, 10)
+        assert st.clipboard.paste_stack.is_empty() && st.overlay.toast.contains("Cleared Paste Deck")
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.paste_stack == [a, b]
+    }
+}
+
+test "an open clip offer's picture survives the cache sweep, Undo brings it back with the file, and a quit leaves it to the next start's sweep" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-clip-undo-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let img_dir = host_data_path(home, "clip-images")
+            let img_path = "$img_dir/sample.png"
+            std.sys.Fs.make_dir_all(img_dir)?
+            std.sys.Fs.write(img_path, std.bytes.of_str("synthetic-png"))?
+            let (st, _pin, _txt, img_id) = clip_save_test_launcher(false, home, img_path)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            assert app_clip_delete_kept(mut st, img_id, 10)
+            // A limits change or retention pass sweeps while the toast shows: the held picture stays.
+            app_clip_cache_sweep(st)
+            assert std.sys.Fs.exists(img_path)?
+            app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+            assert clip_find_id(st.clipboard.items, img_id) is .Some
+            assert std.sys.Fs.exists(img_path)?
+            // Delete again and quit while the toast shows: the next start's sweep takes the picture.
+            assert app_clip_delete_kept(mut st, img_id, 30)
+            let next = test_launcher(ViewMode.Root, false)
+            next.home = home.clone()
+            next.clipboard = st.clipboard.clone()
+            next.clipboard.evicted_image_paths = []
+            app_clip_cache_sweep(next)
+            assert !std.sys.Fs.exists(img_path)?
+        }
+    }
+}
+
+test "Undo of a deleted pinned clip takes its #deleted mark out, so another copy keeps it pinned" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        st.clipboard.items[1].pinned = true
+        let e = st.clipboard.items[1].clone()
+        let other = st.clipboard.clone()
+        assert app_clip_delete_kept(mut st, e.id, 10)
+        assert st.clipboard.deleted.len() == 1
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.deleted.is_empty()
+        // The other copy joins this copy's file (as saved after the Undo): the clip stays, pinned.
+        let theirs = ClipboardHistory.decode_tsv(ClipboardHistory.encode_tsv(st.clipboard))
+        assert clip_deleted_new_times(other, theirs).is_empty()
+        clip_join_merge(mut other, other.clone(), theirs, true)
+        // Rows are matched by text in the other copy (ids are per copy).
+        assert other.items.any(|x: ClipEntry| -> bool { x.text == e.text && x.pinned })
+    }
+}
+
+test "Delete since and Clear come back with one Undo, places and pins kept" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        let ids: Vec<ClipId> = []
+        for e in st.clipboard.items { ids.push(e.id) }
+        let _ = app_clear_unpinned_clips(mut st, 10)
+        assert st.clipboard.items.len() == 1 && st.overlay.toast.contains("Cleared 3 clips")
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.items.len() == 4
+        for i: u64 in 0..4 { assert st.clipboard.items[i].id == ids[i] }
+        assert st.clipboard.items[2].pinned
+        app_clip_delete_since(mut st, 1_440 * 365, 30)
+        assert st.clipboard.items.len() == 1 && st.overlay.toast.contains("Deleted 3 entries")
+        assert st.clipboard.cleared.len() == 1
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 40)
+        // The span goes with it: a copy that has not met it keeps its own clips of that time.
+        assert st.clipboard.items.len() == 4 && st.clipboard.cleared.is_empty()
+        for i: u64 in 0..4 { assert st.clipboard.items[i].id == ids[i] }
+    }
+}
+
+test "Clear over 64 MB of pictures says it cannot be undone and keeps nothing" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Clipboard, true)
+        cu_fill(mut st)
+        st.clipboard.items[0].image_bytes = CLIP_UNDO_MAX_BYTES + 1
+        assert clip_clear_question(st.clipboard).contains("can’t be undone")
+        let _ = app_clear_unpinned_clips(mut st, 10)
+        assert !undo_offer_open(st)
+        assert !clip_clear_question(st.clipboard).contains("can’t be undone")
+    }
+}
+
+test "a quit asked while a clip offer shows leaves it alone; the app that leaves unlinks its pictures" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-clip-undo-quit-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let img_dir = host_data_path(home, "clip-images")
+            let img_path = "$img_dir/sample.png"
+            std.sys.Fs.make_dir_all(img_dir)?
+            std.sys.Fs.write(img_path, std.bytes.of_str("synthetic-png"))?
+            let (st, _pin, _txt, img_id) = clip_save_test_launcher(false, home, img_path)
+            let vs = LauncherViewState.new()
+            assert app_clip_delete_kept(mut st, img_id, 10)
+            assert std.sys.Fs.exists(img_path)?
+            st.should_quit = true
+            st.rt.quit_forced = true
+            app_quit_request(HostHandle { raw: 0 }, mut st, mut vs)
+            assert undo_offer_open(st) && std.sys.Fs.exists(img_path)?
+            app_release(HostHandle { raw: 0 }, mut st, vs, false)
+            assert !undo_offer_open(st)
+            assert !std.sys.Fs.exists(img_path)?
+        }
+    }
+}
+
+test "a card dropped from the Paste Deck goes back in front with Cmd+Z" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(ViewMode.Clipboard, true)
+        let vs = LauncherViewState.new()
+        cu_fill(mut st)
+        let a = st.clipboard.items[3].id
+        let b = st.clipboard.items[1].id
+        let _ = clip_stack_push(mut st.clipboard, a)
+        let _ = clip_stack_push(mut st.clipboard, b)
+        app_paste_deck_drop_top(mut st, host, 0.0, 0.0, 10)
+        assert st.clipboard.paste_stack == [b] && st.overlay.toast.contains("Dropped from Deck")
+        app_handle_key(mut st, mut vs, host, 'z', MOD_CMD, 20)
+        assert st.clipboard.paste_stack == [a, b]
+    }
+}

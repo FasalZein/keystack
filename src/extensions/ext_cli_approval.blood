@@ -1,0 +1,86 @@
+/// Commands for the person at the keyboard. No control op or MCP tool reaches them.
+/// Without a terminal, approval names the review digest the person was shown.
+namespace switchblade
+
+priv const EXT_APPROVAL_USAGE: str = "usage: keystack ext approvals [--json] | approve <id> [--digest <review digest>] | revoke <id>"
+
+/// An approval covers the manifest, code and pinned programs, even in noninteractive use.
+priv fn ext_review_digest(row: ExtApproval) -> str {
+    let bytes = std.bytes.of_str(ext_approval_record(row))
+    ext_digest(bytes.view_of())
+}
+
+priv fn ext_approval_text(row: ExtApproval) -> str {
+    let buf = std.bytes.Bytes.with_capacity(512)
+    buf.push_str("${row.id}\t${if row.approved { "approved" } else { "not approved" }}\n")
+    for line in row.permissions { buf.push_str("  - ${plugin.sanitize_text(line, false)}\n") }
+    for digest in row.programs {
+        if digest.is_empty() { buf.push_str("  program  unavailable or unsafe (execution denied)\n") }
+        else { buf.push_str("  program  $digest\n") }
+    }
+    buf.push_str("  manifest ${row.manifest_digest}\n  code     ${row.module_digest}\n")
+    buf.push_str("  review   ${ext_review_digest(row)}\n")
+    bytes_into_str(buf)
+}
+
+priv fn ext_approval_json(row: ExtApproval) -> str {
+    let lines: Vec<str> = []
+    for line in row.permissions { lines.push(jstr(line)) }
+    let programs: Vec<str> = []
+    for digest in row.programs { programs.push(jstr(digest)) }
+    "{\"id\":${jstr(row.id)},\"approved\":${jbool(row.approved)},\"manifest_digest\":${jstr(row.manifest_digest)},\"review_digest\":${jstr(ext_review_digest(row))},\"code_digest\":${jstr(row.module_digest)},\"program_digests\":[${std.text.join(programs, ",")}],\"permissions\":[${std.text.join(lines, ",")}]}"
+}
+
+priv fn ext_cli_approvals(args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env } {
+    let json = args.len() == 3 && args[2] == "--json"
+    if args.len() != 2 && !json { return ext_test_error(EXT_APPROVAL_USAGE, false) }
+    let rows = ext_approval_list(home, ExtRegistry.load(home, host_scan_apps_catalog_for(home, get_home_dir())))
+    if json {
+        let items: Vec<str> = []
+        for row in rows { items.push(ext_approval_json(row)) }
+        let _ = std.os.print("${ctl_ok_json("[${std.text.join(items, ",")}]")}\n") ?? ()
+        return 0
+    }
+    if rows.len() == 0 { let _ = std.os.print("No extension asks for extra rights.\n") ?? () }
+    for row in rows { let _ = std.os.print(ext_approval_text(row)) ?? () }
+    0
+}
+
+priv fn ext_cli_approve(args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let named = args.len() == 5 && args[3] == "--digest"
+    if (args.len() != 3 && !named) || !ext_slug_valid(args[2]) { return ext_test_error(EXT_APPROVAL_USAGE, false) }
+    let reg = ExtRegistry.load(home, host_scan_apps_catalog_for(home, get_home_dir()))
+    let index = for i in 0..reg.packs.len() { if reg.packs[i].slug == args[2] { break i } } else { return ext_test_error("${args[2]} is not installed", false) }
+    let review = ext_approval_review(home, reg.packs[index]) ?? return ext_test_error("${args[2]} asks for no extra rights", false)
+    let _ = std.os.print(ext_approval_text(review)) ?? ()
+    if named && args[4] != ext_review_digest(review) {
+        return ext_test_error("pass the matching review digest from ext approvals", false)
+    }
+    if review.approved { return 0 }
+    if !named {
+        if !std.sys.Stdio.is_tty(0) { return ext_test_error("pass --digest <review digest> to approve without a terminal", false) }
+        let _ = std.os.print("Allow these rights? [y/N] ") ?? ()
+        let answer = std.text.lower(std.text.trim(ControlSocket.stdin_readline() ?? ""))
+        if answer != "yes" && answer != "y" { return ext_test_error("Cancelled.", false) }
+    }
+    if !ext_approval_approve(home, reg.packs[index], review) { return ext_test_error("could not save the approval, or the extension changed", false) }
+    let _ = std.os.print("Approved ${review.id}. Open it again to use the new rights.\n") ?? ()
+    if ext_script_path(reg.packs[index].wasm_path) { ext_request_reload(home, review.id) }
+    0
+}
+
+priv fn ext_cli_revoke(args: Vec<str>, home: str) -> u8 needs { AppServices, std.os.Libc, std.sys.Env } {
+    if args.len() != 3 || !ext_slug_valid(args[2]) { return ext_test_error(EXT_APPROVAL_USAGE, false) }
+    if !ext_approval_revoke(home, args[2]) { return ext_test_error("could not remove the approval of ${args[2]}", false) }
+    let _ = std.os.print("Removed the approval of ${args[2]}.\n") ?? ()
+    ext_tell_revoked(home, args[2])
+    0
+}
+
+/// The running app ends a running copy and a queued start of the package now, not at its next catalog check.
+priv fn ext_tell_revoked(home: str, slug: str) needs { ControlSocket, std.sys.Env, std.os.Libc } {
+    let reply = ControlSocket.call(ctl_socket_path(home), "{\"op\":\"ext_reload\",\"id\":${jstr(slug)}}") ?? return ()
+    if ctl_response_is_ok(reply) { let _ = std.os.print("Stopped $slug in the running app.\n") ?? (); return () }
+    let reason = if json_parse(reply) is .Some(v) { plugin.sanitize_text(json_str(v, "error"), false) } else { "invalid reply" }
+    let _ = std.os.print("The running app stops $slug at its next check ($reason).\n") ?? ()
+}

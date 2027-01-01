@@ -1,0 +1,256 @@
+/// Commands share the launcher's ⌘K menu. Keys and clicks resolve the same
+/// source row; a menu, a name edit and a review each freeze live refresh.
+namespace switchblade
+
+priv fn proc_menu(p: ProcPanel, selected: u64) -> Vec<RowAction> {
+    let acts: Vec<RowAction> = []
+    if proc_target(p, selected) is .Some(t) {
+        if t.port > 0 {
+            if p.page == .Ports {
+                acts.push(act_make(.OpenPortUrl, "Open localhost:${t.port}", "globe", "↵"))
+                acts.push(act_make(.CopyCurl, "Copy curl command", "doc.on.doc", "⌥⌘C"))
+            } else {
+                acts.push(act_make(.ProcessShowPorts, "Show in Ports", "network", "↵"))
+            }
+            acts.push(act_make(.ProcessName, "Name this port", "pencil", "⌘R"))
+        }
+        if p.page == .Activity {
+            acts.push(act_make(.ProcessShowActivity, if p.details { "Hide details" } else { "Show details" }, "doc.text", "⌘I"))
+            acts.push(act_make(.CopyPid, "Copy PID", "number", "⌘⇧C"))
+        }
+        acts.push(act_make(.ProcessCopyDetails, "Copy process details", "doc.on.doc", ""))
+    }
+    acts.push(act_make(.ProcessRefresh, "Refresh", "arrow.clockwise", "⌘⇧R"))
+    if selected < p.table.order.len() {
+        acts.push(act_with_divider(act_make(.KillTerm, "Stop Process…", "stop.circle", "⌘⌫")))
+        acts.push(act_make(.KillForce, "Force Quit…", "bolt.slash.fill", ""))
+    }
+    acts
+}
+
+priv fn proc_name_save(mut st: LauncherState, now: u64) needs { Store, std.sys.Fs } {
+    let port = st.live.inspector.editing
+    if port == 0 { return }
+    let name = port_name_clean(st.live.inspector.field.value)
+    if name != std.text.trim(st.live.inspector.field.value) {
+        st.live.inspector.save_error = "Use up to 64 characters on one line."
+        return
+    }
+    if st.is_live() {
+        let path = port_names_path(host_config_dir(st.home))
+        let saved = port_names_set(path, port, name)
+        if saved != .Saved {
+            st.live.inspector.save_error = if saved == .Unreadable { "Can’t read port names. The file was not replaced." } else { "Couldn’t save the name. Try again." }
+            return
+        }
+    }
+    let removed = name.len() == 0
+    if removed { let _ = st.live.inspector.names.remove(port) }
+    else { st.live.inspector.names.insert(port, name) }
+    st.live.inspector.editing = 0
+    st.live.inspector.names_error = false
+    proc_panel_rebuild(mut st)
+    app_set_toast(mut st, if !removed { "Name saved for port $port" } else { "Name removed from port $port" }, now)
+}
+
+priv fn proc_name_key(mut st: LauncherState, host: HostHandle, ev: ui.HostEvent) needs { Clipboard, Store, std.sys.Fs } {
+    st.dirty = true
+    st.live.inspector.save_error = ""
+    if ev.a.to_u32() == KEY_ESCAPE { st.live.inspector.editing = 0; return }
+    if ev.a.to_u32() == KEY_RETURN {
+        if ev.mods == 0 || ev.mods == MOD_CMD { proc_name_save(mut st, ev.t_ns) }
+        return
+    }
+    let act = control_field_key(mut st.live.inspector.field, ev, .Focus)
+    if act is .Copy | .Cut {
+        if host_write_clipboard_as(host, st.live.inspector.field.selected(), .Standard) {
+            if act is .Cut { let _ = st.live.inspector.field.cut() }
+        } else { st.live.inspector.save_error = "Couldn’t copy the name." }
+    } else if act is .Paste {
+        let _ = st.live.inspector.field.paste(host_read_clipboard_context(host))
+    }
+}
+
+priv fn proc_details_toggle(mut st: LauncherState, mut vs: LauncherViewState) {
+    if row_actions_off(st) && !row_action_kept(st, .ProcessShowActivity) { return }
+    st.live.inspector.details = !st.live.inspector.details
+    st.live.inspector.table.focus = .None
+    proc_reselect(mut st, .None)
+    LauncherViewState.snap_selection(mut vs)
+}
+
+priv fn proc_panel_action(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, action: RowActionKind, now: u64) needs { AppServices, std.sys.Clock } {
+    if row_actions_off(st) && !row_action_kept(st, action) { return }
+    st.live.inspector.table.focus = .None
+    st.dirty = true
+    if action is .ProcessRefresh { proc_panel_refresh(mut st, host, now, false); return }
+    if action is .ProcessSystem {
+        st.live.inspector.menu_listener = .None
+        st.live.inspector.show_system = !st.live.inspector.show_system
+        proc_panel_rebuild(mut st)
+        return
+    }
+    if action is .ProcessShowActivity && st.live.inspector.page == .Activity {
+        if st.live.inspector.details || st.live.inspector.table.order.len() > 0 { proc_details_toggle(mut st, mut vs) }
+        return
+    }
+    let t = proc_target(st.live.inspector, st.selected) ?? return
+    let f = st.live.inspector.scan.procs[t.source]
+    let pid = f.pid
+    let port = t.port
+    match action {
+        .KillTerm => {
+            let me = st.live.inspector.scan.me
+            let facts = f.clone()
+            let number = if st.live.inspector.page == .Ports { port } else { 0 }
+            proc_review_begin(mut st, facts, me, number, now)
+            proc_group_review_note(mut st, t)
+        }
+        .KillForce => {
+            let me = st.live.inspector.scan.me
+            let facts = f.clone()
+            let number = if st.live.inspector.page == .Ports { port } else { 0 }
+            proc_review_begin(mut st, facts, me, number, now, force: true)
+            proc_group_review_note(mut st, t)
+        }
+        .ProcessCopyDetails => {
+            let text = proc_details_text(st, t, now_epoch_s())
+            app_copy_to_clipboard(mut st, host, text, "Copied process details", now)
+        }
+        .ProcessName => if port > 0 {
+            if st.live.inspector.page == .Activity && !st.live.inspector.details { proc_details_toggle(mut st, mut vs) }
+            let name = st.live.inspector.names.get_cloned(port) ?? ""
+            st.live.inspector.editing = port
+            st.live.inspector.save_error = ""
+            st.live.inspector.field.set(name)
+            st.live.inspector.field.select_all()
+            app_clear_toast(mut st)
+        }
+        .ProcessShowPorts => if port > 0 && part_state(st.overrides.parts, .Ports) != .Off {
+            let prior = proc_group_port_anchor(st, t)
+            let system = f.system ?? false
+            app_set_query_plain(mut st, "")
+            st.live.inspector.details = false
+            st.live.inspector.page = .Ports
+            st.live.inspector.table = ControlTable.new(proc_port_columns(), [])
+            st.live.inspector.show_system = system
+            st.live.inspector.choice = ControlChoice { kind: .Dropdown }
+            proc_panel_rows(mut st.live.inspector)
+            proc_panel_filter(mut st.live.inspector, "")
+            proc_reselect(mut st, prior)
+            LauncherViewState.snap_selection(mut vs)
+        }
+        .CopyPid | .OpenPortUrl | .CopyCurl => app_exec_pid_port_action(mut st, mut vs, host, pid, port, action, now, ProcListing {})
+        _ => ()
+    }
+}
+
+priv fn proc_panel_text(mut st: LauncherState, ch: i32, now: u64) -> bool {
+    if !proc_panel_active(st) || st.overlay.actions.open { return false }
+    if st.live.inspector.filter_focus && ch == ' ' {
+        let _ = st.live.inspector.filter.key(ui.HostEvent { kind: ui.EV_KEY, a: ' ', ..host_event_zero() }, .Focus, 3)
+        proc_panel_rebuild(mut st)
+        return true
+    }
+    st.live.inspector.filter_focus = false
+    if st.live.inspector.choice_focus && ch == ' ' {
+        let _ = st.live.inspector.choice.key(ui.HostEvent { kind: ui.EV_KEY, a: ' ', ..host_event_zero() }, .Focus, 3)
+        proc_panel_rebuild(mut st)
+        return true
+    }
+    if st.live.inspector.choice.preview is .Some { return true }
+    st.live.inspector.choice_focus = false
+    st.live.inspector.table.focus = .None
+    if st.live.inspector.editing == 0 { return false }
+    let _ = control_field_key(mut st.live.inspector.field, ui.HostEvent { kind: ui.EV_TEXT, b: ch, t_ns: now, ..host_event_zero() }, .Focus)
+    st.live.inspector.save_error = ""
+    st.dirty = true
+    true
+}
+
+priv fn proc_panel_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, key: u32, bits: u32, now: u64) -> bool needs { AppServices, std.sys.Clock, std.sys.Fs } {
+    if !proc_panel_active(st) || st.overlay.actions.open { return false }
+    if st.live.inspector.fixture is .Some(index) && bits == MOD_ALT && (key == KEY_LEFT || key == KEY_RIGHT) {
+        proc_fixture_switch(mut st, (index + if key == KEY_LEFT { 5 } else { 1 }) % 6)
+        return true
+    }
+    let m = KeyMods.from_bits(bits)
+    let ev = ui.HostEvent { kind: ui.EV_KEY, mods: bits, a: key.to_i32(), t_ns: now, ..host_event_zero() }
+    let ports = st.live.inspector.page == .Ports
+    if st.live.inspector.editing > 0 {
+        proc_name_key(mut st, host, ev)
+        if st.live.inspector.save_error.len() > 0 { st.overlay.feedback.announce = true }
+        return true
+    }
+    if key == KEY_TAB && !m.cmd && !m.alt && !m.ctrl {
+        let has_table = !ports && !st.live.inspector.details && st.live.inspector.table.order.len() > 0
+        let count: u64 = if ports || has_table { 3 } else { 2 }
+        let pos: u64 = if st.live.inspector.choice_focus { count - 1 } else if st.live.inspector.filter_focus || st.live.inspector.table.focus is .Some { 1 } else { 0 }
+        let next = (pos + if m.shift { count - 1 } else { 1 }) % count
+        st.live.inspector.choice.preview = .None
+        st.live.inspector.filter_focus = ports && next == 1
+        st.live.inspector.choice_focus = next == count - 1
+        st.live.inspector.table.focus = if next == 1 && has_table { .Some(st.live.inspector.table.column) } else { .None }
+        st.dirty = true
+        return true
+    }
+    if st.live.inspector.filter_focus {
+        let action = st.live.inspector.filter.key(ev, .Focus, 3)
+        if action is .Changed { proc_panel_rebuild(mut st); return true }
+        if action is .Handled { return true }
+        st.live.inspector.filter_focus = false
+        st.dirty = true
+        if key == KEY_ESCAPE { return true }
+    }
+    if st.live.inspector.choice.preview is .Some {
+        if st.live.inspector.choice.key(ev, .Focus, 3) is .Changed { proc_panel_rebuild(mut st) }
+        st.dirty = true
+        return true
+    }
+    if (st.live.inspector.choice_focus && (key == KEY_RETURN || key == ' ') && bits == 0) || (key == KEY_DOWN && m.alt && !m.cmd) {
+        st.live.inspector.choice_focus = true
+        st.live.inspector.table.focus = .None
+        st.live.inspector.choice.preview = .Some(st.live.inspector.choice.value)
+        st.dirty = true
+        return true
+    }
+    if st.live.inspector.choice_focus {
+        st.live.inspector.choice_focus = false
+        st.dirty = true
+        if key == KEY_ESCAPE { return true }
+    }
+    if !ports && ((m.only_cmd() && key == 'i') || (key == KEY_ESCAPE && st.live.inspector.details)) {
+        if (bits & MOD_REPEAT) == 0 { proc_panel_action(mut st, mut vs, host, .ProcessShowActivity, now) }
+        return true
+    }
+    // Only Return opens or closes an app group; Escape closes it after the details and before the view.
+    if !ports && bits == 0 && ((key == KEY_RETURN && proc_group_toggle(mut st)) || (key == KEY_ESCAPE && proc_group_close(mut st))) { return true }
+    if !ports && !st.live.inspector.details && (st.live.inspector.table.focus is .Some || (m.cmd && m.alt && key >= '1' && key <= '5')) {
+        st.live.inspector.table.selected = st.selected
+        st.live.inspector.table.scroll = st.scroll_y
+        if st.live.inspector.table.key(proc_table_bounds(), key, m) {
+            st.selected = st.live.inspector.table.selected
+            st.scroll_y = st.live.inspector.table.scroll
+            st.dirty = true
+            return true
+        }
+    }
+    let action: Option<RowActionKind> = if m.only_cmd() && key == KEY_BACKSPACE { .Some(.KillTerm) }
+        else if bits == (MOD_CMD | MOD_SHIFT) && key == 'r' { .Some(.ProcessRefresh) }
+        else if m.only_cmd() && key == 'r' { .Some(.ProcessName) }
+        else if ports && bits == (MOD_CMD | MOD_SHIFT) && key == 'h' { .Some(.ProcessSystem) }
+        else if ports && bits == (MOD_CMD | MOD_ALT) && key == 'c' { .Some(.CopyCurl) }
+        else if key == KEY_RETURN && bits == 0 { .Some(if ports { .OpenPortUrl } else if proc_target(st.live.inspector, st.selected) is .Some(t) && t.port > 0 { .ProcessShowPorts } else { .ProcessShowActivity }) }
+        else { .None }
+    if action is .Some(a) {
+        if (bits & MOD_REPEAT) == 0 { proc_panel_action(mut st, mut vs, host, a, now) }
+        return true
+    }
+    if NavStep.for_key(key, m) is .Some {
+        let lv = proc_panel_viewport(st.live.inspector)
+        st.live.inspector.table.focus = .None
+        app_step_list(mut st, mut vs, lv, key, m, now)
+        return true
+    }
+    key == KEY_RETURN
+}

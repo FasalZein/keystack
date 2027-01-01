@@ -1,0 +1,201 @@
+/// Compile source projects in isolation; installed and prebuilt modules are never overwritten.
+namespace switchblade
+
+priv struct ExtProject {
+    folder: str
+    text: str
+    manifest: ExtManifest
+    build: bool
+}
+
+priv fn ext_project(folder: str) -> Result<ExtProject, str> needs { std.sys.Fs, Extensions } {
+    let root = std.sys.Fs.resolve(folder) ?? return .Err("cannot resolve folder: $folder")
+    let meta = std.sys.Fs.lstat(root) ?? return .Err("cannot read folder: $folder")
+    if !(meta.kind is std.sys.FileKind.Dir) { return .Err("expected a project folder: $folder") }
+    let path = ext_cli_resolve_manifest_path(root)
+    let source = host_ext_read_manifest(path)
+    if source.len() == 0 { return .Err("$path:1: missing or unsafe manifest") }
+    let parsed = parse_ext_manifest(source, true)
+    if !parsed.ok {
+        let lines = std.bytes.Bytes.with_capacity(128)
+        for d in parsed.diagnostics { lines.push_str("$path:${ext_format_diagnostic(d)}\n") }
+        return .Err(bytes_into_str(lines))
+    }
+    let build = parsed.manifest.wasm.len() > 0 && (try std.sys.Fs.stat("$root/package.blood")).ok() is .Some
+    if parsed.manifest.wasm.len() > 0 && !build && ext_dev_snapshot(root).has_blood {
+        return .Err("$root/package.blood:1: missing package; refusing to test a stale module alongside Blood sources")
+    }
+    .Ok(ExtProject { folder: root, text: source, manifest: move parsed.manifest, build })
+}
+
+priv const EXT_BLOOD_NEEDS: str = "Blood needs an absolute KEYSTACK_SDK checkout with the pinned compiler and std-store, Bash and wasm-ld 22+. For app-only projects use TypeScript or manifest."
+
+/// Read the compiler pin as data. Do not start an SDK script merely to create
+/// a project, and never treat the caller's working directory as a trusted SDK.
+priv fn ext_blood_ready(sdk: str) -> bool needs { std.sys.Fs } {
+    if !develop_absolute(sdk) { return false }
+    let build = std.sys.Fs.stat("$sdk/scripts/build-plugin.sh") ?? return false
+    if !(build.kind is .File) { return false }
+    let config = develop_read("$sdk/scripts/toolchain.sh", 65_536).to_str() ?? return false
+    let prefix = "BLOOD_TAG=\""
+    for line in std.text.split(config, "\n") {
+        if !line.starts_with(prefix) || !line.ends_with("\"") || line.len() <= prefix.len() + 1 { continue }
+        let tag = line[prefix.len()..(line.len() - 1)]
+        if !ext_github_part_valid(tag) { return false }
+        let folder = "$sdk/.toolchain/$tag"
+        let exe = if std.os.windows() { "bin/blood.exe" } else { "blood" }
+        let compiler = std.sys.Fs.stat("$folder/$exe") ?? return false
+        if !(compiler.kind is .File) { return false }
+        for path in ["std-store", "share/blood/std-store"] {
+            if (try std.sys.Fs.stat("$folder/$path/sysroot.k2")).ok() is .Some(meta) && meta.kind is .File { return true }
+        }
+    }
+    false
+}
+
+priv fn ext_author_sdk() -> str needs { std.sys.Env } {
+    let root = std.os.env("KEYSTACK_SDK") ?? ""
+    if develop_absolute(root) { root } else { "" }
+}
+
+/// Update must not execute a script found in the caller's current directory or
+/// one named by an extension. Only dev records this path, outside discovery.
+priv fn ext_sdk_path(home: str, slug: str) -> str { host_config_path(home, ".ext-sdk-$slug") }
+
+/// Building an extension from Blood may take this long; checking a script this long.
+priv const EXT_BUILD_LIMIT_NS: u64 = 120_000_000_000
+priv const EXT_SCRIPT_CHECK_LIMIT_NS: u64 = 30_000_000_000
+
+priv fn ext_author_build_cmd(folder: str, tmp: str, sdk: str) -> Option<std.sys.Command> needs { std.sys.Env } {
+    if !develop_absolute(sdk) { return .None }
+    let bash = ext_bash() ?? return .None
+    let cmd = std.sys.command(bash)
+    let root = if std.os.windows() { std.text.replace(sdk, "\\", "/") } else { sdk.clone() }
+    for arg in ["$root/scripts/build-plugin.sh", folder.clone(), "--dev", "-o", "$tmp/output.wasm"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let env: Vec<str> = ["TMPDIR=$tmp"]
+    for pair in std.sys.Env.vars() {
+        if pair.0 != "TMPDIR" { env.push("${pair.0}=${pair.1}") }
+    }
+    cmd.env = .Some(env)
+    std.sys.timeout(mut cmd, EXT_BUILD_LIMIT_NS)
+    .Some(move cmd)
+}
+
+priv fn ext_project_module(p: ExtProject, tmp: str) -> Result<Vec<u8>, str> needs { Extensions } {
+    if !p.manifest.script.is_empty() {
+        let bytes = Extensions.read_wasm("${p.folder}/${p.manifest.script}")
+        if ext_script_source(bytes.view_of()) is .None { return .Err("missing, unsafe or invalid script (limit: 64 KiB)") }
+        return .Ok(move bytes)
+    }
+    if p.manifest.wasm.len() == 0 { return .Ok([]) }
+    let path = if p.build { "$tmp/output.wasm" } else { "${p.folder}/${p.manifest.wasm}" }
+    let bytes = Extensions.read_wasm(path)
+    if bytes.len() == 0 { return .Err("$path: missing, empty, symlink or >16 MiB") }
+    if plugin.host.validate_wasm(bytes.view_of(), p.manifest.wasm_grants.memory_mb) is .Err(reason) {
+        return .Err("$path: $reason")
+    }
+    .Ok(move bytes)
+}
+
+priv fn ext_project_check(p: ExtProject, wasm: [u8], json: bool) -> u8 needs { Extensions, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    if ext_raycast(p.manifest.script) {
+        let pin = ext_raycast_commit(wasm) ?? return ext_test_error("expected a pinned public extension bundle", json)
+        let _ = std.os.print(if json { "{\"ok\":true,\"revision\":\"$pin\"}\n" } else { "Bundle header: $pin (code not executed)\n" }) ?? ()
+        return 0
+    }
+    if ext_recipe(p.manifest.script) { return ext_recipe_check(p.folder, wasm, p.manifest, json) }
+    if !p.manifest.script.is_empty() {
+        if ext_script_check(p.folder, p.manifest.script, wasm, json) != 0 { return 1 }
+        if Extensions.read_wasm("${p.folder}/${p.manifest.script}").view_of() != wasm { return ext_test_error("script changed during validation", json) }
+        return 0
+    }
+    let path = "${p.folder}/fixtures.json"
+    let raw = if (try std.sys.Fs.stat(path)).ok() is .Some { host_ext_read_manifest(path) } else { "{}" }
+    if raw.len() == 0 { return ext_test_error("$path:1: empty or unsafe fixture file", json) }
+    ext_exercise_all(p.manifest, wasm, raw, json)
+}
+
+priv fn ext_compile_project(folder: str, tmp: str, sdk: str) -> Result<(), str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = ext_author_build_cmd(folder, tmp, sdk) ?? return .Err(EXT_BLOOD_NEEDS)
+    let run = std.sys.Process.run_status(cmd) ?? return .Err("cannot run bash; set KEYSTACK_SDK to the checkout")
+    if run.timed_out || run.status != (std.sys.Exit.Code { code: 0 }) {
+        return .Err("build failed: ${run.stderr}${run.stdout}")
+    }
+    .Ok(())
+}
+
+priv fn ext_test_project(folder: str, json: bool) -> u8 needs { Extensions, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let p = match ext_project(folder) {
+        .Ok(project) => project
+        .Err(reason) => return ext_test_error(reason, json)
+    }
+    if !p.manifest.designs.is_empty() && ext_module_path(p.manifest).is_empty() {
+        let n = p.manifest.designs.len()
+        let out = if json { "{\"ok\":true,\"slug\":${jstr(p.manifest.slug)},\"commands\":[],\"designs\":$n}" } else { "PASS $n native designs (no code)" }
+        let _ = std.os.print("$out\n") ?? ()
+        return 0
+    }
+    // Words, keys and units are checked as they are read; beside code it is the code that gets a run.
+    let code = !ext_module_path(p.manifest).is_empty()
+    if !code && !p.manifest.texts.part.is_empty() { return texts_exercise(p.manifest, json) }
+    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-test") ?? return ext_test_error("cannot stage build", json)
+    defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+    if p.build && ext_compile_project(p.folder, tmp, ext_author_sdk()) is .Err(reason) {
+        return ext_test_error(reason, json)
+    }
+    match ext_project_module(p, tmp) {
+        .Ok(_) if !code && !p.manifest.units.is_empty() => units_exercise(p.manifest, json)
+        .Ok(wasm) if !p.manifest.adds.is_empty() || !p.manifest.replaces.is_empty() => {
+            if !p.manifest.script.is_empty() {
+                if ext_script_check_quiet(p.folder, p.manifest.script, json) != 0 { return 1 }
+                if Extensions.read_wasm("${p.folder}/${p.manifest.script}").view_of() != wasm.view_of() {
+                    return ext_test_error("script changed during validation", json)
+                }
+            }
+            row_exercise(p.manifest, wasm.view_of(), json)
+        }
+        .Ok(wasm) => ext_project_check(p, wasm.view_of(), json)
+        .Err(reason) => ext_test_error(reason, json)
+    }
+}
+
+priv fn ext_author_cli(verb: str, args: Vec<str>, home: str) -> Option<u8> needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    if (verb == "dev" || verb == "update") && args.any(|a: str| -> bool { a == "--demo" }) && (std.os.env("SWITCHBLADE_HOME") ?? "").len() == 0 {
+        return .Some(ext_test_error("set SWITCHBLADE_HOME to an isolated folder before using --demo", false))
+    }
+    // `new` is the older name of `create`. Without the installed starters it still writes the Blood files it always wrote,
+    // unless the author named a template: that one is never swapped for another.
+    if verb == "create" || verb == "new" {
+        let sdk = std.os.env("KEYSTACK_SDK") ?? ""
+        let resources = ext_author_resources(Extensions.script_worker_path())
+        let base = if !sdk.is_empty() { sdk } else { resources }
+        let named = args.any(|a: str| -> bool { a == "--template" || a == "--part" })
+        if verb == "new" && !named && sdk.is_empty() && (try std.sys.Fs.stat("$base/src/exthost/keystack.d.ts")) is .Err {
+            let _ = std.os.eprint("The starter files of Keystack are not installed, so this is a Blood project.\n") ?? ()
+            return .Some(ext_cli_new(args))
+        }
+        if !develop_absolute(base) { return .Some(ext_test_error("Cannot find installed starters. Reinstall Keystack or set KEYSTACK_SDK to a full path.", false)) }
+        return .Some(ext_create(args, base))
+    }
+    if verb == "update" { return .Some(ext_update(args, home)) }
+    if verb != "dev" && verb != "test" { return .None }
+    let folder = ""
+    let json = false
+    for i in 2..args.len() {
+        let a = args[i]
+        if a == "--json" && verb == "test" { json = true }
+        else if a == "--demo" { continue }
+        else if a.starts_with("-") || folder.len() > 0 { return .Some(ext_test_error(EXT_CLI_USAGE, false)) }
+        else { folder = a.clone() }
+    }
+    if folder.len() == 0 { return .Some(ext_test_error(EXT_CLI_USAGE, json)) }
+    if (try std.sys.Fs.stat("$folder/main.ts")).ok() is .Some && (try std.sys.Fs.stat(ext_cli_resolve_manifest_path(folder))).ok() is .None {
+        if verb == "dev" { return .Some(ext_test_error("add switchblade.toml with a script target to use ext dev", false)) }
+        let bytes = Extensions.read_wasm("$folder/main.ts")
+        return .Some(ext_script_check(folder, "main.ts", bytes.view_of(), json))
+    }
+    if verb == "dev" { return .Some(ext_dev(folder, home)) }
+    .Some(ext_test_project(folder, json))
+}

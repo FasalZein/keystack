@@ -1,0 +1,211 @@
+namespace switchblade
+
+test "Synthetic profile snapshots deduplicate, prefer newest readable Firefox backup, reload and leave bytes unchanged" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = std.os.temp_dir(std.sys.temp_dir(), "keystack-bookmark-test") ?? ""
+        assert home.len() > 0
+        defer { let _ = (try std.os.remove_all(home)).ok() }
+        let json = "{\"roots\":{\"bar\":{\"name\":\"Reading\",\"children\":[{\"name\":\"Herons\",\"url\":\"https://birds.example/\"}]}}}"
+        for profile in ["google-chrome/Default", "google-chrome/Profile 2", "microsoft-edge/Team"] {
+            let dir = "$home/.config/$profile"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/Bookmarks", std.bytes.of_str(json))?
+        }
+        let dir = "$home/.mozilla/firefox/main.default/bookmarkbackups"
+        std.sys.Fs.make_dir_all(dir)?
+        for (day, name) in [("01", "Old"), ("02", "New")] {
+            let text = "{\"children\":[{\"title\":\"$name\",\"uri\":\"https://birds.example/\"}]}"
+            let block: Vec<u8> = ['m','o','z','L','z','4','0',0,text.len().to_u8(),0,0,0,0xf0,(text.len() - 15).to_u8()]
+            for b in std.bytes.of_str(text) { block.push(b) }
+            std.sys.Fs.write("$dir/bookmarks-2026-12-$day.jsonlz4", block)?
+        }
+        std.sys.Fs.write("$dir/bookmarks-2026-12-03.jsonlz4", std.bytes.of_str("bad"))?
+        let state = BookmarksState {}
+        bookmark_read_snapshot(mut state, home, .Linux)
+        assert state.rows.len() == 1 && state.files.len() == 6
+        assert state.rows[0].sources.contains("Firefox") && state.rows[0].sources.contains("Edge") && state.rows[0].sources.contains("Chrome")
+        assert bookmark_filter(state.rows, "new reading birds").len() == 1 && bookmark_filter(state.rows, "old").len() == 0
+        assert state.skipped.contains("Firefox")
+        let path = "$home/.config/google-chrome/Profile 2/Bookmarks"
+        assert std.sys.Fs.read_text(path)? == json
+        std.sys.Fs.write(path, std.bytes.of_str(json.replace("birds.example", "herons.example")))?
+        bookmark_read_snapshot(mut state, home, .Linux)
+        assert state.rows.len() == 2
+        assert std.sys.Fs.read_text("$dir/bookmarks-2026-12-03.jsonlz4")? == "bad"
+    }
+}
+
+test "Zen profiles on every system give rows labelled Zen from bookmark backups only" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "keystack-zen-test") ?? ""
+        assert base.len() > 0
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let text = "{\"children\":[{\"title\":\"Travel\",\"children\":[{\"title\":\"Kyoto by bike\",\"uri\":\"https://routes.example.org/kyoto\"}]}]}"
+        let block: Vec<u8> = ['m','o','z','L','z','4','0',0,text.len().to_u8(),0,0,0,0xf0,(text.len() - 15).to_u8()]
+        for b in std.bytes.of_str(text) { block.push(b) }
+        let k: u64 = 0
+        for (platform, rel) in [(Platform.MacOS, "Library/Application Support/zen/Profiles"), (Platform.Linux, ".zen"), (Platform.Linux, ".config/zen"),
+            (Platform.Linux, ".var/app/app.zen_browser.zen/.zen"), (Platform.Windows, "AppData/Roaming/zen/Profiles")] {
+            k += 1
+            let home = "$base/$k"
+            let dir = "$home/$rel/x1.Default (release)/bookmarkbackups"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write("$dir/bookmarks-2026-12-01.jsonlz4", block)?
+            // A history database beside the backups is never opened.
+            std.sys.Fs.write("$home/$rel/x1.Default (release)/places.sqlite", std.bytes.of_str("not read"))?
+            let state = BookmarksState {}
+            bookmark_read_snapshot(mut state, home, platform)
+            assert state.rows.len() == 1 && state.rows[0].browser == "Zen" && state.rows[0].sources == "Zen"
+            assert state.rows[0].leaf.folder == "Travel" && state.skipped.len() == 0
+            assert state.files.all(|f: BookmarkFile| -> bool { f.path.ends_with(".jsonlz4") })
+        }
+    }
+}
+
+test "Helium and Chrome profiles give their bookmarks on every system" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = std.os.temp_dir(std.sys.temp_dir(), "keystack-helium-test") ?? ""
+        assert base.len() > 0
+        defer { let _ = (try std.os.remove_all(base)).ok() }
+        let json = "{\"roots\":{\"bar\":{\"name\":\"Reading\",\"children\":[{\"name\":\"Herons\",\"url\":\"https://birds.example/\"}]}}}"
+        let k: u64 = 0
+        for (platform, browser, rel) in [(Platform.MacOS, "Helium", "Library/Application Support/net.imput.helium"), (Platform.Linux, "Helium", ".config/net.imput.helium"),
+            (Platform.Windows, "Helium", "AppData/Local/imput/Helium/User Data"), (Platform.MacOS, "Chrome", "Library/Application Support/Google/Chrome")] {
+            k += 1
+            let home = "$base/$k"
+            std.sys.Fs.make_dir_all("$home/$rel/Default")?
+            std.sys.Fs.write("$home/$rel/Default/Bookmarks", std.bytes.of_str(json))?
+            let state = BookmarksState {}
+            bookmark_read_snapshot(mut state, home, platform)
+            assert state.rows.len() == 1 && state.rows[0].browser == browser && state.rows[0].leaf.title == "Herons"
+        }
+    }
+}
+
+test "Bookmark search forgives a dropped letter, finds folder words and ranks title over site over address" {
+    let idx = BookmarkIndex {}
+    for (folder, title, url) in [
+        ("Archive", "Photos", "https://birds.example/heron-photos"),
+        ("Archive", "Birds", "https://herons.example/"),
+        ("Travel › Japan", "Kyoto by bike", "https://routes.example.org/kyoto"),
+        ("Archive", "Heron nests", "https://nests.example/"),
+    ] {
+        let batch = BookmarkBatch {}
+        assert bookmark_leaf(mut batch, title, url, folder)
+        assert bookmark_merge(mut idx, batch, "Zen")
+    }
+    assert bookmark_filter(idx.items, "kyto") == [2]
+    assert bookmark_filter(idx.items, "kyto bike") == [2]
+    assert bookmark_filter(idx.items, "japan") == [2]
+    assert bookmark_filter(idx.items, "heron") == [3, 1, 0]
+    assert bookmark_filter(idx.items, "zzzz").len() == 0
+}
+
+test "Bookmark parsers reject truncated trees, overdeep metadata and damaged back-references" {
+    let batch = BookmarkBatch {}
+    for malformed in ["{}", "{\"roots\":[]}", "{\"roots\":{\"bar\":{\"children\":7}}}", "{\"roots\":{}}{}"] {
+        let bytes = std.bytes.of_str(malformed)
+        assert !(bookmark_json(mut batch, bytes.view_of(), false) ?? false)
+    }
+    let deep = "[]"
+    for _ in 0..64 { deep = "[$deep]" }
+    let bytes = std.bytes.of_str("{\"roots\":{},\"junk\":$deep}")
+    assert !(bookmark_json(mut batch, bytes.view_of(), false) ?? false)
+    // LZ4: one literal 'a', nine overlapping copies, five trailing literals.
+    let lz: Vec<u8> = ['m','o','z','L','z','4','0',0,15,0,0,0,0x15,'a',1,0,0x50,'b','c','d','e','f']
+    let plain = bookmark_firefox(lz.view_of()) ?? []
+    assert ((try std.bytes.to_str(plain.view_of())).ok() ?? "") == "aaaaaaaaaabcdef"
+    for i in 0..lz.len() { assert bookmark_firefox(lz.view_range(0, i)) is .None }
+    lz[14] = 0
+    assert bookmark_firefox(lz.view_of()) is .None
+    assert !bookmark_safe("javascript:noop()") && !bookmark_safe("file:///tmp/test")
+    assert !bookmark_safe("https://example.org/\n") && bookmark_safe("https://example.org/")
+}
+
+test "Safari plist: extract a title through URIDictionary and reject every truncation" {
+    // plutil -convert binary1 of a single synthetic leaf.
+    let raw = (try std.enc.hex_decode_vec("62706c6973743030d10102584368696c6472656ea103d2040506095d55524944696374696f6e6172795955524c537472696e67d10708557469746c65544f776c735f101668747470733a2f2f62697264732e6578616d706c652f080b14161b2933363c410000000000000101000000000000000a0000000000000000000000000000005a")).ok() ?? []
+    let batch = BookmarkBatch {}
+    for i in 0..raw.len() { assert !bookmark_safari(mut batch, raw.view_range(0, i)) }
+    assert bookmark_safari(mut batch, raw.view_of())
+    let xml = std.bytes.of_str("<plist><dict><key>Children</key><array><dict><key>URLString</key><string>https://birds.example/</string><key>URIDictionary</key><dict><key>title</key><string>Owls</string></dict></dict></array></dict></plist>")
+    let other = BookmarkBatch {}
+    assert bookmark_safari(mut other, xml.view_of())
+    assert other.leaves.len() == 1 && other.leaves[0].title == batch.leaves[0].title && other.leaves[0].url == batch.leaves[0].url
+    assert batch.leaves.len() == 1 && batch.leaves[0].title == "Owls" && batch.leaves[0].url == "https://birds.example/"
+}
+
+test "Bookmark index: ten thousand distinct Chromium leaves, stable folder and site search" {
+    provide { std.os.Libc } {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("{\"roots\":{\"bar\":{\"name\":\"Library\",\"children\":[")
+        for i: u64 in 0..10000 {
+            if i > 0 { bytes.push_byte(',') }
+            bytes.push_str("{\"name\":\"Page $i\",\"url\":\"https://pages.example/$i\"}")
+        }
+        bytes.push_str("]}}}")
+        let t = std.perf.now_ns()
+        let mem = std.perf.heap_bytes()
+        let batch = BookmarkBatch {}
+        assert (bookmark_json(mut batch, bytes.view_of(), false) ?? false)
+        let idx = BookmarkIndex {}
+        assert bookmark_merge(mut idx, batch, "Chrome")
+        let built = std.perf.now_ns()
+        let heap = std.perf.heap_bytes() - mem
+        let before_filter = std.perf.heap_bytes()
+        let hits = bookmark_filter(idx.items, "library pages.example")
+        let filtered = std.perf.now_ns()
+        let filter_bytes = std.perf.heap_bytes() - before_filter
+        assert filter_bytes < 2 * 1024 * 1024
+        bench_print("Bookmark index 10k: filter bytes=$filter_bytes, build us=${(built-t)/1000} allocated bytes=$heap filter us=${(filtered-built)/1000}")
+        assert hits.len() == 10000
+        for i in 0..hits.len() { assert hits[i] == i && idx.items[i].leaf.title == "Page $i" }
+        assert bookmark_filter(idx.items, "9999").len() == 1
+    }
+}
+
+test "an unreadable bookmark file says so and offers Retry, an empty list does not" {
+    let failed = BookmarksState { skipped: "Firefox" }
+    let es = bookmarks_empty_state(failed)
+    assert es.warning && es.headline == "Couldn’t read your bookmarks" && es.message == "Firefox"
+    let none = bookmarks_empty_state(BookmarksState {})
+    assert !none.warning && none.headline == "No bookmarks found" && none.hint_label.len() == 0
+}
+
+test "the Retry footer hint of Bookmarks presses Cmd R, and a long failure wraps to at most three lines" {
+    let (key, mods) = footer_hint_key(ViewMode.Bookmarks, "Retry")
+    assert key == 'r' && mods == MOD_CMD
+    provide { TextMeasure.Fixed } {
+        let long = "File limit reached · Firefox: the bookmark file is locked by another program · Chrome: unreadable JSON at byte 4096 · Brave: index full · Safari: needs Full Disk Access"
+        let lines = empty_message_lines(long, 460.0)
+        assert lines.len() >= 2 && lines.len() <= 3
+        assert lines[0].starts_with("File limit reached") && !lines[0].ends_with(" ")
+        assert empty_message_lines("Firefox", 460.0).len() == 1
+    }
+}
+
+test "a failed bookmark read offers Retry in Actions, and Cmd R reads the files again" {
+    provide { std.sys.Host, Arena, AppTest } {
+        let st = test_launcher(ViewMode.Bookmarks, true)
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        st.live.bookmarks = BookmarksState { skipped: "Firefox: the bookmark file is locked" }
+        let acts = bookmark_actions(st.live.bookmarks, 0)
+        assert acts.len() == 1 && acts[0].kind is .TabRefresh && acts[0].title == "Read Bookmarks Again" && acts[0].shortcut == "⌘R"
+        assert bookmark_actions(BookmarksState {}, 0).len() == 0
+        render_launcher(mut vs, st, FrameOptions { mode: ViewMode.Bookmarks, headless: true, reduced_motion: true }, 0, 5)
+        let .Some(retry) = snap_find(build_ui_snapshot(st, vs), "chrome:retry") else { assert false; return }
+        assert retry.role is UiRole.Button && retry.label == "Retry" && retry.shortcut == "Cmd+R"
+        app_handle_key(mut st, mut vs, host, 'r', MOD_CMD, 10)
+        assert st.live.bookmarks.skipped != "Firefox: the bookmark file is locked"
+    }
+}
+
+test "a bookmark read failure is in the UI tree as an empty state with its reason" {
+    let st = test_launcher(ViewMode.Bookmarks, true)
+    st.live.bookmarks = BookmarksState { skipped: "Firefox: the bookmark file is locked" }
+    let els: Vec<UiElement> = []
+    bookmark_elements(st, .None, ui.Rect.new(0.0, 0.0, PANEL_W, 400.0), mut els)
+    assert els.len() == 1 && els[0].role is UiRole.EmptyState
+    assert els[0].label == "Couldn’t read your bookmarks" && els[0].subtitle == "Firefox: the bookmark file is locked"
+}

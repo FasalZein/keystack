@@ -1,0 +1,115 @@
+/// Chat Completions for explicitly chosen, unauthenticated loopback servers.
+/// No saved credentials, redirects, tools, server-side session or model discovery.
+namespace switchblade
+
+priv const DIRECT_PREFIX: str = "http://127.0.0.1:"
+
+priv fn chat_is_direct(chat: ChatState) -> bool { chat.assistant_choice == "local" || chat.assistant_choice == "remote" }
+priv fn chat_uses_oc(chat: ChatState) -> bool { chat.agent.backend is .None && !chat_is_direct(chat) }
+
+/// Reconstruct the endpoint from the port alone. Never use a pasted string as a URL.
+priv fn direct_model(raw: str) -> Option<(u64, str)> {
+    if !raw.starts_with(DIRECT_PREFIX) || raw.len() > AI_MODEL_MAX { return .None }
+    let start = DIRECT_PREFIX.len()
+    let slash = find_byte_at(raw, '/', start) ?? return .None
+    if slash <= start || slash - start > 5 || slash + 1 >= raw.len() { return .None }
+    let port = oca_parse_port(raw[start..slash]) ?? return .None
+    if raw[start..slash] != "$port" { return .None }
+    for i in (slash + 1)..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' && b != ':' && b != '/' { return .None }
+    }
+    .Some((port, raw[slash + 1..raw.len()].clone()))
+}
+
+priv fn direct_spec(raw: str) -> Option<HttpSpec> {
+    let (port, _) = direct_model(raw) ?? return .None
+    .Some(HttpSpec { method: "POST", url: "http://127.0.0.1:$port/v1/chat/completions", flags: HTTP_NO_REDIRECT,
+        timeout_ms: 90_000, max_bytes: 1_048_576, headers: [HttpHeader { name: "Content-Type", value: "application/json" }] })
+}
+
+priv fn direct_body(chat: ChatState, prompt: str, model: str) -> str {
+    let messages: Vec<str> = []
+    for i in 0..chat.turns.len() {
+        let last = i + 1 == chat.turns.len()
+        let turn = chat.turns[i]
+        let text = if last { prompt } else { turn.sent_prompt }
+        messages.push("{\"role\":\"user\",\"content\":${jstr(text)}}")
+        if !last && turn.raw_md.len() > 0 {
+            messages.push("{\"role\":\"assistant\",\"content\":${jstr(turn.raw_md)}}")
+        }
+    }
+    let items = std.text.join(messages, ",")
+    "{\"model\":${jstr(model)},\"messages\":[$items],\"stream\":false}"
+}
+
+priv fn direct_cancel(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let id = st.chat.agent.direct_id
+    if id == 0 { return () }
+    st.chat.agent.direct_id = 0
+    if HttpRouter.find(st.live.http, id) is .None { return () }
+    HttpRouter.remove(mut st.live.http, id)
+    let _ = host_http_cancel(host, id)
+}
+
+priv fn direct_ask(mut st: LauncherState, host: HostHandle, prompt: str) needs { Http } {
+    if !st.is_live() { return () }
+    direct_cancel(mut st, host)
+    let raw = ChatState.active_model(st.chat)
+    let error = "Choose a local address as http://127.0.0.1:11434/model."
+    if st.chat.assistant_choice == "remote" {
+        if remote_model(raw) is .Some {
+            st.chat.agent.direct_id = HttpRouter.alloc_id(mut st.live.http)
+            return ()
+        }
+        error = "Use https://host/model without a password, query or port."
+    } else if direct_spec(raw) is .Some(spec) && direct_model(raw) is .Some(pair) {
+        let body = direct_body(st.chat, prompt, pair.1)
+        if body.len() > 1_048_576 {
+            error = "This conversation is too large. Start a new thread."
+        } else {
+            let id = HttpRouter.alloc_id(mut st.live.http)
+            let bytes = std.bytes.of_str(body)
+            if host_http_send(host, id, spec, bytes.view_of()) {
+                st.chat.agent.direct_id = id
+                HttpRouter.register(mut st.live.http, id, .DirectChat)
+                return ()
+            }
+            error = "Could not send. Check the local model server and retry."
+        }
+    }
+    st.chat.phase = ChatPhase.Failed
+    st.chat.error_msg = error
+}
+
+priv fn direct_answer(ev: HttpEvent) -> Option<str> {
+    if ev.kind != .Response || ev.status != 200 || ev.rflags & HTTP_RFLAG_TRUNCATED != 0 { return .None }
+    let doc = json_parse(occ_body_str(ev)) ?? return .None
+    if json_get(doc, "choices") is .Some(std.json.Value.List { items }) && items.len() > 0 {
+        let message = json_get(items[0], "message") ?? return .None
+        if json_str(items[0], "finish_reason") != "stop" || json_str(message, "role") != "assistant" { return .None }
+        let answer = json_str(message, "content")
+        if std.text.trim(answer).len() > 0 { return .Some(answer) }
+    }
+    .None
+}
+
+priv fn direct_receive(mut st: LauncherState, ev: HttpEvent, now: u64) {
+    if !chat_is_direct(st.chat) || ev.req_id == 0 || st.chat.agent.direct_id != ev.req_id || !ChatState.is_live(st.chat) { return () }
+    if ev.kind is .Headers | .Chunk { return () }
+    st.chat.agent.direct_id = 0
+    if direct_answer(ev) is .Some(text) {
+        let _ = ChatState.apply_event(mut st.chat, OcEvent.TextEnded { msg_id: "direct_${ev.req_id}", ordinal: 0, text }, now)
+        let _ = ChatState.apply_event(mut st.chat, OcEvent.Idle, now)
+        chat_relayout(mut st.chat)
+        ChatState.follow(mut st.chat, chat_viewport_h(st.chat))
+    } else {
+        st.chat.phase = ChatPhase.Failed
+        st.chat.error_msg = if st.chat.assistant_choice == "remote" && (ev.status == 401 || ev.status == 403) { "Update the key with keystack ai-key HOST in a terminal." }
+            else if ev.status == 401 || ev.status == 403 { "This server needs a key. Choose a local server that does not require one." }
+            else if ev.status == 404 { "Check that the model is installed and the server supports Chat Completions." }
+            else if st.chat.assistant_choice == "remote" { "No complete answer. Check the network and server address, then retry." }
+            else { "No complete answer. Check that the local model server is running, then retry." }
+    }
+    st.dirty = true
+}

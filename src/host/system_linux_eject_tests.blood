@@ -1,0 +1,103 @@
+/// Eject All Disks on Linux, from made-up /proc/mounts texts: only removable or USB disks mounted for the person are touched.
+namespace switchblade
+
+priv fn ej_blocks() -> Vec<LinuxBlock> {
+    [
+        LinuxBlock { name: "nvme0n1" },
+        LinuxBlock { name: "sda" },
+        LinuxBlock { name: "sdb", usb: true },
+        LinuxBlock { name: "sdc" },
+        LinuxBlock { name: "sdd", usb: true },
+        LinuxBlock { name: "mmcblk0", removable: true },
+        LinuxBlock { name: "sr0", removable: true },
+    ]
+}
+
+priv const EJ_MOUNTS: str = "/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+proc /proc proc rw,nosuid 0 0
+/dev/sda1 /home ext4 rw,relatime 0 0
+/dev/sdb1 /media/me/USB\\040STICK vfat rw,nosuid,nodev 0 0
+/dev/sdb2 /media/me/DATA exfat rw,nosuid,nodev 0 0
+/dev/sdb1 /media/me/bind vfat rw 0 0
+/dev/sdc1 /media/me/BACKUP ext4 rw 0 0
+/dev/sdd1 /mnt/usb vfat rw 0 0
+/dev/mmcblk0p1 /run/media/me/SD vfat rw 0 0
+/dev/sr0 /media/me/CDROM iso9660 ro 0 0
+/dev/mapper/luks-1 /media/me/SECRET ext4 rw 0 0
+/dev/loop3 /media/me/Image squashfs ro 0 0
+tmpfs /run/media tmpfs rw 0 0
+//server/share /media/net cifs rw 0 0
+"
+
+test "the plan unmounts only removable or USB disks mounted under /media, each partition once" {
+    let plan = linux_eject_plan(EJ_MOUNTS, ej_blocks())
+    assert plan.len() == 3
+    assert plan[0].disk == "sdb" && plan[0].parts == ["/dev/sdb1", "/dev/sdb2"] && plan[0].power_off
+    assert plan[1].disk == "mmcblk0" && plan[1].parts == ["/dev/mmcblk0p1"] && !plan[1].power_off
+    assert plan[2].disk == "sr0" && plan[2].parts == ["/dev/sr0"] && !plan[2].power_off
+    // Never a fixed disk, even mounted under /media; never the root or home disk.
+    for d in plan { assert d.disk != "sdc" && d.disk != "sda" && d.disk != "nvme0n1" && d.disk != "sdd" }
+    assert linux_eject_plan("", ej_blocks()).len() == 0
+    assert linux_eject_plan(EJ_MOUNTS, []).len() == 0
+    assert linux_eject_plan("garbage\n\n /media/x\n", ej_blocks()).len() == 0
+}
+
+test "a partition names its whole disk; mapper, loop and non-/dev sources name none" {
+    for (dev, want) in [("/dev/sdb1", "sdb"), ("/dev/sdb", "sdb"), ("/dev/mmcblk0p1", "mmcblk0"), ("/dev/nvme0n1p2", "nvme0n1"), ("/dev/vdb12", "vdb")] {
+        assert linux_eject_disk_of(dev) is .Some(d) && d == want
+    }
+    for dev in ["/dev/mapper/luks-1", "/dev/loop3", "/dev/dm-0", "//server/share", "tmpfs", "/dev/", "/dev/12"] {
+        assert linux_eject_disk_of(dev) is .None
+    }
+}
+
+test "eject runs udisksctl with fixed argv and says how it ended" {
+    assert linux_eject_unmount_argv("/dev/sdb1") == ["udisksctl", "unmount", "--no-user-interaction", "-b", "/dev/sdb1"]
+    assert linux_eject_power_off_argv("sdb") == ["udisksctl", "power-off", "--no-user-interaction", "-b", "/dev/sdb"]
+    assert linux_eject_words(0, 0).text == "No removable disks to eject" && !linux_eject_words(0, 0).failed
+    assert linux_eject_words(1, 0).text == "Ejected 1 disk"
+    assert linux_eject_words(2, 0).text == "Ejected 2 disks"
+    assert linux_eject_words(1, 1).failed && linux_eject_words(1, 1).text == "Couldn't eject 1 disk: it may be in use"
+    assert linux_eject_words(0, 2).text == "Couldn't eject 2 disks: it may be in use"
+}
+
+test "Linux offers Eject All Disks with Linux words and asks first; the Mac row does not change" {
+    let row = for c in builtin_commands_for(Platform.Linux) { if c.action is SystemAction.EjectAllDisks { break Option<SystemCmd>.Some(c.clone()) } } else { Option<SystemCmd>.None }
+    assert row is .Some(c) && c.confirm && c.subtitle == "Unmount and power off removable drives"
+    assert cmd_requires_confirm_on(SystemAction.EjectAllDisks, Platform.Linux)
+    assert !cmd_requires_confirm_on(SystemAction.EjectAllDisks, Platform.MacOS)
+    let mac = for c in builtin_commands_for(Platform.MacOS) { if c.action is SystemAction.EjectAllDisks { break Option<SystemCmd>.Some(c.clone()) } } else { Option<SystemCmd>.None }
+    assert mac is .Some(m) && !m.confirm
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            vs.linux_keys = true
+            let st = test_launcher(ViewMode.Root, true)
+            st.platform = Platform.Linux
+            st.catalog.cmds = builtin_commands_for(Platform.Linux)
+            st.live.sys_cmds.demo_ejectable_disks = 2
+            app_run_system_action(mut st, mut vs, host, SystemAction.EjectAllDisks, 1000)
+            // Plain Return only asks; nothing is ejected yet.
+            assert st.overlay.toast == "Press Ctrl+Enter to eject all disks" && st.live.sys_cmds.demo_ejectable_disks == 2
+        }
+    }
+}
+
+test "Linux eject waits for the worker and names udisks2 when it is missing" {
+    provide { std.sys.Host } {
+        provide { AppTest } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            st.demo = false
+            st.headless = false
+            st.platform = Platform.Linux
+            st.live.linux_desk = LinuxDesk { desktops: ["gnome"], wayland: true, tools: [] }
+            app_run_linux_eject(mut st, host, 1)
+            assert st.overlay.toast == "Needs udisks2 (udisksctl)" && st.live.linux_desk.queued is .None
+            st.live.linux_desk = LinuxDesk { desktops: ["gnome"], wayland: true, tools: ["udisksctl"] }
+            app_run_linux_eject(mut st, host, 2)
+            assert st.live.linux_desk.queued is .Some(LinuxJob.Eject)
+        }
+    }
+}

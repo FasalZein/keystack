@@ -1,0 +1,129 @@
+/// Differential checks against the duration parser, calendar dates and a fixed New York clock.
+namespace switchblade
+
+/// Test projection of the notifications produced by the live timer step.
+pub fn TimersState.tick(mut st: TimersState, now_s: i64) -> Vec<str> {
+    let labels: Vec<str> = []
+    for (_, label) in timers_advance(mut st, now_s) { labels.push(label.clone()) }
+    labels
+}
+
+test "Timers shows the deadline's local date and clock across a daylight saving change" {
+    provide { std.sys.Host, AppTest } {
+        provide { CfNewYork2024Clock } {
+            let now = days_from_civil(2024, 3, 9) * DT_DAY_S + 17 * 3600
+            let st = test_launcher(ViewMode.Root, true)
+            st.rt.tz_offset_s = -18000
+            st.live.timers = TimersState.new()
+            app_start_timer_spec(mut st, HostHandle { raw: 0 }, TimerSpec { secs: 23 * 3600, label: "DST" }, now, 1)
+            let vs = LauncherViewState.new()
+            let panel = ui.Rect.new(0.0, 0.0, PANEL_W, PANEL_H)
+            render_timers_view(mut vs, GlassConfig {}, st.live.timers, "", 0.0, now, 0, -18000, 0.0, FrameOptions { mode: .Timers }, ActionsMenuState {}, "", LocaleFormat {}, panel, .BuiltIn)
+            let text = bytes_into_str(vs.text)
+            assert text.contains("Sun Mar 10 · 12:00 PM")
+        }
+    }
+}
+
+test "Root: a wall alarm waits for Enter and starts the whole interval, not a clamped day" {
+    provide { std.sys.Host, AppTest } {
+        provide { CfNewYork2024Clock } {
+            let host = HostHandle { raw: 0 }
+            let st = test_launcher(ViewMode.Root, true)
+            let vs = LauncherViewState.new()
+            st.live.timers = TimersState.new()
+            st.rt.tz_offset_s = 0
+            app_set_query_plain(mut st, "remind me on march 3 at noon to Renew")
+            app_refresh_results(mut st, mut vs, host)
+            assert st.rows[0].kind is DisplayRowKind.Timer && st.live.timers.items.len() == 0
+            app_exec_root_action(mut st, mut vs, host, 0, RowActionKind.Open, 1)
+            assert st.live.timers.items.len() == 1 && st.live.timers.items[0].label == "Renew"
+            assert st.live.timers.items[0].ends_s == days_from_civil(1970, 3, 3) * DT_DAY_S + 12 * 3600
+        }
+    }
+}
+
+test "reminders: timer suffix and both relative word orders preserve duration and original label" {
+    for span in ["10 minute", "15s", "1h 30m", "1.5 hours"] {
+        let expected = timers_test_secs(timer_parse_query("timer $span"))
+        assert expected > 0
+        assert timers_test_secs(timer_parse_query("$span timer")) == expected
+        for q in ["remind me in $span to Call Mom", "remind me to Call Mom in $span"] {
+            let spec = timer_parse_query(q)
+            assert timers_test_secs(spec) == expected && timers_test_label(spec) == "Call Mom"
+        }
+    }
+    for bad in ["0s timer", "25h timer", "buy timer", "remind me in 2 weeks to call", "remind me in 2 minutes to"] {
+        assert timer_parse_query(bad) is .None
+    }
+}
+
+test "missed timer: a first tick after restart reports it once and a second restart stays quiet" {
+    let timers = TimersState.new()
+    let _ = TimersState.start(mut timers, 60, "Tea", 1000)
+    let back = TimersState.decode_tsv(TimersState.encode_tsv(timers), 1100)
+    // Saving before the first tick must not consume the pending notice.
+    back = TimersState.decode_tsv(TimersState.encode_tsv(back), 1100)
+    let missed = TimersState.tick(mut back, 1100)
+    assert missed.len() == 1 && missed[0].contains("Tea")
+    let live = TimersState.tick(mut timers, 1100)
+    assert live.len() == 1 && live[0] == missed[0]
+    assert live[0].contains("late since Thu Jan 1 · 12:17 AM")
+    assert TimersState.tick(mut back, 1101).len() == 0
+    let again = TimersState.decode_tsv(TimersState.encode_tsv(back), 1200)
+    assert TimersState.tick(mut again, 1200).len() == 0
+}
+
+priv fn test_resolved_timer(q: str, now: i64, tz: i64) -> Option<TimerSpec> needs { std.sys.Clock } {
+    let entry = timer_parse_entry_query_local(q, now, tz) ?? return .None
+    if !entry.wall_clock { return .None }
+    .Some(TimerSpec { secs: entry.secs, label: entry.label.clone() })
+}
+
+test "wall reminders: midnight rolls forward, Friday defaults to 09:00, March noon survives V1 restart" {
+    provide { CfNewYork2024Clock } {
+        let now = days_from_civil(2024, 1, 4) * DT_DAY_S + 86399
+        assert timers_test_secs(test_resolved_timer("alarm midnight", now, 0)) == 1
+        let fri = test_resolved_timer("remind me friday to pay rent", now, 0)
+        assert timers_test_secs(fri) == 9 * 3600 + 1 && timers_test_label(fri) == "pay rent"
+        for q in ["remind me at 5pm to call mom", "remind me to call mom at 5pm"] {
+            let r = test_resolved_timer(q, now, 0)
+            assert timers_test_secs(r) == 17 * 3600 + 1 && timers_test_label(r) == "call mom"
+        }
+        let march = test_resolved_timer("remind me on march 3 at noon to renew", now, 0)
+        let expected = days_from_civil(2024, 3, 3) * DT_DAY_S + 12 * 3600
+        assert timers_test_secs(march) == expected - now
+        let st = TimersState.new()
+        let id = timers_start_span(mut st, timers_test_secs(march), timers_test_label(march), now)
+        TimersState.pause_toggle(mut st, id, now + 1)
+        let back = TimersState.decode_tsv(TimersState.encode_tsv(st), now + 5)
+        TimersState.pause_toggle(mut back, id, now + 5)
+        assert back.items[0].ends_s == expected + 4 && back.items[0].label == "renew"
+        TimersState.reset(mut back, id, now + 10)
+        assert back.items[0].ends_s == expected + 10
+        for bad in ["alarm 25:00", "alarm february 30", "alarm at", "alarm on", "alarm today at 1am"] {
+            assert test_resolved_timer(bad, now, 0) is .None
+        }
+    }
+}
+
+test "wall reminders: local time survives both DST shifts; reject a skipped clock and prefer first repeated clock" {
+    provide { CfNewYork2024Clock } {
+        let spring = days_from_civil(2024, 3, 9) * DT_DAY_S + 17 * 3600
+        let fall = days_from_civil(2024, 11, 2) * DT_DAY_S + 16 * 3600
+        assert timers_test_secs(test_resolved_timer("alarm tomorrow at noon", spring, -18000)) == 23 * 3600
+        assert timers_test_secs(test_resolved_timer("alarm tomorrow at noon", fall, -14400)) == 25 * 3600
+        assert test_resolved_timer("alarm tomorrow at 2:30am", spring, -18000) is .None
+        assert timers_test_secs(test_resolved_timer("alarm tomorrow at 1:30am", fall, -14400)) == 13 * 3600 + 1800
+    }
+}
+
+test "bare durations: offer only complete unit-bearing spans, interpreted like prefixed timers" {
+    for span in ["90 min", "90m", "400s", "1h30m", "1.5 hours"] {
+        let seconds = timers_test_secs(timer_parse_query(span))
+        assert seconds > 0 && seconds == timers_test_secs(timer_parse_query("timer $span"))
+    }
+    for other in ["90", "5m pasta", "1:30", "30m to sec", "40kg", "1h 99q"] {
+        assert timer_parse_query(other) is .None
+    }
+}

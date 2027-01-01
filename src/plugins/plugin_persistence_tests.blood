@@ -1,0 +1,96 @@
+namespace switchblade
+
+/// A real ABI 1 guest. Init traps if even one byte of the CBOR response differs from the oracle.
+priv fn pt_checked_call(call: plugin.HostCall, reply: plugin.HostReply) -> Vec<u8> {
+    let out: Vec<u8> = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+    let types: Vec<u8> = [5]
+    pt_push_func_type(mut types, [0x7f, 0x7f, 0x7f], [0x7f])
+    pt_push_func_type(mut types, [0x7f, 0x7f], [0x7f])
+    pt_push_func_type(mut types, [], [0x7f])
+    pt_push_func_type(mut types, [0x7f], [0x7e])
+    pt_push_func_type(mut types, [0x7e, 0x7f], [0x7f])
+    pt_push_section(mut out, 1, types)
+    let imports: Vec<u8> = [2]
+    for name in ["plugin_host_call", "plugin_host_reply"] {
+        pt_push_name(mut imports, "env")
+        pt_push_name(mut imports, name)
+        imports.push(0)
+        imports.push(if name == "plugin_host_call" { 0 } else { 1 })
+    }
+    pt_push_section(mut out, 2, imports)
+    pt_push_section(mut out, 3, [4, 2, 3, 4, 4])
+    pt_push_section(mut out, 5, [1, 0, 1])
+    let exports: Vec<u8> = [5]
+    pt_push_name(mut exports, "memory"); exports.push(2); exports.push(0)
+    let index: u8 = 2
+    for name in ["plugin_abi_version", "plugin_init", "plugin_update", "plugin_view"] {
+        pt_push_name(mut exports, name); exports.push(0); exports.push(index); index += 1
+    }
+    pt_push_section(mut out, 7, exports)
+    let payload = plugin.encode_host_call(call)
+    let expected = plugin.encode_host_reply(reply)
+    let init: Vec<u8> = [0x41]
+    pt_push_sleb_i32(mut init, plugin.host_call_op(call).to_i32())
+    init.push(0x41); init.push(0); init.push(0x41)
+    pt_push_sleb_i32(mut init, payload.len().to_i32())
+    init.push(0x10); init.push(0); init.push(0x41)
+    pt_push_sleb_i32(mut init, expected.len().to_i32())
+    // i32.ne; if; unreachable; end; read reply to address zero.
+    for b in [0x47u8, 4, 0x40, 0, 0x0b, 0x41, 0, 0x41] { init.push(b) }
+    pt_push_sleb_i32(mut init, expected.len().to_i32())
+    init.push(0x10); init.push(1); init.push(0x1a)
+    for i in 0..expected.len() {
+        init.push(0x41); pt_push_sleb_i32(mut init, i.to_i32())
+        init.push(0x2d); init.push(0); init.push(0); init.push(0x41)
+        pt_push_sleb_i32(mut init, expected[i].to_i32())
+        for b in [0x47u8, 4, 0x40, 0, 0x0b] { init.push(b) }
+    }
+    init.push(0x42); init.push(1)
+    let code: Vec<u8> = [4]
+    pt_push_code_body(mut code, [0x41, 1]); pt_push_code_body(mut code, init)
+    pt_push_code_body(mut code, [0x41, 0]); pt_push_code_body(mut code, [0x41, 0])
+    pt_push_section(mut out, 10, code)
+    let data: Vec<u8> = [1, 0, 0x41, 0, 0x0b]
+    pt_push_uleb(mut data, payload.len().to_u32())
+    for b in payload { data.push(b) }
+    pt_push_section(mut out, 11, data)
+    out
+}
+
+test "launcher ABI guest observes a durable save and a fresh guest reads it after restart" {
+    provide { FullSync } { full_sync() }
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-save")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let meta = PluginLaunchMeta { slug: "example", title: "Test", command: "open", no_view: true,
+                grants: plugin.Grants { features: 1, store: true } }
+            let save = pt_checked_call(.SaveNow { secret: false, expect_rev: .Some(0),
+                ops: [plugin.StoreOp { key: "item", value: .Some([42u8]) }] }, .Rev(1))
+            let read = pt_checked_call(.StoreGet { key: "item" }, .OptBytes(.Some([42u8])))
+            let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+            let clip: [u8] = std.slice.new<u8>(256, 0)
+            for bytes in [save, read] {
+                let st = test_launcher(ViewMode.Root, true)
+                st.home = home.clone()
+                st.demo = false
+                st.headless = false
+                pa_spawn(mut st, mut vs, host, tmp, meta, bytes.view_of(), 1_000_000)?
+                if !std.os.windows() {
+                    assert st.live.plugin.start_job is .Queued(_)
+                    provide { std.os.Libc, std.tasks.PoolTasks } { app_plugin_run_start(host, mut st, mut vs, mut events, mut clip) }
+                    assert (std.sys.Fs.lstat(plugin_kv_path(home, "example"))?.mode & 511u16) == 384u16
+                }
+                assert st.live.plugin.start_job is .Idle && st.live.plugin.last_trap is .None
+                assert plugin_load_kv(plugin_kv_path(home, "example")).get("item") == .Some([42u8])
+            }
+            let stale = plugin.host.PluginKv.new()
+            assert stale.commit([plugin.StoreOp { key: "item", value: .Some([11u8]) }], .None) is .Ok
+            assert plugin_save_revision(home, PluginPackage { manifest: "demo" }, "plugin-example.kv", 0, stale) is .Conflict
+            assert plugin_load_kv(plugin_kv_path(home, "example")).get("item") == .Some([42u8])
+        }
+    }
+}

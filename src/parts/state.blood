@@ -1,0 +1,151 @@
+/// Only expose Off for screens whose complete route and work surface is gated.
+namespace switchblade
+
+@derive(Copy, Eq)
+pub enum PartState { BuiltIn, Off }
+
+@derive(Copy, Eq)
+pub struct PartStates {
+    low: u64 = 0
+    high: u64 = 0
+}
+
+/// Catalog slots are one-based; zero is reserved for parts without a switch.
+/// These numbers are process-local. Settings and extension APIs use names only.
+@budget(max_heap_allocs: 0)
+priv fn part_off(parts: PartStates, slot: u64) -> bool {
+    if slot == 0 || slot > 128 { return false }
+    let word = if slot <= 64 { parts.low } else { parts.high }
+    (word & (1 << ((slot - 1) & 63))) != 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn part_set(mut parts: PartStates, slot: u64, disabled: bool) {
+    if slot == 0 || slot > 128 { return }
+    let bit: u64 = 1 << ((slot - 1) & 63)
+    if slot <= 64 {
+        parts.low = if disabled { parts.low | bit } else { parts.low & ~bit }
+    } else {
+        parts.high = if disabled { parts.high | bit } else { parts.high & ~bit }
+    }
+}
+
+priv fn parts_any(parts: PartStates) -> bool { (parts.low | parts.high) != 0 }
+priv fn parts_all_off() -> PartStates { PartStates { low: std.u64.MAX, high: std.u64.MAX } }
+priv fn parts_except(a: PartStates, b: PartStates) -> PartStates { PartStates { low: a.low & ~b.low, high: a.high & ~b.high } }
+priv fn parts_union(a: PartStates, b: PartStates) -> PartStates { PartStates { low: a.low | b.low, high: a.high | b.high } }
+priv fn parts_common(a: PartStates, b: PartStates) -> PartStates { PartStates { low: a.low & b.low, high: a.high & b.high } }
+
+/// A row, place or screen of an extension that answers later than this is given up.
+priv const PART_TURN_LIMIT_NS: u64 = 1_000_000_000
+
+priv const PART_PORTS: u64 = 1
+priv const PART_ACTIVITY: u64 = 2
+
+@budget(max_heap_allocs: 0)
+priv fn part_state(parts: PartStates, page: ProcPage) -> PartState {
+    let slot = match page {
+        .Ports => PART_PORTS
+        .Activity => PART_ACTIVITY
+        .Closed => 0
+    }
+    if part_off(parts, slot) { .Off } else { .BuiltIn }
+}
+
+/// Part ids are literal TOML keys. Dotted bare names also work with older readers.
+priv fn settings_part_key(mut c: TomlCursor) -> Result<str, str> {
+    let b = c.src.byte(c.pos)
+    if b != '"' && b != '\'' { return settings_key(mut c) }
+    let line = c.line
+    let bad = settings_error(line, "expected a quoted part id")
+    if c.pos + 1 < c.src.len() && c.src.byte(c.pos + 1) == b { return .Err(bad) }
+    let diags: Vec<ExtDiagnostic> = []
+    let name = toml_parse_string(mut c, mut diags) ?? return .Err(bad)
+    if diags.len() > 0 || c.line != line || name.len() > 256 { return .Err(bad) }
+    toml_skip_hspace(mut c)
+    .Ok(name)
+}
+
+/// Use only trusted catalog text in diagnostics. The editor retains unknown lines verbatim.
+priv fn part_setting(mut parts: PartStates, previous: PartStates, id: str, value: str) -> str {
+    for part in OTHER_PARTS {
+        if part.id == id { return part_apply_setting(mut parts, previous, part, value) }
+    }
+    for mode in DEEP_LINK_ALL_VIEWS {
+        let part = screen_part(mode)
+        if part.id == id || part.canonical == id { return part_apply_setting(mut parts, previous, part, value) }
+    }
+    "unknown part id"
+}
+
+priv fn part_apply_setting(mut parts: PartStates, previous: PartStates, part: PartDef, value: str) -> str {
+    if !part.locked.is_empty() { return part_limit(part) }
+    let valid = value == "\"off\"" || value == "\"built-in\""
+    if part.slot == 0 && value == "\"off\"" { return part_limit(part) }
+    let disabled = if valid { value == "\"off\"" } else { part_off(previous, part.slot) }
+    part_set(mut parts, part.slot, disabled)
+    if valid { "" } else { "expected off or built-in for a part" }
+}
+
+/// Boot has no last-good snapshot. In a broken document, admit only disabling
+/// assignments, never other settings. Reuse the normal bounded single-line parser
+/// for section and value syntax. A later duplicate cannot undo a readable Off.
+priv fn parts_recover(src: str) -> PartStates {
+    let recovered = PartStates {}
+    let in_parts = false
+    for raw in std.text.split(src, "\n") {
+        let line = std.text.trim(raw)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") {
+            in_parts = settings_parse(line) is .Ok(header) && header.sections.contains("parts")
+            continue
+        }
+        if !in_parts && !line.starts_with("parts") { continue }
+        let single = if in_parts { "[parts]\n$line" } else { line.clone() }
+        if settings_parse(single) is .Ok(doc) { recovered = parts_union(recovered, doc.parts) }
+    }
+    recovered
+}
+
+/// Never bypass file-kind, size or UTF-8 checks to recover settings. If even a
+/// bounded read is unsafe, start conservatively until the file is fixed or removed.
+priv fn parts_at_boot(home: str) -> PartStates needs { std.sys.Fs } {
+    if parts_read(home) is .Ok(parts) { return parts }
+    let closed = PartStates {}
+    for part in parts_catalog() { part_set(mut closed, part.slot, true) }
+    closed
+}
+
+priv fn parts_read(home: str) -> Result<PartStates, str> needs { std.sys.Fs } {
+    let src = settings_read(home)? ?? return .Ok(PartStates {})
+    match settings_parse(src) {
+        .Ok(doc) => .Ok(doc.parts)
+        .Err(_) => .Ok(parts_recover(src))
+    }
+}
+
+/// Reconcile a live edit before the next event. Never persist this overlay into overrides.tsv.
+/// ctl and the settings window read the file too, so compare with what the view follows, not
+/// with the parts before this read.
+priv fn parts_poll(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let _ = settings_file_poll(mut st, host, now)
+    parts_refresh(mut st, mut vs, host)
+}
+
+priv fn parts_refresh(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.settings_file.followed == st.overrides.parts { return }
+    if st.is_live() && screen_off(st.settings_file.followed, .Windows) { app_probe_layout_hotkeys(mut st) }
+    st.settings_file.followed = st.overrides.parts
+    app_pin_drag_cancel(mut st, mut vs, std.sys.Clock.now())
+    if st.is_live() && !st.overlay.actions.recording() { let _ = app_sync_custom_hotkeys(st, host) }
+    if (st.screenshots.active && part_off(st.overrides.parts, PART_SCREENSHOTS)) || part_state(st.overrides.parts, st.live.inspector.page) == .Off || (st.live.inspector.page == .Closed && screen_off(st.overrides.parts, st.mode)) {
+        app_enter_mode(mut st, mut vs, host, .Root)
+    } else {
+        app_close_stale_actions(mut st, host)
+        if st.mode is .Root {
+            let keep = root_selected_uri(st)
+            app_refresh_root_selection(mut st, host, keep)
+        }
+    }
+    st.dirty = true
+}

@@ -1,0 +1,56 @@
+namespace switchblade
+
+test "a full worker pipe cannot outlive the exchange deadline or cancellation" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "ks-never-read")?
+        defer { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+        let binary = "$dir/never-read.exe"
+        let cc = std.sys.command(if std.os.windows() { std.os.env("BLOOD_CC") ?? "clang.exe" } else { "cc" })
+        cc.args = ["src/exthost/never_read.c", "-o", binary.clone()]
+        assert std.sys.Process.run_status(cc)?.status is .Code { code: 0 }
+        let source = "x"
+        while source.len() < 65_536 { source.push(source.clone()) }
+        let script = JsScript { binary, file: "main.js", query: "", source }
+        let action = plugin.Event.Action { id: script.source[0..48_000].clone(), item_id: "" }
+        let cancelled = JsRun.new(script, action)
+        let began = std.sys.Clock.now()
+        scope {
+            let task = fork { provide { std.sys.SystemProcess } { js_execute(cancelled) } }
+            while (try std.sys.Fs.stat("${script.binary}.ready")) is .Err && !js_finished(cancelled) && std.sys.Clock.now() - began < 3_000_000_000 {}
+            let _ = js_step(cancelled, .Cancel)
+            std.tasks.Task.cancel(move task)
+        }
+        assert (try std.sys.Fs.stat("${script.binary}.ready")) is .Ok
+        assert std.sys.Clock.now() - began < 4_000_000_000
+        std.sync.Shared.release_mutex<JsPhase>(move cancelled.phase)
+        let run = JsRun.new(script, action)
+        let pipe = ChildPipe.new()
+        let started = std.sys.Clock.now()
+        let offline: Option<JsBroker> = .None
+        let out = plugin.host.TurnOutcome { dirty: false, effects: [], pending_events: [] }
+        let result = js_exchange(run, mut pipe, mut offline, mut out)
+        let elapsed = std.sys.Clock.now() - started
+        // The command's own budget must also be spent: a further timed pipe
+        // read must return immediately, even outside the exchange loop.
+        let extra = std.bytes.Bytes.new()
+        let err = std.bytes.Bytes.new()
+        let before = std.sys.Clock.now()
+        let _ = child_pipe_read(mut pipe, 1_000_000_000, mut extra, mut err)
+        let waited = std.sys.Clock.now() - before
+        child_pipe_close(move pipe)
+        std.sync.Shared.release_mutex<JsPhase>(move run.phase)
+        assert result is .Err(reason) && reason == "Script deadline exceeded"
+        assert elapsed >= 7_900_000_000 && elapsed < 11_000_000_000
+        assert waited < 500_000_000
+    }
+}
+
+test "only the wait for a device stands outside the time of a script, and it has an end too" {
+    let s: u64 = 1_000_000_000
+    // Without the right, or without a talk, nothing is taken off.
+    assert js_spent(8 * s, 0, 0, .None, JS_TALK_NS) == 8 * s && js_spent(9 * s, 0, 0, .Some(1 * s), 0) == 9 * s
+    assert js_spent(40 * s, 0, 0, .Some(2 * s), JS_TALK_NS) == 2 * s
+    assert js_spent(50 * s, 0, 38 * s, .None, JS_TALK_NS) == 12 * s
+    // Two talks share the minute.
+    assert js_spent(80 * s, 0, 38 * s, .Some(45 * s), JS_TALK_NS) == 20 * s
+}

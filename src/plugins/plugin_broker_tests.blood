@@ -1,0 +1,105 @@
+namespace switchblade
+
+priv fn pt_approved_pack(root: str, fields: str) -> ExtPackSummary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = feature_manifest("features=1\n[capabilities]\n$fields")
+    let parsed = parse_ext_manifest(text, false)
+    let path = "$root/switchblade.toml"
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", source: .UserExt, manifest_path: path,
+        app_bundle_id: "", app_path: "", cmd_count: 1, wasm_path: "$root/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+}
+
+test "approved real guest cannot add a snippet on launch and the broker rechecks approval at the native operation" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-guest")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            std.sys.Fs.make_dir_all("$tmp/share")?
+            std.sys.Fs.make_dir_all("$tmp/config")?
+            let pack = pt_approved_pack(tmp, "snippets_read=true\nsnippets_add=true")?
+            let add = plugin.Request.SnippetAdd { keyword: ";ks", name: "Test", content: "literal {date}" }
+            let bytes = pt_checked_call(.Extension(add.clone()), .Ok)
+            std.sys.Fs.write(pack.wasm_path, bytes)?
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.demo = false
+            st.headless = false
+            st.catalog.exts.packs.push(pack.clone())
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let meta = PluginLaunchMeta { slug: "demo", title: "Test", command: "open", no_view: true, grants: pack.wasm_grants.clone() }
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 1_000_000)
+            assert st.live.plugin.instance_id == 0 && st.live.plugin.error_msg == PLUGIN_NEEDS_APPROVAL
+            assert host_read_config(home, "snippets.tsv") is .Missing
+            assert ext_approval_approve(home, pack, shown)
+            app_plugin_spawn_bytes(mut st, mut vs, host, meta, bytes.view_of(), 2_000_000)
+            assert st.live.plugin.last_trap is .Some
+            assert host_read_config(home, "snippets.tsv") is .Missing
+            let .Some(approved) = ext_approval_review(home, pack) else { assert false; return }
+            let auth = PluginAuthority { pack: pack.clone(), review: approved, command: "open", instance_id: 1, inline: false }
+            let messages = PluginMessages {}
+            let off = test_parts_off([screen_part(.Snippets).slot])
+            assert plugin_native_call(home, host, off, auth, true, add, mut messages) == plugin_refusal(.Denied)
+            assert host_read_config(home, "snippets.tsv") is .Missing
+            assert plugin_native_call(home, host, PartStates {}, auth, true, add, mut messages) == .Ok
+            assert host_read_config_text(home, "snippets.tsv").contains("literal {date}")
+            let read = plugin.Request.SnippetRead { keyword: ";ks" }
+            assert plugin_native_call(home, host, off, auth, false, read, mut messages) == plugin_refusal(.Denied)
+            assert plugin_native_call(home, host, PartStates {}, auth, false, read, mut messages) == .OptText(.Some("literal {date}"))
+            assert plugin_native_call(home, host, PartStates {}, auth, true, add, mut messages) == plugin_refusal(.Conflict)
+            assert plugin_native_call(home, host, PartStates {}, auth, false, add, mut messages) == plugin_refusal(.Denied)
+            assert ext_approval_revoke(home, "demo")
+            assert plugin_native_call(home, host, PartStates {}, auth, false, read, mut messages) == plugin_refusal(.Denied)
+        }
+    }
+}
+
+test "approved foreground and inline actions require modified Return for each sensitive right" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        for right in [plugin.Right.Program, .AskAi, .StartCommand, .SnippetsAdd] {
+            let st = test_launcher(ViewMode.Plugin, true)
+            let grants = plugin.Grants { features: 1, rights: [right] }
+            let item = plugin.ListItem { id: "one", title: "Demo", actions: [plugin.Action { id: "do", title: "Do" }] }
+            st.visible = true
+            st.live.plugin.title = "Demo"
+            st.live.plugin.grants = grants.clone()
+            st.live.plugin.view = .List(plugin.ListView {})
+            st.live.plugin.flat_items = [item.clone()]
+            app_plugin_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 1)
+            assert st.live.plugin.pending_confirm is .Some
+            app_plugin_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 2)
+            assert st.live.plugin.pending_confirm is .Some
+            if right is .Program { provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "foreground") } }
+            app_plugin_handle_key(mut st, mut vs, host, KEY_RETURN, KeyMods { cmd: true }, false, 3)
+            assert st.live.plugin.pending_confirm is .None
+            st.mode = .Root
+            st.live.plugin_root.inline_providers.push(InlineProvider { uri_key: "demo", grants, items: [item] })
+            app_plugin_inline_activate(mut st, host, "demo", "one", 4)
+            assert st.overlay.actions.open
+            app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods {}, false, 5)
+            assert st.overlay.actions.open
+            if right is .Program { provide { ui.WindowHost, switchblade_host.DesktopHost, Panel.Live, TextMeasure.Live } { pt_confirm_shot(mut st, "inline") } }
+            app_handle_actions_key(mut st, mut vs, host, KEY_RETURN, KeyMods { ctrl: true }, false, 6)
+            assert !st.overlay.actions.open && st.live.plugin_root.inline_confirm is .None
+        }
+    }
+}
+
+priv fn pt_confirm_shot(mut st: LauncherState, name: str) needs { AppServices, std.sys.Clock, std.sys.Env, ui.WindowHost, switchblade_host.DesktopHost } {
+    let dir = std.os.env("KS_CONFIRM_PROOF_DIR") ?? return ()
+    assert st.demo && st.headless
+    if !dir.is_empty() {
+        let vs = LauncherViewState.new()
+        vs.linux_keys = !st.platform.is_macos()
+        LauncherViewState.settle_motion(mut vs)
+        let .Some(panel) = host_open_panel(PANEL_W.to_u64(), PANEL_H.to_u64(), (PANEL_RADIUS * 16.0).to_u64(), PanelLaunch { start_hidden: true, headless_daemon: true }) else { assert false; return }
+        defer { host_close(panel) }
+        app_encode_frame(mut st, mut vs, SNAP_T0_NS)
+        assert build_ui_snapshot(st, vs).audit_warnings.len() == 0
+        assert host_render_screenshot(panel, mut vs.buffers, mut vs.icons, mut vs.text, "$dir/$name.png")
+    }
+}

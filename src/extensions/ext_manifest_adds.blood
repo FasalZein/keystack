@@ -1,0 +1,159 @@
+/// The declaration itself requests exactly one kind of data. No ambient read access.
+namespace switchblade
+
+@derive(Eq)
+pub struct RowAdd {
+    part: str = ""
+    command: str = ""
+    title: str = ""
+    order: u64 = 0
+    actions: Vec<str> = []
+    dangerous: bool = false
+    snippet_text: bool = false
+    input_shape: str = ""
+}
+
+/// A package that changes how Keystack looks without code of its own: designs and icons.
+@budget(max_heap_allocs: 0)
+priv fn ext_pack_draws(pack: ExtPackSummary) -> bool { !pack.designs.is_empty() || !pack.texts.drawings.is_empty() }
+
+/// Every package with code is reviewed, whatever its feature level: nothing it ships runs unapproved.
+priv fn ext_reviewable(pack: ExtPackSummary) -> bool {
+    !pack.wasm_path.is_empty() || pack.runs_text || pack.hooks.on_show || pack.hooks.on_hide || ext_has_parts(pack)
+}
+
+/// Keep the published part IDs. Also accept the short singular names in manifests.
+priv fn row_part(id: str) -> str {
+    match id {
+        "clip.row.actions" => "clipboard.row.actions"
+        "link.row.actions" => "quicklinks.row.actions"
+        "port.row.actions" => "ports.row.actions"
+        "process.row.actions" => "processes.row.actions"
+        "snippet.row.actions" => "snippets.row.actions"
+        "note.row.actions" => "notes.row.actions"
+        "contact.row.actions" => "contacts.row.actions"
+        "tab.row.actions" => "tabs.row.actions"
+        "bookmark.row.actions" => "bookmarks.row.actions"
+        "timer.row.actions" => "timers.row.actions"
+        "event.row.actions" => "events.row.actions"
+        "window.row.actions" => "windows.row.actions"
+        _ => id.clone()
+    }
+}
+
+priv fn row_permission(part: str) -> str {
+    match part {
+        "snippets.placeholders" => "Fill a snippet placeholder without reading the snippet"
+        "root.footer" => "Add a line to the launcher footer"
+        "root.groups" => "Add a group of commands to the empty launcher"
+        "app.row.actions" => "Read the chosen app’s name and bundle ID or executable name"
+        "file.row.actions" => "Read the chosen file’s path"
+        "clipboard.row.actions" => "Read the chosen clipboard item’s text (never secret items)"
+        "quicklinks.row.actions" => "Read the chosen link’s title and address"
+        "ports.row.actions" => "Read the chosen port number and process name"
+        "processes.row.actions" => "Read the chosen process’s name and ID"
+        "snippets.row.actions" => "Read the chosen snippet’s keyword and name"
+        _ => {
+            let screen = row_screen_permission(part)
+            if screen.is_empty() { source_permission(part) } else { screen }
+        }
+    }
+}
+
+priv fn ext_apply_add(mut adds: Vec<RowAdd>, key: str, val: TomlVal, line: u32, mut diags: Vec<ExtDiagnostic>) {
+    let i = adds.len() - 1
+    match key {
+        "input" => if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            if s != "text" { ext_push_err(mut diags, line, "ext.manifest.adds", "expected text input") }
+            adds[i].input_shape = s
+        }
+        "part" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { adds[i].part = row_part(s) }
+        "command" => if ext_expect_str(val, line, key, mut diags) is .Some(s) { adds[i].command = s }
+        "actions" => if ext_expect_str_list(val, line, key, mut diags) is .Some(names) {
+            if names.is_empty() { ext_push_err(mut diags, line, "ext.manifest.adds", "actions cannot be empty") }
+            adds[i].actions = names
+        }
+        "dangerous" => if ext_expect_bool(val, line, key, mut diags) is .Some(b) { adds[i].dangerous = b }
+        "snippet_text" => if ext_expect_bool(val, line, key, mut diags) is .Some(b) { adds[i].snippet_text = b }
+        "order" => if val is .Int { v } { adds[i].order = v }
+            else { ext_push_err(mut diags, line, "ext.manifest.order", "order must be a non-negative integer") }
+        _ => ext_push_unknown_key(mut diags, true, line, "[[adds]]", key)
+    }
+}
+
+/// What a command without a place asks that no command of a package with places may have, and why. Only host calls pass
+/// the gate: text such as {clipboard} in an address or a program is filled in by the launcher and never gets there.
+priv fn ext_beside_barred(c: ExtCommandSpec) -> str {
+    let around = "here, because {clipboard} or {selection} in it goes around the rights of the package"
+    match ext_command_exec(c, false) {
+        .Some(.Url { .. }) => return "open an address $around"
+        .Some(.Argv { .. }) => return "run a program $around"
+        .Some(.AppleScript { .. }) => return "run AppleScript $around"
+        .Some(.Prompt { .. }) => return "send a prompt $around"
+        .Some(_) => return "have another target than the run file"
+        .None => ()
+    }
+    if c.wasm_inline { return "answer in the search list, because it would start by itself while you type and may use the internet" }
+    if !c.args.is_empty() { return "take arguments beside a place: ask in the command's own view" }
+    ""
+}
+
+priv fn ext_validate_adds(mut m: ExtManifest, seen: ExtV2Seen, mut diags: Vec<ExtDiagnostic>) {
+    let g = m.wasm_grants
+    if g.features != 2 || m.schema != 2 || !seen.has_abi || (m.wasm.is_empty() == m.script.is_empty())
+        || !m.widgets.is_empty() || !g.background.is_empty() || g.selection || !place_refused(m, seen.v3).is_empty() || (g.palette.is_some() && !seen.v3) || m.adds.len() > 32 {
+        ext_push_err(mut diags, 1, "ext.manifest.adds", "up to 32 additions require schema 2, abi 1, features 2, wasm or script, and only clipboard write or notify")
+        return
+    }
+    ext_validate_replaces(m, mut diags)
+    ext_validate_sources(mut m, mut diags)
+    ext_validate_fill(m, mut diags)
+    let used: Map<str, bool> = Map.new()
+    let titles: Map<str, str> = Map.new()
+    let placed = place_commands(m)
+    let ordinary: u64 = 0
+    for c in m.commands {
+        let own = seen.v3 && !placed.any(|p: plugin.PlacedCommand| -> bool { p.command == c.name })
+        if own { ordinary += 1 }
+        // The next page of a recipe always comes from its first block, so a second command would go on as the first.
+        if ordinary == 2 && own && ext_recipe(m.script) { ext_push_err(mut diags, c.line, "ext.manifest.places", "the command '${c.name}' cannot stand here: a recipe has one command without a place. Put it in a second extension") }
+        let barred = if own { ext_beside_barred(c) } else { "" }
+        if !barred.is_empty() {
+            ext_push_err(mut diags, c.line, "ext.manifest.places", "the command '${c.name}' has no place, but its package has: it cannot $barred; a second extension can")
+        } else if c.wasm_inline || !c.args.is_empty() || ext_command_exec(c, false).is_some() || c.title.len() > 96 || plugin.sanitize_text(c.title, false) != c.title {
+            ext_push_err(mut diags, c.line, "ext.manifest.adds", "expected a row command with a short title and no arguments or other target")
+        }
+        titles.insert(c.name.clone(), c.title.clone())
+    }
+    for i in 0..m.adds.len() {
+        let a = m.adds[i].clone()
+        let group = a.part == "root.groups"
+        let footer = a.part == "root.footer"
+        let key = if group || footer { a.part.clone() } else { "${a.part}/${a.command}" }
+        if (group && (a.actions.is_empty() || a.actions.len() > 8 || a.dangerous))
+            || (footer && (a.actions.len() > 1 || a.dangerous)) || (!group && !footer && !a.actions.is_empty()) {
+            ext_push_err(mut diags, 1, "ext.manifest.adds", "expected 1 to 8 actions for a group, up to 1 for a footer; no dangerous actions")
+        }
+        for name in a.actions {
+            let target = "${a.part}/$name"
+            if !titles.contains(name) || name == a.command || used.contains(target) {
+                ext_push_err(mut diags, 1, "ext.manifest.adds", "expected unique action names of other commands in this package")
+            }
+            used.insert(target, true)
+        }
+        if row_permission(a.part).is_empty() || (a.snippet_text && a.part != "snippets.row.actions") || used.contains(key) || !titles.contains(a.command) {
+            ext_push_err(mut diags, 1, "ext.manifest.adds", "expected a supported row part and unique command; snippet_text only applies to snippets")
+        }
+        m.adds[i].title = titles.get(a.command) ?? ""
+        used.insert(key, true)
+    }
+    // In schema 3 a command without a place is an ordinary command of the package.
+    for c in m.commands {
+        if !seen.v3 && !m.adds.any(|a: RowAdd| -> bool { a.command == c.name || a.actions.any(|name: str| -> bool { name == c.name }) }) && !m.replaces.any(|r: ScreenReplace| -> bool { r.command == c.name }) {
+            ext_push_err(mut diags, c.line, "ext.manifest.adds", "every command in a parts package needs [[adds]] or [[replaces]]")
+        }
+    }
+    m.wasm_grants.places = place_commands(m)
+    m.wasm_grants.sensitive = true
+    m.caps.sensitive = true
+}

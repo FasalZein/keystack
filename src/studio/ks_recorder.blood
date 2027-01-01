@@ -1,0 +1,264 @@
+/// A shortcut is only a draft until the save chord. There is no implicit
+/// transfer: to reuse a chord, first remove it from its current command.
+namespace switchblade
+
+pub enum KsRecording {
+    Off
+    Local { action: SearchAction, shown: SearchKeys }
+    Global { target: HotkeyListRow }
+}
+
+priv enum KsRecordEvent {
+    Local { action: SearchAction }
+    Start { target: HotkeyListRow }
+    Chord { key: u32, hardware: u32, bits: u32 }
+    Refuse { reason: str }
+    Remove
+    Save
+    Cancel
+}
+
+pub struct KsBindings {
+    pub local: SearchKeys = SearchKeys {}
+    pub commands: Vec<HotkeyListRow> = []
+    /// The saved aliases of each of `commands`, by the same index, comma-separated.
+    pub aliases: Vec<str> = []
+    pub rows: Vec<HotkeyListRow> = []
+    pub saved: Vec<UserHotkey> = []
+    pub summon: Option<UserHotkey> = .None
+    pub custom: bool = false
+    pub preference: SummonHotkey = .Auto
+    pub rec: HotkeyRecorderState = HotkeyRecorderState {}
+    pub undo: Option<KsShortcutUndo> = .None
+    pub hyper: bool = false
+    pub hyper_shift: bool = false
+    pub hyper_key: HyperkeyKey = .CapsLock
+    pub recording: KsRecording = KsRecording.Off
+}
+
+priv fn ks_bindings_sync(mut m: KsModel, st: LauncherState) {
+    let commands: Vec<HotkeyListRow> = []
+    for c in st.catalog.cmds {
+        if c.slug.len() == 0 || !c.support.supports(st.platform) { continue }
+        commands.push(HotkeyListRow { key: c.slug.clone(), title: c.title.clone(), symbol: c.symbol.clone(), label: "" })
+    }
+    for c in st.catalog.exts.items {
+        if !app_hotkey_enabled(st, c.uri_key) { continue }
+        commands.push(HotkeyListRow { key: c.uri_key.clone(), title: c.title.clone(), symbol: c.symbol.clone(), label: "" })
+    }
+    m.pages.settings.keys.local = st.overrides.search_keys.clone()
+    let aliases: Vec<str> = []
+    for c in commands { aliases.push(std.text.join(OverrideStore.get_aliases(st.overrides, c.key), ", ")) }
+    m.pages.settings.keys.commands = commands
+    m.pages.settings.keys.aliases = aliases
+    m.pages.settings.keys.rows = hotkey_list_rows(st)
+    m.pages.settings.keys.saved = st.overrides.hotkeys.clone()
+    m.pages.settings.keys.summon = if st.panel.active_hotkey_registered && !st.platform.is_linux() { .Some(summon_user_hotkey(st.panel.active_summon_hotkey)) } else { .None }
+    m.pages.settings.keys.preference = st.overrides.summon_hotkey
+    m.pages.settings.keys.hyper = st.overrides.hyperkey.enabled && st.panel.hyperkey_status == HyperkeyStatus.Active
+    m.pages.settings.keys.hyper_shift = st.overrides.hyperkey.shift
+    m.pages.settings.keys.hyper_key = if st.overrides.hyperkey.enabled { st.overrides.hyperkey.key } else { .CapsLock }
+    m.pages.settings.keys.custom = !(st.overrides.summon_hotkey is .Auto)
+}
+
+/// While any recorder listens, no registered shortcut may answer the keys it waits for. Linux keeps its
+/// slots for a launcher key: releasing them there can ask the desktop for permission again.
+priv fn ks_recording_holds(m: KsModel) -> bool {
+    ks_recording_global(m) || !m.platform.is_linux() && m.pages.settings.keys.recording is .Local { .. }
+}
+
+/// Recording a shortcut that works in every app, not a key inside the launcher.
+priv fn ks_recording_global(m: KsModel) -> bool {
+    m.pages.settings.keys.recording is .Global { .. }
+}
+
+/// Give local capture precedence over older toasts without changing the launcher's toast.
+priv fn ks_window_notice(m: KsModel) -> str {
+    if m.overlay is .Actions { sel } && ks_dropdown(m.picker) {
+        let options = ks_menu_items(m)
+        if sel >= options.len() { return ks_menu_empty(m) }
+        let current = if options[sel].symbol.is_empty() { "" } else { ", selected" }
+        return "Menu, ${options[sel].title}$current, ${sel + 1} of ${options.len()}"
+    }
+    if m.overlay is .Recorder { return recorder_notice(m.pages.settings.keys.rec, !m.platform.is_macos()) }
+    if m.pages.settings.keys.undo is .Some(u) { return "${u.label} ${u.message}. Undo with ${recorder_undo_hint(!m.platform.is_macos())}." }
+    if m.note.is_empty() { ks_account_spoken(m) } else { m.note.clone() }
+}
+
+priv fn ks_record_label(m: KsModel, label: str) -> str {
+    recorder_label(m.platform, active_hotkey_label(m.platform, label, m.pages.settings.keys.hyper, m.pages.settings.keys.hyper, m.pages.settings.keys.hyper_shift))
+}
+
+priv fn ks_record_conflict(m: KsModel, draft: UserHotkey) -> str {
+    let keys = m.pages.settings.keys
+    if keys.summon is .Some(s) && hotkey_same_chord(s, draft, m.platform) && draft.key != SUMMON_RECORDER_KEY {
+        return "Opens Keystack. Press other keys."
+    }
+    for h in keys.saved {
+        if h.key == draft.key || !hotkey_same_chord(h, draft, m.platform) { continue }
+        for row in keys.rows {
+            if row.key == h.key { return if row.key.starts_with("snip:") { "Opens a snippet. Press other keys." } else { "Opens ${row.title}. Press other keys." } }
+        }
+        return "Shortcut in use. Press other keys."
+    }
+    ""
+}
+
+priv fn ks_record_step(mut m: KsModel, event: KsRecordEvent) {
+    match event {
+        .Cancel => {
+            if m.overlay is .Recorder { ks_close_overlay(mut m) }
+            m.pages.settings.keys.recording = .Off
+            m.pages.settings.keys.rec = HotkeyRecorderState {}
+        }
+        .Local { action } => {
+            let keys = m.pages.settings.keys.local.clone()
+            let existing = ks_map_values(keys, action, m.platform)
+            let key = "keys.map.${search_action_name(action)}"
+            m.pages.settings.keys.rec = HotkeyRecorderState { active: true, key: key.clone(), title: ks_map_title(action), local: true, existing,
+                before: m.pages.settings.keys.saved.clone(), preference: m.pages.settings.keys.preference,
+                summon_can_reset: !search_own_names(keys, action, m.platform).is_empty() }
+            m.pages.settings.keys.recording = .Local { action, shown: keys }
+            m.focus_next = .Id { id: ks_map_id(key) }
+            ks_open_overlay(mut m, .Recorder)
+        }
+        .Start { target } => {
+            let id = ks_record_origin(m, target.key, target.key != SUMMON_RECORDER_KEY && target.label.is_empty())
+            m.pages.settings.keys.recording = .Global { target: target.clone() }
+            m.pages.settings.keys.rec = HotkeyRecorderState { active: true, key: target.key.clone(), title: target.title.clone(), symbol: target.symbol.clone(),
+                existing: ks_record_label(m, target.label), before: m.pages.settings.keys.saved.clone(), preference: m.pages.settings.keys.preference,
+                summon_can_reset: m.pages.settings.keys.custom }
+            m.focus_next = .Id { id }
+            ks_open_overlay(mut m, .Recorder)
+        }
+        .Chord { key, hardware, bits } => {
+            if m.pages.settings.keys.recording is .Local { action, .. } { return ks_map_chord(mut m, action, key, hardware, bits) }
+            let .Global { target } = m.pages.settings.keys.recording else { return () }
+            let (draft, error) = recorder_chord(m.platform, target.key, key, hardware, bits)
+            if error.is_empty() { error = ks_record_conflict(m, draft) }
+            let label = ks_record_label(m, draft.label)
+            recorder_step(mut m.pages.settings.keys.rec, .Review { draft, label })
+            if !error.is_empty() { recorder_step(mut m.pages.settings.keys.rec, .Refuse { reason: error }) }
+        }
+        .Refuse { reason } => recorder_step(mut m.pages.settings.keys.rec, .Refuse { reason: reason.clone() })
+        .Remove => recorder_step(mut m.pages.settings.keys.rec, .Remove)
+        .Save => if m.pages.settings.keys.rec.can_save() { m.wants.push(.Settings { want: .SaveKeys }) }
+    }
+}
+
+priv fn ks_record_input(mut k: KsWindow, key: u32, hardware: u32, bits: u32) {
+    if k.app.pages.settings.keys.hyper && key == KEY_F18 { return () }
+    match recorder_input(key, hardware, bits) {
+        .Ignore => return ()
+        .Cancel => ks_record_step(mut k.app, .Cancel)
+        .Save => ks_record_step(mut k.app, .Save)
+        .Remove => ks_record_step(mut k.app, .Remove)
+        .Key { key: code, hardware: kc, bits: mods } => ks_record_step(mut k.app, .Chord { key: code, hardware: kc, bits: mods })
+    }
+    k.win.invalidate()
+}
+
+priv fn ks_capture_event(mut k: KsWindow, e: ui.HostEvent) -> bool {
+    if k.app.pages.settings.keys.recording is .Off { return false }
+    if e.kind == ui.EV_BLUR {
+        ks_record_step(mut k.app, .Cancel)
+        k.win.invalidate()
+        return false
+    }
+    if host_event_kind(e) is .Scroll | .RightDown { return true }
+    if e.kind == ui.EV_MODS {
+        let label = ks_record_label(k.app, hotkey_held_label(e.mods))
+        recorder_step(mut k.app.pages.settings.keys.rec, .Mods { bits: e.mods & SUMMON_MOD_MASK, label })
+        k.win.invalidate()
+        return true
+    }
+    if e.kind == ui.EV_KEY {
+        ks_record_input(mut k, e.a.to_u32(), e.b.to_u32(), e.mods)
+        return true
+    }
+    if e.kind == ui.EV_TEXT {
+        let (key, hardware) = hotkey_card_text_key(e.b, e.a, e.mods)
+        ks_record_input(mut k, key, hardware, e.mods)
+        return true
+    }
+    e.kind == ui.EV_COMMIT || e.kind == ui.EV_PREEDIT
+}
+
+/// The simulation uses symbolic keys. Native input above keeps the host's
+/// hardware code (including Option composition and non-US layouts).
+priv fn ks_capture_key(mut k: KsWindow, key: ui.slab.KeyIn, mods: ui.slab.Mods) -> bool {
+    if k.app.pages.settings.keys.recording is .Off { return false }
+    let token = match key {
+        .Escape => { ks_record_input(mut k, KEY_ESCAPE, 0, ui.mac_mod_bits(mods)); return true }
+        .Char { ch } => std.text.lower(std.text.from_scalar(ch))
+        .Space => "space", .Enter => "enter", .Backspace => "backspace"
+        .Tab => { ks_record_input(mut k, KEY_TAB, 0, ui.mac_mod_bits(mods)); return true }
+        .Left => "left", .Right => "right", .Up => "up", .Down => "down"
+        .Delete => "delete", .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown"
+        .Hotkey { .. } => return true
+    }
+    if summon_parse_key_token(token) is .Some((code, kc)) { ks_record_input(mut k, code, kc, ui.mac_mod_bits(mods)) }
+    return true
+}
+
+/// Match host registration lifetime to the inline recorder, even on blur,
+/// close, navigation and a save refusal. The launcher owns all global slots.
+priv fn ks_capture_registration(mut st: LauncherState, host: HostHandle, window: HostHandle, begin: bool, now_ns: u64) needs { AppServices } {
+    if st.demo && st.panel.demo_chord {
+        Panel.capture_demo_hotkey(host, window, begin)
+        if begin { return () }
+        let (kc, bits) = summon_hotkey_chord(st.panel.active_summon_hotkey)
+        if !Panel.register_demo_hotkey(host, kc.to_u64(), bits) { app_set_toast(mut st, "Another app uses this shortcut. Choose other keys.", now_ns) }
+        return ()
+    }
+    if !st.is_live() { return () }
+    host_hotkey_recorder(window, begin)
+    let summon = !st.platform.is_linux() && st.panel.active_hotkey_registered
+    if begin {
+        app_suspend_custom_hotkeys(host)
+        if summon { host_unregister_summon_hotkey(host) }
+        return ()
+    }
+    if summon {
+        let (kc, bits) = summon_hotkey_chord(st.panel.active_summon_hotkey)
+        host_unregister_summon_hotkey(host)
+        st.panel.active_hotkey_registered = host_register_summon_hotkey(host, kc.to_u64(), bits)
+    }
+    let failed = app_sync_custom_hotkeys(st, host)
+    if failed.len() > 0 || (summon && !st.panel.active_hotkey_registered) {
+        app_set_toast(mut st, "Some shortcuts are unavailable. Check Keyboard settings.", now_ns)
+    }
+}
+
+/// The same commit path as Command K, borrowing the launcher slot without
+/// presenting a second recorder. Registration is held by the Settings host.
+priv fn ks_apply_keys(mut m: KsModel, mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if !m.pages.settings.keys.rec.can_save() { return () }
+    if m.pages.settings.keys.recording is .Local { action, shown } {
+        let before = shown.clone()
+        ks_map_commit(mut m, mut st, host, action, before, now)
+        return ()
+    }
+    let .Global { target } = m.pages.settings.keys.recording else { return () }
+    let summon = target.key == SUMMON_RECORDER_KEY
+    let owner = if summon { ks_summon_target(m).label } else if OverrideStore.get_hotkey(st.overrides, target.key) is .Some(h) { app_hotkey_label(st, h.label) } else { "" }
+    if target.label != owner {
+        ks_record_step(mut m, .Refuse { reason: "Shortcuts changed. Cancel and try again." })
+        return ()
+    }
+    let rec = m.pages.settings.keys.rec.clone()
+    let id = ks_record_origin(m, target.key, rec.stage is .Removing && !summon)
+    let old = std.mem.replace(mut st.overlay.actions, ActionsMenuState { open: true, rec })
+    let previous = std.mem.replace(mut st.overlay.shortcut_undo, .None)
+    app_recorder_save(mut st, mut vs, host, now)
+    let note = st.overlay.actions.rec.note.clone()
+    let refused = st.overlay.actions.recording()
+    st.overlay.actions = old
+    let saved = std.mem.replace(mut st.overlay.shortcut_undo, previous)
+    if refused { ks_record_step(mut m, .Refuse { reason: note }); return () }
+    if saved is .Some(u) {
+        m.pages.settings.keys.undo = .Some(KsShortcutUndo { label: u.label.clone(), message: u.message.clone(), change: .Global { undo: u.clone() } })
+    }
+    ks_record_step(mut m, .Cancel)
+    m.focus_next = .Id { id }
+}

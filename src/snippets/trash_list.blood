@@ -1,0 +1,138 @@
+/// Recently Deleted: the rows of the private Trash (link_trash.blood) for the view that lists them,
+/// and the steps it offers: bring one back, delete one for good, empty all. Each reads and writes
+/// trash.tsv as it is on disk now, so it works after a restart and next to a second running copy.
+/// A row's text is for the person's own screen only: never pass it to ctl, MCP, logs or pictures.
+namespace switchblade
+
+/// One row of Recently Deleted.
+pub struct TrashItem {
+    pub kind: TrashKind
+    /// The snippet name, or the quicklink keyword.
+    pub name: str
+    /// The day it was deleted, local time, YYYY-MM-DD.
+    pub day: str
+    /// Whole days until it goes for good (30 at most; a clock set back counts as just deleted).
+    pub days_left: i64
+    /// The snippet text or the link target: only on the person's own screen.
+    pub text: str
+    pub entry: TrashRow
+}
+
+/// Days left for a row deleted at `at_s`: never below 0, never above 30.
+@budget(max_heap_allocs: 0)
+priv fn trash_days_left(at_s: i64, now_s: i64) -> i64 {
+    let age = std.num.max(now_s - at_s, 0)
+    std.num.clamp(TRASH_KEEP_S / 86400 - age / 86400, 0, TRASH_KEEP_S / 86400)
+}
+
+priv fn trash_day_text(at_s: i64, tz_offset_s: i64) -> str {
+    let local = at_s + tz_offset_s
+    let days = if local >= 0 { local / 86400 } else { (local - 86399) / 86400 }
+    let (y, m, d) = civil_from_days(days)
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let dd = if d < 10 { "0$d" } else { "$d" }
+    "$y-$mm-$dd"
+}
+
+/// Recently Deleted, newest first. Rows over 30 days go first, from the file too, so a read never
+/// shows one. Empty when the Trash is missing, unreadable or of a newer version.
+priv fn trash_items(home: str, now_s: i64, tz_offset_s: i64) -> Vec<TrashItem> needs { Store } {
+    trash_prune_disk(home, now_s)
+    let rows = trash_rows(home)
+    let out: Vec<TrashItem> = []
+    let n = rows.len()
+    for k: u64 in 0..n {
+        let r = rows[n - 1 - k].clone()
+        if now_s - r.at_s > TRASH_KEEP_S { continue }
+        let (name, text) = match r.kind {
+            TrashKind.Snippet => if snippet_parse_record(r.row, 0) is .Some(s) { (s.name.clone(), s.content.clone()) } else { continue },
+            TrashKind.Quicklink => if quicklink_parse_line(r.row) is .Some(q) { (q.keyword.clone(), q.url.clone()) } else { continue },
+        }
+        out.push(TrashItem { kind: r.kind, name, day: trash_day_text(r.at_s, tz_offset_s), days_left: trash_days_left(r.at_s, now_s), text, entry: r })
+    }
+    out
+}
+
+/// Take rows over 30 days out of trash.tsv; writes only when one is there. False when it could not.
+priv fn trash_prune_disk(home: str, now_s: i64) -> bool needs { Store } {
+    let old = trash_rows(home).any(|r: TrashRow| -> bool { now_s - r.at_s > TRASH_KEEP_S })
+    if !old { return true }
+    trash_commit(home, .Prune, now_s)
+}
+
+/// Delete one row for good.
+priv fn trash_forget(home: str, entry: TrashRow, now_s: i64) -> bool needs { Store } {
+    trash_commit(home, .Take(entry.clone()), now_s)
+}
+
+/// Empty Recently Deleted: every row goes for good. Ask first with [[trash_empty_question]].
+priv fn trash_empty(home: str, now_s: i64) -> bool needs { Store } {
+    trash_commit(home, .Clear, now_s)
+}
+
+/// The question before [[trash_empty]].
+priv fn trash_empty_question(n: u64) -> str {
+    if n == 1 { "Delete 1 item for good" } else { "Delete $n items for good" }
+}
+
+/// trash.tsv holds this very row now, and its 30 days are not over.
+priv fn trash_holds(home: str, entry: TrashRow, now_s: i64) -> bool needs { Store } {
+    now_s - entry.at_s <= TRASH_KEEP_S && trash_rows(home).any(|r: TrashRow| -> bool { trash_same_row(r, entry) })
+}
+
+/// Bring a row of Recently Deleted back into its list, at its place, with its alias and hotkey when
+/// still free and under a free name when its own was taken. False (told) when it stays in the Trash, or when
+/// it is no longer there: its days are over, or another running copy deleted it for good.
+priv fn trash_bring_back(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, item: TrashItem, now_ns: u64) -> bool needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() && !trash_holds(st.home, item.entry, now_epoch_s()) {
+        app_fail_toast(mut st, if trash_unreadable(st.home) { "Couldn’t read Recently Deleted. Try again." } else { "It is no longer in Recently Deleted" }, now_ns)
+        return false
+    }
+    match item.kind {
+        TrashKind.Quicklink => link_bring_back(mut st, mut vs, host, item.entry, now_ns),
+        TrashKind.Snippet => snip_bring_back(mut st, host, item.entry, now_ns),
+    }
+}
+
+/// A keyword for a snippet coming back: its own when free (or empty), else `kw-2`, `kw-3`, ...
+priv fn snip_free_keyword(store: SnippetStore, kw: str) -> str {
+    if kw.is_empty() || !snip_keyword_taken(store, kw) { return kw.clone() }
+    for n: u64 in 2..1000 {
+        let next = "$kw-$n"
+        if !snip_keyword_taken(store, next) { return next }
+    }
+    kw.clone()
+}
+
+priv fn snip_keyword_taken(store: SnippetStore, kw: str) -> bool {
+    snippet_keyword_owner(store, .None, kw) is .Some
+}
+
+priv fn snip_bring_back(mut st: LauncherState, host: HostHandle, entry: TrashRow, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    let old = snippet_parse_record(entry.row, 0) ?? { app_fail_toast(mut st, "Couldn't bring it back. It is still in the Trash.", now_ns); return false }
+    // The delete never reached snippets.tsv (link_bring_back says why the Trash row stays).
+    if trash_still_listed(st, entry) { app_set_toast(mut st, "It is still in Snippets", now_ns); return true }
+    let kw = snip_free_keyword(st.catalog.snippets, old.keyword)
+    let next = st.catalog.snippets.clone()
+    let id = SnippetStore.add(mut next, SnippetInput { keyword: kw.clone(), name: old.name.clone(), symbol: old.symbol.clone(), content: old.content.clone() })
+    next.items[next.items.len() - 1].tags = entry.tags.clone()
+    let change = SnippetChange.Append
+    if entry.place > 0 && entry.place < next.items.len() - 1 {
+        let moved = next.items.pop() ?? return false
+        let _ = (try next.items.insert(entry.place, moved)).ok()
+        change = .InsertAfter { index: entry.place - 1 }
+    }
+    if !app_commit_snippets(mut st, host, move next, change) {
+        app_fail_toast(mut st, "Couldn't bring it back. Check the snippets and tags files.", now_ns)
+        return false
+    }
+    if st.is_live() { let _ = trash_take(st.home, .Snippet, entry.row, entry.at_s) }
+    let i = SnippetStore.index_of(st.catalog.snippets, id) ?? return true
+    let lost = trash_bindings_back(mut st, host, snippet_key(st.catalog.snippets.items[i]), entry)
+    app_sync_snippet_expander(st, host)
+    app_refilter_snippets(mut st, .Some(id))
+    let renamed = if kw != old.keyword { " as “$kw”: “${old.keyword}” is taken" } else { "" }
+    let kept = if lost { ". Its alias or hotkey stays with another item" } else { "" }
+    app_set_toast(mut st, "Restored snippet$renamed$kept", now_ns)
+    true
+}

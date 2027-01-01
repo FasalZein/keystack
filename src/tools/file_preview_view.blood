@@ -1,0 +1,149 @@
+/// The first lines of a found file, and what Return does with it.
+namespace switchblade
+
+/// A preview reads at most this much of a file, however long it is.
+priv const FILE_PREVIEW_LIMIT: u64 = 65536
+
+/// Bounded regular-file reads only. Do not follow symlinks, open FIFOs or load the whole result on every frame.
+priv fn file_preview_read(path: str, line: u64) -> FilePreview needs { std.sys.Fs, std.sys.Clock } {
+    let preview = FilePreview { path: path.clone(), line }
+    if !file_absolute(path) { return preview }
+    let info = (try std.sys.Fs.lstat(path)).ok() ?? return preview
+    preview.modified = ss_format_age(info.modified.ns.to_u64() / 1_000_000_000, now_epoch_s())
+    preview.folder = info.kind is std.sys.FileKind.Dir
+    if !(info.kind is std.sys.FileKind.File) { return preview }
+    preview.size = if info.len == 1 { "1 byte" } else if info.len < 1024 { "${info.len} bytes" } else { storage_size(info.len) }
+    let .Text { text } = host_read_bounded(path, BoundedHow { limit: FILE_PREVIEW_LIMIT, head: true }) else { return preview }
+    if text.contains("\x00") { return preview }
+    let first = if line > 3 { line - 3 } else { 1 }
+    preview.first = first
+    let n: u64 = 1
+    let cursor: u64 = 0
+    while cursor < text.len() && preview.lines.len() < 7 {
+        let end = std.text.find_sub_in(text, cursor, text.len(), "\n") ?? text.len()
+        if n >= first { preview.lines.push(text[cursor..end].clone()) }
+        cursor = end + 1
+        n += 1
+    }
+    preview
+}
+
+priv fn file_preview_sync(mut st: LauncherState) needs { std.sys.Fs, std.sys.Clock } {
+    if st.files.run.tool == ToolId.Bdu || st.files.folder_edit || st.files.errors_open || st.selected >= st.files.run.hits.len() { return () }
+    if !st.is_live() { file_demo_preview(mut st.files, st.selected); return () }
+    let path = file_selected(st.files, st.selected)
+    let line = file_line(st.files, st.selected)
+    if path != st.files.preview.path || line != st.files.preview.line { st.files.preview = file_preview_read(path, line) }
+}
+
+@derive(Copy, Eq)
+priv enum FileTarget { Reveal, Editor, LineEditorOnly, Viewer, Folder }
+
+/// Strip directory markers before lstat, which otherwise follows a final symlink.
+priv fn file_item_path(path: str, platform: Platform) -> str {
+    if platform.is_windows() { return path[0..path_trimmed_len(path)].clone() }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn file_bundle_name(path: str) -> bool {
+    let name = file_item_path(path, .MacOS)
+    let i = name.len()
+    while i > 1 && name.byte(i - 1) != '/' {
+        if name.byte(i - 1) == '.' && i < name.len() && name.byte(i - 2) != '/' { return true }
+        i -= 1
+    }
+    false
+}
+
+/// macOS open -t and Windows edit never use the document's launch action. Linux
+/// can fall back to xdg-open, so only an explicit editor can handle risky hits.
+priv fn file_target(path: str, platform: Platform, entry: std.sys.FileKind, mode: u16, line: u64) -> FileTarget {
+    if platform.is_windows() && !file_preview_path_safe(file_item_path(path, platform)) { return .Reveal }
+    if entry is std.sys.FileKind.Dir {
+        if platform.is_macos() && file_bundle_name(path) { return .Reveal }
+        return .Folder
+    }
+    if !(entry is std.sys.FileKind.File) { return .Reveal }
+    let execute_bits = 0x49u16
+    let executable = (mode & execute_bits) != 0
+    let kind = file_preview_kind(path)
+    if line > 0 || kind is FilePreviewKind.Text {
+        if platform.is_linux() && (executable || std.text.lower(path).ends_with(".desktop")) {
+            return if line > 0 { .LineEditorOnly } else { .Reveal }
+        }
+        return .Editor
+    }
+    if !executable && kind is FilePreviewKind.Image | FilePreviewKind.Pdf | FilePreviewKind.Media | FilePreviewKind.Document { return .Viewer }
+    .Reveal
+}
+
+/// Open exactly the item whose metadata was checked, never a link's display name.
+priv fn file_open_plan(raw: str, platform: Platform, line: u64) -> Option<(str, FileTarget)> needs { std.sys.Fs } {
+    let path = file_item_path(raw, platform)
+    let meta = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    if meta.kind is std.sys.FileKind.Symlink {
+        let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return .Some((path, .Reveal))
+        let target = (try std.sys.Fs.lstat(resolved)).ok() ?? return .Some((path, .Reveal))
+        let action = file_target(resolved, platform, target.kind, target.mode, line)
+        return .Some((resolved, action))
+    }
+    let action = file_target(path, platform, meta.kind, meta.mode, line)
+    .Some((path, action))
+}
+
+/// Linux reveals by opening the parent. Backslashes are filename bytes, not
+/// separators. Keep the final slash so even a .desktop parent is a directory.
+priv fn file_linux_path(path: str, reveal: bool) -> str {
+    if !reveal { return path.clone() }
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' { end -= 1 }
+    while end > 1 && path.byte(end - 1) != '/' { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn file_show(platform: Platform, path: str, reveal: bool) -> bool needs { Shell } {
+    // Shell.open_path checks existence first, which rejects a dangling link.
+    if platform.is_macos() && reveal { return Shell.run_process("/usr/bin/open", ["-R", file_item_path(path, platform)]) }
+    if !platform.is_linux() { return open_path_ok(path, reveal) }
+    let target = file_linux_path(path, reveal)
+    // The Linux app launcher truncates its C path at 1023 bytes before checking
+    // whether to execute it. Pass longer paths whole as one argument instead.
+    if target.len() >= 1024 { return Shell.run_process("xdg-open", [target]) }
+    open_path_ok(target, false)
+}
+
+/// Never let Return execute a program or run a script. Unknown types are revealed rather than launched.
+priv fn file_open(mut st: LauncherState, host: HostHandle, reveal: bool, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let path = file_selected(st.files, st.selected)
+    if !file_absolute(path) || path.contains("\x00") || (st.is_live() && !st.platform.is_windows() && !path.starts_with("/")) { app_fail_toast(mut st, "Can't open this path because it isn't a full path.", now); return () }
+    if !st.is_live() { app_set_toast(mut st, if reveal { file_reveal_label(st.platform) } else { "Open ${open_with_file_basename(path)}" }, now); return () }
+    let line = file_line(st.files, st.selected)
+    let (item, target) = file_open_plan(path, st.platform, line) ?? { app_set_toast(mut st, "Item no longer available", now); return () }
+    if !reveal && (target == FileTarget.Editor || target == FileTarget.LineEditorOnly) {
+        if line > 0 {
+            let editor = if st.platform.is_macos() { "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code" } else { "/usr/bin/code" }
+            if !st.platform.is_windows() && (std.sys.Fs.exists(editor) ?? false) && Shell.run_process_timeout(editor, ["--goto", "$item:$line"], 1500) {
+                app_hide(mut st, host)
+                return ()
+            }
+        }
+        if target == FileTarget.Editor {
+            Shell.open_in_editor(item)
+            app_hide(mut st, host)
+            return ()
+        }
+    }
+    let show = reveal || target == FileTarget.Reveal || target == FileTarget.LineEditorOnly
+    let dest = if show { path.clone() } else if st.platform.is_linux() && target == FileTarget.Folder && !item.ends_with("/") { "$item/" } else { item.clone() }
+    let shown = file_show(st.platform, dest, show)
+    if !shown && show && st.platform.is_windows() {
+        let parent = path_parent_dir(path)
+        if (try std.sys.Fs.lstat(parent)).ok() is .Some(meta) && meta.kind is std.sys.FileKind.Dir {
+            shown = open_path_ok(parent, false)
+        }
+    }
+    if shown { app_hide(mut st, host) }
+    else { app_fail_toast(mut st, "Could not open this item", now) }
+}

@@ -1,0 +1,181 @@
+/// Approvals are exact snapshots, not mutable flags in a manifest. Never decode a partial record:
+/// compare the whole file (including rights text) against the current package and actual guest.
+namespace switchblade
+
+pub struct ExtApproval {
+    pub id: str
+    pub manifest_digest: str
+    pub module_digest: str
+    pub permissions: Vec<str>
+    pub programs: Vec<str> = []
+    pub approved: bool = false
+    /// The same rights typed, for the approval page; the record keeps only the words.
+    pub rights: Vec<ExtRight> = []
+}
+
+priv fn ext_digest(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_str(digest[0..32])
+}
+
+priv fn ext_approval_path(home: str, id: str) -> str {
+    plugin_kind_path(home, id, .Approval)
+}
+
+priv fn ext_approval_record(review: ExtApproval) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("KEYSTACK_APPROVAL_1\n")
+    buf.push_str("${review.id}\n${review.manifest_digest}\n${review.module_digest}\n")
+    for line in review.permissions { buf.push_str("${line.len()}:$line\n") }
+    for digest in review.programs { buf.push_str("program:$digest\n") }
+    bytes_into_str(buf)
+}
+
+/// Pin the inode for both mode check and read; a replacement cannot inherit a previous check.
+priv fn ext_approval_matches(path: str, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.len() == 0 || expected.len() == 0 { return false }
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is std.sys.FileKind.File) || stat.len != expected.len() { return false }
+    if !std.os.windows() && (stat.mode & 4095u16) != 384u16 { return false }
+    let bytes = std.bytes.Bytes.with_capacity(stat.len + 1)
+    let n = std.sys.Fs.read_at(fd, 0, stat.len + 1, mut bytes)?
+    n == stat.len && bytes == std.bytes.of_str(expected)
+}
+
+/// Extract only the program pins. The entire reconstructed record must still match
+/// the private file before these can authorize anything; never trust a partial read.
+priv fn ext_saved_programs(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file)?
+    if !(info.kind is .File) || info.len == 0 || info.len > STORE_PRIVATE_MAX_BYTES { return [] }
+    let data = std.bytes.Bytes.with_capacity(info.len)
+    if std.sys.Fs.read_at(file, 0, info.len, mut data)? != info.len { return [] }
+    let pins: Vec<str> = []
+    for line in std.text.split(bytes_into_str(data), "\n") {
+        if line.starts_with("program:") { pins.push(line[8..line.len()].clone()) }
+    }
+    pins
+}
+
+priv fn ext_review_bytes(home: str, pack: ExtPackSummary, code: [u8]) -> Option<ExtApproval> needs { Extensions } {
+    ext_review_snapshot(home, pack, code, false)
+}
+
+priv fn ext_review_snapshot(home: str, pack: ExtPackSummary, code: [u8], reviewing: bool) -> Option<ExtApproval> needs { Extensions } {
+    let path = ext_approval_path(home, pack.slug)
+    let data = (ext_pack_draws(pack) || pack.runs_text) && pack.wasm_path.is_empty()
+    if path.len() == 0 || (!data && code.len() == 0) || !ext_reviewable(pack) { return .None }
+    let raw = Extensions.read_manifest(pack.manifest_path)
+    let parsed = parse_ext_manifest(raw, false)
+    let m = parsed.manifest
+    site_fill(mut m.wasm_grants, pack.site_values)
+    let title = if m.title.is_empty() { m.slug.clone() } else { m.title.clone() }
+    if !parsed.ok || title != pack.title || m.version != pack.version || m.adds != pack.adds || m.replaces != pack.replaces || m.slug != pack.slug || m.wasm_grants != pack.wasm_grants || m.hooks != pack.hooks || m.designs != pack.designs || m.texts.drawings != pack.texts.drawings
+        || (data && !ext_module_path(m).is_empty()) || (!data && (pack.wasm_path.is_empty() || ext_resolve_wasm_path(pack.manifest_path, ext_module_path(m), pack.source) != pack.wasm_path)) { return .None }
+    let bytes = std.bytes.of_str(raw)
+    // One list of rights in plain words (src/extensions/ext_rights.blood). A record with older words never matches: asked once.
+    let shown = m.clone()
+    shown.widgets = pack.widgets.clone()
+    let rights = ext_code_rights(shown, code) ?? return .None
+    let review = ExtApproval {
+        id: m.slug.clone(), manifest_digest: ext_digest(bytes.view_of()), module_digest: ext_digest(code),
+        permissions: ext_right_words(rights), rights,
+    }
+    if reviewing {
+        review.programs = ext_pins_now(m.wasm_grants)
+    } else if ext_pins(m.wasm_grants) > 0 {
+        review.programs = Extensions.approved_programs(path)
+        if review.programs.len() != ext_pins(m.wasm_grants) { return .None }
+    }
+    review.approved = Extensions.approval_matches(path, ext_approval_record(review))
+    .Some(move review)
+}
+
+/// What a package may do, with the lines that only its code can give. Installing and approving show the same list.
+priv fn ext_code_rights(m: ExtManifest, code: [u8]) -> Option<Vec<ExtRight>> {
+    let rights = ext_rights(m)
+    if ext_raycast(m.script) {
+        let pin = ext_raycast_commit(code) ?? return .None
+        rights.push(ExtRight { kind: .Code, words: "Source revision (claimed, not checked): github.com/raycast/extensions/$pin", detail: pin, weight: .ChangesLook })
+        if !m.wasm_grants.http.is_empty() {
+            rights.push(ExtRight { kind: .Site, words: "Can send data to the listed hosts with GET, HEAD, POST, PUT, PATCH and DELETE. No redirects.", detail: "methods", weight: .SendsOut })
+        }
+    }
+    .Some(move rights)
+}
+
+/// The programs, tools and apps of a package as they are on this computer now.
+priv fn ext_pins_now(g: plugin.Grants) -> Vec<str> needs { Extensions } {
+    let pins: Vec<str> = []
+    for program in g.programs { pins.push(Extensions.program_digest(program)) }
+    for name in g.tools { pins.push(Extensions.tool_pin(name)) }
+    for name in g.apps { pins.push(Extensions.tool_pin("app:$name")) }
+    pins
+}
+
+pub fn ext_approval_review(home: str, pack: ExtPackSummary) -> Option<ExtApproval> needs { Extensions } {
+    if (ext_pack_draws(pack) || pack.runs_text) && pack.wasm_path.is_empty() { return ext_review_snapshot(home, pack, [], true) }
+    if !ext_reviewable(pack) || pack.wasm_path.len() == 0 { return .None }
+    let code = Extensions.read_wasm(pack.wasm_path)
+    ext_review_snapshot(home, pack, code.view_of(), true)
+}
+
+pub fn ext_approval_list(home: str, reg: ExtRegistry) -> Vec<ExtApproval> needs { Extensions } {
+    let rows: Vec<ExtApproval> = []
+    for pack in reg.packs {
+        if ext_approval_review(home, pack) is .Some(row) { rows.push(move row) }
+    }
+    rows
+}
+
+/// Require the snapshot that was shown to the user, not just the extension id.
+pub fn ext_approval_approve(home: str, pack: ExtPackSummary, shown: ExtApproval) -> bool needs { Extensions, Store } {
+    let current = ext_approval_review(home, pack) ?? return false
+    let record = ext_approval_record(current)
+    if record != ext_approval_record(shown) { return false }
+    let path = ext_approval_path(home, current.id)
+    ext_save_record(home, pack, .Approval, record) && Extensions.approval_matches(path, record)
+}
+
+/// A record beside the approval: a removal in another program leaves none behind.
+priv fn ext_save_record(home: str, pack: ExtPackSummary, kind: PluginDataKind, text: str) -> bool needs { Store } {
+    let path = plugin_kind_path(home, pack.slug, kind)
+    if path.is_empty() { return false }
+    let change = PluginPublication { name: plugin_kind_file(pack.slug, kind), expected: Store.read_private_checked(path), text: text.clone(), package: .Some(plugin_pack_package(pack)) }
+    Store.save_extension(home, change) is .Saved
+}
+
+pub fn ext_approval_revoke(home: str, id: str) -> bool needs { Store } {
+    let path = ext_approval_path(home, id)
+    if path.len() == 0 { return false }
+    Store.unlink(path)
+    Store.read_private_checked(path) is .Missing
+}
+
+/// Settings uses this variant to drop live file handles and pending work immediately.
+/// A CLI revocation is also respected by the on-disk check at every native request.
+pub fn app_extension_revoke(mut st: LauncherState, host: HostHandle, id: str) -> bool needs { AppServices, std.sys.Clock } {
+    if !ext_approval_revoke(st.home, id) { return false }
+    app_extension_deactivate(mut st, host, id)
+    true
+}
+
+/// Both removing approval and switching off a package retire its live output.
+/// Neither action may leave a cached view or a pending turn on screen.
+priv fn app_extension_deactivate(mut st: LauncherState, host: HostHandle, id: str) needs { AppServices, std.sys.Clock } {
+    screen_forget(mut st, id)
+    if st.live.plugin.slug == id {
+        if st.live.plugin.picking is .Some { plugin_cancel_picker(mut st, host, std.sys.Clock.now()) }
+        // Close the running copy: its timers, requests and queued start end with it.
+        app_plugin_close(mut st, host)
+    }
+    if st.live.plugin_root.requested is .Some(action) && action.authority.pack.slug == id { st.live.plugin_root.requested = .None }
+    if st.overlay.actions.open && st.overlay.actions.all_items.any(|a: RowAction| -> bool { a.addition is .Some(p) && p.slug == id }) { app_close_stale_actions(mut st, host) }
+    plugin_drop_providers(mut st, host, id)
+    account_drop_slug(mut st, host, id)
+    app_refresh_catalog_targets(mut st, host, std.sys.Clock.now())
+    st.dirty = true
+}

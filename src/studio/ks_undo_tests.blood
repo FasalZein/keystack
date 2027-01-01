@@ -1,0 +1,225 @@
+namespace switchblade
+
+priv fn ut_do(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, msg: KsSetMsg, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    k.send(ks_set_msg(msg))
+    let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, now)
+}
+
+priv fn ut_undo(mut k: KsWindow, mut st: LauncherState, mut vs: LauncherViewState, redo: bool, now: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    ut_do(mut k, mut st, mut vs, .Undo { redo }, now)
+}
+
+test "Cmd+Z takes back a switch and Cmd+Shift+Z does it again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        let was = st.clipboard.recording
+        ut_do(mut k, mut st, mut vs, .Activate { row: .ClipboardHistory }, 1)
+        assert st.clipboard.recording != was && k.app.pages.settings.undo.past.len() == 1
+        assert ks_actions(k.app).any(|a: KsAction| -> bool { a.hint == "Undo" && a.chord == .Some(ks_undo_chord(false)) })
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 2_000_000_000)
+        assert st.clipboard.recording == was
+        kt_step(mut k)
+        assert k.app.route.sub == "clipboard"
+        assert k.app.focus == ks_set_row_id(.ClipboardHistory)
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true, shift: true })
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 3_000_000_000)
+        assert st.clipboard.recording != was
+        // While the search field holds text, Cmd+Z is the field's.
+        k.app.editing = true
+        k.app.find.set("clip")
+        kt_key(mut k, .Char { ch: 'z' }, ui.slab.Mods { cmd: true })
+        assert k.app.wants.is_empty()
+    }
+}
+
+test "Undo takes back a choice and writes the same value a person would" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        let before = ks_undo_values(st)
+        ut_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1)
+        assert st.overrides.appearance != .Dark
+        ut_undo(mut k, mut st, mut vs, false, 2_000_000_000)
+        assert st.overrides.appearance == .Dark && ks_undo_values(st) == before
+        assert k.app.pages.settings.undo.past.is_empty() && k.app.pages.settings.undo.ahead.len() == 1
+    }
+}
+
+test "Slider moves within half a second are one step" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        // The glass slider is a macOS setting.
+        st.platform = Platform.MacOS
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        let first = st.overrides.sheet
+        let a = GlassPreference { enabled: true, own: 30, follow: false }
+        let b = GlassPreference { enabled: true, own: 40, follow: false }
+        let c = GlassPreference { enabled: true, own: 50, follow: false }
+        ut_do(mut k, mut st, mut vs, .Glass { preference: a }, 1_000_000_000)
+        ut_do(mut k, mut st, mut vs, .Glass { preference: b }, 1_200_000_000)
+        assert k.app.pages.settings.undo.past.len() == 1
+        ut_do(mut k, mut st, mut vs, .Glass { preference: c }, 2_000_000_000)
+        assert k.app.pages.settings.undo.past.len() == 2
+        ut_undo(mut k, mut st, mut vs, false, 3_000_000_000)
+        assert st.overrides.sheet == b
+        ut_undo(mut k, mut st, mut vs, false, 4_000_000_000)
+        assert st.overrides.sheet == first
+    }
+}
+
+test "The 51st change drops the oldest step" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        let was = st.clipboard.recording
+        for i: u64 in 0..51 { ut_do(mut k, mut st, mut vs, .Activate { row: .ClipboardHistory }, (i + 1) * 1_000_000_000) }
+        assert k.app.pages.settings.undo.past.len() == KS_UNDO_MOST
+        for i: u64 in 0..60 { ut_undo(mut k, mut st, mut vs, false, (100 + i) * 1_000_000_000) }
+        // 51 toggles, 50 taken back: the first one stays.
+        assert st.clipboard.recording != was && k.app.pages.settings.undo.ahead.len() == KS_UNDO_MOST
+    }
+}
+
+test "Resetting a section ends the chain" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.appearance = .Dark
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ut_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 1)
+        assert k.app.pages.settings.undo.past.len() == 1
+        ut_do(mut k, mut st, mut vs, .ResetSection { section: .Appearance }, 2_000_000_000)
+        assert k.app.pages.settings.undo.past.is_empty() && k.app.pages.settings.undo.ahead.is_empty()
+        assert !ks_actions(k.app).any(|a: KsAction| -> bool { a.title == "Undo" })
+    }
+}
+
+test "A password change is recorded as changed and never undone" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        let before = ks_undo_values(st)
+        st.panel.oc_password_set = true
+        ks_undo_record(mut k.app.pages.settings.undo, "opencode", before, ks_undo_values(st), false, 1, st.platform)
+        let u = k.app.pages.settings.undo
+        assert u.past.len() == 1 && u.past[0].parts.len() == 1 && u.past[0].parts[0].secret && u.past[0].parts[0].old.is_empty()
+        ut_undo(mut k, mut st, mut vs, false, 2_000_000_000)
+        assert st.panel.oc_password_set && st.overlay.toast.contains("can’t be undone")
+    }
+}
+
+test "Taking back an extension right is a stop, never given back" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let before = ks_undo_values(st)
+        st.overrides.ext_off = ["ext:demo"]
+        let u = KsUndo {}
+        ks_undo_record(mut u, "extensions", before, ks_undo_values(st), false, 1, st.platform)
+        assert u.past.len() == 1 && u.past[0].parts.is_empty() && !u.past[0].stop.is_empty()
+    }
+}
+
+test "Clear History asks first; Cmd+Return or a press on the red answer clears, plain Return and Space never" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.clipboard.items = [clip_make_entry(ClipId { raw: 1 }, "demo", 1)]
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ks_test_page(mut k, "clipboard")
+        let clear = ks_actions(k.app).find(|a: KsAction| -> bool { a.title == "Clear history…" }) ?? { assert false; return }
+        k.send(clear.msg)
+        assert k.app.overlay is .Ask { ask } && ask.shortcut_only && ask.danger
+        kt_key(mut k, .Enter, ui.slab.Mods {})
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 1)
+        assert st.clipboard.items.len() == 1
+        k.send(clear.msg)
+        kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 2)
+        assert st.clipboard.items.is_empty()
+        st.clipboard.items = [clip_make_entry(ClipId { raw: 2 }, "demo", 1)]
+        // Another clip: the question is asked about this one.
+        ks_sync(mut k.app, st)
+        clear.msg = ks_clear_clips_ask(k.app)
+        let yes = ks_overlay_id().child("place").child("line").child("panel").child("answers").child("yes").child("hit")
+        // Reached with Tab, Return and Space still only close the question.
+        for key in [ui.slab.KeyIn.Enter, .Space] {
+            k.send(clear.msg)
+            kt_step(mut k)
+            kt_key(mut k, .Tab, ui.slab.Mods {})
+            assert k.win.eph.focus == yes
+            kt_key(mut k, key, ui.slab.Mods {})
+            let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 3)
+            assert st.clipboard.items.len() == 1 && k.app.overlay is .None
+        }
+        k.send(clear.msg)
+        kt_step(mut k)
+        let r = kh_rect(k, yes)
+        let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+        // Let go beside it: nothing. Let go on it: the answer.
+        k.input(.Move { x, y }); k.input(.Down { x, y }); kt_step(mut k)
+        k.input(.Move { x: 2.0, y: 2.0 }); k.input(.Up { x: 2.0, y: 2.0 }); kt_step(mut k)
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 4)
+        assert st.clipboard.items.len() == 1
+        k.input(.Move { x, y }); k.input(.Down { x, y }); k.input(.Up { x, y }); kt_step(mut k)
+        let _ = ks_apply(mut k, mut st, mut vs, HostHandle { raw: 0 }, 5)
+        assert st.clipboard.items.is_empty()
+    }
+}
+
+test "Undo writes overrides.tsv back to the text it had before the change" {
+    provide { std.sys.Host, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = "${std.sys.temp_dir()}/sb-ks-undo-${std.sys.Process.pid()}"
+            let _ = std.sys.Fs.remove_tree(tmp) ?? ()
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let vs = LauncherViewState.new()
+            let st = tabs_state(Platform.MacOS)
+            st.home = home.clone()
+            st.demo = false
+            st.headless = false
+            st.overrides.appearance = .Dark
+            let k = kt_open(st)
+            ut_do(mut k, mut st, mut vs, .Activate { row: .ClipboardHistory }, 1_000_000_000)
+            let first = host_read_config(home, "overrides.tsv")
+            assert first is ConfigRead.Text { .. }
+            ut_do(mut k, mut st, mut vs, .Step { row: .Appearance, forward: true }, 3_000_000_000)
+            assert host_read_config(home, "overrides.tsv") != first
+            ut_undo(mut k, mut st, mut vs, false, 5_000_000_000)
+            assert host_read_config(home, "overrides.tsv") == first
+            assert load_override_store(home).appearance == .Dark
+        }
+    }
+}
+
+test "Undo of the history switch gives back what the switch showed" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.overrides.clip_enabled = true
+        st.clipboard.recording = false
+        let vs = LauncherViewState.new()
+        let k = kt_open(st)
+        ut_do(mut k, mut st, mut vs, .Activate { row: .ClipboardHistory }, 1)
+        assert st.clipboard.recording && k.app.pages.settings.undo.past.len() == 1
+        ut_undo(mut k, mut st, mut vs, false, 2_000_000_000)
+        assert !st.clipboard.recording && !st.overrides.clip_enabled
+    }
+}
+
+test "Cmd+Z stays with any focused text field but an empty search field" {
+    let m = KsModel {}
+    assert ks_undo_owns_text(m, false)
+    m.editing = true
+    m.focus = ks_find_id()
+    assert ks_undo_owns_text(m, false)
+    m.focus = ks_page_id().child("editor")
+    assert !ks_undo_owns_text(m, false)
+}

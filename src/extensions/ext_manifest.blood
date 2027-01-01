@@ -1,0 +1,716 @@
+/// Pure-Blood `switchblade.toml` (`schema = 1` and `2`) and legacy Knife `manifest.toml` parser and validator.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum TomlSection {
+    Root,
+    Extension,
+    Capabilities,
+    Budget,
+    Hooks,
+    Provider,
+    Widget,
+    Setting, Filter,
+    Command,
+    CommandArg,
+    TypedArg,
+    Palette, OtherTheme, Texts,
+    Background, Add, Replace, Unit, Design, Own,
+    Unknown,
+}
+
+priv fn ext_push_diag(mut diags: Vec<ExtDiagnostic>, line: u32, code: str, severity: ExtDiagSeverity, message: str) {
+    diags.push(ExtDiagnostic { line, code: code.clone(), severity, message: message.clone() })
+}
+
+priv fn ext_push_err(mut diags: Vec<ExtDiagnostic>, line: u32, code: str, message: str) {
+    ext_push_diag(mut diags, line, code, ExtDiagSeverity.Error, message)
+}
+
+priv fn ext_push_unknown_key(mut diags: Vec<ExtDiagnostic>, strict: bool, line: u32, scope: str, key: str) {
+    let sev = if strict { ExtDiagSeverity.Error } else { ExtDiagSeverity.Warning }
+    ext_push_diag(mut diags, line, "ext.manifest.unknown_key", sev, "unknown key '$key' in $scope")
+}
+
+/// Non-fatal warning for an `icon` / `symbol` outside the built-in catalog (empty means "unset").
+priv fn ext_warn_if_unknown_icon(mut diags: Vec<ExtDiagnostic>, line: u32, icon: str) {
+    if icon.len() > 0 && !ext_icon_known(icon) {
+        ext_push_diag(
+            mut diags,
+            line,
+            "ext.manifest.unknown_icon",
+            ExtDiagSeverity.Warning,
+            "unknown icon '$icon' (run 'keystack ext icons' for built-in names)",
+        )
+    }
+}
+
+priv fn ext_mode_parse(raw: str) -> Option<ScriptMode> {
+    let low = std.text.lower(std.text.trim(raw))
+    if low == "compact" || low == "inline" { .Some(ScriptMode.Compact) }
+    else if low == "silent" || low == "no-view" || low == "noview" { .Some(ScriptMode.Silent) }
+    else if low == "full_output" || low == "fulloutput" || low == "full" { .Some(ScriptMode.FullOutput) }
+    else if low == "paste" { .Some(ScriptMode.Paste) }
+    else if low == "result" || low == "view" { .Some(ScriptMode.FullOutput) }
+    else { .None }
+}
+
+priv fn ext_apply_root_kv(mut m: ExtManifest, mut seen: ExtV2Seen, key: str, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if key == "schema" {
+        seen.has_schema = true
+        match val {
+            TomlVal.Int { v } => {
+                m.schema = if v > std.u32.MAX.to_u64() { std.u32.MAX } else { v.to_u32() }
+                if v != 1 && v != 2 { ext_push_err(mut diags, line, "ext.manifest.unsupported_schema", ext_schema_unknown("$v")) }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'schema' must be an integer")
+        }
+    } else if ext_apply_v2_root_kv(mut m, mut seen, key, val, line, mut diags) {
+        ()
+    } else if key == "slug" || key == "id" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { m.slug = std.text.trim(s) }
+    } else if key == "title" || key == "name" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { m.title = std.text.trim(s) }
+    } else if key == "subtitle" || key == "description" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { m.subtitle = std.text.trim(s) }
+    } else if key == "app" || key == "bundle_id" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { m.app = std.text.trim(s) }
+    } else if key == "icon" || key == "symbol" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let icon = std.text.trim(s)
+            ext_warn_if_unknown_icon(mut diags, line, icon)
+            m.icon = icon
+        }
+    } else if key == "tint" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            match ext_tint_parse(s) {
+                .Some(t) => m.tint = t
+                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_tint", "invalid tint '$s' (expected accent|green|amber|red|blue|purple|teal|gray)")
+            }
+        }
+    } else if key == "legacy_ids" {
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { m.legacy_ids = xs }
+    } else if key == "version" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { m.version = std.text.trim(s) }
+    } else if key == "author" || key == "homepage" {
+        let _ = ext_expect_str(val, line, key, mut diags)
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "manifest root", key)
+    }
+}
+
+priv fn ext_apply_caps_kv(mut m: ExtManifest, mut seen: ExtV2Seen, key: str, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if key == "exec" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { m.caps.exec = b }
+    } else if key == "network" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { m.caps.network = b }
+    } else if key == "clipboard_write" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { m.caps.clipboard_write = b }
+    } else if key == "sensitive" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) {
+            m.caps.sensitive = b
+            m.wasm_grants.sensitive = b
+        }
+    } else if ext_apply_v2_caps_kv(mut m.wasm_grants, mut seen, key, val, line, mut diags) {
+        ()
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "[capabilities]", key)
+    }
+}
+
+priv fn ext_apply_cmd_kv(mut cmd: ExtCommandSpec, key: str, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if key == "shell" || key == "sh" || key == "bash" {
+        ext_push_err(mut diags, line, "ext.manifest.forbidden_shell", "Keystack forbids shell-interpolated strings; use argv = [...]")
+    } else if key == "name" || key == "id" || key == "slug" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.name = std.text.trim(s) }
+    } else if key == "title" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.title = std.text.trim(s) }
+    } else if key == "subtitle" || key == "description" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.subtitle = std.text.trim(s) }
+    } else if key == "icon" || key == "symbol" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let icon = std.text.trim(s)
+            ext_warn_if_unknown_icon(mut diags, line, icon)
+            cmd.icon = icon
+        }
+    } else if key == "tint" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            match ext_tint_parse(s) {
+                .Some(t) => cmd.tint = .Some(t)
+                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_tint", "invalid command tint '$s'")
+            }
+        }
+    } else if key == "keyword" || key == "alias" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.keyword = std.text.lower(std.text.trim(s)) }
+    } else if key == "keywords" {
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { cmd.keywords = xs }
+    } else if key == "mode" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let low = std.text.lower(std.text.trim(s))
+            match ext_mode_parse(low) {
+                .Some(m) => {
+                    cmd.mode = m
+                    cmd.wasm_no_view = low == "no-view" || low == "noview"
+                    cmd.wasm_inline = low == "inline"
+                }
+                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_mode", "unsupported mode '$s' (expected compact|silent|full_output|paste|result|view|no-view|inline)")
+            }
+        }
+    } else if key == "url" || key == "open" {
+        if cmd.url.len() > 0 {
+            ext_push_err(mut diags, line, "ext.manifest.multiple_targets", "command sets both 'url' and 'open' (choose one)")
+        } else if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            cmd.url = std.text.trim(s)
+        }
+    } else if key == "argv" || key == "command" {
+        if cmd.argv.len() > 0 {
+            ext_push_err(mut diags, line, "ext.manifest.multiple_targets", "command sets both 'argv' and 'command' (choose one)")
+        } else if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) {
+            cmd.argv = xs
+        }
+    } else if key == "applescript" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.applescript = std.text.trim(s) }
+    } else if key == "prompt" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.prompt = std.text.trim(s) }
+    } else if key == "model" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.model = std.text.trim(s) }
+    } else if key == "input" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            match ai_input_parse(s) {
+                .Some(inp) => cmd.input = .Some(inp)
+                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_input", "invalid input '$s' (expected selection|clipboard|none)")
+            }
+        }
+    } else if key == "cwd" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.cwd = std.text.trim(s) }
+    } else if key == "legacy_ids" {
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { cmd.legacy_ids = xs }
+    } else if key == "arg" || key == "argument" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let ph = std.text.trim(s)
+            if ph.len() > 0 { cmd.args.push(ExtArgSpec { name: "arg", placeholder: ph, optional: false }) }
+        }
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "[[commands]]", key)
+    }
+}
+
+priv fn ext_apply_arg_entry(mut arg: ExtArgSpec, parts: Vec<str>, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    if parts.len() == 1 {
+        ext_apply_arg_kv(mut arg, parts[0], val, line, strict, mut diags)
+    } else {
+        ext_apply_arg_kv(mut arg, parts[0], TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
+priv fn ext_apply_cmd_entry(mut cmd: ExtCommandSpec, parts: Vec<str>, val: TomlVal, line: u32, strict: bool, mut diags: Vec<ExtDiagnostic>) {
+    let head = parts[0]
+    if head == "arguments" || head == "args" {
+        if parts.len() > 1 {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+            return ()
+        }
+        match val {
+            TomlVal.Array { items } => {
+                for item in items {
+                    match item {
+                        TomlVal.Table { entries } => {
+                            let arg = ExtArgSpec {}
+                            for e in entries {
+                                ext_apply_arg_entry(mut arg, e.key, e.val, e.line, strict, mut diags)
+                            }
+                            cmd.args.push(arg)
+                        }
+                        TomlVal.Invalid => ()
+                        _ => {
+                            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+                            return ()
+                        }
+                    }
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+        }
+    } else if parts.len() == 1 {
+        ext_apply_cmd_kv(mut cmd, head, val, line, strict, mut diags)
+    } else {
+        ext_apply_cmd_kv(mut cmd, head, TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
+priv fn ext_apply_leaf_entry(
+    section: TomlSection,
+    mut m: ExtManifest,
+    mut seen_v2: ExtV2Seen,
+    parts: Vec<str>,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    let empty_tbl = TomlVal.Table { entries: [] }
+    let key = parts[0]
+    let single = parts.len() == 1
+    match section {
+        TomlSection.Extension => ext_apply_root_kv(mut m, mut seen_v2, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Capabilities => ext_apply_caps_kv(mut m, mut seen_v2, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Budget => ext_apply_budget_kv(mut m.wasm_grants, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Hooks => ext_apply_hooks_kv(mut m.hooks, key, if single { val } else { empty_tbl }, line, strict, mut diags)
+        TomlSection.Widget => {
+            let wi = m.widgets.len() - 1
+            ext_apply_widget_kv(mut m.widgets[wi], key, if single { val } else { empty_tbl }, line, strict, mut seen_v2.widget_diags)
+        }
+        _ => ()
+    }
+}
+
+priv fn ext_root_subtable_section(name: str, line: u32, mut seen_v2: ExtV2Seen) -> Option<TomlSection> {
+    if name == "capabilities" {
+        .Some(TomlSection.Capabilities)
+    } else if name == "budget" {
+        if !seen_v2.has_budget { seen_v2.has_budget = true; seen_v2.budget_line = line }
+        .Some(TomlSection.Budget)
+    } else if name == "hooks" {
+        if !seen_v2.has_hooks { seen_v2.has_hooks = true; seen_v2.hooks_line = line }
+        .Some(TomlSection.Hooks)
+    } else if name == "extension" {
+        seen_v2.has_legacy_ext = true
+        .Some(TomlSection.Extension)
+    } else if name == "provider" {
+        .Some(TomlSection.Provider)
+    } else {
+        .None
+    }
+}
+
+priv fn ext_apply_root_entry(
+    mut m: ExtManifest,
+    mut seen_v2: ExtV2Seen,
+    parts: Vec<str>,
+    val: TomlVal,
+    line: u32,
+    strict: bool,
+    mut diags: Vec<ExtDiagnostic>,
+) {
+    let head = parts[0]
+    if ext_root_subtable_section(head, line, mut seen_v2) is .Some(sub) {
+        if parts.len() > 1 {
+            let rest = parts.slice(1, parts.len())
+            ext_apply_leaf_entry(sub, mut m, mut seen_v2, rest, val, line, strict, mut diags)
+        } else {
+            match val {
+                TomlVal.Table { entries } => {
+                    for e in entries {
+                        ext_apply_leaf_entry(sub, mut m, mut seen_v2, e.key, e.val, e.line, strict, mut diags)
+                    }
+                }
+                TomlVal.Invalid => ()
+                _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be a table")
+            }
+        }
+        return ()
+    }
+    if head == "commands" || head == "widgets" {
+        if parts.len() > 1 {
+            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+            return ()
+        }
+        match val {
+            TomlVal.Array { items } => {
+                for item in items {
+                    match item {
+                        TomlVal.Table { entries } => {
+                            if head == "commands" {
+                                let cmd = ExtCommandSpec { line }
+                                for e in entries {
+                                    ext_apply_cmd_entry(mut cmd, e.key, e.val, e.line, strict, mut diags)
+                                }
+                                m.commands.push(cmd)
+                            } else {
+                                m.widgets.push(ExtWidgetSpec { line })
+                                for e in entries {
+                                    ext_apply_leaf_entry(TomlSection.Widget, mut m, mut seen_v2, e.key, e.val, e.line, strict, mut diags)
+                                }
+                            }
+                        }
+                        TomlVal.Invalid => ()
+                        _ => {
+                            ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+                            return ()
+                        }
+                    }
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'$head' must be an array of tables")
+        }
+        return ()
+    }
+    if parts.len() == 1 {
+        ext_apply_root_kv(mut m, mut seen_v2, head, val, line, strict, mut diags)
+    } else {
+        ext_apply_root_kv(mut m, mut seen_v2, head, TomlVal.Table { entries: [] }, line, strict, mut diags)
+    }
+}
+
+priv fn ext_is_shell_bin(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "fish"
+        || name == "ksh" || name == "ash" || name == "csh" || name == "tcsh"
+}
+
+priv fn ext_shell_is_posix_family(bin: str) -> bool {
+    bin == "sh" || bin == "bash" || bin == "zsh" || bin == "dash" || bin == "ksh" || bin == "ash"
+}
+
+priv fn ext_shell_long_opt_takes_arg(bin: str, opt: str) -> bool {
+    if bin == "bash" {
+        return opt == "--rcfile" || opt == "--init-file"
+    }
+    if bin == "fish" {
+        return opt == "--debug" || opt == "--debug-output" || opt == "--features"
+            || opt == "--profile" || opt == "--profile-startup"
+    }
+    false
+}
+
+priv fn ext_shell_short_opt_takes_arg(bin: str, flag: u8) -> bool {
+    if ext_shell_is_posix_family(bin) {
+        return flag == 'o' || (bin == "bash" && flag == 'O')
+    }
+    if bin == "fish" {
+        return flag == 'd' || flag == 'o' || flag == 'f' || flag == 'p'
+    }
+    false
+}
+
+priv fn ext_shell_opt_step(argv: Vec<str>, i: u64, takes_arg: bool) -> u64 {
+    if takes_arg && i + 1 < argv.len() && !argv[i + 1].starts_with("-") { i + 2 } else { i + 1 }
+}
+
+priv fn ext_argv_invokes_shell_c(argv: Vec<str>) -> bool {
+    if argv.len() < 2 { return false }
+    let idx: u64 = 0
+    let bin = script_file_name(argv[0])
+    while bin == "env" && idx + 1 < argv.len() {
+        idx = idx + 1
+        while idx < argv.len() {
+            let a = argv[idx]
+            if a == "--" { idx = idx + 1; break () }
+            if a == "-S" || a == "--split-string" { return true }
+            if a == "-u" || a == "-C" || a == "--chdir" || a == "--unset" { idx = idx + 2; continue }
+            if a.len() > 1 && a.byte(0) == '-' { idx = idx + 1; continue }
+            if std.text.contains(a, "=") { idx = idx + 1; continue }
+            break ()
+        }
+        if idx >= argv.len() { return false }
+        bin = script_file_name(argv[idx])
+    }
+    if !ext_is_shell_bin(bin) { return false }
+    let i = idx + 1
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" { return false }
+        if a == "--command" || a.starts_with("--command=") { return true }
+        if bin == "fish" && (a == "--init-command" || a.starts_with("--init-command=")) { return true }
+        if a.starts_with("--") {
+            i = ext_shell_opt_step(argv, i, ext_shell_long_opt_takes_arg(bin, a))
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '-' {
+            for j: u64 in 1..a.len() {
+                let ch = a.byte(j)
+                if ch == 'c' || (bin == "fish" && ch == 'C') { return true }
+            }
+            let last = a.byte(a.len() - 1)
+            i = ext_shell_opt_step(argv, i, ext_shell_short_opt_takes_arg(bin, last))
+            continue
+        }
+        if a == "-" {
+            i = i + 1
+            continue
+        }
+        if a.len() >= 2 && a.byte(0) == '+' && ext_shell_is_posix_family(bin) {
+            let last = a.byte(a.len() - 1)
+            i = ext_shell_opt_step(argv, i, ext_shell_short_opt_takes_arg(bin, last))
+            continue
+        }
+        // First non-option operand is the script file; remaining args belong to the script.
+        return false
+    }
+    false
+}
+
+priv fn ext_url_template_safe(tmpl: str) -> bool {
+    let probe = ext_expand_url(tmpl, ExtSubstContext { arg: "test", arg_name: "arg", selection: "test", clipboard: "test" })
+    ext_url_allowed(probe)
+}
+
+/// Resolve the validated `ExtExec` target of `cmd`, or `.None` when invalid.
+priv fn ext_command_exec(cmd: ExtCommandSpec, has_wasm: bool) -> Option<ExtExec> {
+    if cmd.url.len() > 0 {
+        .Some(ExtExec.Url { template: cmd.url.clone() })
+    } else if cmd.argv.len() > 0 {
+        .Some(ExtExec.Argv { argv: [s.clone() for s in cmd.argv] })
+    } else if cmd.applescript.len() > 0 {
+        .Some(ExtExec.AppleScript { script: cmd.applescript.clone() })
+    } else if cmd.prompt.len() > 0 {
+        .Some(ExtExec.Prompt { template: cmd.prompt.clone(), model: cmd.model.clone(), input: ai_prompt_input(cmd.prompt, cmd.input) })
+    } else if has_wasm {
+        .Some(ExtExec.Wasm { command: cmd.name.clone(), no_view: cmd.wasm_no_view, inline: cmd.wasm_inline })
+    } else {
+        .None
+    }
+}
+
+priv fn ext_validate_manifest(mut m: ExtManifest, mut diags: Vec<ExtDiagnostic>) {
+    if m.slug.len() == 0 {
+        ext_push_err(mut diags, 1, "ext.manifest.missing_slug", "missing required top-level 'slug'")
+    } else if !ext_slug_valid(m.slug) {
+        ext_push_err(mut diags, 1, "ext.manifest.invalid_slug", ext_slug_invalid_msg("slug", m.slug))
+    }
+    if m.title.len() == 0 && m.slug.len() > 0 {
+        m.title = script_pretty_title(m.slug)
+    }
+    if m.commands.len() == 0 && !(m.schema == 2 && (m.widgets.len() > 0 || m.hooks.any() || !m.designs.is_empty() || !m.texts.part.is_empty() || !m.units.is_empty() || m.wasm_grants.palette.is_some())) {
+        ext_push_err(mut diags, 1, "ext.manifest.no_commands", "manifest defines 0 [[commands]]")
+    }
+    let seen_cmds: Map<str, bool> = Map.new()
+    for i: u64 in 0..m.commands.len() {
+        let c = m.commands[i]
+        let ln = c.line
+        if c.name.len() == 0 {
+            ext_push_err(mut diags, ln, "ext.manifest.missing_cmd_name", "[[commands]] entry is missing 'name'")
+        } else if !ext_slug_valid(c.name) {
+            ext_push_err(mut diags, ln, "ext.manifest.invalid_cmd_name", ext_slug_invalid_msg("command name", c.name))
+        } else if seen_cmds.contains(c.name) {
+            ext_push_err(mut diags, ln, "ext.manifest.duplicate_cmd", "duplicate command name '${c.name}'")
+        } else {
+            seen_cmds.insert(c.name.clone(), true)
+        }
+        if c.title.len() == 0 {
+            ext_push_err(mut diags, ln, "ext.manifest.missing_cmd_title", "command '${c.name}' is missing 'title'")
+        }
+        let is_wasm_pack = m.schema == 2 && m.wasm.len() > 0
+        let targets: u64 = (if c.url.len() > 0 { 1 } else { 0 })
+            + (if c.argv.len() > 0 { 1 } else { 0 })
+            + (if c.applescript.len() > 0 { 1 } else { 0 })
+            + (if c.prompt.len() > 0 { 1 } else { 0 })
+        if c.wasm_no_view && !(targets == 0 && (is_wasm_pack || ext_raycast(m.script))) {
+            ext_push_err(mut diags, ln, "ext.manifest.invalid_mode", "command '${c.name}' uses mode = no-view, which only applies to WASM commands")
+        }
+        if targets == 0 {
+            if !is_wasm_pack && m.script.is_empty() {
+                ext_push_err(mut diags, ln, "ext.manifest.missing_target", "command '${c.name}' must set one of url, argv, applescript, or prompt")
+            }
+        } else if targets > 1 {
+            ext_push_err(mut diags, ln, "ext.manifest.multiple_targets", "command '${c.name}' sets multiple targets (choose one of url, argv, applescript, prompt)")
+        } else if c.prompt.len() == 0 && (c.model.len() > 0 || c.input is .Some) {
+            ext_push_err(mut diags, ln, "ext.manifest.prompt_only_key", "command '${c.name}' sets model or input, which only apply to prompt commands")
+        } else if c.prompt.len() > 0 && c.model.len() > 0 && !ai_model_valid(c.model) {
+            ext_push_err(mut diags, ln, "ext.manifest.invalid_model", "command '${c.name}' model '${c.model}' must look like provider/model")
+        } else if c.prompt.len() > 0 && (c.mode is ScriptMode.Silent) {
+            ext_push_err(mut diags, ln, "ext.manifest.invalid_mode", "prompt command '${c.name}' supports mode = paste | result")
+        } else if c.url.len() > 0 && !ext_url_template_safe(c.url) {
+            ext_push_err(mut diags, ln, "ext.manifest.unsafe_url", "command '${c.name}' has invalid or disallowed URL scheme")
+        } else if c.argv.len() > 0 {
+            if std.text.trim(c.argv[0]).len() == 0 {
+                ext_push_err(mut diags, ln, "ext.manifest.empty_argv", "command '${c.name}' has empty argv[0]")
+            } else if ext_argv_invokes_shell_c(c.argv) {
+                ext_push_err(mut diags, ln, "ext.manifest.forbidden_shell", "command '${c.name}' invokes '${c.argv[0]} -c'; pass direct arguments in argv")
+            }
+        }
+        if c.args.len() > 1 {
+            ext_push_err(mut diags, ln, "ext.manifest.too_many_args", "Tier 0 command '${c.name}' supports at most 1 inline Root argument")
+        }
+        for a in c.args {
+            if !ext_slug_valid(a.name) {
+                ext_push_err(mut diags, ln, "ext.manifest.invalid_arg_name", ext_slug_invalid_msg("argument name", a.name))
+            }
+        }
+    }
+}
+
+/// The table that keys belong to: its kind, its name in messages and its path for the duplicate check.
+priv struct ExtTable {
+    section: TomlSection = .Root
+    scope: str = "manifest root"
+    base: str = ""
+}
+
+/// Start the entry that `[[hdr]]` adds.
+priv fn ext_open_array(mut m: ExtManifest, parts: Vec<str>, hdr: str, line: u32, v3: bool, strict: bool, mut diags: Vec<ExtDiagnostic>) -> TomlSection {
+    if parts.len() == 2 && parts[0] == "commands" && (parts[1] == "arguments" || parts[1] == "args") {
+        if m.commands.len() > 0 { return ext_begin_argument(mut m, m.commands.len() - 1) }
+        ext_push_err(mut diags, line, "ext.manifest.orphan_argument", "[[commands.arguments]] must follow a [[commands]] table")
+        return .Unknown
+    }
+    let v2 = m.wasm_grants.features == 2
+    match if parts.len() == 1 { parts[0].clone() } else { "" } {
+        "adds" if v2 => { m.adds.push(RowAdd {}); .Add }
+        "replaces" if v2 => { m.replaces.push(ScreenReplace {}); .Replace }
+        "designs" => { m.designs.push(NativeDesign { line }); .Design }
+        "units" if v2 || v3 => { m.units.push(UnitSpec { line }); .Unit }
+        "commands" => { m.commands.push(ExtCommandSpec { line }); .Command }
+        "background" => { m.wasm_grants.background.push(plugin.Subscription {}); .Background }
+        "settings" => { m.wasm_grants.settings.push(plugin.InputSpec {}); .Setting }
+        "filters" => { m.wasm_grants.filters.push(plugin.InputSpec { kind: .Dropdown }); .Filter }
+        "widgets" => { m.widgets.push(ExtWidgetSpec { line }); .Widget }
+        _ => {
+            ext_push_unknown_key(mut diags, strict, line, "manifest", "[[$hdr]]")
+            .Unknown
+        }
+    }
+}
+
+/// Read a `[table]` or `[[table]]` line. `.None` for a malformed one: the keys after it still
+/// belong to the table before.
+priv fn ext_read_header(mut c: TomlCursor, mut m: ExtManifest, mut seen_v2: ExtV2Seen, mut tracker: TomlKeyTracker, v3: bool, strict: bool, mut diags: Vec<ExtDiagnostic>) -> Option<ExtTable> {
+    let line = c.line
+    let is_array = c.pos + 1 < c.src.len() && c.src.byte(c.pos + 1) == '['
+    c.pos = c.pos + (if is_array { 2 } else { 1 })
+    let h_start = c.pos
+    let parts = match toml_parse_key_path(mut c, line, "malformed section header", mut diags) {
+        .Some(ps) => ps
+        .None => { toml_skip_to_eol(mut c); return .None }
+    }
+    let hdr = std.text.trim(c.src[h_start..c.pos])
+    let closed_ok = if is_array {
+        c.pos + 1 < c.src.len() && c.src.byte(c.pos) == ']' && c.src.byte(c.pos + 1) == ']'
+    } else {
+        c.pos < c.src.len() && c.src.byte(c.pos) == ']'
+    }
+    if !closed_ok {
+        ext_push_err(mut diags, line, "ext.manifest.syntax", "malformed section header")
+        toml_skip_to_eol(mut c)
+        return .None
+    }
+    c.pos = c.pos + (if is_array { 2 } else { 1 })
+    toml_skip_inline_ws(mut c)
+    if c.pos < c.src.len() && c.src.byte(c.pos) != '\n' && c.src.byte(c.pos) != '#' {
+        ext_push_err(mut diags, line, "ext.manifest.syntax", "unexpected tokens after section header")
+    }
+    toml_skip_to_eol(mut c)
+    let single = if parts.len() == 1 { parts[0].clone() } else { "" }
+    let data = (m.wasm_grants.features == 2 || v3) && (single == "keys" || single == "strings" || single == "icons")
+    if is_array || (!data && single != "theme" && single != "other_theme") { seen_v2.other_table = true }
+    if !is_array || single != "designs" { seen_v2.non_design_table = true }
+    if !is_array || single != "units" { seen_v2.non_unit_table = true }
+    let scope = if is_array { "[[$hdr]]" } else { "[$hdr]" }
+    let opened = if is_array { toml_record_array_table(mut tracker, parts, hdr, line, mut diags) } else { toml_record_table(mut tracker, parts, hdr, line, mut diags) }
+    let .Some(base) = opened else { return .Some(ExtTable { section: .Unknown, scope, base: "!dup#$line;" }) }
+    let section: TomlSection = if is_array && v3 && single == "places" {
+        seen_v2.own.push(AutoPlace { line })
+        .Own
+    } else if is_array {
+        ext_open_array(mut m, parts, hdr, line, v3, strict, mut diags)
+    } else if data {
+        ext_begin_texts(mut m.texts, single, v3, line, mut diags)
+    } else if single == "theme" {
+        m.wasm_grants.palette = .Some(plugin.Palette {})
+        .Palette
+    } else if single == "other_theme" {
+        m.other_theme = .Some(plugin.Palette {})
+        .OtherTheme
+    } else if ext_root_subtable_section(single, line, mut seen_v2) is .Some(sub) {
+        sub
+    } else {
+        ext_push_unknown_key(mut diags, strict, line, "manifest", "[$hdr]")
+        .Unknown
+    }
+    .Some(ExtTable { section, scope, base })
+}
+
+/// Parse and validate a `switchblade.toml` or Knife `manifest.toml` text.
+/// In `strict` mode, unknown keys are errors; in live discovery mode (`!strict`), unknown keys emit warnings.
+priv fn parse_ext_manifest(raw_src: str, strict: bool) -> ExtParseResult {
+    let src = if raw_src.len() >= 3 && raw_src.byte(0) == 0xef && raw_src.byte(1) == 0xbb && raw_src.byte(2) == 0xbf {
+        raw_src[3..raw_src.len()].clone()
+    } else {
+        raw_src.clone()
+    }
+    // Schema 3 is read through the same reader (ext_manifest_v3.blood).
+    let v3 = ext_v3_is(src)
+    if ext_v3_text(src) is .Some(v2) { src = v2 }
+    let c = TomlCursor { src }
+    let m = ExtManifest {}
+    let seen_v2 = ExtV2Seen { v3 }
+    let diags: Vec<ExtDiagnostic> = []
+    let table = ExtTable {}
+    let tracker = TomlKeyTracker {}
+    while c.pos < c.src.len() {
+        toml_skip_ws_and_comments(mut c)
+        if c.pos >= c.src.len() { break () }
+        let line = c.line
+        if c.src.byte(c.pos) == '[' {
+            if ext_read_header(mut c, mut m, mut seen_v2, mut tracker, v3, strict, mut diags) is .Some(next) { table = next }
+            continue
+        }
+
+        let parts = match toml_parse_key_path(mut c, line, "expected key name", mut diags) {
+            .Some(ps) => ps
+            .None => { toml_skip_to_eol(mut c); continue }
+        }
+        let key_disp = toml_key_display(parts)
+        toml_skip_inline_ws(mut c)
+        if c.pos >= c.src.len() || c.src.byte(c.pos) != '=' {
+            ext_push_err(mut diags, line, "ext.manifest.syntax", "expected '=' after key '$key_disp'")
+            toml_skip_to_eol(mut c)
+            continue
+        }
+        c.pos = c.pos + 1
+        let val = toml_parse_value(mut c, mut diags)
+        if !(val is TomlVal.Invalid) {
+            toml_skip_inline_ws(mut c)
+            if c.pos < c.src.len() && c.src.byte(c.pos) != '\n' && c.src.byte(c.pos) != '#' {
+                ext_push_err(mut diags, c.line, "ext.manifest.syntax", "unexpected trailing tokens after value for '$key_disp'")
+            }
+        }
+        toml_skip_to_eol(mut c)
+        if !toml_record_kv(mut tracker, table.base, parts, key_disp, table.scope, line, mut diags) {
+            continue
+        }
+
+        let key = key_disp
+        match table.section {
+            TomlSection.Root => ext_apply_root_entry(mut m, mut seen_v2, parts, val, line, strict, mut diags)
+            TomlSection.Extension | TomlSection.Capabilities | TomlSection.Budget
+                | TomlSection.Hooks | TomlSection.Widget => {
+                ext_apply_leaf_entry(table.section, mut m, mut seen_v2, parts, val, line, strict, mut diags)
+            }
+            TomlSection.Design => design_field(mut m.designs, key, val, line, mut diags)
+            TomlSection.Unit => ext_apply_unit(mut m.units, key, val, line, mut diags)
+            TomlSection.Replace => ext_apply_replace(mut m.replaces, key, val, line, mut diags)
+            TomlSection.Own => ext_apply_own(mut seen_v2.own[seen_v2.own.len() - 1], key, val, line, mut diags)
+            TomlSection.Add => ext_apply_add(mut m.adds, key, val, line, mut diags)
+            TomlSection.Command => {
+                let ci = m.commands.len() - 1
+                ext_apply_cmd_entry(mut m.commands[ci], parts, val, line, strict, mut diags)
+            }
+            TomlSection.Background => ext_apply_background(mut m.wasm_grants.background, key, val, line, mut diags)
+            TomlSection.Texts => ext_apply_texts(mut m.texts, key, val, line, mut diags)
+            TomlSection.Palette => if key == "glass_strength" { ext_theme_glass(mut m, val, line, mut diags) }
+                else { ext_apply_palette(mut m.wasm_grants.palette, key, val, line, mut diags) }
+            TomlSection.OtherTheme => ext_apply_palette(mut m.other_theme, key, val, line, mut diags)
+            TomlSection.TypedArg => ext_apply_argument(mut m.wasm_grants.arguments, key, val, line, mut diags)
+            TomlSection.CommandArg => {
+                let ci = m.commands.len() - 1
+                let ai = m.commands[ci].args.len() - 1
+                ext_apply_arg_entry(mut m.commands[ci].args[ai], parts, val, line, strict, mut diags)
+            }
+            TomlSection.Filter => ext_apply_filter(mut m.wasm_grants.filters, key, val, line, mut diags)
+            TomlSection.Setting => {
+                let i = m.wasm_grants.settings.len() - 1
+                if !ext_account_entry(mut m.accounts, mut m.wasm_grants.settings[i], i, key, val, line, mut diags) { ext_apply_input(mut m.wasm_grants.settings[i], key, val, line, mut diags) }
+            }
+            TomlSection.Provider | TomlSection.Unknown => ()
+        }
+    }
+    ext_settle_own(mut m, seen_v2.own, mut diags)
+    ext_validate_v2(mut m, seen_v2, strict, mut diags)
+    ext_validate_manifest(mut m, mut diags)
+    if v3 { ext_v3_check(m, mut diags) }
+    let has_err = diags.any(|d: ExtDiagnostic| -> bool { d.severity is .Error })
+    ExtParseResult { manifest: m, diagnostics: diags, ok: !has_err }
+}

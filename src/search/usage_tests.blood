@@ -1,0 +1,270 @@
+/// Unit tests for UsageStore v2: log-timestamp decay, S_max=8.0 contrastive override, anti-poisoning, Reset Ranking, and v1 migration.
+namespace switchblade
+
+test "forgetting a word keeps a longer pick and excludes private search data" {
+    let u = UsageStore.new()
+    let key = "app:/demo"
+    for q in ["invoice", "inv", "clipboard invoice", "https://demo.invalid", "demo@example.com"] {
+        UsageStore.record_launch(mut u, key, q, 100)
+    }
+    for uri in ["oc:session", "script:launch", "ql:web", "ext:timer/start", "snip:1"] {
+        UsageStore.record_launch(mut u, uri, "private", 100)
+    }
+    assert UsageStore.reset_query(mut u, key, "inv")
+    assert u.affs.len() == 1 && u.affs[0].query == "invoice"
+}
+
+priv const TEST_DAY_S: i64 = 86400
+
+test "global frecency halves every 10 days and grows logarithmically without saturating at 5 uses" {
+    let u = UsageStore.new()
+    UsageStore.record_launch(mut u, "app:/Applications/Safari.app", "", 1000000)
+    let s0 = UsageStore.global_score(u, "app:/Applications/Safari.app", 1000000)
+    let s10 = UsageStore.global_score(u, "app:/Applications/Safari.app", 1000000 + 10 * TEST_DAY_S)
+    assert s0 > 0.99 && s0 < 1.01
+    assert s10 > 0.49 && s10 < 0.51
+
+    for _: u64 in 0..5 { UsageStore.record_launch(mut u, "app:/Applications/Zed.app", "", 1000000) }
+    let cb5 = UsageStore.frecency_cb(u, "app:/Applications/Zed.app", 1000000)
+    for _: u64 in 0..15 { UsageStore.record_launch(mut u, "app:/Applications/Zed.app", "", 1000000) }
+    let cb20 = UsageStore.frecency_cb(u, "app:/Applications/Zed.app", 1000000)
+    assert cb20 > cb5
+}
+
+test "one fresh exact pick outranks a 50-launch veteran, even after reload" {
+    let u = UsageStore.new()
+    let t0 = 1_800_000_000
+    for i: i64 in 0..50 {
+        UsageStore.record_launch(mut u, "app:/Applications/Alpha.app", "run", t0 + i * 43200)
+    }
+    let now = t0 + 50 * 43200
+    let v0 = UsageStore.query_affinity_eff(u, "app:/Applications/Alpha.app", "run", now)
+    assert v0 <= 8.05 && v0 >= 7.5
+
+    UsageStore.record_launch(mut u, "app:/Applications/Beta.app", "run", now + 60)
+    let a1 = UsageStore.query_affinity_eff(u, "app:/Applications/Alpha.app", "run", now + 61)
+    let b1 = UsageStore.query_affinity_eff(u, "app:/Applications/Beta.app", "run", now + 61)
+    assert a1 < b1
+    let reopened = UsageStore.decode_tsv(UsageStore.encode_tsv(u))
+    assert UsageStore.affinity_cb_and_latch(reopened, "app:/Applications/Beta.app", "run", now + 61).1
+    assert !UsageStore.affinity_cb_and_latch(reopened, "app:/Applications/Alpha.app", "run", now + 61).1
+
+    UsageStore.record_launch(mut u, "app:/Applications/Beta.app", "run", now + 120)
+    let a2 = UsageStore.query_affinity_eff(u, "app:/Applications/Alpha.app", "run", now + 121)
+    let b2 = UsageStore.query_affinity_eff(u, "app:/Applications/Beta.app", "run", now + 121)
+    assert b2 > a2
+    let (_, b_latched) = UsageStore.affinity_cb_and_latch(u, "app:/Applications/Beta.app", "run", now + 121)
+    assert b_latched
+}
+
+test "repeated runbook picks give short prefixes a small non-latching boost" {
+    let u = UsageStore.new()
+    let now = 1_800_000_000
+    for i: i64 in 0..10 {
+        UsageStore.record_launch(mut u, "file:/Users/alex/runbook.md", "runbook", now + i * 60)
+    }
+    for q in ["r", "ru"] {
+        let (cb, latch) = UsageStore.affinity_cb_and_latch(u, "file:/Users/alex/runbook.md", q, now + 700)
+        assert cb > 0 && cb < 100 && !latch
+    }
+    let ru_eff = UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "ru", now + 700)
+    let run_eff = UsageStore.query_affinity_eff(u, "file:/Users/alex/runbook.md", "run", now + 700)
+    assert run_eff > ru_eff && run_eff <= 0.26
+    let (run_cb, latched) = UsageStore.affinity_cb_and_latch(u, "file:/Users/alex/runbook.md", "run", now + 700)
+    assert !latched && run_cb <= 185
+}
+
+test "2-char prefix affinity learns from longer queries, excludes 1-char Unicode, and ignores mismatches (#1553)" {
+    let u = UsageStore.new()
+    let now = 1_800_000_000
+    for i: i64 in 0..3 {
+        UsageStore.record_launch(mut u, "cmd:empty_trash", "empty", now + i * 10)
+    }
+    // One letter reads a small, non-latching boost from the longer pick.
+    let (e_cb, e_latched) = UsageStore.affinity_cb_and_latch(u, "cmd:empty_trash", "e", now + 30)
+    assert e_cb > 0 && !e_latched
+    assert UsageStore.query_affinity_eff(u, "cmd:empty_trash", "me", now + 30) == 0.0
+    assert UsageStore.query_affinity_eff(u, "cmd:empty_trash", "re", now + 30) == 0.0
+    let em_eff = UsageStore.query_affinity_eff(u, "cmd:empty_trash", "em", now + 30)
+    let emp_eff = UsageStore.query_affinity_eff(u, "cmd:empty_trash", "emp", now + 30)
+    assert em_eff > 0.18 && em_eff < 0.20
+    assert emp_eff > em_eff
+    let (em_cb, em_latched) = UsageStore.affinity_cb_and_latch(u, "cmd:empty_trash", "em", now + 30)
+    assert em_cb > 0 && !em_latched
+
+    // Only single words are stored (b6dccdf2): a multi-word query leaves no affinity row and no signal.
+    let um = UsageStore.new()
+    for i: i64 in 0..3 {
+        UsageStore.record_launch(mut um, "cmd:empty_trash", "empty trash", now + i * 10)
+    }
+    assert um.affs.len() == 0
+    let (mw_cb, mw_latched) = UsageStore.affinity_cb_and_latch(um, "cmd:empty_trash", "em", now + 30)
+    assert mw_cb == 0 && !mw_latched
+
+    // Single multi-byte UTF-8 character counts as 1 char (excluded), not 2 bytes.
+    let uu = UsageStore.new()
+    UsageStore.record_launch(mut uu, "cmd:emoji", "é", now)
+    assert uu.affs.len() == 0
+    UsageStore.record_launch(mut uu, "cmd:emoji", "émo", now + 5)
+    assert UsageStore.query_affinity_eff(uu, "cmd:emoji", "é", now + 5) == 0.0
+    assert UsageStore.query_affinity_eff(uu, "cmd:emoji", "ém", now + 5) == 0.25
+}
+
+test "reset_query preserves global frecency, reset_item clears one item, and reset_all wipes usage" {
+    let u = UsageStore.new()
+    let now = 1_800_000_000
+    UsageStore.record_launch(mut u, "app:/Applications/Alpha.app", "run", now)
+    UsageStore.record_launch(mut u, "app:/Applications/Alpha.app", "run", now + 10)
+    UsageStore.record_launch(mut u, "app:/Applications/Beta.app", "bet", now + 20)
+    assert UsageStore.has_item(u, "app:/Applications/Alpha.app")
+    assert UsageStore.has_query_affinity(u, "app:/Applications/Alpha.app", "run", now + 30)
+
+    assert UsageStore.reset_query(mut u, "app:/Applications/Alpha.app", "run")
+    assert !UsageStore.has_query_affinity(u, "app:/Applications/Alpha.app", "run", now + 30)
+    assert UsageStore.global_score(u, "app:/Applications/Alpha.app", now + 30) > 1.5
+
+    assert UsageStore.reset_item(mut u, "app:/Applications/Alpha.app")
+    assert !UsageStore.has_item(u, "app:/Applications/Alpha.app")
+    assert UsageStore.has_item(u, "app:/Applications/Beta.app")
+
+    UsageStore.reset_all(mut u)
+    assert !UsageStore.has_item(u, "app:/Applications/Beta.app")
+}
+
+test "v2 TSV round-trips cleanly and migrates legacy v1 S rows" {
+    let u = UsageStore.new()
+    let now = 1_800_000_000
+    UsageStore.record_launch(mut u, "app:/Applications/Safari.app", "saf", now)
+    UsageStore.record_launch(mut u, "cmd:clipboard", "clip", now + 10)
+    let raw = UsageStore.encode_tsv(u)
+    let back = UsageStore.decode_tsv(raw)
+    assert UsageStore.encode_tsv(back) == raw
+    assert UsageStore.has_query_affinity(back, "app:/Applications/Safari.app", "saf", now + 20)
+    assert UsageStore.has_query_affinity(back, "cmd:clipboard", "clip", now + 20)
+
+    let v1 = "S\t/Applications/Safari.app\t2000\t1800000000\nS\tquicklink:gh\t1000\t1800000000\nbogus\n"
+    let mig = UsageStore.decode_tsv(v1)
+    assert UsageStore.has_item(mig, "app:/Applications/Safari.app")
+    assert UsageStore.has_item(mig, "ql:gh")
+    assert UsageStore.global_score(mig, "app:/Applications/Safari.app", 1800000000) > 1.9
+}
+
+test "decode_tsv merges duplicate U rows without double-counting and survives reset and append" {
+    let u = UsageStore.decode_tsv("U\tfile:/a\t1000\nU\tfile:/a\t1000\nU\tfile:/c\t500\nU\tfile:/c\t1000\nA\tabc\tfile:/a\t1000\nA\tabcd\tfile:/b\t1000\n")
+    assert u.stats.len() == 2
+    assert UsageStore.global_score(u, "file:/a", 1000) == 1.0
+    assert UsageStore.global_score(u, "file:/c", 1000) == 1.0
+    assert UsageStore.global_score(u, "file:/missing", 1000) == 0.0
+    assert UsageStore.query_affinity_eff(u, "file:/b", "abc", 1000) == 0.25
+    assert UsageStore.reset_item(mut u, "file:/a")
+    assert !UsageStore.has_item(u, "file:/a")
+    assert UsageStore.query_affinity_eff(u, "file:/b", "abcd", 1000) == 1.0
+    UsageStore.record_launch(mut u, "file:/a", "abc", 1000)
+    assert UsageStore.global_score(u, "file:/a", 1000) == 1.0
+    assert !UsageStore.reset_query(mut u, "file:/b", "abc")
+    assert UsageStore.reset_query(mut u, "file:/b", "abcd")
+    assert UsageStore.query_affinity_eff(u, "file:/b", "abcd", 1000) == 0.0
+}
+
+test "encode_tsv keeps highest-scoring stats and affinities when above row caps" {
+    let u = UsageStore.new()
+    for i: u64 in 0..(USAGE_MAX_GLOBAL_ROWS + 12) {
+        UsageStore.record_launch(mut u, "file:/item_${i}", "", 1000 + i.to_i64() * 100)
+    }
+    let back_u = UsageStore.decode_tsv(UsageStore.encode_tsv(u))
+    assert back_u.stats.len() == USAGE_MAX_GLOBAL_ROWS
+    assert !UsageStore.has_item(back_u, "file:/item_0")
+    assert !UsageStore.has_item(back_u, "file:/item_11")
+    assert UsageStore.has_item(back_u, "file:/item_12")
+    assert UsageStore.has_item(back_u, "file:/item_${USAGE_MAX_GLOBAL_ROWS + 11}")
+
+    let ua = UsageStore.new()
+    for i: u64 in 0..(USAGE_MAX_AFF_ROWS + 8) {
+        let q = "qq_${10000 + i}"
+        UsageStore.record_launch(mut ua, "file:/a", q, 1000 + i.to_i64() * 100)
+    }
+    let back_a = UsageStore.decode_tsv(UsageStore.encode_tsv(ua))
+    assert back_a.affs.len() == USAGE_MAX_AFF_ROWS
+    let last_q = "qq_${10000 + USAGE_MAX_AFF_ROWS + 7}"
+    let now_end = 1000 + (USAGE_MAX_AFF_ROWS + 7).to_i64() * 100
+    assert UsageStore.has_query_affinity(back_a, "file:/a", last_q, now_end)
+    assert UsageStore.has_query_affinity(back_a, "file:/a", "qq_10008", now_end)
+    assert !UsageStore.has_query_affinity(back_a, "file:/a", "qq_10000", now_end)
+}
+
+test "record_launch bounds in-memory stats and affinities and keeps indices consistent" {
+    let u = UsageStore.new()
+    let total_u = USAGE_PRUNE_GLOBAL_ROWS + 5
+    for i: u64 in 0..total_u {
+        UsageStore.record_launch(mut u, "file:/mem_${i}", "", 1000 + i.to_i64() * 10)
+        assert u.stats.len() <= USAGE_PRUNE_GLOBAL_ROWS
+    }
+    // Pruned to USAGE_MAX_GLOBAL_ROWS at USAGE_PRUNE_GLOBAL_ROWS + 1, then 4 more inserted.
+    assert u.stats.len() == USAGE_MAX_GLOBAL_ROWS + 4
+    assert !UsageStore.has_item(u, "file:/mem_0")
+    assert !UsageStore.has_item(u, "file:/mem_${USAGE_MAX_GLOBAL_ROWS}")
+    assert UsageStore.has_item(u, "file:/mem_${USAGE_MAX_GLOBAL_ROWS + 1}")
+    let last_u_ts = 1000 + (total_u - 1).to_i64() * 10
+    assert UsageStore.global_score(u, "file:/mem_${total_u - 1}", last_u_ts) == 1.0
+
+    let ua = UsageStore.new()
+    let total_a = USAGE_PRUNE_AFF_ROWS + 3
+    for i: u64 in 0..total_a {
+        UsageStore.record_launch(mut ua, "file:/a", "qm_${10000 + i}", 1000 + i.to_i64() * 10)
+        assert ua.affs.len() <= USAGE_PRUNE_AFF_ROWS
+    }
+    assert ua.affs.len() == USAGE_MAX_AFF_ROWS + 2
+    let last_a_ts = 1000 + (total_a - 1).to_i64() * 10
+    assert !UsageStore.has_query_affinity(ua, "file:/a", "qm_10000", last_a_ts)
+    assert !UsageStore.has_query_affinity(ua, "file:/a", "qm_${10000 + USAGE_MAX_AFF_ROWS}", last_a_ts)
+    assert UsageStore.has_query_affinity(ua, "file:/a", "qm_${10000 + USAGE_MAX_AFF_ROWS + 1}", last_a_ts)
+    assert UsageStore.has_query_affinity(ua, "file:/a", "qm_${10000 + total_a - 1}", last_a_ts)
+}
+
+test "query affinity folds Greek final sigma and decomposed accents via idx_lower (#1896)" {
+    let now: i64 = 1_700_000_000
+    let u = UsageStore.new()
+    let key = "app:/Applications/MapsB.app"
+    for i: i64 in 0..3 {
+        UsageStore.record_launch(mut u, key, "χάρτες", now + i * 10)
+    }
+    let folded = idx_lower("χάρτες")
+    assert UsageStore.has_query_affinity(u, key, folded, now + 30)
+    assert UsageStore.has_query_affinity(u, key, "χάρτες", now + 30)
+    assert UsageStore.affinity_cb_and_latch(u, key, folded, now + 30).1
+
+    // Decomposed NFD query matches NFC lookup and vice versa.
+    let cafe_key = "app:/Applications/Cafe.app"
+    UsageStore.record_launch(mut u, cafe_key, "cafe\u{0301}", now + 40)
+    assert UsageStore.has_query_affinity(u, cafe_key, "café", now + 40)
+    assert UsageStore.has_query_affinity(u, cafe_key, "cafe\u{0301}", now + 40)
+
+    // Legacy persisted TSV rows containing final sigma fold and merge on decode.
+    let legacy = "# switchblade-usage v2\nA\tχάρτες\t$key\t${now + 100}\nA\t$folded\t$key\t${now + 50}\n"
+    let decoded = UsageStore.decode_tsv(legacy)
+    assert decoded.affs.len() == 1
+    assert decoded.affs[0].query == folded
+    assert UsageStore.has_query_affinity(decoded, key, folded, now + 100)
+
+    // Resetting with the original final-sigma query clears the learned affinity.
+    assert UsageStore.reset_query(mut u, key, "χάρτες")
+    assert !UsageStore.has_query_affinity(u, key, folded, now + 30)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ut_zero_alloc_probe(u: UsageStore, ids: Vec<u64>, key: str, now_s: i64) -> u64 {
+    let g = UsageStore.suggestion_group(u, ids, now_s)
+    let s = usage_global_score_exact(u, key, now_s)
+    let a = usage_query_aff_exact(u, key, "ma", now_s)
+    let l = usage_log2(1.0 + s + a)
+    let p = usage_pow2(0.5)
+    let c = if usage_key_is_canonical(key) && !usage_key_needs_legacy_norm(key) { 1u64 } else { 0u64 }
+    g + suggestion_from_score(s) + (if l > 0.0 && p > 1.0 { 1u64 } else { 0u64 }) + c
+}
+
+test "usage scoring hot leaves stay zero-alloc" {
+    let u = UsageStore.new()
+    UsageStore.record_launch(mut u, "file:/tmp/main.blood", "main", 1000)
+    let groups = u.stat_keys.values_view()
+    assert ut_zero_alloc_probe(u, groups[0], "file:/tmp/main.blood", 1000) > 0
+}

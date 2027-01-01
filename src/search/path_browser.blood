@@ -1,0 +1,132 @@
+/// A single snapshot of one explicitly requested directory. It is neither part of
+/// the file index nor a source of recent files, and never walks a child directory.
+namespace switchblade
+
+@derive(Eq, Copy)
+priv enum FolderView { Children, Latest, Shortcut }
+
+@derive(Eq)
+priv struct FolderRequest {
+    prefix: str
+    view: FolderView
+}
+
+priv struct FolderChild {
+    name: str
+    folder: bool = false
+    hidden: bool = false
+    modified: i64 = 0
+    key: str = ""
+}
+
+priv struct FolderListing {
+    request: FolderRequest
+    base: str
+    items: Vec<FolderChild> = []
+    unavailable: bool = false
+}
+
+priv fn folder_request(q: str) -> Option<FolderRequest> {
+    if q.starts_with("~/") || (q.starts_with("/") && !q.starts_with("//")) {
+        let end = q.len()
+        while end > 0 && q.byte(end - 1) != '/' { end -= 1 }
+        return .Some(FolderRequest { prefix: q[0..end].clone(), view: .Children })
+    }
+    if q.eq_ignore_ascii_case("latest downloads") { return .Some(FolderRequest { prefix: "~/Downloads/", view: .Latest }) }
+    if q.eq_ignore_ascii_case("downloads") { return .Some(FolderRequest { prefix: "~/Downloads/", view: .Shortcut }) }
+    if q.eq_ignore_ascii_case("documents") { return .Some(FolderRequest { prefix: "~/Documents/", view: .Shortcut }) }
+    .None
+}
+
+priv fn folder_base(prefix: str, home: str, win: bool, env: WinEnv) -> str needs { std.sys.Fs } {
+    if prefix.contains("\x00") || prefix.contains("//") { return "" }
+    if win && (prefix.contains("\\") || prefix.contains(":")) { return "" }
+    if prefix.starts_with("/") {
+        if !win { return trim_trailing_slash(prefix) }
+        if !is_win_drive_prefix(home) { return "" }
+        return trim_trailing_slash("${home[0..2]}$prefix")
+    }
+    if home.len() == 0 { return "" }
+    if win && prefix.starts_with("~/Downloads/") {
+        return trim_trailing_slash(path_join_child(win_downloads_dir(home, env), prefix[12..prefix.len()].clone()))
+    }
+    if win && prefix.starts_with("~/Documents/") {
+        let dir = win_resolve_known_folder(home, "SWITCHBLADE_KNOWN_DOCUMENTS", "Documents", true, env)
+        return trim_trailing_slash(path_join_child(dir, prefix[12..prefix.len()].clone()))
+    }
+    trim_trailing_slash(path_join_child(home, prefix[2..prefix.len()].clone()))
+}
+
+/// Two contiguous prefix ranges per query, one each for folders and files.
+/// Hidden attributes without a literal dot get the same explicit dot trigger.
+priv fn folder_key(folder: bool, hidden: bool, name: str) -> str {
+    let kind = if folder { "d" } else { "f" }
+    let flag = if hidden { "." } else { " " }
+    let lower = idx_lower(name)
+    if hidden && lower.starts_with(".") { return "$kind$lower" }
+    "$kind$flag$lower"
+}
+
+priv fn folder_sort(mut listing: FolderListing) {
+    if listing.request.view is .Latest {
+        listing.items.sort_by(|a: FolderChild, b: FolderChild| -> std.Ordering {
+            if a.modified == b.modified { b.name.cmp(a.name) } else { std.Ord.cmp(b.modified, a.modified) }
+        })
+    } else {
+        for i in 0..listing.items.len() {
+            let item = listing.items[i]
+            listing.items[i].key = folder_key(item.folder, item.hidden, item.name)
+        }
+        listing.items.sort_by(|a: FolderChild, b: FolderChild| -> std.Ordering {
+            if a.key == b.key { a.name.cmp(b.name) } else { a.key.cmp(b.key) }
+        })
+    }
+}
+
+priv fn folder_read(request: FolderRequest, home: str, win: bool, env: WinEnv) -> FolderListing needs { std.sys.Fs } {
+    let base = folder_base(request.prefix, home, win, env)
+    let result = FolderListing { request: request.clone(), base: base.clone(), unavailable: true }
+    if base.len() == 0 { return result }
+    if request.view is .Shortcut {
+        let meta = (try std.sys.Fs.stat(base)).ok() ?? return result
+        result.unavailable = !(meta.kind is std.sys.FileKind.Dir)
+        return result
+    }
+    let children = std.sys.Fs.list(base) ?? return result
+    result.unavailable = false
+    for child in children {
+        if !(child.kind is std.sys.FileKind.Dir | std.sys.FileKind.File) { continue }
+        let name = child.name
+        if name.len() == 0 || name == "." || name == ".." || name.contains("\n") || name.contains("\r") { continue }
+        let folder = child.kind is std.sys.FileKind.Dir
+        let hidden = child.hidden || name.starts_with(".")
+        let modified: i64 = 0
+        if request.view is .Latest {
+            if hidden || folder || is_incomplete_download_name(name) { continue }
+            let meta = (try std.sys.Fs.stat(path_join_child(base, name))).ok() ?? continue
+            if !(meta.kind is std.sys.FileKind.File) { continue }
+            modified = meta.modified.ns
+        }
+        result.items.push(FolderChild { name: name.clone(), folder, hidden, modified })
+    }
+    folder_sort(mut result)
+    result
+}
+
+/// Headless proof data never consults the user's home, even for an absolute path.
+priv fn folder_demo(request: FolderRequest) -> FolderListing {
+    let prefix = request.prefix
+    let base = if prefix.starts_with("~/") { trim_trailing_slash("/Users/demo/${prefix[2..prefix.len()]}") } else { trim_trailing_slash(prefix) }
+    let result = FolderListing { request: request.clone(), base }
+    if request.view is .Shortcut { return result }
+    result.items = match prefix {
+        "/" => [FolderChild { name: "Applications", folder: true }, FolderChild { name: "Users", folder: true }]
+        "~/" | "/Users/demo/" => [FolderChild { name: "Documents", folder: true }, FolderChild { name: "Downloads", folder: true }, FolderChild { name: ".config", folder: true, hidden: true }, FolderChild { name: "Readme.txt" }]
+        "~/Documents/" | "/Users/demo/Documents/" => [FolderChild { name: "Taxes", folder: true }, FolderChild { name: "tasks.md" }, FolderChild { name: "roadmap.md" }]
+        "~/Downloads/" | "/Users/demo/Downloads/" => [FolderChild { name: "Itinerary.pdf", modified: 3 }, FolderChild { name: "Map.png", modified: 2 }, FolderChild { name: "Archive.zip", modified: 1 }]
+        "~/Private/" => { result.unavailable = true; [] }
+        _ => []
+    }
+    folder_sort(mut result)
+    result
+}

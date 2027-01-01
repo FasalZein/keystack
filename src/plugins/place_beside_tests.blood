@@ -1,0 +1,148 @@
+/// Ordinary commands of a package that also has a place: settings reach them, and each starts as itself.
+namespace switchblade
+
+/// A guest with one row; with `stops` it traps at any event after its start, so an event that arrives shows as an error.
+priv fn beside_guest(stops: bool) -> Vec<u8> {
+    let encoded = plugin.encode_view(.List(plugin.ListView { sections: [plugin.Section { title: "Test", items: [plugin.ListItem { id: "row", title: "Found" }] }] }))
+    let body: Vec<u8> = [0x41, 0, 0x41]
+    pt_push_sleb_i32(mut body, encoded.len().to_i32())
+    body.push(0x10)
+    body.push(0)
+    body.push(0x41)
+    body.push(0)
+    pt_build_wasm_ex([0x42, 1], if stops { [0x00u8, 0x41, 0] } else { [0x41u8, 0] }, body, encoded)
+}
+
+test "a changed setting reaches the open command, whether or not its package has a place" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            for (place, stops) in [(false, false), (false, true), (true, false), (true, true)] {
+                let code = beside_guest(stops)
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let set = "[[settings]]\nname='tone'\ntitle='Tone'\ntype='text'\ndefault='calm'\n"
+                let raw = if place { "${place_manifest("root.footer", "", true)}$set" } else { "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.wasm'\n[[commands]]\nname='find'\ntitle='Find'\nmode='view'\n$set" }
+                let st = gate_state(tmp, raw, beside_guest(stops))?
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let g = st.catalog.exts.packs[0].wasm_grants.clone()
+                app_launch_wasm_plugin(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "find", false, "", .None, 1_000_000)
+                if st.live.plugin.inst is .None {
+                    // Started on a worker: put the same instance in by hand.
+                    let ctx = plugin.InitContext { trigger: .Command { name: "find", arg: "" }, plugin: plugin.Info { slug: "fixture", version: "" } }
+                    let started = plugin_launcher_spawn(mut st, host, st.live.plugin.instance_id, code.view_of(), g, plugin.host.PluginKv.new(), plugin.host.PluginKv.new(), ctx, plugin_make_turn(st, host, 1))
+                    let .Ok((inst, _)) = move started else { assert false; return }
+                    st.live.plugin.inst = .Some(move inst)
+                }
+                assert app_extension_setting_edit(mut st, host, "fixture", "", plugin.SettingEntry { id: "tone", value: "loud" }) is .Ok
+                let heard = !st.live.plugin.error_msg.is_empty() || st.live.plugin.inst is .None
+                assert heard == stops
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}
+
+test "the name of a command makes no gesture of typing, and only the script's own action counts as one" {
+    let script = JsScript { binary: "", file: "main.ts", source: "", query: "", command: "find" }
+    for (event, gesture) in [(plugin.Event.Query { text: "x", composing: false }, false), (.Back, false), (.Action { id: "a", item_id: "" }, true)] {
+        let run = JsRun.new(script, event)
+        assert run.gesture == gesture && run.event is .Action { .. }
+        std.sync.Shared.release_mutex<JsPhase>(move run.phase)
+    }
+}
+
+priv fn beside_holds(data: [u8], part: [u8]) -> bool {
+    if part.len() == 0 || data.len() < part.len() { return false }
+    for i in 0..(data.len() - part.len() + 1) { if data[i..(i + part.len())] == part { return true } }
+    false
+}
+
+/// A stand-in for the script worker that keeps what it was sent and fails.
+test "each ordinary command of one script tells the script its name, at the start and while typing" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            if std.os.windows() { return }
+            let place = "[[places]]\nat='root.footer'\ncommand='foot'\n"
+            let foot = "[[commands]]\nname='foot'\ntitle='Foot'\nmode='view'\n"
+            for beside in [true, false] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let other = if beside { "[[commands]]\nname='other'\ntitle='Other'\nmode='view'\n$foot$place" } else { "" }
+                let st = gate_state(tmp, "schema=3\nslug='fixture'\ntitle='Demo'\nrun='main.ts'\n[[commands]]\nname='find'\ntitle='Find'\nmode='view'\n$other", [], "function main() { return {} }")?
+                assert st.catalog.exts.items.len() == (if beside { 2 } else { 1 })
+                std.sys.Fs.write("$tmp/worker", std.bytes.of_str("#!/bin/sh\n/bin/dd bs=65536 count=1 of='$tmp/sent' 2>/dev/null\nexit 1\n"))?
+                assert shell_exec_ok("/bin/chmod", ["700", "$tmp/worker"])
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                let events: [ui.HostEvent] = std.slice.new<ui.HostEvent>(8, host_event_zero())
+                let clip: [u8] = std.slice.new<u8>(256, 0)
+                for cmd in st.catalog.exts.items.clone() {
+                    let .Script { command } = cmd.exec else { assert false; return }
+                    let itself: plugin.Event = if beside { .Action { id: command.clone(), item_id: "" } } else { .Back }
+                    let own = plugin.Event.Action { id: "open-row", item_id: "a" }
+                    let form = plugin.Event.Submit { fields: [] }
+                    let typed = plugin.Event.Query { text: "x", composing: false }
+                    let turns: Vec<(Option<plugin.Event>, plugin.Event)> = [(.None, itself.clone()), (.Some(typed), itself.clone()), (.Some(.Back), itself), (.Some(own.clone()), own), (.Some(form.clone()), form)]
+                    for (sent, want) in turns {
+                        app_launch_wasm_plugin(mut st, mut vs, host, cmd, command, false, "", .None, 1_000_000)
+                        assert st.live.plugin.script is .Queued(_)
+                        if sent is .Some(event) { script_step(mut st.live.plugin, .Event(event.clone())) }
+                        script_run_at(host, mut st, mut vs, mut events, mut clip, "$tmp/worker")
+                        assert beside_holds(std.sys.Fs.read("$tmp/sent")?.view_of(), plugin.encode_event(want).view_of())
+                        std.sys.Fs.remove("$tmp/sent")?
+                        app_plugin_close(mut st, host)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a recipe beside a footer gets its saved setting, as one without a footer" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let source = "[find]\nfetch https://a.org/?tone={setting:tone}&q={typed}\n[foot]\npage Ready\n"
+            for beside in [false, true] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let foot = if beside { "[[commands]]\nname='foot'\ntitle='Foot'\nmode='view'\n[[places]]\nat='root.footer'\ncommand='foot'\n" } else { "" }
+                let raw = "schema=3\nslug='fixture'\ntitle='Demo'\nrun='recipe.txt'\n[needs]\ninternet=['a.org']\n[[commands]]\nname='find'\ntitle='Find'\nmode='view'\n$foot[[settings]]\nname='tone'\ntitle='Tone'\ntype='text'\ndefault='calm'\n"
+                let st = gate_state(tmp, raw, [], source)?
+                let grants = st.catalog.exts.packs[0].wasm_grants.clone()
+                assert plugin_fill_source(st, "fixture", "find", grants, "recipe.txt", source).contains("?tone=calm&q={typed}")
+                assert app_extension_setting_edit(mut st, HostHandle { raw: 0 }, "fixture", "", plugin.SettingEntry { id: "tone", value: "loud" }) is .Ok
+                assert plugin_fill_source(st, "fixture", "find", grants, "recipe.txt", source).contains("?tone=loud&q={typed}")
+            }
+        }
+    }
+}
+
+test "a package with code and icons keeps the site and the password of its first form, and its page stays open for both" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live, TextMeasure.Live } {
+            let sited = "schema=3\nslug='fixture'\ntitle='Demo'\nversion='1'\nrun='main.wasm'\n[needs]\nsecrets=true\ninternet=['{server}']\n[[commands]]\nname='open'\ntitle='Open'\nmode='view'\n[[settings]]\nname='server'\ntitle='Server'\ntype='site'\nrequired=true\n[[settings]]\nname='token'\ntitle='Token'\ntype='password'\nrequired=true\nsites=['{server}']\n"
+            for look in ["", "[icons]\nfolder = 'line M3 7 H21 V19 H3 Z'\n", "[[designs]]\npart = \"root.row\"\nmode = \"before\"\ntree = '''${part_design_tree("root.row")}'''\n"] {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-beside")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = gate_state(tmp, "$sited$look", pt_reload_guest("Found"))?
+                let host = HostHandle { raw: 0 }
+                let vs = LauncherViewState.new()
+                app_launch_wasm_plugin(mut st, mut vs, host, st.catalog.exts.items[0].clone(), "open", false, "", .None, 1_000_000)
+                assert st.live.plugin.argument_prompt is .Some(_)
+                app_plugin_form_insert(mut st, host, "photos.example.org", 2_000_000)
+                app_handle_key(mut st, mut vs, host, KEY_TAB, 0, 3_000_000)
+                app_plugin_form_insert(mut st, host, "demo-only-91", 4_000_000)
+                app_handle_key(mut st, mut vs, host, KEY_RETURN, 0, 5_000_000)
+                assert plugin_load_kv(plugin_preferences_path(st.home, "fixture")).len() > 0
+                assert plugin_load_kv(plugin_secrets_path(st.home, "fixture")).len() > 0
+                // The new site waits for a review; until then nothing runs, and the settings can still be changed.
+                let pack = st.catalog.exts.packs[0].clone()
+                assert ext_approval_review(st.home, pack) is .Some(review) && !review.approved
+                let page = ks_load_review(st, KsExtRow { key: ext_pack_key("fixture"), title: pack.title.clone(), version: pack.version.clone(), symbol: "doc" })
+                assert page.error.is_empty() && page.fields.len() == 2
+                app_plugin_close(mut st, host)
+            }
+        }
+    }
+}

@@ -1,0 +1,160 @@
+/// Sign-in engine for an extension setting of type account: the
+/// spec check, PKCE S256 with a random state, the one browser answer and
+/// renewal. No socket and no screen here: the listener and the token request
+/// call these steps, and the row of the extension's page shows AccountStep.
+/// Ideas from Bloodcast 0.1.5 src/commands/account.blood (MIT, Bloodcast authors).
+namespace switchblade
+
+/// The browser answer is awaited 5 minutes at most.
+priv const ACCOUNT_WAIT_MS: u64 = 300_000
+/// Renew this long before the access token ends.
+priv const ACCOUNT_RENEW_EARLY_MS: u64 = 60_000
+
+@derive(Eq)
+priv struct AccountSpec {
+    sign_in: str
+    tokens: str
+    scopes: str
+    client: str
+    port: u64
+    sites: Vec<str>
+    /// Sent in the body, or with basic as the Authorization header; never logged.
+    client_secret: str = ""
+    basic: bool = false
+    /// NAME=VALUE pairs the sign-in page is also told.
+    extra: Vec<str> = []
+    /// Where the service says who signed in, on a listed site; "" when not needed.
+    who: str = ""
+}
+
+/// The host of an https address; "" for anything else or a name before an @.
+priv fn account_host(url: str) -> str {
+    if !url.starts_with("https://") { return "" }
+    let end = 8
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let host = url[8..end].clone()
+    if host.contains("@") { return "" }
+    let colon = 0
+    while colon < host.len() && host.byte(colon) != ':' { colon += 1 }
+    host[0..colon].clone()
+}
+
+/// "" when the setting may be used; else what is wrong, in plain words.
+priv fn account_spec_problem(spec: AccountSpec) -> str {
+    if account_host(spec.sign_in).is_empty() { return "The sign-in address must start with https://" }
+    let tokens = account_host(spec.tokens)
+    if tokens.is_empty() { return "The tokens address must start with https://" }
+    let listed = false
+    for site in spec.sites { if site == tokens { listed = true } }
+    if !listed { return "The tokens address $tokens is not one of the extension's sites" }
+    // The same rule as for the extension's own requests: scheme, host and port.
+    if !plugin.url_host_allowed(spec.tokens, spec.sites) { return "The tokens address uses a port that is not in the extension's sites" }
+    if spec.client.is_empty() { return "The account setting needs a client" }
+    if spec.port != 0 && (spec.port < 1024 || spec.port > 65535) { return "The sign-in port must be between 1024 and 65535" }
+    if !spec.who.is_empty() {
+        if account_host(spec.who).is_empty() || !plugin.url_host_allowed(spec.who, spec.sites) { return "The who address must be https on one of the extension's sites" }
+    }
+    for pair in spec.extra {
+        let eq = (try pair.find("=")).ok() ?? 0
+        if eq == 0 { return "Each extra must be NAME=VALUE" }
+    }
+    ""
+}
+
+/// 32 random bytes as base64url without padding: 43 characters.
+priv fn account_code_word(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_base64(mut out, bytes, bytes.len(), std.enc.Base64.UrlNoPad)
+    out
+}
+
+/// PKCE S256: base64url(sha256(verifier)), the only form the page gets.
+priv fn account_challenge(verifier: str) -> str {
+    let vb = std.bytes.of_str(verifier)
+    account_code_word(std.crypto.sha256(vb.view_of()))
+}
+
+priv fn account_url_part(raw: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    out
+}
+
+/// The page the browser opens. Never holds the verifier.
+priv fn account_sign_in_url(spec: AccountSpec, back: str, state: str, verifier: str) -> str {
+    let join = if spec.sign_in.contains("?") { "&" } else { "?" }
+    let url = "${spec.sign_in}${join}response_type=code&client_id=${account_url_part(spec.client)}&redirect_uri=${account_url_part(back)}&scope=${account_url_part(spec.scopes)}&state=${account_url_part(state)}&code_challenge=${account_challenge(verifier)}&code_challenge_method=S256"
+    for pair in spec.extra {
+        let eq = (try pair.find("=")).ok() ?? continue
+        url.push("&${account_url_part(pair[0..eq])}=${account_url_part(pair[(eq + 1)..pair.len()])}")
+    }
+    url
+}
+
+/// One sign-in: waiting for the browser until the deadline, then one end.
+priv enum AccountStep {
+    Waiting { state: str, path: str, deadline: u64 }
+    Answered
+    Refused
+    TimedOut
+}
+
+priv fn account_wait(state: str, path: str, now: u64) -> AccountStep { .Waiting { state: state.clone(), path: path.clone(), deadline: now + ACCOUNT_WAIT_MS } }
+
+/// What the listener heard on one request.
+priv struct AccountHeard {
+    path: str
+    state: str
+    code: str
+    error: str
+}
+
+priv enum AccountAnswer {
+    Code { code: str }
+    Ignored { why: str }
+    Ended { why: str }
+}
+
+/// One request the listener heard. Another path or a wrong state is ignored
+/// and the wait goes on; the first good answer ends it, a second is refused.
+priv fn account_hear(mut step: AccountStep, now: u64, heard: AccountHeard) -> AccountAnswer {
+    let path = heard.path.clone()
+    let state = heard.state.clone()
+    let code = heard.code.clone()
+    let error = heard.error.clone()
+    let expected_state = ""
+    let expected_path = ""
+    let deadline = 0
+    match step {
+        .Waiting { state: s, path: p, deadline: d } => {
+            expected_state = s.clone()
+            expected_path = p.clone()
+            deadline = d
+        },
+        .Answered => return .Ignored { why: "The sign-in was answered already" },
+        .Refused | .TimedOut => return .Ignored { why: "The sign-in has ended" },
+    }
+    if now >= deadline {
+        step = .TimedOut
+        return .Ended { why: "The sign-in took longer than 5 minutes. Try again." }
+    }
+    if path != expected_path { return .Ignored { why: "Not the sign-in address" } }
+    if state.len() != expected_state.len() || !std.crypto.ct_eq_fixed(std.bytes.of_str(state).view_of(), std.bytes.of_str(expected_state).view_of()) {
+        return .Ignored { why: "The answer does not belong to this sign-in" }
+    }
+    if !error.is_empty() || code.is_empty() {
+        step = .Refused
+        return .Ended { why: "The sign-in was not allowed in the browser. Try again." }
+    }
+    step = .Answered
+    .Code { code: code.clone() }
+}
+
+/// Called by the listener's timer when nobody answered (a closed browser).
+priv fn account_tick(mut step: AccountStep, now: u64) -> bool {
+    if step is .Waiting { deadline, .. } && now >= deadline {
+        step = .TimedOut
+        return true
+    }
+    false
+}

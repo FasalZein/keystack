@@ -1,0 +1,165 @@
+namespace switchblade
+
+priv fn own_value_put(mut o: OverrideStore, key: str, json: str) -> bool {
+    let ix = config_find_idx(key) ?? return false
+    let val = json_parse(json) ?? return false
+    config_set_on_overrides(mut o, ix, val, .MacOS) is .Ok
+}
+
+priv fn own_value_titles(rows: Vec<DisplayRow>) -> Vec<str> { rows.map(|r: DisplayRow| -> str { r.title.clone() }) }
+
+priv fn own_value_row(title: str, kind: DisplayRowKind, guess: bool) -> DisplayRow {
+    let r = row_inline(kind, title.clone(), "", "", uri_key: title.clone())
+    r.receipt = if guess { RankReceipt { rank_key: 1, stratum: 2, class: .TypoOsa1 } } else { RankReceipt { rank_key: 1, stratum: 3 } }
+    r
+}
+
+priv fn own_value_rows() -> Vec<DisplayRow> {
+    [own_value_row("best", .App, false), own_value_row("app", .App, false), own_value_row("note", .Snippet, false), own_value_row("typo", .App, true), own_value_row("file", .Entry, false)]
+}
+
+priv fn own_value_say(mut st: LauncherState, key: str, value: str) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let req = json_parse("{\"key\":\"$key\",\"value\":$value}") ?? std.json.Value.Null
+    assert ctl_response_is_ok(ctl_config_dispatch_live(mut st, HostHandle { raw: 0 }, .ConfigSet, req, 10))
+}
+
+priv const OWN_KEYS: [OwnKey; 11] = [.Motion, .MessageSeconds, .TimerSound, .ExpansionSound, .SearchOrder, .SearchSources, .NumberKeys, .EmacsKeys, .CycleViews, .KeepSearch, .HiddenActions]
+
+test "every value of a person's own is a line of settings.toml, survives a restart and goes back" {
+    provide { std.sys.Host, std.os.Libc } {
+        let asked: Vec<(str, str)> = [
+            ("motion", "\"none\""), ("message_seconds", "8"), ("sound.timer", "\"deep\""), ("sound.expansion", "\"none\""),
+            ("search.order", "[\"matches\",\"snippets\",\"guesses\",\"offers\"]"), ("search.sources", "[\"files\",\"apps\",\"commands\",\"links\"]"),
+            ("keys.numbers", "\"pins\""), ("keys.emacs", "true"), ("keys.cycle_views", "true"), ("keys.keep_search", "\"60\""), ("actions.hidden", "[\"copy-path\"]"),
+        ]
+        let o = OverrideStore.new()
+        for (key, json) in asked { assert own_value_put(mut o, key, json) }
+        let read = OverrideStore.decode_tsv(OverrideStore.encode_tsv(o))
+        assert read.values == o.values && read.search_keys.choices == o.search_keys.choices
+        for i: u64 in 0..OWN_KEYS.len {
+            let (key, json) = asked[i]
+            assert CONFIG_SPECS[config_find_idx(key) ?? 0].id == (ConfigKey.Own { key: OWN_KEYS[i] })
+            assert own_value_json(read.values, read.search_keys.choices, OWN_KEYS[i]) == json
+            own_value_reset(mut read, OWN_KEYS[i])
+        }
+        assert OverrideStore.encode_tsv(read) == OverrideStore.encode_tsv(OverrideStore.new())
+    }
+}
+
+test "a partial order puts its names first, and a wrong value changes nothing" {
+    let o = OverrideStore.new()
+    assert own_value_put(mut o, "search.sources", "\"Files, apps, files\"")
+    assert own_value_json(o.values, LauncherChoices {}, .SearchSources) == "[\"files\",\"apps\",\"commands\",\"links\"]"
+    for (key, json) in [("search.sources", "[\"clipboard\"]"), ("search.order", "[\"passwords\"]"), ("motion", "\"wild\""), ("message_seconds", "2"), ("message_seconds", "16"), ("sound.timer", "\"/tmp/a.wav\"")] {
+        let before = o.values.clone()
+        assert !own_value_put(mut o, key, json) && o.values == before
+    }
+    // A damaged row of a store reads as the usual value, and the row is still known.
+    assert OverrideStore.decode_tsv("# switchblade-overrides v2\nMO\twild\nSO\ta,b\nTM\t900\n").values == (OwnValues { message_seconds: 15 })
+    for tag in ["MO", "TM", "TS", "XS", "SO", "SW"] { assert ov_known_row("$tag\tx") }
+}
+
+/// Where the first row of a kind stands; the count when there is none.
+priv fn own_value_first(rows: Vec<DisplayRow>, kind: DisplayRowKind) -> u64 {
+    for i in 0..rows.len() { if rows[i].kind == kind { break i } } else { rows.len() }
+}
+
+test "search.sources moves the winner of an equal match and leaves a better match on top" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = sys_test_launcher(CatalogIndex.demo())
+        let vs = LauncherViewState.new()
+        let host = HostHandle { raw: 0 }
+        // What was used before outweighs every order; here nothing was.
+        st.catalog.usage = UsageStore.new()
+        app_set_query_plain(mut st, "ca")
+        app_refresh_results(mut st, mut vs, host)
+        let usual = own_value_titles(st.rows)
+        assert own_value_first(st.rows, .App) < own_value_first(st.rows, .Command)
+        assert own_value_put(mut st.overrides, "search.sources", "[\"commands\",\"links\",\"files\",\"apps\"]")
+        app_refresh_results(mut st, mut vs, host)
+        assert own_value_first(st.rows, .Command) < own_value_first(st.rows, .App)
+        let mine = own_value_titles(st.rows)
+        app_refresh_results(mut st, mut vs, host)
+        assert own_value_titles(st.rows) == mine
+        // A whole name still beats a source that stands before it.
+        app_set_query_plain(mut st, "safari")
+        app_refresh_results(mut st, mut vs, host)
+        assert st.rows[0].title == "Safari"
+        app_set_query_plain(mut st, "ca")
+        own_value_reset(mut st.overrides, .SearchSources)
+        app_refresh_results(mut st, mut vs, host)
+        assert own_value_titles(st.rows) == usual
+    }
+}
+
+test "search.order moves whole groups, keeps every row and heads each group" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        st.query = "x"
+        st.rows = own_value_rows()
+        root_group_rows(mut st)
+        assert own_value_titles(st.rows) == ["best", "note", "file", "app", "typo"]
+        assert own_value_put(mut st.overrides, "search.order", "[\"guesses\",\"matches\"]")
+        st.rows = own_value_rows()
+        root_group_rows(mut st)
+        assert own_value_titles(st.rows) == ["best", "typo", "app", "note", "file"]
+        let sections: Vec<ListSection> = []
+        root_search_sections(st.rows, mut sections)
+        assert sections.map(|s: ListSection| -> str { "${s.start_row} ${s.title}" }) == ["0 Best match", "1 Did you mean", "2 More matches", "3 Snippets and files"]
+    }
+}
+
+test "motion and message time apply at once, and Settings steps each line around" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let host = HostHandle { raw: 0 }
+        assert ks_motion(st) is .Full
+        own_value_say(mut st, "motion", "\"less\"")
+        assert st.panel.reduced_motion && ks_motion(st) is .Reduced
+        own_value_say(mut st, "motion", "\"none\"")
+        assert st.panel.reduced_motion && ks_motion(st) is .Instant
+        own_value_say(mut st, "motion", "\"system\"")
+        assert !st.panel.reduced_motion
+        own_value_say(mut st, "message_seconds", "8")
+        app_set_toast(mut st, "Copied", 100)
+        assert st.overlay.toast_until_ns == 100 + 8_000_000_000
+        app_fail_toast(mut st, "Couldn't save", 100)
+        assert st.overlay.toast_until_ns == 100 + 16_000_000_000
+        for key in OWN_KEYS {
+            let n = own_value_choices(key).len()
+            for forward in [true, false] {
+                let seen: Vec<str> = []
+                for _ in 0..n {
+                    let label = own_value_label(st.overrides.values, key)
+                    assert !seen.contains(label)
+                    seen.push(label)
+                    assert ks_registry_change(mut st, host, .Own { key }, forward, false, 20)
+                }
+            }
+        }
+    }
+}
+
+test "Settings says how many actions are hidden, brings them back, and Cmd Z hides them again" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        let st = test_launcher(.Root, true)
+        let host = HostHandle { raw: 0 }
+        assert own_value_label(st.overrides.values, .HiddenActions) == "None"
+        own_value_say(mut st, "actions.hidden", "[\"copy-path\",\"tabs.row.actions/close-tab\"]")
+        assert own_value_label(st.overrides.values, .HiddenActions) == "2 actions"
+        let k = kt_open(st)
+        let vs = LauncherViewState.new()
+        k.send(ks_set_msg(.Select { row: .Own { key: .HiddenActions }, index: 0 }))
+        assert ks_apply(mut k, mut st, mut vs, host, 1)
+        kt_step(mut k)
+        assert st.overrides.values.hidden.is_empty()
+        ks_undo_run(mut k.app, mut st, mut vs, host, false, 2)
+        assert st.overrides.values.hidden == ["copy-path", "tabs.row.actions/close-tab"]
+    }
+}
+
+test "the word for the native side names each sound apart" {
+    assert feedback_word(true, OwnValues {}) == 1 && feedback_word(false, OwnValues {}) == 0
+    assert feedback_word(true, OwnValues { timer: .Deep, expansion: .Silent }) == 0x04_03_01
+    assert feedback_word(false, OwnValues { timer: .Soft }) == 0x01_00
+}

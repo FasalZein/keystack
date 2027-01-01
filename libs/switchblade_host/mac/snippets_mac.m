@@ -1,0 +1,740 @@
+// Global macOS snippet auto-expansion over a listen-only CGEventTap (libs/switchblade_host/mac/snippets_mac.m).
+// - Never runs in headless mode or without Accessibility trust; never logs typed characters.
+// - Clears its 64-UTF16 buffer immediately under Carbon Secure Event Input, password managers, or Switchblade focus.
+// - Hands matched templates to Blood via snippets_pending / snippets_take / snippets_apply so
+//   src/snippet_format.blood is the sole placeholder and {cursor} expander, then pastes via
+//   desktop_ax_mac.m's transient snapshot/restore transaction, stepping the caret back for {cursor}.
+// - Studio expansion settings (mode, word boundaries, sound, delay, per-app deny list) come from
+//   studio_expansion.m; absent NSUserDefaults keys keep stock behaviour.
+#if !__has_feature(objc_arc)
+#error "libs/switchblade_host/mac requires -fobjc-arc"
+#endif
+#import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
+#import <ApplicationServices/ApplicationServices.h>
+#include <mach/mach_time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "switchblade_internal.h"
+#include "tap_guard.h"
+#include "switchblade_mac_util.h"
+#import "studio_expansion.h"
+
+#define SNIP_RING_UTF16_CAP    64u
+#define SNIP_KW_MAX_UTF16      32u
+#define SNIP_MAX_TEMPLATE_UTF8 16384u
+#define SNIP_AUTOEXPAND_MAX    (262144u + SNIP_MAX_TEMPLATE_UTF8)
+#define SNIP_MAX_RULES         512u
+#define SNIP_IDLE_RESET_NS     5000000000uLL
+#define SNIP_PENDING_TTL_NS    2000000000uLL
+#define SNIP_CURSOR_MAX        1024uLL
+
+_Static_assert((uint64_t)SBExpansionDelayMaxMs * 1000000uLL + (uint64_t)SBExpansionDelayDispatchSlackMs * 1000000uLL
+                   <= SNIP_PENDING_TTL_NS,
+               "Studio expansion delay ceiling must leave dispatch slack inside the pending TTL");
+
+#include "snippets_mac_rules.h"
+
+
+typedef struct {
+    bool     active;
+    pid_t    pid;
+    uint32_t kw_len;
+    uint64_t epoch;
+    uint64_t at_ns;
+    char    *tpl;
+    uint32_t tpl_len;
+    SBExpansionMatch match;
+} SnipPending;
+
+typedef struct {
+    bool     active;
+    pid_t    pid;
+    uint32_t kw_len;
+    uint64_t epoch;
+    uint64_t at_ns;
+    SBExpansionMatch match;
+} SnipInFlight;
+
+static _Atomic uint64_t g_snip_host = 0uLL;
+static _Atomic bool     g_snip_panel_visible = false;
+static _Atomic uint64_t g_snip_epoch = 0uLL;
+static _Atomic bool     g_snip_has_pending = false;
+static pthread_mutex_t  g_snip_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSArray<SwitchbladeSnippetRule *> *g_snip_rules = nil;
+static unichar          g_snip_buf[SNIP_RING_UTF16_CAP];
+static uint32_t         g_snip_buf_len = 0u;
+static bool             g_snip_boundary_before = true;
+static uint64_t         g_snip_last_key_ns = 0uLL;
+static SnipPending      g_snip_pending;
+static SnipInFlight     g_snip_in_flight;
+static CFMachPortRef    g_snip_tap = NULL;
+static CFRunLoopSourceRef g_snip_rl_src = NULL;
+static id               g_snip_ws_obs = nil;
+static uint64_t         g_snip_generation;
+static uint64_t         g_snip_retry;
+static bool             g_snip_installing;
+static void snip_teardown_on_main(void);
+static bool snip_install_on_main(void);
+static id               g_snip_defaults_obs = nil;
+static SBExpansionSettings *g_snip_settings = nil; // guarded by g_snip_mu; nil = stock
+
+static SBExpansionSettings *snip_settings(void) {
+    pthread_mutex_lock(&g_snip_mu);
+    SBExpansionSettings *s = g_snip_settings;
+    pthread_mutex_unlock(&g_snip_mu);
+    return s ?: [SBExpansionSettings stockSettings];
+}
+
+static void snip_reload_settings(void) {
+    SBExpansionSettings *s = [SBExpansionSettings settingsFromDefaults:[NSUserDefaults standardUserDefaults]];
+    pthread_mutex_lock(&g_snip_mu);
+    g_snip_settings = s;
+    pthread_mutex_unlock(&g_snip_mu);
+}
+
+// User deny list from Studio settings. Always additive to the protected checks (password managers,
+// Secure Event Input, Switchblade itself); never re-enables anything.
+static bool snip_bundle_denied(NSString *bid) {
+    return [snip_settings() deniesBundleID:bid];
+}
+
+
+static uint64_t snip_now_ns(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        if (mach_timebase_info(&tb) != KERN_SUCCESS || tb.numer == 0 || tb.denom == 0) {
+            tb.numer = 1;
+            tb.denom = 1;
+        }
+    }
+    return (mach_absolute_time() * (uint64_t)tb.numer) / (uint64_t)tb.denom;
+}
+
+static inline bool snip_is_stale(uint64_t at_ns, uint64_t now_ns) {
+    return at_ns == 0uLL || now_ns < at_ns || (now_ns - at_ns) > SNIP_PENDING_TTL_NS;
+}
+
+static void snip_clear_pending_locked(void) {
+    if (g_snip_pending.tpl) {
+        memset(g_snip_pending.tpl, 0, (size_t)g_snip_pending.tpl_len);
+        free(g_snip_pending.tpl);
+    }
+    memset(&g_snip_pending, 0, sizeof(g_snip_pending));
+    atomic_store_explicit(&g_snip_has_pending, false, memory_order_release);
+}
+
+static inline void snip_clear_in_flight_locked(void) {
+    memset(&g_snip_in_flight, 0, sizeof(g_snip_in_flight));
+}
+
+static inline void snip_cancel_candidates_locked(void) {
+    snip_clear_pending_locked();
+    snip_clear_in_flight_locked();
+    atomic_fetch_add_explicit(&g_snip_epoch, 1uLL, memory_order_acq_rel);
+}
+
+static inline void snip_clear_buffer_locked(void) {
+    if (g_snip_buf_len > 0u) {
+        memset(g_snip_buf, 0, sizeof(g_snip_buf));
+        g_snip_buf_len = 0u;
+    }
+    g_snip_boundary_before = true;
+    snip_cancel_candidates_locked();
+}
+
+static inline void snip_reset_if_idle_locked(uint64_t now_ns) {
+    if (g_snip_last_key_ns == 0uLL || now_ns <= g_snip_last_key_ns ||
+        (now_ns - g_snip_last_key_ns) <= SNIP_IDLE_RESET_NS) return;
+    bool boundary = (g_snip_buf_len > 0u)
+        ? !SBExpansionEndsWord(g_snip_buf, g_snip_buf_len)
+        : g_snip_boundary_before;
+    snip_clear_buffer_locked();
+    g_snip_boundary_before = boundary;
+}
+
+static void snip_clear_buffer(void) {
+    pthread_mutex_lock(&g_snip_mu);
+    snip_clear_buffer_locked();
+    pthread_mutex_unlock(&g_snip_mu);
+}
+
+static bool snip_target_is_safe(pid_t expected_pid) {
+    if (expected_pid <= 0 || expected_pid == getpid()) return false;
+    if (!switchblade_session_on_console()) return false;
+    if (atomic_load_explicit(&g_snip_panel_visible, memory_order_acquire)) return false;
+    if (IsSecureEventInputEnabled()) return false;
+    if ([NSRunningApplication currentApplication].active) return false;
+    NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+    if (!front || front.terminated || front.processIdentifier != expected_pid) return false;
+    if (ax_is_password_manager_bundle(front.bundleIdentifier)) return false;
+    if (snip_bundle_denied(front.bundleIdentifier)) return false;
+    return true;
+}
+
+static CGEventRef snip_event_tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    (void)proxy;
+    (void)refcon;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        snip_clear_buffer();
+        g_snip_retry = tap_retry_deadline(g_snip_retry, snip_now_ns(), type == kCGEventTapDisabledByTimeout);
+        uint64_t generation = g_snip_generation;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != g_snip_generation) return;
+            snip_teardown_on_main();
+            if (atomic_load(&g_snip_host)) snip_install_on_main();
+        });
+        return event;
+    }
+
+    if (!event) return event;
+    if ((uint64_t)CGEventGetIntegerValueField(event, kCGEventSourceUserData) == SWITCHBLADE_SYNTH_EVENT_TAG) {
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown) {
+        snip_clear_buffer();
+        return event;
+    }
+
+    if (type != kCGEventKeyDown) return event;
+
+    if (!switchblade_session_on_console() ||
+        atomic_load_explicit(&g_snip_panel_visible, memory_order_acquire) ||
+        IsSecureEventInputEnabled()) {
+        snip_clear_buffer();
+        return event;
+    }
+
+    pid_t front_pid = 0;
+    @autoreleasepool {
+        if ([NSRunningApplication currentApplication].active) {
+            snip_clear_buffer();
+            return event;
+        }
+        NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+        if (!front || ax_is_password_manager_bundle(front.bundleIdentifier) ||
+            snip_bundle_denied(front.bundleIdentifier)) {
+            snip_clear_buffer();
+            return event;
+        }
+        front_pid = front.processIdentifier;
+    }
+
+    CGEventFlags flags = CGEventGetFlags(event);
+    if ((flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)) != 0) {
+        snip_clear_buffer();
+        return event;
+    }
+
+    CGKeyCode kc = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    uint64_t now_ns = snip_now_ns();
+
+    if (CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0) {
+        UniChar rep[4];
+        UniCharCount rep_len = 0;
+        CGEventKeyboardGetUnicodeString(event, 4, &rep_len, rep);
+        bool boundary = (kc == (CGKeyCode)51) || !SBExpansionEndsWord(rep, (uint32_t)rep_len);
+        pthread_mutex_lock(&g_snip_mu);
+        snip_clear_buffer_locked();
+        g_snip_boundary_before = boundary;
+        g_snip_last_key_ns = now_ns;
+        pthread_mutex_unlock(&g_snip_mu);
+        return event;
+    }
+
+    // Plain Backspace pops one character (or UTF-16 surrogate pair). Modified Backspace
+    // (Option+Delete, Shift+Delete, Fn+Delete) deletes an app-defined span or forward, so clear.
+    if (kc == (CGKeyCode)51) {
+        const CGEventFlags mod_delete = kCGEventFlagMaskAlternate |
+                                        kCGEventFlagMaskShift |
+                                        kCGEventFlagMaskSecondaryFn;
+        pthread_mutex_lock(&g_snip_mu);
+        if ((flags & mod_delete) != 0) {
+            snip_clear_buffer_locked();
+        } else {
+            if (g_snip_buf_len > 0u) {
+                g_snip_buf_len--;
+                if (g_snip_buf_len > 0u &&
+                    g_snip_buf[g_snip_buf_len] >= 0xDC00u && g_snip_buf[g_snip_buf_len] <= 0xDFFFu &&
+                    g_snip_buf[g_snip_buf_len - 1u] >= 0xD800u && g_snip_buf[g_snip_buf_len - 1u] <= 0xDBFFu) {
+                    g_snip_buf_len--;
+                }
+            }
+            snip_reset_if_idle_locked(now_ns);
+            snip_cancel_candidates_locked();
+        }
+        g_snip_last_key_ns = now_ns;
+        pthread_mutex_unlock(&g_snip_mu);
+        return event;
+    }
+
+    // Escape, Return, Enter, Tab, Forward Delete, Home/End/Page/Arrows reset the buffer.
+    if (kc == 53 || kc == 36 || kc == 76 || kc == 48 || kc == 117 ||
+        kc == 115 || kc == 119 || kc == 116 || kc == 121 ||
+        (kc >= 123 && kc <= 126)) {
+        snip_clear_buffer();
+        return event;
+    }
+
+    UniChar typed[16];
+    UniCharCount typed_len = 0;
+    CGEventKeyboardGetUnicodeString(event, 16, &typed_len, typed);
+    if (typed_len == 0) return event;
+    if (typed[0] < 0x20u || typed[0] == 0x7Fu || (typed[0] >= 0xF700u && typed[0] <= 0xF8FFu)) {
+        snip_clear_buffer();
+        return event;
+    }
+    if (typed_len > SNIP_RING_UTF16_CAP) {
+        snip_clear_buffer();
+        return event;
+    }
+
+    NSData *matched_tpl = nil;
+    uint32_t matched_kw_len = 0u;
+    uint64_t matched_epoch = 0uLL;
+    SBExpansionMatch matched;
+    memset(&matched, 0, sizeof(matched));
+    uint32_t delay_ms = SBExpansionDelayStockMs;
+
+    pthread_mutex_lock(&g_snip_mu);
+    snip_reset_if_idle_locked(now_ns);
+    g_snip_last_key_ns = now_ns;
+
+    uint32_t add_n = (uint32_t)typed_len;
+    if (g_snip_buf_len + add_n > SNIP_RING_UTF16_CAP) {
+        uint32_t drop = (g_snip_buf_len + add_n) - SNIP_RING_UTF16_CAP;
+        g_snip_boundary_before = !SBExpansionEndsWord(g_snip_buf, drop);
+        memmove(g_snip_buf, g_snip_buf + drop, (size_t)(g_snip_buf_len - drop) * sizeof(unichar));
+        g_snip_buf_len -= drop;
+    }
+    memcpy(g_snip_buf + g_snip_buf_len, typed, (size_t)add_n * sizeof(unichar));
+    g_snip_buf_len += add_n;
+
+    SBExpansionOptions opts = (g_snip_settings ?: [SBExpansionSettings stockSettings]).options;
+    delay_ms = opts.delayMs;
+    for (SwitchbladeSnippetRule *rule in g_snip_rules) {
+        uint32_t klen = (uint32_t)rule.kwLen;
+        if (!SBExpansionMatchKeyword(g_snip_buf, g_snip_buf_len, g_snip_boundary_before,
+                                     [rule kwChars], klen, opts, &matched)) {
+            continue;
+        }
+        matched_tpl = rule.templateUtf8;
+        matched_kw_len = klen;
+        snip_clear_buffer_locked();
+        matched_epoch = atomic_load_explicit(&g_snip_epoch, memory_order_acquire);
+        break;
+    }
+    if (!matched_tpl) {
+        snip_cancel_candidates_locked();
+    }
+    pthread_mutex_unlock(&g_snip_mu);
+
+    if (matched_tpl && matched_kw_len >= 2u && matched_kw_len <= SNIP_KW_MAX_UTF16) {
+        NSData *tpl_copy = matched_tpl;
+        uint32_t kw_len = matched_kw_len;
+        uint64_t epoch = matched_epoch;
+        SBExpansionMatch match = matched;
+        uint64_t match_ns = now_ns;
+        if (delay_ms > SBExpansionDelayMaxMs) delay_ms = SBExpansionDelayMaxMs;
+        // Non-blocking: the tap returns at once. Any later keystroke, click, app switch or panel bumps the
+        // epoch and cancels this candidate; a candidate older than the pending TTL is dropped as stale.
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay_ms * (int64_t)NSEC_PER_MSEC),
+            dispatch_get_main_queue(),
+            ^{
+                if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != epoch) return;
+                if (snip_is_stale(match_ns, snip_now_ns())) return;
+                uint64_t saved_host = atomic_load_explicit(&g_snip_host, memory_order_acquire);
+                uint64_t live = (saved_host != 0uLL) ? switchblade_desktop_live_host(saved_host) : 0uLL;
+                if (live == 0uLL || !switchblade_mac_ax_is_trusted()) return;
+                @autoreleasepool {
+                    if (!snip_target_is_safe(front_pid)) return;
+                    NSUInteger tlen = tpl_copy.length;
+                    if (tlen == 0u || tlen > SNIP_MAX_TEMPLATE_UTF8) return;
+                    char *buf = (char *)malloc((size_t)tlen + 1u);
+                    if (!buf) return;
+                    memcpy(buf, tpl_copy.bytes, (size_t)tlen);
+                    buf[tlen] = '\0';
+
+                    bool queued = false;
+                    pthread_mutex_lock(&g_snip_mu);
+                    if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) == epoch &&
+                        atomic_load_explicit(&g_snip_host, memory_order_acquire) == saved_host &&
+                        !atomic_load_explicit(&g_snip_panel_visible, memory_order_acquire)) {
+                        snip_clear_pending_locked();
+                        snip_clear_in_flight_locked();
+                        g_snip_pending.active = true;
+                        g_snip_pending.pid = front_pid;
+                        g_snip_pending.kw_len = kw_len;
+                        g_snip_pending.epoch = epoch;
+                        g_snip_pending.at_ns = snip_now_ns();
+                        g_snip_pending.tpl = buf;
+                        g_snip_pending.tpl_len = (uint32_t)tlen;
+                        g_snip_pending.match = match;
+                        atomic_store_explicit(&g_snip_has_pending, true, memory_order_release);
+                        buf = NULL;
+                        queued = true;
+                    }
+                    pthread_mutex_unlock(&g_snip_mu);
+                    if (buf) {
+                        memset(buf, 0, (size_t)tlen);
+                        free(buf);
+                    }
+                    if (queued) {
+                        switchblade_desktop_notify_host(live, 0);
+                    }
+                }
+            }
+        );
+    }
+
+    return event;
+}
+
+static void snip_close_tap(CFMachPortRef tap) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    });
+}
+
+static void snip_teardown_on_main(void) {
+    g_snip_generation++;
+    g_snip_installing = false;
+    if (g_snip_ws_obs) {
+        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:g_snip_ws_obs];
+        g_snip_ws_obs = nil;
+    }
+    if (g_snip_defaults_obs) {
+        [[NSNotificationCenter defaultCenter] removeObserver:g_snip_defaults_obs];
+        g_snip_defaults_obs = nil;
+    }
+    if (g_snip_tap) {
+        CGEventTapEnable(g_snip_tap, false);
+    }
+    if (g_snip_rl_src) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), g_snip_rl_src, kCFRunLoopCommonModes);
+        CFRelease(g_snip_rl_src);
+        g_snip_rl_src = NULL;
+    }
+    if (g_snip_tap) {
+        snip_close_tap(g_snip_tap);
+        g_snip_tap = NULL;
+    }
+    snip_clear_buffer();
+}
+
+// This tap only receives copies. Keep delivery with the AppKit focus and
+// password-manager guards so no unvetted keystrokes queue up in the app.
+// Port creation (which checks access) and destruction run off main.
+static bool snip_install_on_main(void) {
+    if (g_snip_tap || g_snip_installing) return true;
+    if (!switchblade_mac_ax_is_trusted() || g_snip_retry == UINT64_MAX) return false;
+    // Keep synced rules while off-console so returning to the console reinstalls the tap.
+    if (!switchblade_session_on_console()) return true;
+    g_snip_installing = true;
+    uint64_t generation = ++g_snip_generation;
+    uint64_t now = snip_now_ns();
+    if (now < g_snip_retry) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(g_snip_retry - now)), dispatch_get_main_queue(), ^{
+            if (generation != g_snip_generation) return;
+            g_snip_installing = false;
+            if (atomic_load(&g_snip_host)) snip_install_on_main();
+        });
+        return true;
+    }
+    if (!g_snip_defaults_obs) {
+        g_snip_defaults_obs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSUserDefaultsDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            // Reload only: deny list and focus are re-checked at delivery, so typing is not disturbed
+            // by unrelated defaults writes.
+            snip_reload_settings();
+        }];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventLeftMouseDown) |
+                           CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventOtherMouseDown);
+        CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+                                             kCGEventTapOptionListenOnly, mask, snip_event_tap_cb, NULL);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != g_snip_generation) {
+                if (tap) snip_close_tap(tap);
+                return;
+            }
+            g_snip_installing = false;
+            if (!tap) return;
+            if (!atomic_load(&g_snip_host) || !switchblade_mac_ax_is_trusted() || !switchblade_session_on_console()) {
+                snip_close_tap(tap);
+                return;
+            }
+            g_snip_rl_src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+            if (!g_snip_rl_src) {
+                snip_close_tap(tap);
+                return;
+            }
+            g_snip_tap = tap;
+            CFRunLoopAddSource(CFRunLoopGetMain(), g_snip_rl_src, kCFRunLoopCommonModes);
+            NSNotificationCenter *wsnc = NSWorkspace.sharedWorkspace.notificationCenter;
+            g_snip_ws_obs = [wsnc addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                                              object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                snip_clear_buffer();
+            }];
+        });
+    });
+    return true;
+}
+
+void switchblade_snippets_on_console(bool on_console) {
+    if (!on_console) {
+        atomic_fetch_add_explicit(&g_snip_epoch, 1uLL, memory_order_acq_rel);
+        snip_teardown_on_main();
+        return;
+    }
+    if (atomic_load_explicit(&g_snip_host, memory_order_acquire)) {
+        (void)snip_install_on_main();
+    }
+}
+
+void switchblade_snippets_on_panel_visible(bool visible) {
+    if (visible) {
+        atomic_fetch_add_explicit(&g_snip_epoch, 1uLL, memory_order_acq_rel);
+        atomic_store_explicit(&g_snip_panel_visible, true, memory_order_release);
+        snip_clear_buffer();
+    } else {
+        atomic_store_explicit(&g_snip_panel_visible, false, memory_order_release);
+    }
+}
+
+void switchblade_snippets_shutdown(void) {
+    pthread_mutex_lock(&g_snip_mu);
+    atomic_store_explicit(&g_snip_host, 0uLL, memory_order_release);
+    g_snip_rules = nil;
+    snip_clear_buffer_locked();
+    pthread_mutex_unlock(&g_snip_mu);
+
+    if ([NSThread isMainThread]) {
+        snip_teardown_on_main();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            snip_teardown_on_main();
+        });
+    }
+}
+
+uint64_t switchblade_mac_snippets_sync(uint64_t host, const uint8_t *tsv, uint64_t tsv_len) {
+    if (host == 0uLL) return 0uLL;
+    uint64_t live = switchblade_desktop_live_host(host);
+    if (live == 0uLL) {
+        if (switchblade_desktop_is_headless()) switchblade_snippets_shutdown();
+        return 0uLL;
+    }
+    @autoreleasepool {
+        if (!tsv || tsv_len == 0uLL || !switchblade_mac_ax_is_trusted()) {
+            switchblade_snippets_shutdown();
+            return 0uLL;
+        }
+
+        NSArray<SwitchbladeSnippetRule *> *rules = snip_parse_tsv(tsv, tsv_len);
+        if (rules.count == 0u) {
+            switchblade_snippets_shutdown();
+            return 0uLL;
+        }
+
+        snip_reload_settings();
+        pthread_mutex_lock(&g_snip_mu);
+        atomic_store_explicit(&g_snip_host, live, memory_order_release);
+        g_snip_rules = rules;
+        snip_clear_buffer_locked();
+        pthread_mutex_unlock(&g_snip_mu);
+
+        __block bool active = false;
+        if ([NSThread isMainThread]) {
+            active = snip_install_on_main();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                active = snip_install_on_main();
+            });
+        }
+        if (!active) {
+            pthread_mutex_lock(&g_snip_mu);
+            atomic_store_explicit(&g_snip_host, 0uLL, memory_order_release);
+            g_snip_rules = nil;
+            snip_clear_buffer_locked();
+            pthread_mutex_unlock(&g_snip_mu);
+            return 0uLL;
+        }
+        return (uint64_t)rules.count;
+    }
+}
+
+// Fast-path check for a queued snippet candidate before Blood allocates a take buffer.
+uint64_t switchblade_mac_snippets_pending(uint64_t host) {
+    if (host == 0uLL || !atomic_load_explicit(&g_snip_has_pending, memory_order_acquire)) {
+        return 0uLL;
+    }
+    uint64_t saved_host = atomic_load_explicit(&g_snip_host, memory_order_acquire);
+    if (saved_host == 0uLL || host != saved_host || switchblade_desktop_live_host(host) == 0uLL) {
+        return 0uLL;
+    }
+
+    pid_t pid = 0;
+    uint64_t epoch = 0uLL;
+    pthread_mutex_lock(&g_snip_mu);
+    if (atomic_load_explicit(&g_snip_host, memory_order_acquire) != host) {
+        pthread_mutex_unlock(&g_snip_mu);
+        return 0uLL;
+    }
+    if (!g_snip_pending.active || snip_is_stale(g_snip_pending.at_ns, snip_now_ns()) ||
+        atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != g_snip_pending.epoch) {
+        snip_clear_pending_locked();
+        pthread_mutex_unlock(&g_snip_mu);
+        return 0uLL;
+    }
+    pid = g_snip_pending.pid;
+    epoch = g_snip_pending.epoch;
+    pthread_mutex_unlock(&g_snip_mu);
+
+    @autoreleasepool {
+        if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != epoch ||
+            !AXIsProcessTrusted() || !snip_target_is_safe(pid)) {
+            pthread_mutex_lock(&g_snip_mu);
+            if (g_snip_pending.active && g_snip_pending.epoch == epoch) {
+                snip_clear_pending_locked();
+            }
+            pthread_mutex_unlock(&g_snip_mu);
+            return 0uLL;
+        }
+    }
+    return 1uLL;
+}
+
+// Move the pending candidate into g_snip_in_flight and emit "<kw_utf16_len>\n<template_utf8>".
+uint64_t switchblade_mac_snippets_take(uint64_t host, uint8_t *buf, uint64_t cap) {
+    if (host == 0uLL || !buf || cap == 0uLL) return 0uLL;
+    uint64_t saved_host = atomic_load_explicit(&g_snip_host, memory_order_acquire);
+    if (saved_host == 0uLL || host != saved_host || switchblade_desktop_live_host(host) == 0uLL) {
+        return 0uLL;
+    }
+
+    pthread_mutex_lock(&g_snip_mu);
+    uint64_t now_ns = snip_now_ns();
+    if (atomic_load_explicit(&g_snip_host, memory_order_acquire) != host) {
+        pthread_mutex_unlock(&g_snip_mu);
+        return 0uLL;
+    }
+    if (!g_snip_pending.active || !g_snip_pending.tpl ||
+        g_snip_pending.tpl_len == 0u || g_snip_pending.tpl_len > SNIP_MAX_TEMPLATE_UTF8 ||
+        g_snip_pending.kw_len < 2u || g_snip_pending.kw_len > SNIP_KW_MAX_UTF16 ||
+        snip_is_stale(g_snip_pending.at_ns, now_ns) ||
+        atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != g_snip_pending.epoch) {
+        snip_clear_pending_locked();
+        pthread_mutex_unlock(&g_snip_mu);
+        return 0uLL;
+    }
+
+    char hdr[4];
+    uint32_t hlen = 0u;
+    if (g_snip_pending.kw_len >= 10u) hdr[hlen++] = (char)('0' + (g_snip_pending.kw_len / 10u) % 10u);
+    hdr[hlen++] = (char)('0' + g_snip_pending.kw_len % 10u);
+    uint64_t need = (uint64_t)hlen + 1uLL + (uint64_t)g_snip_pending.tpl_len;
+    if (need > cap) {
+        snip_clear_pending_locked();
+        pthread_mutex_unlock(&g_snip_mu);
+        return 0uLL;
+    }
+
+    memcpy(buf, hdr, (size_t)hlen);
+    buf[hlen] = '\n';
+    memcpy(buf + hlen + 1u, g_snip_pending.tpl, (size_t)g_snip_pending.tpl_len);
+
+    g_snip_in_flight.active = true;
+    g_snip_in_flight.pid = g_snip_pending.pid;
+    g_snip_in_flight.kw_len = g_snip_pending.kw_len;
+    g_snip_in_flight.epoch = g_snip_pending.epoch;
+    g_snip_in_flight.at_ns = g_snip_pending.at_ns;
+    g_snip_in_flight.match = g_snip_pending.match;
+    pid_t pid = g_snip_in_flight.pid;
+    uint64_t epoch = g_snip_in_flight.epoch;
+    snip_clear_pending_locked();
+    pthread_mutex_unlock(&g_snip_mu);
+
+    @autoreleasepool {
+        if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != epoch ||
+            !AXIsProcessTrusted() || !snip_target_is_safe(pid)) {
+            pthread_mutex_lock(&g_snip_mu);
+            if (g_snip_in_flight.active && g_snip_in_flight.epoch == epoch) {
+                snip_clear_in_flight_locked();
+            }
+            pthread_mutex_unlock(&g_snip_mu);
+            memset(buf, 0, (size_t)need);
+            return 0uLL;
+        }
+    }
+    return need;
+}
+
+// Consume g_snip_in_flight, re-check every focus and safety guard, and paste into the saved PID.
+uint64_t switchblade_mac_snippets_apply(uint64_t host, const uint8_t *text, uint64_t text_len, uint64_t cursor_back) {
+    if (host == 0uLL) return 0uLL;
+    uint64_t saved_host = atomic_load_explicit(&g_snip_host, memory_order_acquire);
+    if (saved_host == 0uLL || host != saved_host) return 0uLL;
+
+    SnipInFlight inflight;
+    memset(&inflight, 0, sizeof(inflight));
+    pthread_mutex_lock(&g_snip_mu);
+    if (atomic_load_explicit(&g_snip_host, memory_order_acquire) == host) {
+        inflight = g_snip_in_flight;
+        snip_clear_in_flight_locked();
+    }
+    pthread_mutex_unlock(&g_snip_mu);
+
+    if (!inflight.active || switchblade_desktop_live_host(host) == 0uLL) return 0uLL;
+    if (!text || text_len == 0uLL || text_len > SNIP_AUTOEXPAND_MAX) return 0uLL;
+    if (inflight.kw_len < 2u || inflight.kw_len > SNIP_KW_MAX_UTF16 ||
+        inflight.match.kwLen != inflight.kw_len ||
+        inflight.match.deleteCount < inflight.kw_len ||
+        inflight.match.deleteCount > inflight.kw_len + SBExpansionDelimiterMaxUTF16 ||
+        snip_is_stale(inflight.at_ns, snip_now_ns()) ||
+        atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != inflight.epoch) {
+        return 0uLL;
+    }
+    if (!ax_can_post_events()) return 0uLL;
+
+    @autoreleasepool {
+        if (!snip_target_is_safe(inflight.pid)) return 0uLL;
+        NSString *expanded = g2_ns_from_utf8(text, text_len);
+        if (!expanded || expanded.length == 0u) return 0uLL;
+        uint64_t deliver_back = 0uLL;
+        // Apply the cap before adding a retained delimiter. An oversized caret
+        // offset must not prevent expansion or wrap around when adjusted.
+        uint64_t step_back = cursor_back <= SNIP_CURSOR_MAX ? cursor_back : 0;
+        NSString *deliver = SBExpansionDeliveredText(expanded, inflight.match, step_back, &deliver_back);
+        if (!deliver || deliver_back > SNIP_CURSOR_MAX + SBExpansionDelimiterMaxUTF16) return 0uLL;
+        if (atomic_load_explicit(&g_snip_epoch, memory_order_acquire) != inflight.epoch ||
+            !snip_target_is_safe(inflight.pid)) {
+            return 0uLL;
+        }
+        switchblade_desktop_expand_snippet_for_pid(inflight.pid, (NSUInteger)inflight.match.deleteCount,
+                                                   deliver, deliver_back);
+        if (ks_feedback_enabled() && snip_settings().options.playSound) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSString *name = ks_feedback_name(ks_feedback_expansion(), @"Tink");
+                if (ks_feedback_enabled() && name) [[NSSound soundNamed:name] play];
+            });
+        }
+        return 1uLL;
+    }
+}

@@ -1,0 +1,70 @@
+/// A user-initiated transfer never runs in a frame, holds the writer lock or
+/// inherits a curl configuration. No action is installed on download.
+namespace switchblade
+
+priv struct DeliveryFetch { source: str, slug: str = "", current: str = "" }
+
+priv fn delivery_download_request(home: str, action: str) -> Result<Option<DeliveryFetch>, str> needs { std.sys.Fs, Store } {
+    let fetch = DeliveryFetch { source: action.clone() }
+    if action.starts_with("Update:") {
+        fetch.slug = action[7..action.len()].clone()
+        fetch.current = delivery_current(home, fetch.slug)?
+        let dest = "${host_extensions_dir(home)}/${fetch.slug}"
+        fetch.source = ext_recorded_source(dest, fetch.current) ?? return .Err("No recorded source. Choose a folder instead.")
+    }
+    if !fetch.source.starts_with("github:") { return .Ok(.None) }
+    if ext_parse_github_spec(fetch.source) is .Err { return .Err("Use github:owner/repository@tag") }
+    .Ok(.Some(move fetch))
+}
+
+priv fn delivery_download(tool: DeliveryTool, url: str, dest: str, limit: u64, cancel: std.sync.WaitFlag) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let curl = std.sys.command(tool.program)
+    curl.env = .Some(tool.env.clone())
+    for arg in ["-q", "-fsSL", "--proto-redir", "=https", "--proto", "=https", "--tlsv1.2", "--max-time", "30", "--max-filesize", "$limit", "-o", dest.clone(), url.clone()] {
+        std.sys.arg(mut curl, arg)
+    }
+    develop_compile(curl, false, cancel) is .Ok
+}
+
+priv fn delivery_fetch(source: str, stage: str, curl: DeliveryTool, cancel: std.sync.WaitFlag) -> Result<ExtPackage, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let (owner, repo, tag) = ext_parse_github_spec(source)?
+    let release = ExtGithubRelease { owner, repo, tag }
+    let path = "$stage/switchblade.toml"
+    if !delivery_download(curl, ext_github_asset_url(release, "switchblade.toml"), path, 262_144, cancel) {
+        return .Err("Cannot download ${release.owner}/${release.repo}@${release.tag}")
+    }
+    let text = develop_read(path, 262_144).to_str() ?? return .Err("Invalid release manifest")
+    let parsed = parse_ext_manifest(text, true)
+    if !parsed.ok { return .Err("Invalid release manifest") }
+    let file = ext_module_path(parsed.manifest)
+    let wasm: Vec<u8> = []
+    if !file.is_empty() {
+        if !ext_github_part_valid(file) { return .Err("The module must be a single release asset") }
+        let limit = if ext_script_path(file) { 65_536 } else { EXT_MAX_WASM_BYTES }
+        let dest = "$stage/module"
+        if !delivery_download(curl, ext_github_asset_url(release, file), dest, limit, cancel) { return .Err("Cannot download the release module") }
+        wasm = develop_read(dest, limit).into_vec()
+        if wasm.is_empty() { return .Err("Missing or oversized release module") }
+    }
+    .Ok(ExtPackage { text, manifest: move parsed.manifest, wasm })
+}
+
+priv fn delivery_downloaded(mut st: LauncherState, home: DevelopHome, fetch: DeliveryFetch, move result: Result<ExtPackage, str>) needs { Store, std.sys.Fs, std.sys.Clock, TextMeasure, Extensions } {
+    let box = develop_take(mut st, home) ?? return
+    let d = box.take()
+    if develop_step(mut d, .Finish) {
+        let _ = develop_step(mut d, .Browse)
+        let _ = develop_step(mut d, .Inspect(fetch.source.clone()))
+        let plan: Result<DeliveryReview, str> = match move result {
+            .Err(reason) => .Err(reason.clone())
+            .Ok(pkg) => {
+                let proposed = delivery_offer(st.home, fetch.source, pkg.text, pkg.wasm)
+                if !fetch.slug.is_empty() && proposed is .Ok(review) && (review.current != fetch.current || review.slug != fetch.slug) {
+                    .Err("The installed version or release identity changed. Review again.")
+                } else { move proposed }
+            }
+        }
+        delivery_show(mut d, move plan, std.sys.Clock.now())
+    }
+    develop_put(mut st, move box, move d)
+}

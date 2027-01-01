@@ -1,0 +1,477 @@
+/// The sidebar and page scroll independently under their own headers.
+namespace switchblade
+
+pub fn ks_filter_id() -> ui.Id { ui.key("ks").child("main").child("side").child("tools").child("search").child("filter") }
+pub fn ks_find_id() -> ui.Id { ks_side_id().child("find").child("search").child("find") }
+pub fn ks_page_id() -> ui.Id { ui.key("ks").child("main").child("body").child("page") }
+priv fn ks_side_id() -> ui.Id { ui.key("ks").child("main").child("side") }
+priv fn ks_body_id() -> ui.Id { ui.key("ks").child("main").child("body") }
+priv fn ks_overlay_id() -> ui.Id { ui.key("ks").child("overlay") }
+pub fn ks_nav_id(r: KsRoute) -> ui.Id { ks_side_list().child(r.key()).child("hit") }
+
+priv fn ks_send_filter(move c: ui.FieldChange) -> KsMsg { .FilterEdit { change: move c } }
+priv fn ks_send_find(move c: ui.FieldChange) -> KsMsg { .FindEdit { change: move c } }
+
+pub fn ks_draw(m: KsModel, mut v: ui.slab.View<KsMsg>) {
+    let c = m.colors()
+    ks_bind_keys(m, mut v)
+    let root = v.stack("ks", .Fill, .Fill)
+    v.style(ui.slab.Style { fill_color: .Some(c.page) })
+    ks_light_swatch(m, mut v)
+    let main = v.row("main", .Fill, .Fill, 0.0)
+    ks_sidebar(m, c, mut v)
+    let rule = v.col("rule", .Fixed { pt: KS_RULE }, .Fill, 0.0)
+    v.style(ui.slab.Style { fill_color: .Some(c.line) })
+    v.end(move rule)
+    let body = v.col("body", .Fill, .Fill, 0.0)
+    if m.page() is .Some(d) {
+        ks_header(m, c, mut v)
+        let page = v.stack("page", .Fill, .Fill)
+        let f = d.view
+        f(m, mut v)
+        ks_scrollbar(m, c, mut v)
+        v.end(move page)
+    } else { v.spacer("page", .Fill, .Fill) }
+    ks_footer(m, c, mut v)
+    v.end(move body)
+    v.end(move main)
+    ks_overlays(m, c, mut v)
+    v.end(move root)
+}
+
+/// Where the page's list stands, while it holds more than it shows.
+priv fn ks_scrollbar(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    let s = m.scroll
+    if !s.moving || s.most <= 0.5 || s.height <= 0.0 { return () }
+    let h = std.num.max(KS_SCROLL_MIN, s.height * s.height / (s.height + s.most))
+    let y = (s.height - h) * std.num.clamp(s.y / s.most, 0.0, 1.0)
+    let lay = v.row("scrollbar", .Fill, .Fill, 0.0)
+    v.style(ui.slab.Style { pad: ui.slab.Insets { left: 0.0, top: y, right: 3.0, bottom: 0.0 } })
+    v.decorative()
+    v.spacer("lead", .Fill, .Fixed { pt: h })
+    let thumb = v.col("thumb", .Fixed { pt: KS_SCROLL_W }, .Fixed { pt: h }, 0.0)
+    v.style(ui.slab.Style { corners: .Capsule, fill_color: .Some(c.scroll) })
+    v.end(move thumb)
+    v.end(move lay)
+}
+
+/// A node no frame draws. A control whose ring is drawn here points the engine's own ring at it.
+priv fn ks_no_ring() -> ui.Id { ui.key("ks").child("no ring") }
+
+/// Bind the shortcut table. An open overlay binds only its own keys, so nothing behind it answers.
+priv fn ks_bind_keys(m: KsModel, mut v: ui.slab.View<KsMsg>) {
+    let none = ui.slab.Mods {}
+    v.key(.Escape, none, .Escape)
+    if !(m.pages.settings.keys.recording is .Off) { return () }
+    match m.overlay {
+        .Recorder => ()
+        .Actions { .. } => {
+            v.key(.Down, none, .MenuMove { down: true })
+            v.key(.Up, none, .MenuMove { down: false })
+            v.key(.Enter, none, .MenuRun)
+            let k = KsCmd.Actions.chord()
+            v.key(k.key, k.mods, .Run { cmd: .Actions })
+        }
+        .Alias { .. } | .Edit { .. } => v.key(.Enter, ui.slab.Mods { cmd: true }, ks_set_msg(.SaveAlias))
+        .Ask { ask } => if ask.yes.len() > 0 { v.key(.Enter, ui.slab.Mods { cmd: true }, .Agree) }
+        .None => {
+            for a in ks_actions(m) {
+                if !a.enabled || a.shown_only { continue }
+                let k = a.chord ?? continue
+                // In a text field ⌘Z belongs to the text (ks_undo_owns_text).
+                if m.editing && (!k.works_in_text() || k.key == ks_undo_chord(false).key && !ks_undo_owns_text(m, k.mods.shift)) { continue }
+                v.key(k.key, k.mods, a.msg.clone())
+            }
+            let k = KsCmd.Actions.chord()
+            v.key(k.key, k.mods, .Run { cmd: .Actions })
+        }
+    }
+}
+
+/// A 14 pt ink box. Unlike a font symbol, neither its bearings nor a raster atlas
+/// determine the diameter: the lens stays circular at every backing scale.
+@budget(max_heap_allocs: 0)
+priv fn ks_magnifier(ink: ui.Color, mut canvas: ui.canvas.Ctx) -> ui.canvas.Ctx {
+    let pen = ui.canvas.StrokeStyle { ink, width: 1.5, caps: ui.CAP_ROUND }
+    canvas.arc(ui.canvas.Pt.new(5.5, 5.5), 4.75, 0.0, ui.motion.TAU, pen)
+    canvas.line(ui.canvas.Pt.new(9.0, 9.0), ui.canvas.Pt.new(13.25, 13.25), pen)
+    canvas
+}
+
+/// A search field with its magnifier, in a stack keyed `search`; the field itself is `key` inside it.
+priv fn ks_search_field(
+    m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, f: ui.TextField,
+    send: fn(move ui.FieldChange) -> KsMsg,
+) {
+    let box = v.stack("search", .Fill, .Fixed { pt: KS_FIELD_H })
+    let over = m.sidebar.scroll.y > 0.0
+    let glass = c.glass && over
+    // Rows pass behind the field: once scrolled it stands on the layer above them, and without frost it is solid.
+    v.style(ui.slab.Style { overlay: over, blocks_input: m.overlay is .None })
+    v.field_in(key, label, .Fill, .Fixed { pt: KS_FIELD_H }, ks_type_body(), f, send)
+    let id = v.last_id()
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets { left: 30.0, top: 6.0, right: 10.0, bottom: 6.0 }
+        corners: .Capsule
+        overlay: over, blocks_input: m.overlay is .None, frost: if glass { std.num.clamp(m.sidebar.scroll.y / 20.0, 0.0, 1.0) } else { 0.0 }
+        fill_color: .Some(if over && !glass { ui.Color { a: 1.0, ..(if c.glass { c.sheet } else { c.field }) } } else { c.field })
+        // A quiet hairline; the caret alone says that it has focus.
+        border_w: if m.more_contrast && m.ringed(id) { KS_RING } else { KS_RULE }
+        border_color: .Some(if m.more_contrast { if m.ringed(id) { c.ring } else { c.field_edge } } else { c.line })
+        ink_color: .Some(if f.value.len() == 0 { c.quiet } else { c.ink })
+        focus_for: ks_no_ring()
+    })
+    let lay = v.aligned("glass", .Fixed { pt: KS_FIELD_H }, .Fixed { pt: KS_FIELD_H }, 0.0, .Center)
+    v.style(ui.slab.Style { overlay: over, blocks_input: false, pad: ui.slab.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.decorative()
+    v.canvas("icon", ui.slab.Size { w: 14.0, h: 14.0 }, c.quiet, ks_magnifier)
+    v.end(move lay)
+    v.end(move box)
+}
+
+/// The inset plate carries keyboard focus. Only More Contrast adds an outline. A row of a settings
+/// card (`.Hug`) never lights as a whole under the pointer; a row of a list or a menu does.
+pub fn ks_row_begin(
+    m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, value: str,
+    h: ui.slab.Len, inset: ui.slab.Insets, selected: bool, move msg: KsMsg,
+) -> ui.slab.Group {
+    ks_row_open(m, c, mut v, key, label, value, h, inset, selected, false, move msg)
+}
+
+/// `control`: the row draws a control at its end, and only that answers the pointer (ks_hover).
+priv fn ks_row_open(
+    m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, value: str,
+    h: ui.slab.Len, inset: ui.slab.Insets, selected: bool, control: bool, move msg: KsMsg,
+) -> ui.slab.Group {
+    let row = v.stack(key, .Fill, h)
+    let hit = v.last_id().child("hit")
+    if control { v.spacer(KS_CONTROL_MARK, .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }) }
+    let lay = v.stack("lay", .Fill, .Fill)
+    let pad = if h is .Hug { ui.slab.Insets.all(4.0) } else { inset }
+    v.style(ui.slab.Style { pad })
+    v.decorative()
+    let item = msg is .MenuPick { .. } && ks_dropdown(m.picker)
+    let fill = if selected || !item && m.focus == hit && !ks_quiet(m) { c.select } else if m.hover == hit && !(h is .Hug) { c.hover } else { ui.Color.clear() }
+    let focus = m.more_contrast && (m.ringed(hit) || selected && m.overlay is .Actions { .. } && h is .Fixed { pt } && pt == ks_menu_pitch(m))
+    let plate = v.col("plate", .Fill, .Fill, 0.0)
+    v.style(ui.slab.Style { radius: if h is .Hug { KS_RADIUS_CARD - 4.0 } else { KS_RADIUS_CONTROL }, fill_color: .Some(fill), focus_for: ks_no_ring()
+        border_w: if focus { KS_RING } else { 0.0 }, border_color: .Some(c.ring) })
+    v.end(move plate)
+    v.end(move lay)
+    let popup = msg is .Choose { .. }
+    let action = if msg is .Choose { picker, .. } { KsMsg.Choose { picker, anchor: hit } } else { move msg }
+    if popup && m.focus == hit && m.overlay is .None {
+        v.key(.Down, ui.slab.Mods {}, action.clone())
+        v.key(.Space, ui.slab.Mods {}, action.clone())
+    }
+    ks_hit_plate(mut v, "hit", label, .Fill, ks_type_body(), move action)
+    let flags = if item { ui.slab.SELECTABLE } else if selected { ui.slab.SELECTABLE | ui.slab.SELECTED } else if popup && m.overlay is .Actions { .. } && hit == m.focus_back { ui.slab.EXPANDED } else { 0u8 }
+    v.describe(flags, value)
+    if popup { v.describe_role(.PopUpButton) }
+    if item {
+        v.describe_role(.MenuItem)
+        if m.picker is .Assistant && label == ks_ai_name(m.pages.settings.assistant) { v.describe(ui.slab.CHECKED, "") }
+    }
+    row
+}
+
+/// A setting has one hit target, but only its trailing control responds to the pointer.
+/// Return control inks separately so the label and keyboard plate never react to hover.
+priv fn ks_control_row(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, value: str, move msg: KsMsg) -> (ui.slab.Group, KsColors) {
+    let row = ks_row_open(m, KsColors { hover: ui.Color.clear(), ..c }, mut v, key, label, value, .Hug, ui.slab.Insets.zero(), false, true, move msg)
+    let hot = m.hover == v.last_id() || ks_dropdown(m.picker) && m.focus_back == v.last_id()
+    (move row, ks_control_inks(m, c, hot, ks_held(m, v.last_id())))
+}
+
+/// The inks of one control: as it rests, under the pointer, or held down.
+@budget(max_heap_allocs: 0)
+priv fn ks_control_inks(m: KsModel, c: KsColors, hot: bool, held: bool) -> KsColors {
+    if !hot { return KsColors { hover: ui.Color.clear(), ..c } }
+    let tint = if m.more_contrast { if held { KS_CONTROL_DOWN_HIGH } else { KS_CONTROL_HIGH } } else if held { KS_CONTROL_DOWN } else { KS_CONTROL_HOT }
+    KsColors { held, hover: ui.Color { a: tint, ..c.nav_select }, quiet: c.title, field: c.control, control: ks_lit_fill(m, c, held), key_gradient: .None, ..c }
+}
+
+/// The fill of a button or key cap under the pointer, and the stronger one while it is held down.
+@budget(max_heap_allocs: 0)
+priv fn ks_lit_fill(m: KsModel, c: KsColors, held: bool) -> ui.Color {
+    let fill = if m.more_contrast { c.control } else { c.rim }
+    if held { ks_reached(fill, m.th.mode == .Light) } else { fill }
+}
+
+/// A coloured word moves away from the stronger plate while that is held or reached, so it stays readable.
+@budget(max_heap_allocs: 0)
+priv fn ks_held_ink(c: KsColors, ink: ui.Color) -> ui.Color { color_mix(ink, c.title, 0.55) }
+
+/// In More contrast a lit plate keeps its fill, so its words stay readable, and takes an edge.
+@budget(max_heap_allocs: 0)
+priv fn ks_lit_edge(c: KsColors) -> f32 { if c.hover.a >= KS_CONTROL_HIGH { KS_RULE } else { 0.0 } }
+
+/// The button at the end of a row that acts, such as "Clear…". The row takes the press; only this lights.
+/// A dot before the word says what state it answers.
+priv fn ks_act_control(c: KsColors, mut v: ui.slab.View<KsMsg>, label: str, ink: ui.Color, dot: Option<ui.Color>) {
+    let plate = v.aligned("act", .Hug, .Fixed { pt: KS_CHOICE_H }, GAP_INNER, .Center)
+    v.style(ui.slab.Style { corners: .Capsule, fill_color: .Some(c.control), border_w: ks_lit_edge(c), border_color: .Some(c.ring), pad: ui.slab.Insets.xy(KS_GHOST_PAD, 0.0) })
+    v.decorative()
+    if dot is .Some(color) {
+        let mark = v.col("dot", .Fixed { pt: 7.0 }, .Fixed { pt: 7.0 }, 0.0)
+        v.style(ui.slab.Style { corners: .Circle, fill_color: .Some(color) })
+        v.end(move mark)
+    }
+    ks_label(mut v, "action", label, ks_type_value_quiet(), if c.held { ks_held_ink(c, ink) } else { ink })
+    v.end(move plate)
+}
+
+/// A 20 pt icon tile in `tint` with a white symbol.
+pub fn ks_tile(mut v: ui.slab.View<KsMsg>, key: str, symbol: str, tint: u32) { ks_tile_at(mut v, key, symbol, tint, KS_CAP_H) }
+
+/// The same tile at another size: its corner and its symbol grow with it.
+priv fn ks_tile_at(mut v: ui.slab.View<KsMsg>, key: str, symbol: str, tint: u32, size: f32) {
+    let k = size / KS_CAP_H
+    let tile = v.aligned(key, .Fixed { pt: size }, .Fixed { pt: size }, 0.0, .Center)
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets { left: 3.0 * k, top: 0.0, right: 0.0, bottom: 0.0 }
+        radius: RADIUS_ICON * k, squircle: true
+        fill_color: .Some(color_from_rgb(tint))
+    })
+    v.sf_symbol("icon", symbol, 14.0 * k, 11.0 * k, 1, .Color { color: KsColors.white() })
+    v.end(move tile)
+}
+
+/// A symbol without a drawing on the drawn tiles' ground: pale in light, dark in dark, with a rim.
+priv fn ks_plain_tile(m: KsModel, mut v: ui.slab.View<KsMsg>, key: str, symbol: str, size: f32) {
+    let k = size / KS_CAP_H
+    let c = m.colors()
+    let tile = v.aligned(key, .Fixed { pt: size }, .Fixed { pt: size }, 0.0, .Center)
+    v.style(ui.slab.Style {
+        pad: ui.slab.Insets { left: 3.0 * k, top: 0.0, right: 0.0, bottom: 0.0 }, radius: RADIUS_ICON * k, squircle: true
+        fill_color: .Some(c.tile), border_w: KS_RULE, border_color: .Some(c.tile_edge)
+    })
+    v.sf_symbol("icon", symbol, 14.0 * k, 11.0 * k, 1, .Color { color: c.title })
+    v.end(move tile)
+}
+
+priv fn ks_header(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    if ks_ext_inside(m) { ks_ext_header(m, c, mut v); return () }
+    if ks_ext_tabbed(m) { ks_ext_title(m, c, mut v); return () }
+    if ks_apps_active(m) { ks_apps_header(m, c, mut v); return () }
+    let head = v.aligned("head", .Fill, .Fixed { pt: ks_head_h(m) }, KS_HEAD_GAP, .Center)
+    let x = ks_page_pad(m)
+    v.style(ui.slab.Style { pad: ui.slab.Insets { left: x + KS_PAD_ROW_X, top: if m.narrow() { 14.0 } else { 30.0 }, right: x + KS_PAD_ROW_X - KS_GHOST_PAD, bottom: KS_HEAD_FOOT } })
+    ember_page_tile(mut v, m, ks_head_size(m))
+    let heading = v.aligned("heading", .Hug, .Hug, KS_GAP_CONTROL, .Baseline)
+    ks_text(mut v, "title", ks_title(m), ks_type_title(), c.title)
+    v.end(move heading)
+    v.spacer("space", .Fill, .Fixed { pt: KS_RULE })
+    if m.route.sub == "general" && m.find.value.len() == 0 { ks_ghost(m, c, mut v, "file", ks_say(m, "Open settings.toml"), .Some(ks_cmd_key('e')), ks_set_msg(.OpenFile)) }
+    v.end(move head)
+}
+
+/// The page's title, or its section's while it shows one.
+pub fn ks_title(m: KsModel) -> str {
+    let d = m.page() ?? return "Keystack"
+    if m.find.value.len() > 0 && !ks_ext_tabbed(m) { return d.title.clone() }
+    let f = d.subs
+    for s in f(m) {
+        if s.id == m.route.sub { return s.title.clone() }
+    }
+    d.title.clone()
+}
+
+/// How far page content sits from the window's edge, growing once the rows reach their widest.
+pub fn ks_page_pad(m: KsModel) -> f32 {
+    if ks_ext_active(m) && !ks_ext_inside(m) { return ks_ext_pad(m) }
+    let room = m.vw - 1.0 - ks_side_w(m)
+    let base: f32 = if m.narrow() { KS_PAD_PAGE_NARROW } else { KS_PAD_PAGE }
+    std.num.max(base, ((room - KS_PAGE_MAX) * 0.5).floor())
+}
+
+/// How much of the footer the message may take beside the key hints.
+priv fn ks_note_room(m: KsModel) -> f32 {
+    let hints: f32 = if ks_dropdown(m.picker) { if m.narrow() { 300.0 } else { 368.0 } } else if ks_ext_inside(m) || !(m.overlay is .None) || !m.note.is_empty() && !ks_map_on_action(m) { 138.0 }
+        else if m.vw < KS_COMPACT_W || !m.note.is_empty() { 258.0 } else { 386.0 }
+    m.vw - ks_side_w(m) - (ks_page_pad(m) + KS_PAD_ROW_X) * 2.0 - hints
+}
+
+/// Fit the message to the same line as the Actions hint.
+priv fn ks_note_shown(m: KsModel) -> view str { ks_fit(m, m.note, ks_note_fit(m), ks_type_small()) }
+
+/// A message that does not fit opens in full from the footer.
+priv fn ks_note_fit(m: KsModel) -> f32 { ks_note_room(m) }
+
+priv fn ks_crumb(m: KsModel) -> str {
+    let t = m.pages.settings.language.strings
+    if m.subject() == ks_slider_id() { return if m.vw < KS_COMPACT_W { ks_keep(m, "Glass strength") } else { ks_name_said(m, "Glass strength · Reset to $$name with Return", "$GLASS_MARK") } }
+    if ks_quiet(m) {
+        if ks_apps_active(m) { return ks_keep(m, "Applications") }
+        if ks_ext_inside(m) { return if m.pages.settings.ext.page is .Package { page } { ks_ext_title_keep(m, page.row) } else { ks_keep(m, "Snippets") } }
+        return ks_title(m)
+    }
+    if ks_ai_focus(m) { return if m.vw < KS_COMPACT_W { ks_keep(m, "Assistant") } else { "${ks_say(m, "AI")} · ${ks_say(m, "Assistant")}" } }
+    if m.vw < KS_COMPACT_W && m.note.is_empty() {
+        if ks_ext_list(m) && ks_ext_selected(m) is .Some(it) { return ks_ext_title_keep(m, it) }
+        if ks_set_focused(m) is .Some(i) { return setting_title_said(t, m.pages.settings.items[i].row, m.pages.settings.items[i].title) }
+        if ks_contrast_focus(m) { return ks_keep(m, "More contrast") }
+    }
+    let act = ks_clipboard_act(m)
+    if !act.is_empty() { return if m.vw < KS_COMPACT_W { ks_keep(m, act) } else { "${ks_say(m, "Clipboard")} · ${ks_say(m, act)}" } }
+    if ks_contrast_focus(m) { return "${ks_say(m, "Appearance")} · ${ks_say(m, "More contrast")}" }
+    if ks_credits_focus(m) { return "${ks_say(m, "Advanced")} · ${ks_say(m, "Acknowledgements")}" }
+    if ks_ext_list(m) && ks_ext_selected(m) is .Some(row) { return "${ks_say(m, "Extensions")} · ${ks_ext_title_said(m, row)}" }
+    if ks_ext_tabbed(m) { return ks_keep(m, "Extensions") }
+    if ks_ext_inside(m) { return if m.pages.settings.ext.page is .Package { page } { ks_ext_title_keep(m, page.row) } else { ks_keep(m, "Snippets") } }
+    if ks_key_selected(m) is .Some(key) { "${ks_title(m)} · ${ks_item_said(m, key.key, key.title)}" } else if ks_apps_item(m) is .Some(item) { "${ks_say(m, "Search")} · ${ks_say(m, "Applications")} · ${item.title}" } else if ks_apps_active(m) { "${ks_say(m, "Search")} · ${ks_say(m, "Applications")}" } else if ks_set_focused(m) is .Some(i) { "${ks_title(m)} · ${setting_title_said(t, m.pages.settings.items[i].row, m.pages.settings.items[i].title)}" } else { ks_title(m) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ks_tools_top(m: KsModel) -> f32 { if m.vh < 540.0 { 8.0 } else { 14.0 } }
+
+priv fn ks_tools(m: KsModel, d: KsPageDef, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    // Keep the field in place, with only the row inset between it and the first row at rest.
+    let top = ks_side_lead(m) + ks_tools_top(m)
+    let tools = v.aligned("find", .Fill, .Fixed { pt: top + KS_FIELD_H + KS_SIDE_TOP }, 0.0, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets { left: KS_SIDE_PLATE_X, top, right: KS_SIDE_PLATE_X, bottom: KS_SIDE_TOP } })
+    let label = if ks_ext_tabbed(m) && m.pages.settings.ext.tab == .Find { "Find an extension" } else if ks_ext_active(m) { "Filter extensions" } else if ks_apps_active(m) { "Filter apps" } else if m.route.page == "settings" && m.route.sub == "hotkeys" { "Search shortcuts" } else { d.search.clone() }
+    ks_search_field(m, c, mut v, "find", ks_say(m, label), m.find, ks_send_find)
+    v.end(move tools)
+}
+
+/// One keycap.
+pub fn ks_cap(c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str) { ks_cap_edged(c, mut v, key, label, ks_lit_edge(c)) }
+
+priv fn ks_cap_edged(c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, label: str, edge: f32) {
+    let one = std.text.char_count(label) == 1
+    let cap = v.aligned(key, if one { .Fixed { pt: KS_CAP_H } } else { .Hug }, .Fixed { pt: KS_CAP_H }, 0.0, .Center)
+    v.style(ui.slab.Style {
+        radius: KS_RADIUS_CAP, fill_color: .Some(c.control), gradient: c.key_gradient, border_w: edge, border_color: .Some(c.ring)
+        pad: ui.slab.Insets.xy(if one { 0.0 } else { KS_CAP_PAD }, 0.0)
+    })
+    let font = ks_type_cap()
+    v.text_box("text", label, if one { .Fill } else { .Hug }, .Hug, font)
+    v.style(ui.slab.Style { ink_color: .Some(c.key_text) })
+    v.end(move cap)
+}
+
+/// A hotkey in a table: the cap itself is the control. It lights under the pointer, more while it is held or
+/// reached from the keyboard, and keeps its one plate and its size.
+priv fn ks_hotkey_cap(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, id: ui.Id, label: str) {
+    let (hover, reached) = (m.hover == id, m.ringed(id))
+    let inks = ks_control_inks(m, c, hover || reached, ks_held(m, id) || reached && !hover)
+    ks_cap_edged(inks, mut v, "keys", label, if m.more_contrast && reached { KS_RING } else { ks_lit_edge(inks) })
+}
+
+/// A chord is one control, even when it uses several modifiers.
+pub fn ks_caps(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, k: KsChord) {
+    ks_cap(c, mut v, key, std.text.join(k.caps(m.platform), " "))
+}
+
+priv fn ks_footer(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>) {
+    let rule = v.col("foot_rule", .Fill, .Fixed { pt: KS_RULE }, 0.0)
+    v.style(ui.slab.Style { fill_color: .Some(c.line) })
+    v.end(move rule)
+    let message = m.note.len() > 0
+    let crumb = if message { "" } else { ks_crumb(m) }
+    let shown = if message { ks_note_shown(m) } else { ks_fit(m, crumb, ks_note_room(m), ks_type_small()) }
+    let boxed = message && shown != m.note && m.overlay is .None && m.pages.settings.keys.recording is .Off
+    let left = if boxed { ks_page_pad(m) } else { ks_page_pad(m) + KS_PAD_ROW_X }
+    let foot = v.aligned("foot", .Fill, .Fixed { pt: KS_FOOT_H }, GAP_PART, .Center)
+    let glass = c.glass && m.overlay is .None && m.scroll.y < m.scroll.most
+    let flat: Option<ui.Gradient> = if glass { .Some(ui.Gradient { from: c.footer, to: c.footer, vertical: true }) } else { .None }
+    v.style(ui.slab.Style { overlay: glass, frost: if glass { 1.0 } else { 0.0 }, gradient: flat, fill_color: .Some(c.footer), pad: ui.slab.Insets { left, top: 0.0, right: ks_page_pad(m) + KS_PAD_ROW_X - (if ks_dropdown(m.picker) { 0.0 } else { KS_GHOST_PAD }), bottom: 0.0 }, clip_children: true })
+    if m.pages.settings.keys.undo is .Some(u) {
+        ks_undo_bar(m, c, mut v, u)
+        v.end(move foot)
+        return ()
+    }
+    let note = v.aligned("note", .Fill, .Fill, 0.0, .Center)
+    v.style(ui.slab.Style { clip_children: true })
+    // Always drawn, so a change is news to a screen reader; its value is the whole message.
+    if boxed {
+        let ask = KsAsk { title: "Message", body: m.note.clone(), yes: "", msg: .Escape }
+        ks_button(m, c, mut v, "message", "Message…", c.control, c.ink, .Ask { ask })
+    } else {
+        v.text_box("text", shown, .Fill, if message { .Hug } else { .Fixed { pt: KS_LINE_SMALL } }, ks_type_small())
+        v.style(ui.slab.Style { ink_color: .Some(c.quiet) })
+    }
+    v.describe(0u8, m.note)
+    v.end(move note)
+    if !ks_quiet(m) && (!message || ks_map_on_action(m)) && m.overlay is .None {
+        let shown: u64 = 0
+        let room: u64 = if message || m.vw < KS_COMPACT_W { 1 } else { 2 }
+        for a in ks_actions(m) {
+            if !a.enabled || a.hint.len() == 0 || shown >= room { continue }
+            let k = a.chord ?? continue
+            if shown > 0 { ks_hint_divider(c, mut v, "divider $shown") }
+            shown += 1
+            let hint = v.aligned("hint ${a.hint}", .Hug, .Hug, GAP_PART, .Center)
+            ks_text(mut v, "text", ks_hint_said(m, a), ks_type_small(), c.quiet)
+            if a.hint == KS_HINT_CHANGE {
+                let keys = v.aligned("keys", .Hug, .Hug, GAP_KEY, .Center)
+                ks_caps(m, c, mut v, "back", KsChord { key: .Left })
+                ks_caps(m, c, mut v, "caps", k)
+                v.end(move keys)
+            } else { ks_caps(m, c, mut v, "caps", k) }
+            v.end(move hint)
+        }
+        if shown > 0 && m.pages.settings.keys.recording is .Off { ks_hint_divider(c, mut v, "divider") }
+    }
+    if ks_dropdown(m.picker) {
+        if ks_query_visible(m) && !m.narrow() { ks_text(mut v, "type", ks_say(m, "Type to filter"), ks_type_small(), c.quiet) }
+        for pair in [("Move", "↑↓"), ("Choose", "⏎"), ("Close", "esc")] {
+            // Each key stands by its own word, a group's distance from the next pair.
+            let hint = v.aligned("keys ${pair.0}", .Hug, .Hug, GAP_PART, .Center)
+            v.style(ui.slab.Style { pad: ui.slab.Insets { left: GAP_GROUP - GAP_PART, top: 0.0, right: 0.0, bottom: 0.0 } })
+            ks_text(mut v, pair.0, ks_say(m, pair.0), ks_type_small(), c.quiet)
+            ks_cap(c, mut v, pair.1, pair.1)
+            v.end(move hint)
+        }
+    } else if m.pages.settings.keys.recording is .Off { ks_ghost(m, c, mut v, "actions", ks_say(m, "Actions"), .Some(KsCmd.Actions.chord()), .Run { cmd: .Actions }) }
+    v.end(move foot)
+}
+
+priv fn ks_hint_divider(c: KsColors, mut v: ui.slab.View<KsMsg>, name: str) {
+    let line = v.col(name, .Fixed { pt: KS_RULE }, .Fixed { pt: 16.0 }, 0.0)
+    v.style(ui.slab.Style { fill_color: .Some(c.line) })
+    v.end(move line)
+}
+
+/// One hit target covers the text and chord. Reserve the same inset even
+/// when the plate is clear; the key cap stays visible on the hovered plate.
+priv const KS_GHOST_PAD: f32 = 10.0
+
+priv fn ks_ghost(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, key: str, title: str,
+    chord: Option<KsChord>, move msg: KsMsg) {
+    let box = v.stack(key, .Hug, .Fixed { pt: KS_BUTTON_H })
+    let hit = v.last_id().child("hit")
+    let hot = m.hover == hit || m.ringed(hit)
+    let back = key == "back"
+    let fill = if ks_held(m, hit) { ks_reached(c.select, m.th.mode == .Light) } else if hot { c.select } else { ui.Color.clear() }
+    v.style(ui.slab.Style { radius: KS_RADIUS_CONTROL, fill_color: .Some(fill)
+        border_w: if m.more_contrast && m.ringed(hit) { KS_RING } else { 0.0 }, border_color: .Some(c.ring) })
+    ks_hit_plate(mut v, "hit", title, .Fill, ks_type_small(), move msg)
+    let line = v.aligned("content", .Hug, .Fixed { pt: KS_BUTTON_H }, GAP_PART, .Center)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.xy(KS_GHOST_PAD, 0.0) })
+    v.decorative()
+    if back && chord is .Some(k) { ks_caps(m, c, mut v, "key", k) }
+    let font = if key == "actions" { ks_type_small_strong() } else { ks_type_small() }
+    v.text_box("title", title, .Hug, .Fixed { pt: KS_LINE_SMALL }, font)
+    v.style(ui.slab.Style { ink_color: .Some(if hot { c.title } else { c.quiet }) })
+    if !back && chord is .Some(k) { ks_caps(m, c, mut v, "key", k) }
+    v.end(move line)
+    v.end(move box)
+}
+
+priv fn ks_table_empty(m: KsModel, c: KsColors, mut v: ui.slab.View<KsMsg>, room: f32, title: str) {
+    v.spacer("space", .Fill, .Fixed { pt: std.num.max(0.0, (room - 90.0) * 0.5) })
+    let empty = v.col("empty", .Fill, .Hug, 8.0)
+    v.style(ui.slab.Style { pad: ui.slab.Insets.all(KS_PAD_ROW_X) })
+    v.text_box("title", title, .Fill, .Hug, ui.slab.Font.aligned(TYPE_HEADLINE, ui.FACE_SEMIBOLD, .Center))
+    v.style(ui.slab.Style { ink_color: .Some(c.title) })
+    if m.find.value.len() > 0 {
+        let line = v.row("actions", .Fill, .Hug, 0.0)
+        v.spacer("left", .Fill, .Hug)
+        ks_button(m, c, mut v, "clear", ks_say(m, "Clear filter"), c.control, c.ink, .ClearFind)
+        v.spacer("right", .Fill, .Hug)
+        v.end(move line)
+    }
+    v.end(move empty)
+}

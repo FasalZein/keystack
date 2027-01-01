@@ -1,0 +1,240 @@
+namespace switchblade
+
+/// A made-up home below a temporary folder, with our own data in it, and nothing of the person.
+priv struct FolderHome { tmp: str, home: str, place: FolderPlace }
+
+priv fn folder_home() -> FolderHome needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-folder")?
+    let home = "$tmp/home"
+    for dir in ["Notes/deep", "Notes/.git", "Secret", ".ssh", "Library/Keychains", "Applications", "own/share", "own/config"] { std.sys.Fs.make_dir_all("$home/$dir")? }
+    std.sys.Fs.write("$home/Notes/a.md", std.bytes.of_str("first"))?
+    std.sys.Fs.write("$home/Notes/deep/b.md", std.bytes.of_str("second"))?
+    std.sys.Fs.write("$home/Notes/.git/config", std.bytes.of_str("hidden"))?
+    std.sys.Fs.write("$home/Secret/key", std.bytes.of_str("private"))?
+    std.sys.Fs.write("$home/.ssh/id", std.bytes.of_str("private"))?
+    std.sys.Fs.write("$home/Library/Keychains/k", std.bytes.of_str("private"))?
+    std.sys.Fs.write("$home/own/share/plugin-demo.secrets", std.bytes.of_str("private"))?
+    let place = FolderPlace { user_home: home.clone(), own: ["$home/own/share", "$home/own/config"] }
+    FolderHome { tmp, home, place }
+}
+
+priv fn folder_kind(reply: plugin.HostReply) -> Option<plugin.ErrorKind> { if reply is .Err(e) { .Some(e.kind) } else { .None } }
+
+priv fn folder_get(h: FolderHome, folder: str, path: str) -> plugin.HostReply needs { ScriptImage } {
+    plugin_folder_call(h.place, .FolderRead { folder: folder.clone(), path: path.clone() })
+}
+
+test "a listed folder is read, listed, added to and changed, and only as far as may says" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        assert folder_get(h, "~/Notes", "a.md") == .Bytes(std.bytes.of_str("first"))
+        assert folder_get(h, "~/Notes", "deep/b.md") == .Bytes(std.bytes.of_str("second"))
+        let .Entries(rows) = plugin_folder_call(h.place, .FolderList { folder: "~/Notes", path: "" }) else { assert false; return }
+        assert rows == [plugin.StoreEntry { key: "a.md", value: std.bytes.of_str("5") }, plugin.StoreEntry { key: "deep", value: std.bytes.of_str("folder") }]
+        let save = plugin.Request.FolderSave { folder: "~/Notes", path: "deep/new.md", data: std.bytes.of_str("one") }
+        assert plugin_folder_call(h.place, save) == .Ok
+        assert folder_kind(plugin_folder_call(h.place, save)) == .Some(.Conflict)
+        assert folder_get(h, "~/Notes", "deep/new.md") == .Bytes(std.bytes.of_str("one"))
+        assert plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: "deep/new.md", data: std.bytes.of_str("two") }) == .Ok
+        assert folder_get(h, "~/Notes", "deep/new.md") == .Bytes(std.bytes.of_str("two"))
+        assert folder_kind(plugin_folder_call(h.place, .FolderSave { folder: "~/Notes", path: "none/x.md", data: [] })) == .Some(.NotFound)
+        // Nothing half-written stays behind.
+        let .Entries(deep) = plugin_folder_call(h.place, .FolderList { folder: "~/Notes", path: "deep" }) else { assert false; return }
+        assert deep.len() == 2
+        for (may, read, save_ok, change) in [(plugin.FolderMay.Read, true, false, false), (.Save, false, true, false), (.Change, true, true, true)] {
+            let g = plugin.Grants { features: 1, rights: [.Folders], folders: [plugin.FolderGrant { path: "~/Notes", may }] }
+            assert (plugin.folder_refusal(g, .FolderRead { folder: "~/Notes", path: "a.md" }) is .None) == read
+            assert (plugin.folder_refusal(g, save) is .None) == save_ok
+            assert (plugin.folder_refusal(g, .FolderChange { folder: "~/Notes", path: "a.md", data: [] }) is .None) == change
+            assert plugin.folder_refusal(g, .FolderRead { folder: "~/Secret", path: "key" }) is .Some
+        }
+    }
+}
+
+test "links, a swapped folder, the way up and protected places lead nowhere" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        for path in ["../Secret/key", "deep/../../Secret/key", "/etc/hosts", "deep//b.md", ".git/config", "deep/./b.md", "", "a.md/", "deep\\b.md", "a.md:x", "C:/x"] {
+            assert plugin.folder_refusal(plugin.Grants { features: 1, rights: [.Folders], folders: [plugin.FolderGrant { path: "~/Notes" }] },
+                .FolderRead { folder: "~/Notes", path: path.clone() }) is .Some
+            assert !(folder_get(h, "~/Notes", path) is .Bytes)
+        }
+        for folder in ["~", "~/", "~/.ssh", "~/Library", "~/library/Keychains", "~/LIBRARY", "~/Applications", "/", "/etc", h.home.clone(), "~/../home/Secret", "~/own/share", "~/Notes/.git"] {
+            assert plugin_folder_call(h.place, .FolderList { folder: folder.clone(), path: "" }) is .Err
+        }
+        // Our own data below a shared folder stays closed.
+        assert folder_get(h, "~/own", "share/plugin-demo.secrets") is .Err
+        if std.os.windows() { return () }
+        std.sys.Fs.symlink("${h.home}/Secret/key", "${h.home}/Notes/link")?
+        std.sys.Fs.symlink("${h.home}/Secret", "${h.home}/Notes/away")?
+        std.sys.Fs.symlink("${h.home}/.ssh", "${h.home}/Linked")?
+        assert folder_get(h, "~/Notes", "link") is .Err && folder_get(h, "~/Notes", "away/key") is .Err
+        assert plugin_folder_call(h.place, .FolderList { folder: "~/Linked", path: "" }) is .Err
+        assert plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: "link", data: std.bytes.of_str("x") }) is .Err
+        assert plugin_folder_call(h.place, .FolderSave { folder: "~/Notes", path: "away/new", data: std.bytes.of_str("x") }) is .Err
+        assert std.sys.Fs.read("${h.home}/Secret/key")? == std.bytes.of_str("private")
+        // The folder is swapped for a link between two requests, then between opening and acting.
+        std.sys.Fs.rename("${h.home}/Notes/deep", "${h.home}/Notes/old")?
+        std.sys.Fs.symlink("${h.home}/Secret", "${h.home}/Notes/deep")?
+        assert folder_get(h, "~/Notes", "deep/key") is .Err
+        let (handle, real) = shared_open("${h.home}/Notes/old", h.home.len(), true)
+        assert handle >= 0 && real.ends_with("/home/Notes/old")
+        std.sys.Fs.rename("${h.home}/Notes/old", "${h.home}/Notes/older")?
+        std.sys.Fs.symlink("${h.home}/Secret", "${h.home}/Notes/old")?
+        let name = std.bytes.of_str("key")
+        assert ScriptImage.folder_put(handle, name.view_of(), name.view_of(), 1) == 0
+        ScriptImage.folder_close(handle)
+        assert std.sys.Fs.read("${h.home}/Secret/key")? == std.bytes.of_str("private")
+        assert std.sys.Fs.read("${h.home}/Notes/older/key")? == name
+    }
+}
+
+test "programs, key files, names too long and files too large are refused; another letter case never opens a protected place" {
+    provide { std.sys.Host, std.os.Libc, ScriptImage } {
+        let h = folder_home()?
+        defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+        for name in ["run.command", "Run.COMMAND", "x.exe", "x.lnk", "x.desktop", "id.pem", "Vault.kdbx", "NUL", "con.txt"] {
+            assert plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: name.clone(), data: [1u8] }) is .Err
+        }
+        let long = "n"
+        while long.len() < 300 { long.push("n") }
+        assert !plugin.folder_name_valid(long) && plugin.folder_name_valid(long[0..200].clone())
+        assert plugin_folder_call(h.place, .FolderSave { folder: "~/Notes", path: long.clone(), data: [1u8] }) is .Err
+        assert plugin_folder_call(h.place, .FolderSave { folder: "~/Notes", path: long[0..200].clone(), data: [1u8] }) == .Ok
+        std.sys.Fs.write("${h.home}/Notes/big", plugin_bytes_to_vec(std.bytes.Bytes.zeroed(plugin.MAX_PAYLOAD_BYTES)))?
+        assert folder_kind(folder_get(h, "~/Notes", "big")) == .Some(.Quota)
+        std.sys.Fs.write("${h.home}/Notes/middle", plugin_bytes_to_vec(std.bytes.Bytes.zeroed(100_000)))?
+        assert folder_get(h, "~/Notes", "middle") is .Bytes(b) && b.len() == 100_000
+        // On a disk that ignores letter case both names open the same folder; elsewhere the other one is missing.
+        assert folder_get(h, "~/NOTES", "a.md") is .Bytes || folder_kind(folder_get(h, "~/NOTES", "a.md")) == .Some(.NotFound)
+        assert plugin_folder_call(h.place, .FolderList { folder: "~/OWN/Share", path: "" }) is .Err
+        if std.os.windows() { return () }
+        assert shell_exec_ok("/bin/chmod", ["0755", "${h.home}/Notes/a.md"])
+        assert folder_kind(plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: "a.md", data: [1u8] })) == .Some(.Denied)
+        assert shell_exec_ok("/bin/chmod", ["0444", "${h.home}/Notes/a.md"])
+        assert folder_kind(plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: "a.md", data: [1u8] })) == .Some(.Denied)
+        assert shell_exec_ok("/bin/chmod", ["0640", "${h.home}/Notes/a.md"])
+        assert plugin_folder_call(h.place, .FolderChange { folder: "~/Notes", path: "a.md", data: [1u8] }) == .Ok
+        assert (std.sys.Fs.lstat("${h.home}/Notes/a.md")?.mode & 511u16) == 416u16
+    }
+}
+
+test "no path of random parts leaves the folder or names a hidden or protected place" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 14] = ["a", "..", ".", "", ".ssh", "Library", "LiBrArY", "Notes", "x.app", "b c", "c:", "d\\e", "Keychains", "é"]
+    let path = "~"
+    let n = t.pick(5)
+    for _ in 0..n { path.push("/"); path.push(parts[t.pick(14)]) }
+    if !shared_path_problem(path).is_empty() { return () }
+    let segments = std.text.split(path, "/")
+    assert segments.len() >= 2 && segments[0] == "~"
+    for i in 1..segments.len() {
+        let low = std.text.lower(segments[i])
+        assert !low.is_empty() && low.byte(0) != '.' && low != "keychains" && !low.ends_with(".app") && !low.contains(":") && !low.contains("\\")
+        if i == 1 { assert low != "library" }
+    }
+}
+
+test "Windows paths: only the person's folders or another drive, never a system place" {
+    if !std.os.windows() {
+        assert shared_other_disk("/Volumes/Disk/Notes", "/Users/demo") && !shared_other_disk("/Volumes/Disk", "/Users/demo")
+        assert !shared_other_disk("/Users/other/Notes", "/Users/demo") && !shared_other_disk("C:/Notes", "/Users/demo")
+        assert shared_other_disk("/run/media/demo/Disk/Notes", "/home/demo") && !shared_other_disk("/run/media/demo/Disk", "/home/demo")
+        return ()
+    }
+    let home = "C:/Users/demo"
+    assert shared_other_disk("D:/Notes", home) && !shared_other_disk("D:/", home) && !shared_other_disk("c:/Notes", home)
+    for real in ["C:/Users/demo", "C:/Users", "C:/Windows", "C:/Users/demo/AppData/Roaming", "c:/users/DEMO/appdata", "D:/Program Files/x", "//server/share"] {
+        assert shared_banned(real, home, [])
+    }
+    assert !shared_banned("c:/users/demo/Notes", home, []) && !shared_banned("D:/Notes", home, [])
+    let place = FolderPlace { user_home: "C:\\Users\\demo", chosen: "c:\\users\\Demo\\Notes\\" }
+    assert shared_root(place, "{notes}") == .Some(("C:/Users/demo/Notes", home.len()))
+}
+
+priv fn folder_manifest(needs: str, rest: str) -> ExtParseResult {
+    parse_ext_manifest("schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'plugin.wasm'\n[needs]\n$needs\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n$rest", true)
+}
+
+test "folders are read below [needs], refused when they name a protected place, and told in plain words" {
+    let good = folder_manifest("folders = [{ path = '~/Notes', may = 'read' }, { path = '~/Out', may = 'save' }]", "")
+    assert good.ok && good.manifest.wasm_grants.features == 1 && good.manifest.wasm_grants.sensitive
+    assert good.manifest.wasm_grants.folders == [plugin.FolderGrant { path: "~/Notes" }, plugin.FolderGrant { path: "~/Out", may: .Save }]
+    let words = ext_right_words(ext_rights(good.manifest))
+    assert words.contains("Can read everything in your folder “~/Notes”")
+    assert words.contains("Can add new files to your folder “~/Out”, but not read or replace any")
+    let sent = folder_manifest("internet = ['api.example.org']\nfolders = [{ path = '~/Notes', may = 'change' }]", "")
+    assert sent.ok && ext_right_words(ext_rights(sent.manifest)).contains("Can read, add and replace files in your folder “~/Notes” and send it to api.example.org")
+    for needs in ["folders = ['~/Notes']", "folders = [{ path = '~/Notes' }]", "folders = [{ path = '~/Notes', may = 'write' }]", "folders = [{ path = '~', may = 'read' }]",
+        "folders = [{ path = '~/', may = 'read' }]", "folders = [{ path = '/etc', may = 'read' }]", "folders = [{ path = '~/.ssh', may = 'read' }]",
+        "folders = [{ path = '~/Library/Keychains', may = 'read' }]", "folders = [{ path = '~/library', may = 'read' }]", "folders = [{ path = '~/a/../..', may = 'read' }]",
+        "folders = [{ path = '~/Notes', may = 'read' }, { path = '~/Notes', may = 'change' }]", "folders = [{ path = '{notes}', may = 'read' }]"] {
+        assert !folder_manifest(needs, "").ok
+    }
+    let chosen = "\n[[settings]]\nname = 'notes'\ntitle = 'Notes folder'\ntype = 'folder'\n"
+    let set = folder_manifest("folders = [{ path = '{notes}', may = 'read' }]", chosen)
+    assert set.ok && ext_right_words(ext_rights(set.manifest)).contains("Can read everything in the folder you choose in its setting “Notes folder”")
+    assert !folder_manifest("folders = [{ path = '{notes}', may = 'read' }]", "$chosen\ndefault = '~/Documents'\n").ok
+    // More of the same folder is a new right; less is not.
+    let read = folder_manifest("folders = [{ path = '~/Notes', may = 'read' }]", "").manifest
+    let change = folder_manifest("folders = [{ path = '~/Notes', may = 'change' }]", "").manifest
+    assert ext_rights_grew(ext_rights_compare(ext_rights(read), ext_rights(change)))
+    assert !ext_grants_within(read.wasm_grants, change.wasm_grants) && ext_grants_within(change.wasm_grants, read.wasm_grants)
+}
+
+/// The question in the turn, then the work as plugin_later.blood does it.
+priv fn folder_ask(home: str, auth: PluginAuthority, gesture: bool, request: plugin.Request, mut messages: PluginMessages) -> plugin.HostReply needs { Extensions, Store } {
+    let reply = plugin_native_call(home, HostHandle { raw: 0 }, PartStates {}, auth, gesture, request, mut messages)
+    if reply is .Req(_) { Extensions.folder(plugin_folder_place(home, auth, request), request) } else { reply }
+}
+
+test "an approved extension reaches only the folder the person chose, writes only on his key, and nothing after the approval is gone" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let h = folder_home()?
+            defer { let _ = std.sys.Fs.remove_tree(h.tmp) ?? () }
+            let home = resolve_store_home("/Users/demo", "${h.home}/own")
+            let parsed = folder_manifest("folders = [{ path = '{notes}', may = 'change' }]", "\n[[settings]]\nname = 'notes'\ntitle = 'Notes'\ntype = 'folder'\n")
+            assert parsed.ok
+            let pack = ExtPackSummary { slug: "demo", title: "Demo", title_lower: "demo", version: "0.1.0", source: .UserExt, manifest_path: "${h.tmp}/switchblade.toml",
+                app_bundle_id: "", app_path: "", cmd_count: 1, wasm_path: "${h.tmp}/plugin.wasm", wasm_grants: parsed.manifest.wasm_grants.clone() }
+            std.sys.Fs.write(pack.manifest_path, std.bytes.of_str("schema = 3\nslug = 'demo'\ntitle = 'Demo'\nversion = '0.1.0'\nrun = 'plugin.wasm'\n[needs]\nfolders = [{ path = '{notes}', may = 'change' }]\n[[commands]]\nname = 'open'\ntitle = 'Open'\nmode = 'view'\n\n[[settings]]\nname = 'notes'\ntitle = 'Notes'\ntype = 'folder'\n"))?
+            std.sys.Fs.write(pack.wasm_path, std.bytes.of_str("abc"))?
+            let .Some(shown) = ext_approval_review(home, pack) else { assert false; return }
+            assert ext_approval_approve(home, pack, shown)
+            let .Some(review) = ext_approval_review(home, pack) else { assert false; return }
+            let auth = PluginAuthority { pack: pack.clone(), review: move review, command: "open", instance_id: 1, inline: false, user_home: h.home.clone() }
+            let host = HostHandle { raw: 0 }
+            let messages = PluginMessages {}
+            let read = plugin.Request.FolderRead { folder: "{notes}", path: "a.md" }
+            let write = plugin.Request.FolderChange { folder: "{notes}", path: "a.md", data: std.bytes.of_str("new") }
+            assert folder_kind(folder_ask(home, auth, true, read, mut messages)) == .Some(.NotFound)
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = home.clone()
+            st.demo = false
+            st.rt.user_home = h.home.clone()
+            st.catalog.exts.packs = [pack.clone()]
+            for bad in ["~/.ssh", h.home.clone(), "~", "~/Library", "/etc", "~/Missing", "Notes"] {
+                assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "notes", value: bad.clone() }) is .Err
+            }
+            for chosen in ["~/Notes", "${h.home}/Notes/"] {
+                assert app_extension_setting_edit(mut st, host, "demo", "", plugin.SettingEntry { id: "notes", value: chosen.clone() }) is .Ok(_)
+                assert folder_ask(home, auth, false, read, mut messages) == .Bytes(std.bytes.of_str("first"))
+            }
+            assert folder_ask(home, auth, false, write, mut messages) == plugin_refusal(.Denied)
+            assert folder_ask(home, auth, true, write, mut messages) == .Ok
+            assert folder_ask(home, auth, true, read, mut messages) == .Bytes(std.bytes.of_str("new"))
+            // The literal text of another folder is not listed, whatever the setting says.
+            assert folder_ask(home, auth, true, .FolderRead { folder: "~/Secret", path: "key" }, mut messages) is .Err
+            let lost = PluginAuthority { pack: auth.pack.clone(), review: auth.review.clone(), command: "open", instance_id: 1, inline: false }
+            assert folder_ask(home, lost, true, read, mut messages) is .Err
+            let turn = PluginMessages {}
+            for _ in 0..64 { assert folder_ask(home, auth, true, read, mut turn) is .Bytes }
+            assert folder_kind(folder_ask(home, auth, true, read, mut turn)) == .Some(.RateLimited)
+            assert folder_ask(home, auth, true, read, mut messages) is .Bytes
+            assert ext_approval_revoke(home, "demo")
+            assert folder_ask(home, auth, true, read, mut messages) == plugin_refusal(.Denied)
+        }
+    }
+}

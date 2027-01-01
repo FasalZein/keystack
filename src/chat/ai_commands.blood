@@ -1,0 +1,330 @@
+/// AI Commands: extension commands whose action is a prompt sent to the OpenCode server Ask AI uses.
+/// Pure input parsing, single-pass placeholder expansion, the no-selection check, model fallback,
+/// session keep/delete rules and the selection-palette rows. The controller is app_ai_commands.blood.
+namespace switchblade
+
+/// How a prompt command shows its answer.
+@derive(Eq, Copy)
+pub enum AiRunMode {
+    /// Replace the selection in the frontmost app (`mode = "paste"`).
+    Paste,
+    /// Show the answer in the Ask AI chat view with Paste, Copy and Continue in Chat.
+    Result,
+}
+
+/// How one AI command run ended.
+@derive(Eq, Copy)
+pub enum AiRunEnd {
+    Pasted,
+    Dismissed,
+    Failed,
+    Cancelled,
+    ContinueInChat,
+}
+
+/// A command waiting for its own Accessibility snapshot (macOS supplies the generation).
+pub struct AiPendingRun {
+    pub capture_seq: u64 = 0
+    pub cmd: ExtCmd
+    pub arg: str
+}
+
+/// AI command runs: the paste run streaming in the background and the Ask AI thread a result view set aside.
+pub struct AiRunState {
+    pub recent: Vec<PiThread> = []
+    pub archive: Vec<SavedChat> = []
+    pub archive_raw: Option<str> = .None
+    pub loaded: bool = false
+    pub choices: Vec<CommandConsent> = []
+    /// The `ai-choices.json` text last read or written: the base a save compares with.
+    pub choices_disk: Option<str> = .None
+    /// A failed save of a choice was told; told again only after a save worked.
+    pub choices_fail_told: bool = false
+    pub command: str = ""
+    pub pi_installed: bool = false
+    pub awaiting: Option<AiPendingRun> = .None
+    /// Transcript of the background paste run; it owns the OpenCode wire while `paste_live`.
+    pub paste_chat: ChatState = ChatState {}
+    pub paste_live: bool = false
+    /// The user's Ask AI thread while a result view borrows Chat; `.None` when no result shows.
+    pub stash: Option<ChatState> = .None
+    pub seq: u64 = 0
+    /// The latest result run: its session, expanded prompt and resolved model, so a retry resends them.
+    pub run_sid: str = ""
+    pub run_prompt: str = ""
+    pub run_model: str = ""
+}
+
+/// Retrying the first turn of the latest result run resends its expanded prompt, not the command title
+/// the transcript shows; `.None` for any other turn or session.
+pub fn AiRunState.retry_prompt(ai: AiRunState, sid: str, turns: u64) -> Option<str> {
+    if turns == 1 && ai.run_prompt.len() > 0 && ai.run_sid.len() > 0 && ai.run_sid == sid {
+        .Some(ai.run_prompt.clone())
+    } else {
+        .None
+    }
+}
+
+priv const AI_DEMO_ANSWER: str = "This sentence describes a fox jumping over a dog. It's the classic pangram: it uses every letter of the English alphabet at least once, which is why it's used to preview fonts and test keyboards."
+
+@budget(max_heap_allocs: 0)
+priv fn ai_run_mode(mode: ScriptMode) -> AiRunMode {
+    if mode is ScriptMode.Paste { AiRunMode.Paste } else { AiRunMode.Result }
+}
+
+/// Only Continue in Chat keeps a run's OpenCode session; every other ending deletes it.
+@budget(max_heap_allocs: 0)
+priv fn ai_run_end_keeps_session(end: AiRunEnd) -> bool {
+    end is AiRunEnd.ContinueInChat
+}
+
+/// `input = "selection" | "clipboard" | "none"` from `switchblade.toml`.
+priv fn ai_input_parse(raw: str) -> Option<ScriptInput> {
+    let low = std.text.lower(std.text.trim(raw))
+    if low == "selection" || low == "selected" { .Some(ScriptInput.Selection) }
+    else if low == "clipboard" { .Some(ScriptInput.Clipboard) }
+    else if low == "none" || low == "" { .Some(ScriptInput.None) }
+    else { .None }
+}
+
+/// The explicit `input` wins; otherwise a template reading `{selection}` or `{clipboard}` implies it.
+priv fn ai_prompt_input(template: str, explicit: Option<ScriptInput>) -> ScriptInput {
+    if explicit is .Some(inp) {
+        inp
+    } else if std.text.contains(template, "{selection}") {
+        ScriptInput.Selection
+    } else if std.text.contains(template, "{clipboard}") {
+        ScriptInput.Clipboard
+    } else {
+        ScriptInput.None
+    }
+}
+
+priv const AI_SERVER_DEFAULT_LABEL: str = "server default"
+priv const AI_MODEL_MAX: u64 = 200
+
+/// `provider/model` with an optional `#variant`: non-empty parts and no spaces or control bytes.
+priv fn ai_model_valid(raw: str) -> bool {
+    let s = std.text.trim(raw)
+    if s.len() < 3 || s.len() > AI_MODEL_MAX { return false }
+    let slash = (try std.text.find(s, "/")).ok() ?? return false
+    if slash == 0 || slash + 1 >= s.len() { return false }
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b <= ' ' || b == 0x7f || b == '"' || b == '\\' { return false }
+    }
+    let hash = (try std.text.find(s, "#")).ok() ?? s.len()
+    hash > slash + 1 && hash + 1 != s.len() && !std.text.contains(s[0..slash], "#")
+}
+
+/// Model fallback: the command's own `model`, else Settings › OpenCode › Default AI Command Model, else ""
+/// (the server's default model).
+priv fn ai_resolve_model(cmd_model: str, setting_model: str) -> str {
+    if ai_model_valid(cmd_model) {
+        std.text.trim(cmd_model)
+    } else if ai_model_valid(setting_model) {
+        std.text.trim(setting_model)
+    } else {
+        ""
+    }
+}
+
+/// Resolve a prompt command's model: explicit command model, else Settings default,
+/// else "" (the OpenCode server's default model).
+priv fn ai_command_model(_reg: ExtRegistry, cmd: ExtCmd, setting: str) -> str {
+    match cmd.exec {
+        ExtExec.Prompt { model, .. } => ai_resolve_model(model, setting)
+        _ => ""
+    }
+}
+
+/// Settings shows the saved override, or the resolved OpenCode server default.
+priv fn ai_model_display_label_for(model: str, status: OcServerStatus) -> str {
+    if ai_model_valid(model) {
+        std.text.trim(model)
+    } else if status.default_model_name.len() > 0 {
+        "Server default · ${status.default_model_name}"
+    } else if status.default_model.len() > 0 {
+        "Server default · ${status.default_model}"
+    } else {
+        "Server default"
+    }
+}
+
+
+/// Values for a prompt's placeholders.
+pub struct AiPromptContext {
+    pub selection: str = ""
+    pub clipboard: str = ""
+    pub date: str = ""
+    pub arg: str = ""
+    pub arg_name: str = "arg"
+}
+
+/// `YYYY-MM-DD` in local time for `{date}`.
+priv fn ai_date_today(now_s: i64, tz_offset_s: i64) -> str {
+    dt_ymd(dt_floor_div(now_s + tz_offset_s, DT_DAY_S))
+}
+
+priv fn ai_token_value(tok: str, ctx: AiPromptContext) -> str {
+    if tok == "{selection}" { ctx.selection.clone() }
+    else if tok == "{clipboard}" { ctx.clipboard.clone() }
+    else if tok == "{date}" { ctx.date.clone() }
+    else { ctx.arg.clone() }
+}
+
+/// Expand `{selection}`, `{clipboard}`, `{date}`, `{arg}`, `{query}` and the named argument in one pass,
+/// so text a placeholder brings in is never expanded again. When the command reads the selection or the
+/// clipboard but the template never names it, that text follows the instructions after a blank line.
+priv fn ai_expand_prompt(template: str, ctx: AiPromptContext, input: ScriptInput) -> str {
+    let toks: Vec<str> = ["{selection}", "{clipboard}", "{date}", "{arg}", "{query}"]
+    if ctx.arg_name.len() > 0 && ctx.arg_name != "arg" && ctx.arg_name != "query" { toks.push("{${ctx.arg_name}}") }
+    let buf = std.bytes.Bytes.with_capacity(template.len() + ctx.selection.len() + 16)
+    let i: u64 = 0
+    while i < template.len() {
+        let hit: str = if template.byte(i) == '{' {
+            for tok in toks {
+                if std.text.matches_at(template, i, tok) { break tok.clone() }
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        if hit.len() > 0 {
+            buf.push_str(ai_token_value(hit, ctx))
+            i = i + hit.len()
+        } else {
+            buf.push_byte(template.byte(i))
+            i = i + 1
+        }
+    }
+    let out = bytes_into_str(buf)
+    let (tail_tok, tail) = match input {
+        ScriptInput.Selection => ("{selection}", ctx.selection.clone())
+        ScriptInput.Clipboard => ("{clipboard}", ctx.clipboard.clone())
+        ScriptInput.None => ("", "")
+    }
+    if tail_tok.len() > 0 && tail.len() > 0 && !std.text.contains(template, tail_tok) {
+        "${std.text.trim(out)}\n\n$tail"
+    } else {
+        out
+    }
+}
+
+/// "" when a run may start; otherwise the error toast. Nothing selected (or an empty clipboard) never sends.
+priv fn ai_input_error(input: ScriptInput, selection: str, clipboard: str) -> str {
+    match input {
+        ScriptInput.Selection => if std.text.trim(selection).len() == 0 { "Select some text first" } else { "" }
+        ScriptInput.Clipboard => if std.text.trim(clipboard).len() == 0 { "Clipboard is empty" } else { "" }
+        ScriptInput.None => ""
+    }
+}
+
+/// A fresh local pending handle per run; replaced by the server-minted session ID once
+/// `POST /api/session` returns, and tracked as an ephemeral AI command session.
+priv fn ai_run_sid(now_ms: u64, seq: u64) -> str {
+    "ses_switchblade_quick_ai${now_ms}_$seq"
+}
+
+/// True when `line` is a closing backtick fence of at least `min_len` backticks and nothing else.
+priv fn ai_is_fence_close(line: str, min_len: u64) -> bool {
+    let s = std.text.trim(line)
+    if s.len() < min_len { return false }
+    for i: u64 in 0..s.len() {
+        if s.byte(i) != '`' { return false }
+    }
+    true
+}
+
+/// True when trimmed `s` is enclosed in a single pair of straight (`"..."`) or curly (`“...”`) quotes.
+priv fn ai_is_wrapped_in_quotes(s: str) -> bool {
+    let t = std.text.trim(s)
+    if t.len() < 2 { return false }
+    let straight = t.byte(0) == '"' && t.byte(t.len() - 1) == '"'
+    let curly = t.starts_with("“") && t.ends_with("”")
+    if !straight && !curly { return false }
+    let open = if straight { 1 } else { "“".len() }
+    let close = if straight { 1 } else { "”".len() }
+    if open + close > t.len() { return false }
+    let inner = t[open..(t.len() - close)]
+    if straight { !std.text.contains(inner, "\"") } else { !std.text.contains(inner, "“") && !std.text.contains(inner, "”") }
+}
+
+/// The answer to paste: trimmed, with one wrapping code fence removed, and one wrapping pair of
+/// quotes removed only when `source` itself was not wrapped in quotes.
+priv fn ai_clean_answer(raw: str, source: str) -> str {
+    let t = std.text.trim(raw)
+    if t.starts_with("```") && t.ends_with("```") && t.len() >= 6 {
+        let open_len: u64 = 0
+        while open_len < t.len() && t.byte(open_len) == '`' { open_len = open_len + 1 }
+        let nl = (try std.text.find(t, "\n")).ok() ?? return t
+        if std.text.contains(t[open_len..nl], "`") { return t }
+        let body_start = nl + 1
+        let pos = body_start
+        while pos < t.len() {
+            let line_end = (try t.find_from("\n", pos)).ok() ?? t.len()
+            let line = t[pos..line_end]
+            if line_end == t.len() {
+                if ai_is_fence_close(line, open_len) {
+                    return std.text.trim(t[body_start..pos])
+                }
+                return t
+            }
+            if ai_is_fence_close(line, open_len) { return t }
+            pos = line_end + 1
+        }
+        return t
+    }
+    if !ai_is_wrapped_in_quotes(source) && ai_is_wrapped_in_quotes(t) {
+        let straight = t.byte(0) == '"'
+        let open = if straight { 1 } else { "“".len() }
+        let close = if straight { 1 } else { "”".len() }
+        return t[open..(t.len() - close)].clone()
+    }
+    t
+}
+
+/// The fixed demo answer a result view shows in `--demo` runs. Synthetic content only.
+priv fn ai_demo_answer() -> str {
+    AI_DEMO_ANSWER
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ext_cmd_reads_selection(cmd: ExtCmd) -> bool {
+    match cmd.exec {
+        ExtExec.Prompt { input, .. } => input is ScriptInput.Selection
+        _ => false
+    }
+}
+
+/// True when a run needs the selection: it reads it as input or names `{selection}` in its template.
+/// A hidden-panel run captures it fresh; it never reuses the last panel summon's selection.
+priv fn ai_cmd_wants_selection(cmd: ExtCmd) -> bool {
+    match cmd.exec {
+        ExtExec.Prompt { template, input, .. } => (input is ScriptInput.Selection) || std.text.contains(template, "{selection}")
+        _ => false
+    }
+}
+
+/// The toast when a finished paste run could not paste (focus moved, the panel is showing, no
+/// Accessibility grant): the answer went to the clipboard instead.
+priv fn ai_paste_fallback_toast(ax_trusted: bool, mod_symbol: str) -> str {
+    if ax_trusted { "Copied the answer — paste with ${mod_symbol}V" } else { "Copied the answer — allow Accessibility to paste" }
+}
+
+/// With text selected and an empty query, list the AI commands that read the selection beneath the
+/// contextual transforms, so the selection palette offers them first.
+priv fn inject_selection_ai_commands(mut out: Vec<DisplayRow>, exts: Vec<ExtCmd>, overrides: OverrideStore, context_sel: str, limit: u64) {
+    if !ask_on(overrides) || context_sel.len() == 0 { return () }
+    let n: u64 = 0
+    for cmd in exts {
+        if part_ext_off(overrides.parts, cmd) || !ext_cmd_reads_selection(cmd) || (overrides.ext_off.len() > 0 && !OverrideStore.ext_allows(overrides, cmd.uri_key)) || OverrideStore.is_hidden(overrides, cmd.uri_key) { continue }
+        if out.any(|r: DisplayRow| -> bool { r.uri_key == cmd.uri_key }) { continue }
+        let rk = pack_rank_key(5, 9400 - std.num.min(n, 900).to_i64(), 0, 0, 59000 - n)
+        let rc = RankReceipt { rank_key: rk, stratum: 5, prior_cb: 9400 }
+        let pinned = OverrideStore.is_pinned(overrides, cmd.uri_key)
+        res_insert_ranked(mut out, row_from_ext(cmd, RowBuildFlags { pinned, has_sel: true }, rc), limit)
+        n = n + 1
+    }
+}

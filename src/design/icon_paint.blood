@@ -1,0 +1,103 @@
+/// A package's drawings on their way to the sheets of tiles, and the yes they need.
+///
+/// States, and the one place that moves them (`icon_step`):
+/// - Shown: `icons` is what the tiles draw, with `icon_masks` when a worker painted it.
+/// - Owed: `icon_job` holds other drawings. Their painting runs beside the loop (`icon_mail_frame`) and the shown
+///   icons stay until it is back. A newer pick takes its place; the answer to an older one is dropped.
+/// Taking icons away never waits: nothing chosen, allowed and approved is the built-in set at once.
+namespace switchblade
+
+/// Drawings with at most this many pieces together are cut while the sheet is made, as fast as the built-in ones.
+/// A usual package stays below it, so its pick and its start show no built-in icon first.
+priv const ICON_PIECES_NOW: u64 = 1500
+
+/// Drawings that wait for their masks; none: nothing is owed.
+priv struct IconJob { asked: u64 = 0, drawings: Vec<IconDrawing> = [] }
+
+priv enum IconStep { Keep, Drop, Take { drawings: Vec<IconDrawing> }, Painted { asked: u64, masks: Vec<Vec<u8>> } }
+
+priv fn icon_step(mut st: LauncherState, move step: IconStep) {
+    match move step {
+        .Keep => if !st.catalog.exts.icon_job.drawings.is_empty() { st.catalog.exts.icon_job.drawings = [] }
+        .Drop => {
+            if !st.catalog.exts.icon_job.drawings.is_empty() { st.catalog.exts.icon_job.drawings = [] }
+            if !st.catalog.exts.icons.is_empty() { icon_show(mut st, [], []) }
+        }
+        .Take { drawings } => {
+            let pieces: u64 = 0
+            for d in drawings { pieces += d.pieces.len() }
+            if pieces > ICON_PIECES_NOW {
+                st.catalog.exts.icon_job = IconJob { asked: st.catalog.exts.icon_job.asked + 1, drawings: move drawings }
+            } else {
+                st.catalog.exts.icon_job.drawings = []
+                icon_show(mut st, move drawings, [])
+            }
+        }
+        .Painted { asked, masks } => {
+            if asked != st.catalog.exts.icon_job.asked || st.catalog.exts.icon_job.drawings.is_empty() { return () }
+            let drawings = std.mem.replace(mut st.catalog.exts.icon_job.drawings, [])
+            icon_show(mut st, move drawings, move masks)
+        }
+    }
+}
+
+priv fn icon_show(mut st: LauncherState, move drawings: Vec<IconDrawing>, move masks: Vec<Vec<u8>>) {
+    st.catalog.exts.icons = move drawings
+    st.catalog.exts.icon_masks = move masks
+    st.catalog.exts.icon_revision += 1
+    st.dirty = true
+}
+
+/// Every drawing in every size of `EMBER_SIDES`, one byte a pixel, one after the other.
+priv fn icon_masks(drawings: Vec<IconDrawing>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for size in 0..EMBER_SIDES.len() {
+        let side = EMBER_SIDES[size]
+        let mask: Vec<u8> = Vec.with_capacity<u8>(side * side * drawings.len())
+        for d in drawings { icon_cover(mut mask, d, size) }
+        out.push(move mask)
+    }
+    out
+}
+
+/// The owed painting through its own reader thread, once per loop turn; never waits.
+priv fn icon_mail_frame(mut st: LauncherState, mut reads: ReadMailboxes, now: u64) needs { std.sys.Threads, std.sys.Clock } {
+    let polled = read_mailbox_poll(mut reads.icons, now)
+    let asked = reads.icons_asked
+    match move polled {
+        .Answer(.Icons(masks)) => { reads.icons_asked = 0; icon_step(mut st, .Painted { asked, masks: move masks }) }
+        .Lost => reads.icons_asked = 0
+        _ => ()
+    }
+    let owed = st.catalog.exts.icon_job.asked
+    if st.should_quit || st.catalog.exts.icon_job.drawings.is_empty() || reads.icons_asked == owed || !read_start_icons(mut reads.icons) { return () }
+    reads.icons_asked = owed
+    let _ = read_mailbox_ask(mut reads.icons, .Icons { drawings: st.catalog.exts.icon_job.drawings.clone() }, now)
+}
+
+/// The stamps of the files an approval is read from.
+@derive(Eq)
+priv struct PackFiles { manifest: Option<std.sys.Stat> = .None, approval: Option<std.sys.Stat> = .None, module: Option<std.sys.Stat> = .None }
+
+/// Whether package `i` is approved as it stands on disk; its look is kept in the registry. The settings clock asks
+/// several times a second: the files are read again only when one of them changed. What depends on more than these files
+/// (programs, tools, entered sites) is read every time.
+priv fn pack_approved(mut st: LauncherState, i: u64) -> bool needs { Extensions } {
+    let p = st.catalog.exts.packs[i]
+    let files = PackFiles {}
+    if p.site_values.is_empty() && ext_pins(p.wasm_grants) == 0 {
+        files = PackFiles {
+            manifest: Extensions.stamp(p.manifest_path), approval: Extensions.stamp(ext_approval_path(st.home, p.slug)),
+            module: if p.wasm_path.is_empty() { .None } else { Extensions.stamp(p.wasm_path) },
+        }
+        if !p.wasm_path.is_empty() && files.module is .None { files = PackFiles {} }
+    }
+    if files.manifest is .Some { for l in st.catalog.exts.looks { if l.slug == p.slug && l.files == files { return !l.mark.is_empty() } } }
+    let mark = if ext_approval_review(st.home, p) is .Some(review) && review.approved { ext_review_digest(review) } else { "" }
+    let slug = p.slug.clone()
+    if part_mark(st, slug) != mark { st.dirty = true }
+    st.catalog.exts.looks.retain(|l: PartLook| -> bool { l.slug != slug })
+    let approved = !mark.is_empty()
+    st.catalog.exts.looks.push(PartLook { slug, mark, files: move files })
+    approved
+}

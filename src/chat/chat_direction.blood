@@ -1,0 +1,190 @@
+/// A visual line can cross several 80-byte Markdown spans. Shape a continuous
+/// style together so a cache boundary never starts a new bidi paragraph. Keep
+/// paint-only marks and emoji atlas payloads out of logical spans and copies.
+namespace switchblade
+
+priv struct ChatPaint {
+    style: u64
+    text: str
+    emoji: bool = false
+    leading_spaces: u64 = 0
+    /// Bytes [at, end) of the line's text after its marker, in logical order.
+    at: u64 = 0
+    end: u64 = 0
+    right_to_left: bool = false
+}
+
+/// ui.bidi_class's strong classes (the other classes don't choose the base).
+priv const CHAT_L: u8 = 0
+priv const CHAT_R: u8 = 1
+priv const CHAT_AL: u8 = 2
+
+/// Choose the base from the head, never from the growing tail. A leading
+/// emoji belongs on the launcher spine, matching the compact preview.
+@budget(max_heap_allocs: 0)
+priv fn chat_paragraph_rtl(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let (cp, n) = combo_scalar_at(s, i)
+        let dir = ui.bidi_class(cp)
+        if dir == CHAT_L || combo_is_emoji_base(cp) || combo_is_regional(cp) { return false }
+        if dir == CHAT_R || dir == CHAT_AL { return true }
+        i = i + n
+    }
+    false
+}
+
+/// Submitted questions are complete. A topic label followed by a dash and
+/// an English question reads in the same order as the LTR preview.
+priv fn chat_question_rtl(s: str) -> bool {
+    if !chat_paragraph_rtl(s) { return false }
+    if find_sub_from(s, " — ", 0) is .Some(i) {
+        let rest = s[(i + " — ".len())..s.len()]
+        if rest.len() > 0 && !chat_paragraph_rtl(rest) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn chat_emoji_w(size: f32) -> f32 { size * 1.12 }
+
+/// Avoid turning ordinary text-presentation symbols such as © into
+/// icons, but include explicit emoji variants, keycaps, flags and ZWJ groups.
+priv fn chat_color_cluster(s: str) -> bool {
+    if s.len() < 3 || s.contains("\u{fe0e}") { return false }
+    if s.byte(0) < 0xe0 && !s.contains("\u{fe0f}") && !s.contains("\u{20e3}") { return false }
+    emoji_is_cluster(s)
+}
+
+priv fn chat_needs_paint(spans: Vec<ChatSpan>) -> bool {
+    for sp in spans {
+        let i: u64 = 0
+        while i < sp.text.len() {
+            if sp.text.byte(i) < 0x80 {
+                i = i + 1
+                continue
+            }
+            let (cp, n) = combo_scalar_at(sp.text, i)
+            let dir = ui.bidi_class(cp)
+            if dir == CHAT_R || dir == CHAT_AL || combo_is_emoji_base(cp) || combo_is_regional(cp) || cp == 0x20e3 { return true }
+            i = i + n
+        }
+    }
+    false
+}
+
+/// Boundaries between styles or native emoji split the host's shaping input.
+/// Resolve neutrals across those boundaries before ordering fragments (N1/N2,
+/// L2). The host still shapes letters in logical order inside each fragment.
+@derive(Copy, Eq)
+priv enum ChatDir { Left, Right, Neutral }
+
+@derive(Copy)
+priv struct ChatPiece {
+    style: u64
+    start: u64
+    end: u64
+    dir: ChatDir
+    emoji: bool
+}
+
+priv fn chat_dir(cp: u32) -> ChatDir {
+    let c = ui.bidi_class(cp)
+    if c == CHAT_R || c == CHAT_AL { return .Right }
+    // Both European and Arabic numerals read left-to-right.
+    if c == CHAT_L || c == ui.bidi_class('0') || c == ui.bidi_class(0x0660) { return .Left }
+    .Neutral
+}
+
+priv fn chat_resolve_neutrals(mut parts: Vec<ChatPiece>, base: ChatDir) {
+    let i: u64 = 0
+    let prev = base
+    while i < parts.len() {
+        if parts[i].dir != ChatDir.Neutral {
+            prev = parts[i].dir
+            i = i + 1
+        } else {
+            let start = i
+            while i < parts.len() && parts[i].dir == ChatDir.Neutral { i = i + 1 }
+            let next = if i < parts.len() { parts[i].dir } else { base }
+            let resolved = if prev == next { prev } else { base }
+            for k in start..i { parts[k].dir = resolved }
+        }
+    }
+}
+
+priv fn chat_reverse_paint(mut runs: Vec<ChatPaint>, first: u64, end: u64) {
+    for k in 0..((end - first) / 2) { runs.swap(first + k, end - 1 - k) }
+}
+
+priv fn chat_paint_text(mut runs: Vec<ChatPaint>, style: u64, s: str, rtl: bool, at: u64) {
+    // CoreText places trailing spaces on the right even on an RTL run.
+    // Reserve their advance explicitly at the left of the fragment.
+    let end = s.len()
+    if rtl {
+        while end > 0 && s.byte(end - 1) == ' ' { end = end - 1 }
+    }
+    let text = if !rtl && std.text.trim(s).is_empty() { "$s" } else if rtl { "\u{200f}${s[0..end]}" } else { "\u{200e}$s" }
+    runs.push(ChatPaint { style, text, leading_spaces: s.len() - end, at, end: at + s.len(), right_to_left: rtl })
+}
+
+priv fn chat_line_paint(spans: Vec<ChatSpan>, rtl: bool) -> Vec<ChatPaint> {
+    let runs: Vec<ChatPaint> = []
+    if !rtl && !chat_needs_paint(spans) { return runs }
+    let parts: Vec<ChatPiece> = []
+    let text = ""
+    let first: u64 = if spans.len() > 0 && spans[0].is_marker { 1 } else { 0 }
+    let i = first
+    let styles: u64 = 0
+    let icons: u64 = 0
+    while i < spans.len() {
+        let style = i
+        let sp = spans[i]
+        let at = text.len()
+        styles = styles + 1
+        while i < spans.len() && spans[i].weight == sp.weight && spans[i].ink == sp.ink && spans[i].is_code_chip == sp.is_code_chip && spans[i].is_strike == sp.is_strike && spans[i].url == sp.url {
+            text.push(spans[i].text)
+            i = i + 1
+        }
+        while at < text.len() {
+            let end = std.text.next_grapheme(text, at)
+            let emoji = end - at >= 3 && chat_color_cluster(text[at..end])
+            if emoji { icons = icons + 1 }
+            let (cp, _) = combo_scalar_at(text, at)
+            let dir = if sp.is_code_chip { ChatDir.Left } else if emoji { ChatDir.Neutral } else { chat_dir(cp) }
+            parts.push(ChatPiece { style, start: at, end, dir, emoji })
+            at = end
+        }
+    }
+    if parts.len() == 0 { return runs }
+    // Keep the native bidi pass intact wherever no interior split is needed.
+    if styles == 1 && (icons == 0 || (!rtl && icons == 1 && parts[0].emoji)) {
+        let start: u64 = 0
+        if icons == 1 {
+            start = parts[0].end
+            runs.push(ChatPaint { style: first, text: text[0..start].clone(), emoji: true, end: start })
+        }
+        if start < text.len() { chat_paint_text(mut runs, first, text[start..text.len()], rtl, start) }
+        return runs
+    }
+    let base = if rtl { ChatDir.Right } else { ChatDir.Left }
+    chat_resolve_neutrals(mut parts, base)
+    let at: u64 = 0
+    while at < parts.len() {
+        let dir = parts[at].dir
+        let start = runs.len()
+        while at < parts.len() && parts[at].dir == dir {
+            let p = parts[at]
+            at = at + 1
+            if p.emoji {
+                runs.push(ChatPaint { style: p.style, text: text[p.start..p.end].clone(), emoji: true, at: p.start, end: p.end })
+            } else {
+                while at < parts.len() && !parts[at].emoji && parts[at].dir == dir && parts[at].style == p.style { at = at + 1 }
+                chat_paint_text(mut runs, p.style, text[p.start..parts[at - 1].end], dir == ChatDir.Right, p.start)
+            }
+        }
+        if dir != base { chat_reverse_paint(mut runs, start, runs.len()) }
+    }
+    if rtl { chat_reverse_paint(mut runs, 0, runs.len()) }
+    runs
+}

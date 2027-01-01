@@ -1,0 +1,73 @@
+namespace switchblade
+
+test "only matching local grants allow direct local requests" {
+    let direct = HTTP_NO_REDIRECT | switchblade_host.HTTP_NO_PROXY
+    for host in ["localhost", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]", "192.168.0.15", "[fd00::12]", "[fe80::1]"] {
+        let grant = "http://$host:8080"
+        assert plugin_http_flags("$grant/", [grant.clone()], false) == direct
+        assert plugin_http_flags("https://$host/", [host.clone()], false) == direct
+        assert plugin_http_flags("http://$host:8081/", [grant.clone()], false) == (direct | HTTP_PUBLIC_ONLY)
+    }
+    for host in ["router.example", "localhost.example", "127.0.0.1.example", "127.1", "127.00.0.1", "[2001:db8::1]", "8.8.8.8"] {
+        assert plugin_http_flags("http://$host/", ["http://$host", "http://localhost"], false) == (direct | HTTP_PUBLIC_ONLY)
+    }
+    assert plugin_http_flags("https://127.0.0.1/", ["*.0.0.1"], false) == (direct | HTTP_PUBLIC_ONLY)
+}
+
+/// Run identical turns through both orchestration paths. The script's Reply
+/// exposes the first failed-send event; the detached guest ignores stale IDs.
+test "both plugin drains isolate HTTP routes, cancel once and keep concealed HTML off the clipboard" {
+    provide { std.sys.Host, AppTest, HttpSimStore, ClipboardSimStore } { provide { Http.Sim, Clipboard.Sim } {
+        let host = HostHandle { raw: 0 }
+        let st = test_launcher(.Plugin, true)
+        let wasm = pt_build_wasm_ex([0x42, 0x01], [0x00], [0x41, 0x00], [])
+        let init = plugin.InitContext {
+            trigger: .Inline { name: "search" }, plugin: plugin.Info { slug: "notes", version: "1" }, selection: .None,
+            env: plugin.Env { platform: .Linux, theme: .Dark, reduced_motion: false }, now_ms: 1_000, mono_ms: 1, last_trap: .None,
+        }
+        let turn = plugin_root_make_turn(st, host, plugin.Grants {}, 1_000_000)
+        let empty = plugin.host.PluginKv.new()
+        let .Ok((inst, _)) = plugin.host.PluginInstance.spawn(wasm.view_of(), plugin.Grants {}, plugin.host.Config {}, empty, empty, init, turn) else { assert false; return }
+        script_step(mut st.live.plugin, .Open)
+        script_step(mut st.live.plugin, .Begin)
+        st.live.plugin.instance_id = 3
+        let ctx = PluginRootEffectContext { slug: "notes", title: "Notes", instance_id: 4, grants: plugin.Grants {} }
+        let map: Vec<(u64, u64)> = []
+        let id = plugin.ReqId { raw: 7 }
+        let request = plugin.host.OutboundHttp { req_id: id, method: "GET", url: "https://example.invalid/", headers: [], body: [], stream: true, timeout_ms: 500 }
+        let turn_out = plugin.host.TurnOutcome { dirty: false, pending_events: [], effects: [
+            .HttpSend(request.clone()),
+            .ClipWrite { clip: plugin.Clip { text: "public", html: "<b>ok</b>" }, ttl_ms: 0 },
+            .ClipWrite { clip: plugin.Clip { text: "private", html: "<b>no</b>", concealed: true }, ttl_ms: 1 },
+        ] }
+        app_plugin_apply_outcome(mut st, host, turn_out, 1, 0)
+        let (ok, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut map, turn_out, 1, 0)
+        assert ok && map.len() == 1 && st.live.plugin.req_map.len() == 1
+        let requests = HttpSimControl.requests()
+        assert requests.len() == 2
+        for i in 0..2 {
+            assert requests[i].flags == (HTTP_NO_REDIRECT | HTTP_STREAM | HTTP_PUBLIC_ONLY | switchblade_host.HTTP_NO_PROXY)
+            assert HttpRouter.find(st.live.http, requests[i].req_id) == .Some(HttpOwner.Plugin { instance_id: i + 3, plugin_req_id: 7 })
+        }
+        let writes = ClipboardSimControl.writes()
+        assert writes.len() == 4 && ClipboardSimControl.read_rich(.Html) == ""
+        for i in 0..2 {
+            assert writes[2 * i].tag == "rich" && !writes[2 * i].secret
+            assert writes[2 * i + 1].tag == "text" && writes[2 * i + 1].secret
+        }
+        let cancel = plugin.host.TurnOutcome { dirty: false, pending_events: [], effects: [.HttpCancel(id), .HttpCancel(id)] }
+        app_plugin_apply_outcome(mut st, host, cancel, 2, 0)
+        assert st.live.plugin.req_map.len() == 0 && HttpRouter.find(st.live.http, requests[1].req_id) is .Some
+        let _ = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut map, cancel, 2, 0)
+        assert map.len() == 0 && HttpSimControl.cancelled_ids() == [requests[0].req_id, requests[1].req_id]
+        for r in requests { assert HttpRouter.find(st.live.http, r.req_id) is .None }
+        HttpSimControl.set_reject_sends(true)
+        let later = plugin.Event.HttpDone { id: plugin.ReqId { raw: 8 }, result: .Ok(plugin.HttpResponse { status: 200 }) }
+        let failed = plugin.host.TurnOutcome { dirty: false, pending_events: [later], effects: [.HttpSend(request)] }
+        app_plugin_apply_outcome(mut st, host, failed, 3, 0)
+        let (accepted, _, _) = plugin_root_drain_outcome(mut st, host, ctx, mut inst, mut map, failed, 3, 0)
+        assert accepted && inst.is_alive()
+        assert st.live.plugin.script is .Reply(.HttpDone { id: sent, result: .Err(err) }) && sent == id && err.kind is .Network && err.detail == "HTTP request failed to start"
+        assert map.len() == 0 && st.live.plugin.req_map.len() == 0
+    } }
+}

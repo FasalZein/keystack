@@ -1,0 +1,144 @@
+/// Decode the private plugin log written by plugin_flush_logs. Never infer a
+/// command, path or URL to open from guest text. Include only a reviewed snippet
+/// in an AI draft, never the surrounding log or its file path.
+namespace switchblade
+
+priv const DEV_LEVELS: [str; 5] = ["all", "error", "warn", "info", "debug"]
+
+priv fn develop_prefix(value: str, cap: u64) -> str {
+    if value.len() <= cap { return value.clone() }
+    let cut = cap
+    while cut > 0 && (value.byte(cut) & 0xc0) == 0x80 { cut -= 1 }
+    value[0..cut].clone()
+}
+
+priv fn develop_log_line(line: str) -> Option<DevelopLog> {
+    let header = std.text.find_sub_in(line, 0, line.len(), " [") ?? return .None
+    let ms = std.num.parse_u64(line[0..header]) ?? return .None
+    let end = std.text.find_sub_in(line, header + 2, line.len(), "] ") ?? return .None
+    let level = std.text.lower(line[header + 2..end].clone())
+    if level != "info" && level != "error" && level != "warn" && level != "debug" { return .None }
+    let hh = fmt_pad2(ms / 3_600_000 % 24)
+    let mm = fmt_pad2(ms / 60_000 % 60)
+    let ss = fmt_pad2(ms / 1000 % 60)
+    let message = plugin.sanitize_text(line[end + 2..line.len()].clone(), false)
+    let rem = ms % 1000
+    let suffix = if rem < 10 { "00$rem" } else if rem < 100 { "0$rem" } else { "$rem" }
+    .Some(DevelopLog { at: "$hh:$mm:$ss", precise: "$hh:$mm:$ss.$suffix", level, message })
+}
+
+priv fn develop_logs(raw: str) -> Vec<DevelopLog> {
+    let rows: Vec<DevelopLog> = []
+    let lines = std.text.split(raw, "\n")
+    let start = lines.len() - std.num.min(lines.len(), 4096)
+    for i in start..lines.len() {
+        let line = lines[i]
+        if develop_log_line(line) is .Some(row) { rows.push(move row) }
+        else if !rows.is_empty() && !line.is_empty() {
+            let last = rows.len() - 1
+            if rows[last].detail.len() < 262_144 {
+                let old = rows[last].detail.clone()
+                rows[last].detail = "$old\n${plugin.sanitize_text(line, false)}"
+            }
+        }
+    }
+    move rows
+}
+
+priv fn develop_refresh_logs(mut d: Develop, home: str, now: u64, mut dirty: bool) needs { Store } {
+    if now < d.next_read || !(d.phase is .Ready) || d.menu.open { return }
+    d.next_read = now + 1_000_000_000
+    let p = develop_current(d)
+    if !ext_slug_valid(p.slug) { return }
+    let raw = Store.read_private(plugin_log_path(home, p.slug))
+    if raw == d.last_logs { return }
+    develop_replace_logs(mut d, raw)
+    dirty = true
+}
+
+priv fn develop_replace_logs(mut d: Develop, raw: str) {
+    let last = d.selected
+    let first = d.first
+    let follow = last + 1 >= d.filtered.len() && develop_end(d) == d.filtered.len()
+    let prior = if develop_selected(d) is .Some(i) { d.logs[i].clone() } else { DevelopLog { at: "", message: "", level: "" } }
+    d.logs = develop_logs(raw)
+    d.last_logs = raw.clone()
+    develop_refilter(mut d)
+    if d.filtered.is_empty() { return }
+    let end = d.filtered.len() - 1
+    if follow { develop_select(mut d, end); return }
+    d.selected = std.num.min(last, end)
+    d.first = std.num.min(first, end)
+    for i in 0..d.filtered.len() {
+        let row = d.logs[d.filtered[i]]
+        if row.precise == prior.precise && row.level == prior.level && row.message == prior.message && row.detail == prior.detail {
+            d.selected = i
+            let offset = first + i
+            d.first = std.num.min(end, offset - std.num.min(last, offset))
+            break
+        }
+    }
+}
+
+priv fn develop_log_text(row: DevelopLog) -> str {
+    if row.detail.is_empty() { row.message.clone() } else { "${row.message}\n${row.detail}" }
+}
+
+priv fn develop_blocked(message: str) -> Option<str> {
+    if !message.starts_with("Blocked ") { return .None }
+    let parts = std.text.split(message, " ")
+    if parts.len() < 2 { return .None }
+    if plugin.right_named(parts[1]) is .Some { return .Some(parts[1].clone()) }
+    if parts.len() < 3 || (parts[1] != "GET" && parts[1] != "POST") { return .None }
+    let raw = parts[2]
+    if !raw.ends_with(":") || raw.len() > 254 { return .None }
+    let name = std.text.lower(raw[0..raw.len() - 1])
+    if !name.contains(".") { return .None }
+    for segment in std.text.split(name, ".") {
+        if segment.len() == 0 || segment.len() > 63 || segment.starts_with("-") || segment.ends_with("-") { return .None }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') { return .None }
+        }
+    }
+    .Some(move name)
+}
+
+/// Only script HTTP and broker rights have an exact-generation approval gate.
+/// Legacy WASM HTTP is granted by the manifest alone: record a comment there,
+/// not an active HTTP capability. Never edit a published generation.
+priv fn develop_propose(p: DevelopProject, message: str) -> str needs { Extensions, Store, std.sys.Fs } {
+    let right = develop_blocked(message) ?? return "Select a blocked host or permission."
+    if !p.source || !develop_absolute(p.folder) { return "Open a local source folder first." }
+    let path = ext_manifest_path_in(p.folder)
+    let text = host_ext_read_manifest(path)
+    let original = parse_ext_manifest(text, true)
+    let m = original.manifest
+    if !original.ok || m.schema != 2 || m.slug != p.slug || text.contains(EXT_GENERATION) { return "Check the source manifest before editing." }
+    let host = right.contains(".")
+    let inert = host && m.script.is_empty()
+    if !host && m.wasm_grants.features != 1 { return "This permission needs features = 1 and approval." }
+    let line = if inert { "# Requested HTTP host: $right (not granted)" } else if host { "http = [\"$right\"]" } else { "$right = true" }
+    let next = if !text.contains("[capabilities]") { "$text\n[capabilities]\n$line\n" }
+        else if host && !inert && !m.wasm_grants.http.is_empty() {
+            let hosts = m.wasm_grants.http.clone()
+            if plugin.url_host_allowed("https://$right/", hosts) { return "Host already listed. Review this version before running it." }
+            hosts.push(right.clone())
+            let replacement = "http = ${std.json.encode<Vec<str>>(hosts)}"
+            let buf = std.bytes.Bytes.new()
+            for item in std.text.split(text, "\n") {
+                if item.starts_with("http = [") && item.ends_with("]") { buf.push_str("$replacement\n") }
+                else { buf.push_str("$item\n") }
+            }
+            bytes_into_str(buf)
+        } else { std.text.replace(text, "[capabilities]\n", "[capabilities]\n$line\n") }
+    let check = parse_ext_manifest(next, true)
+    if !check.ok || next == text || check.manifest.slug != p.slug { return "Review the capabilities table in your editor." }
+    let expected = m.wasm_grants.clone()
+    if host && !inert { expected.http.push(right.clone()) }
+    if !host && plugin.right_named(right) is .Some(capability) { let _ = expected.rights.insert(0, capability) ?? return "Cannot add capability." }
+    if check.manifest.wasm_grants != expected || host_ext_read_manifest(path) != text { return "Manifest changed. Review it in your editor." }
+    if !Store.write_private(path, next) { return "Cannot save ${path[p.folder.len() + 1..path.len()]}." }
+    if inert { "Noted host in a comment. WASM HTTP lacks an approval gate." }
+    else { "Manifest updated. Review and approve the new version." }
+}

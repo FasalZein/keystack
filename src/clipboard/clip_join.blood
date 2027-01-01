@@ -1,0 +1,257 @@
+/// clipboard.tsv is never written over blindly: a save compares the text on disk
+/// with the text this copy last read or wrote (`ClipboardHistory.disk`) and, when another running copy
+/// saved in between, joins its rows instead of dropping them. A row deleted on one side stays deleted.
+namespace switchblade
+
+/// Tells one text of the history from another inside this process. Never written to disk or sent, so it may be any
+/// fast 64-bit hash: byte by byte it took longer than every other step of a save together.
+priv fn clip_text_mark(raw: str) -> u64 {
+    std.hash.wyhash(raw, 0)
+}
+
+/// Records `raw` as the text this copy last read or wrote.
+priv fn clip_mark_persisted(mut h: ClipboardHistory, raw: str) {
+    clip_mark_written(mut h, raw.clone())
+}
+
+/// The same for a text nobody else needs, without a second copy of it.
+priv fn clip_mark_written(mut h: ClipboardHistory, move raw: str) {
+    h.disk_persisted = false
+    clip_disk_met(mut h, .Some(move raw))
+    h.disk_persisted = true
+}
+
+/// The mark of the text this copy last read from clipboard.tsv or wrote there, or .None when it never did.
+priv fn clip_persisted(h: ClipboardHistory) -> Option<u64> {
+    if !h.disk_persisted { return h.persisted }
+    if h.disk is .Some(text) { .Some(clip_text_mark(text)) } else { .None }
+}
+
+/// The one way `disk` changes: the stamp of the file written before says nothing about another text.
+priv fn clip_disk_met(mut h: ClipboardHistory, move text: Option<str>) {
+    if h.disk_persisted { h.persisted = clip_persisted(h) }
+    h.disk_persisted = false
+    h.disk = move text
+    h.disk_stamp = []
+}
+
+/// One row's identity across copies: kind, time of the copy and its text or picture.
+priv fn clip_join_key(e: ClipEntry) -> str {
+    if e.kind is .Image { "i\t${e.copied_at_s}\t${e.image_path}" } else { "t\t${e.copied_at_s}\t${e.text}" }
+}
+
+/// Every row's key once, to its index (the join looks rows up here instead of comparing all pairs).
+priv fn clip_join_index(items: Vec<ClipEntry>) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.with_capacity(items.len() * 2)
+    for i: u64 in 0..items.len() { m.insert(clip_join_key(items[i]), i) }
+    m
+}
+
+priv fn clip_join_at(m: Map<str, u64>, key: str) -> Option<u64> {
+    (try m.get(key.clone())).ok()
+}
+
+/// Joins `theirs` (the file another copy saved) into `h`, against `base` (the file both started from):
+/// rows added there are taken, rows deleted there go unless they changed here, rows deleted here stay deleted.
+/// A pin changed there and not here is taken. Newest first. With `pinned_only` (Keep after quitting: Pinned
+/// Copies or Nothing) a row missing there may only be kept off disk, so it stays; one pinned in the file
+/// it left is unpinned here.
+priv fn clip_join_merge(mut h: ClipboardHistory, base: ClipboardHistory, theirs: ClipboardHistory, pinned_only: bool) {
+    let base_ix = clip_join_index(base.items)
+    let their_ix = clip_join_index(theirs.items)
+    let our_ix = clip_join_index(h.items)
+    let gone_times = if pinned_only { clip_deleted_new_times(h, theirs) } else { [] }
+    let keep: Vec<ClipEntry> = []
+    for e in h.items {
+        let k = clip_join_key(e)
+        let b = clip_join_at(base_ix, k)
+        match clip_join_at(their_ix, k) {
+            .Some(t) => {
+                let row = e.clone()
+                if b is .Some(bi) && base.items[bi].pinned == e.pinned { row.pinned = theirs.items[t].pinned }
+                // A name changed only in the other copy is taken; one changed here stays.
+                if b is .Some(bi) && base.items[bi].name == e.name { row.name = theirs.items[t].name.clone() }
+                keep.push(row)
+            }
+            .None => if pinned_only {
+                // Off disk the other copy may have unpinned it or deleted it. A pinned row it deleted left a
+                // mark with its copy time: it goes here too. Unpinned there, it stays here unpinned.
+                let row = e.clone()
+                let was_pinned = b is .Some(bi) && base.items[bi].pinned && e.pinned
+                if was_pinned { row.pinned = false }
+                if !(was_pinned && gone_times.contains(e.copied_at_s)) { keep.push(row) }
+            } else if !(b is .Some(bi) && base.items[bi].pinned == e.pinned) { keep.push(e.clone()) }
+        }
+    }
+    // The rows only they have, newest first: placed in one walk, each before the first older row.
+    let added: Vec<ClipEntry> = []
+    for t in theirs.items {
+        let k = clip_join_key(t)
+        if clip_join_at(our_ix, k) is .Some || clip_join_at(base_ix, k) is .Some { continue }
+        let row = t.clone()
+        row.id = ClipId { raw: h.next_id }
+        h.next_id += 1
+        added.push(row)
+    }
+    if !added.is_empty() {
+        rc_sort_clips_newest_first(mut added)
+        let all: Vec<ClipEntry> = Vec.with_capacity(keep.len() + added.len())
+        let at: u64 = 0
+        for row in added {
+            while at < keep.len() && keep[at].copied_at_s >= row.copied_at_s { all.push(keep[at].clone()); at += 1 }
+            all.push(row.clone())
+        }
+        while at < keep.len() { all.push(keep[at].clone()); at += 1 }
+        keep = all
+    }
+    for line in theirs.kept_rows { if !h.kept_rows.contains(line) { h.kept_rows.push(line.clone()) } }
+    clip_deleted_take(mut h, theirs)
+    h.items = keep
+}
+
+/// What clipboard.tsv holds now, as a join sees it.
+priv enum ClipDisk {
+    /// No file: nothing to join, and a save makes it.
+    Missing
+    /// A file is there and cannot be read: a save never goes over it (clip_beside.blood).
+    Unreadable
+    /// A sealed file and no key here: unreadable, and everything beside it would stand in the clear.
+    Sealed
+    /// Not another copy's save: a plain file while encryption is on, a sealed file older than this copy
+    /// last read or wrote (lower counter, or no counter line after one was seen), or one our key does not open.
+    Foreign
+    /// Another copy's (or our own) save: its TSV text.
+    Text { text: str }
+    /// Byte for byte the text the look was given: nobody else saved. Only [[clip_disk_look]] says it.
+    Same
+}
+
+priv fn clip_disk_read(home: str, file: str, encrypted: bool, key: [u8], seen_gen: u64) -> ClipDisk needs { Store, crypto.Crypto } {
+    clip_disk_look(home, file, encrypted, key, seen_gen, .None, [])
+}
+
+/// [[clip_disk_read]] that answers `Same` when the file holds exactly `known`, without a second copy of its text.
+/// `stamp` is that of the file this copy wrote with `known`: while it fits, the file is not even read.
+priv fn clip_disk_look(home: str, file: str, encrypted: bool, key: [u8], seen_gen: u64, known: Option<str>, stamp: [u8]) -> ClipDisk needs { Store, crypto.Crypto } {
+    if known is .Some && stamp.len() > 0 && (!encrypted || key.len() == CLIP_ENC_KEY_LEN)
+        && Store.unchanged(host_data_path(home, file), stamp) { return .Same }
+    let raw = match Store.read_history_bytes(host_data_path(home, file)) {
+        BytesRead.Data { bytes } => bytes
+        .Missing => return .Missing
+        .Failed => return .Unreadable
+    }
+    let sealed = clip_has_encrypted_magic(raw.view_of())
+    if !sealed {
+        if encrypted { return .Foreign }
+        if clip_bytes_are(raw.view_of(), known) { return .Same }
+        return match try std.text.from_utf8(raw) {
+            .Ok(t) => .Text { text: t }
+            .Err(_) => .Unreadable
+        }
+    }
+    if key.len() != CLIP_ENC_KEY_LEN { return .Sealed }
+    let plain = (clip_enc_open(key, CLIP_ENC_KIND_HISTORY, "clipboard.tsv", raw.view_of())).ok() ?? return .Foreign
+    let (gen, off) = clip_gen_split(plain.view_of())
+    let older = if off == 0 { seen_gen > 0 } else { gen < seen_gen }
+    let out = if older { ClipDisk.Foreign } else if clip_bytes_are(plain.view_of()[off..plain.len()], known) { ClipDisk.Same } else {
+        match try std.text.from_utf8_slice(plain.view_of()[off..plain.len()]) {
+            .Ok(t) => ClipDisk.Text { text: t }
+            .Err(_) => ClipDisk.Foreign
+        }
+    }
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    out
+}
+
+priv fn clip_bytes_are(bytes: [u8], known: Option<str>) -> bool {
+    let .Some(text) = known else { return false }
+    let want: [u8] = text
+    bytes == want
+}
+
+/// Joins the rows and spans of `theirs` into `h`; `base` is the file both started from.
+priv fn clip_join_rows(mut h: ClipboardHistory, base: ClipboardHistory, theirs: ClipboardHistory) {
+    // Spans first: they meet the rows this copy holds now, before the join changes a pin or adds a row.
+    let _ = ClipboardHistory.apply_cleared(mut h, theirs)
+    let held = clip_join_index(h.items)
+    clip_join_merge(mut h, base, theirs, theirs.pinned_view)
+    let _ = clip_cleared_own(mut h, theirs, held)
+    // Two copies may record the same words a second apart. The reader keeps one of two such rows, without the pin or name of the other.
+    clip_beside_same(mut h)
+}
+
+/// Before a save: when another copy changed the file since this copy last read or wrote it, join its rows.
+/// A foreign file (older, plain under encryption, not ours to open) takes nothing: our rows are written over it.
+/// After a join the paste stack keeps only rows that exist, the selection follows its row and the view redraws.
+/// Decides too which file the save goes to (clip_beside.blood): `stay` keeps a copy that saves beside an unreadable
+/// clipboard.tsv there. False when nothing may be written now.
+priv fn clip_join_disk(mut st: LauncherState, stay: bool) -> bool needs { Store, crypto.Crypto, std.sys.Clock } {
+    let beside = !st.clipboard.beside.is_empty()
+    let enc = clip_encrypt_active(st)
+    let main = if beside && (stay || clip_beside_stays(st)) { ClipDisk.Unreadable }
+        else { clip_disk_look(st.home, "clipboard.tsv", enc, st.rt.clip_enc_key.view_of(), st.clipboard.disk_gen, if beside { .None } else { st.clipboard.disk }, st.clipboard.disk_stamp.view_of()) }
+    if main is .Sealed {
+        clip_beside_hold(mut st.clipboard)
+        return false
+    }
+    if main is .Unreadable || beside && main is .Foreign { return !enc && clip_beside_go(mut st) }
+    let got = clip_beside_take(st.home)
+    if !got.whole { return false }
+    // Before the save that makes a new file: pictures only the old one names stay.
+    if main is .Missing && !clip_pictures_keep(mut st) { return false }
+    if beside || !got.held.is_empty() {
+        let text: Option<str> = match main { .Text { text: now } => .Some(now), .Same => st.clipboard.disk.clone(), _ => .None }
+        clip_beside_home(mut st, text, got)
+        return true
+    }
+    let .Text { text: now } = main else { return true }
+    // No file when this copy last looked: every row another copy saved since is new to it.
+    let base_text = st.clipboard.disk.clone() ?? ""
+    if now == base_text { return true }
+    let keep_sel = app_selected_clip_id(st)
+    let base = ClipboardHistory.decode_tsv(base_text)
+    let theirs = ClipboardHistory.decode_tsv(now)
+    let back = clip_pictures_back(st, theirs)
+    if back { base = ClipboardHistory.new() }
+    clip_join_rows(mut st.clipboard, base, theirs)
+    if back { clip_pictures_settle(mut st) }
+    // Read now: a save refused after this compares with what was joined, so a later delete there still counts.
+    clip_disk_met(mut st.clipboard, .Some(now))
+    st.clipboard.disk_joined = false
+    clip_join_settle(mut st, keep_sel)
+    true
+}
+
+/// Take in what another running copy saved, before a step that must see its rows (a delete, Undo). Nothing where
+/// [[app_save_clipboard]] would not write. Files beside clipboard.tsv are joined and saved first: a file that still
+/// holds a clip deleted after it was read would bring it back after a crash. False when that save was refused.
+pub fn clip_join_first(mut st: LauncherState) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if !st.is_live() || screen_off(st.overrides.parts, .Clipboard) { return true }
+    if st.clipboard.read_failed || !clip_unlock_allows_write(st.clipboard.unlock) { return true }
+    if st.clipboard.beside.len() > 0 || clip_beside_waits(st.home) { return app_save_clipboard(mut st) }
+    let _ = clip_join_disk(mut st, false)
+    true
+}
+
+/// The same before a delete that did not need the other copy's rows so far: only files beside are joined. A refusal
+/// is told, and nothing may be deleted.
+priv fn clip_beside_first(mut st: LauncherState, now_ns: u64) -> bool needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    // After a join that was not saved clipboard.tsv may be back since, with the clip that goes now.
+    if st.clipboard.beside.is_empty() && !st.clipboard.disk_joined && !clip_beside_waits(st.home) || clip_join_first(mut st) { return true }
+    app_set_toast(mut st, CLIP_SAVE_FAILED_TOAST, now_ns)
+    false
+}
+
+/// The rows changed under the view: drop stack entries that are gone, refilter and keep the selection in range.
+priv fn clip_join_settle(mut st: LauncherState, keep_sel: Option<ClipId>) needs { std.sys.Clock } {
+    let items = st.clipboard.items.clone()
+    let before = st.clipboard.paste_stack.len()
+    st.clipboard.paste_stack.retain(|id: ClipId| -> bool { clip_find_id(items, id) is .Some })
+    if st.clipboard.paste_stack.len() != before { st.clipboard.stack_revision += 1 }
+    paste_deck_sync_stack(mut st.overlay.paste_deck, st.clipboard.paste_stack)
+    app_refresh_clip_keep(mut st, keep_sel)
+    let n = st.input.clip_indices.len()
+    if st.mode is .Clipboard && st.selected >= n { st.selected = if n > 0 { n - 1 } else { 0 } }
+    if st.mode is .Clipboard { st.scroll_y = clip_list_viewport(n).reveal(st.scroll_y, st.selected) }
+    st.dirty = true
+}

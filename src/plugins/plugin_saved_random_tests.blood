@@ -1,0 +1,104 @@
+/// Seeded turns of two copies against taken locks, other writers, closing copies and Reset Data: no accepted value is lost, none comes back.
+namespace switchblade
+
+priv struct PsrWorld { s: u64, ids: Vec<u64>, kvs: Vec<plugin.host.PluginKv>, want: Vec<str> = [], gone: Vec<str> = [], now: u64 = 1_000_000_000, trail: str = "", waited: u64 = 0, resets: u64 = 0, n: u64 = 0 }
+
+priv fn psr_next(mut s: u64, n: u64) -> u64 { s = (s * 1103515245 + 12345) % 2147483648; (s / 65536) % n }
+
+priv fn psr_step(mut w: PsrWorld, mut st: LauncherState, host: HostHandle, locked: bool) needs { Store, Notify, std.sys.Clock } {
+    w.n += 1
+    let path = plugin_kv_path(st.home, "notes")
+    let op = psr_next(mut w.s, 12)
+    let c = psr_next(mut w.s, 2)
+    let key = "k${w.n}"
+    if op < 5 {
+        if plugin_retry_save(mut st, "notes", false) is .Some(kv) { w.kvs[c] = kv.clone() }
+        if w.kvs[c].is_corrupt() { w.trail = "${w.trail} x$c"; return () }
+        let _ = w.kvs[c].commit(psd_one(key, 1), .None)
+        let (ok, live) = plugin_persist(mut st, "notes", w.ids[c], w.kvs[c].clone(), false)
+        if live is .Some(kv) { w.kvs[c] = kv.clone() }
+        if ok { w.want.push(key.clone()) }
+        if plugin_save_waits(st, "notes") { w.waited += 1 }
+        w.trail = "${w.trail} put$c:$key=$ok"
+    } else if op == 7 {
+        if locked { return () }
+        let disk = plugin_load_kv(path)
+        let _ = disk.commit(psd_one(key, 1), .None)
+        let _ = Store.write_private(path, disk.encode_text())
+        w.want.push(key.clone())
+        w.trail = "${w.trail} other:$key"
+    } else if op < 10 {
+        w.now += 20_000_000 + psr_next(mut w.s, 2) * 250_000_000
+        plugin_saves_step(mut st, host, w.now)
+        w.trail = "${w.trail} step"
+    } else if op == 10 {
+        plugin_finish_saves(mut st, host, w.ids[c])
+        w.ids[c] = 2000 + w.n
+        w.kvs[c] = plugin_initial_store(mut st, "notes", false)
+        w.trail = "${w.trail} close$c"
+    } else if psr_next(mut w.s, 2) == 0 && plugin_reset_data(mut st, "notes") is .All {
+        for k in w.want { w.gone.push(k.clone()) }
+        w.want = []
+        w.kvs = [plugin_load_kv(path), plugin_load_kv(path)]
+        w.resets += 1
+        w.trail = "${w.trail} RESET"
+    }
+}
+
+test "random turns of two copies, locks, other writers and resets lose no value that was accepted" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let waited: u64 = 0
+            let resets: u64 = 0
+            let all = ""
+            for seed: u64 in 1..61 {
+                let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-random")?
+                defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+                let st = psd_start(tmp)?
+                let host = HostHandle { raw: 0 }
+                let path = plugin_kv_path(st.home, "notes")
+                let w = PsrWorld { s: seed * 7919, ids: [1001, 1002], kvs: [plugin.host.PluginKv.new(), plugin.host.PluginKv.new()] }
+                for round: u64 in 0..6 {
+                    for _ in 0..3 { psr_step(mut w, mut st, host, false) }
+                    let name = if psr_next(mut w.s, 2) == 0 { plugin_kind_file("notes", .Values) } else { "extensions" }
+                    w.trail = "${w.trail} [lock"
+                    if host_try_commit_lock(st.home, name) is .Some(fd) {
+                        for _ in 0..4 { psr_step(mut w, mut st, host, true) }
+                        std.sys.Fs.close_quiet(move fd)
+                    }
+                    w.trail = "${w.trail} free]"
+                }
+                plugin_finish_all_saves(mut st, host)
+                let disk = plugin_load_kv(path)
+                let bad = ""
+                for k in w.want { if disk.get(k) is .None { bad = "$bad lost:$k" } }
+                for k in w.gone { if disk.get(k) is .Some(_) { bad = "$bad back:$k" } }
+                if !st.live.plugin_root.pending_saves.is_empty() { bad = "$bad waits" }
+                if !bad.is_empty() { all = "$all\nseed $seed $bad | ${w.trail}" }
+                waited += w.waited
+                resets += w.resets
+            }
+            assert all == ""
+            assert waited > 20 && resets > 5
+        }
+    }
+}
+
+test "Reset Data removes a link in place of the file, and the file it points to stays" {
+    // A link needs a right of its own on Windows.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, Extensions.Live, Store.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-link")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = psd_start(tmp)?
+            let vs = LauncherViewState.new()
+            std.sys.Fs.write("$tmp/elsewhere", std.bytes.of_str("mine"))?
+            std.sys.Fs.symlink("$tmp/elsewhere", plugin_kv_path(st.home, "notes"))?
+            app_plugin_dispatch_action(mut st, mut vs, HostHandle { raw: 0 }, RowActionKind.PluginResetData, 5)
+            assert std.sys.Fs.read_text("$tmp/elsewhere")? == "mine"
+            assert !st.overlay.toast.contains("not reset")
+            assert !plugin_load_kv(plugin_kv_path(st.home, "notes")).is_corrupt()
+        }
+    }
+}

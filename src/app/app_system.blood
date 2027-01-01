@@ -1,0 +1,506 @@
+/// Controller for the Root system commands: two-step confirmation, stateful toggles, app hiding and
+/// relaunching, disk eject, and notification dismissal. Every OS side-effect stays behind `st.is_live()`.
+namespace switchblade
+
+/// Rewrite the stateful commands' subtitles and symbols so Root shows their live state.
+priv fn app_sync_system_cmds(mut st: LauncherState) {
+    let s = st.live.sys_cmds
+    for i: u64 in 0..st.catalog.cmds.len() {
+        let act = st.catalog.cmds[i].action
+        if act is SystemAction.KeepAwake {
+            let c = st.catalog.cmds[i].clone()
+            st.catalog.cmds[i] = SystemCmd {
+                subtitle: if s.keep_awake is .Until { awake_label(s.keep_awake) } else { keep_awake_subtitle(st.platform, s.keep_awake is .On) },
+                run_label: keep_awake_action(!(s.keep_awake is .Off)),
+                symbol: if !(s.keep_awake is .Off) { "cup.and.saucer.fill" } else { "cup.and.saucer" },
+                ..c
+            }
+        } else if act is SystemAction.ToggleHiddenFiles {
+            let c = st.catalog.cmds[i].clone()
+            st.catalog.cmds[i] = SystemCmd {
+                subtitle: if st.platform.is_windows() { windows_hidden_files_subtitle(s.hidden_files) } else { hidden_files_subtitle(s.hidden_files) },
+                symbol: if s.hidden_files { "eye.fill" } else { "eye.slash.fill" },
+                ..c
+            }
+        } else if act is SystemAction.ToggleMicMute {
+            let c = st.catalog.cmds[i].clone()
+            st.catalog.cmds[i] = SystemCmd {
+                subtitle: mic_mute_subtitle(s),
+                symbol: if s.mic_muted { "mic.slash.fill" } else { "mic.fill" },
+                ..c
+            }
+        }
+    }
+    texts_commands_changed(mut st)
+}
+
+/// Read the live Keep Awake and hidden files state once at boot so Root opens with truthful subtitles.
+priv fn app_system_boot_sync(mut st: LauncherState) needs { System } {
+    st.live.sys_cmds.wifi_direct = st.platform.is_macos() && (!st.is_live() || System.wifi_can_set())
+    if st.is_live() && host_system_keep_awake_status() { let _ = awake_step(mut st, .On) }
+    if !st.platform.is_linux() {
+        if host_system_hidden_files_status() is .Some(shown) {
+            st.live.sys_cmds.hidden_files = shown
+        }
+    }
+    app_sync_system_cmds(mut st)
+}
+
+/// Follow the menu bar's Turn Off Keep Awake, a timed hold included: the host has let go already.
+priv fn app_on_keep_awake_off(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.live.sys_cmds.keep_awake is .Off || (st.is_live() && host_system_keep_awake_status()) { return () }
+    awake_apply(mut st, host, .Off, now_ns)
+}
+
+/// Release a Keep Awake assertion when Switchblade exits so the computer can sleep again.
+priv fn app_system_shutdown(mut st: LauncherState) needs { System } {
+    let _ = awake_step(mut st, .Off)
+}
+
+/// Drop a pending two-step confirmation and its toast; Esc, typing, moving the selection and hiding
+/// the panel all go through here so a stale prompt never outlives its arming.
+priv fn app_clear_system_confirm(mut st: LauncherState) -> bool {
+    if st.overlay.confirm_slug is .Some || st.overlay.confirm_script is .Some {
+        app_clear_toast(mut st)
+        st.dirty = true
+        true
+    } else {
+        false
+    }
+}
+
+/// Bring Root up showing `uri_key` of `kind` selected with `query` typed, so the "Press ↵ again"
+/// toast it arms is confirmable in view. Bound hotkeys and `ctl run` use it.
+priv fn app_show_confirm_row(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    kind: DisplayRowKind,
+    uri_key: str,
+    query: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    if !st.visible { app_summon(mut st, mut vs, host, now_ns) }
+    app_enter_mode(mut st, mut vs, host, ViewMode.Root)
+    st.scope = SearchScope.Root
+    st.live.strip_sel = Option<u64>.None
+    app_clear_staged_root_args(mut st)
+    app_set_query_plain(mut st, query)
+    st.input.query_sel_all = true
+    app_refresh_results(mut st, mut vs, host)
+    app_select_root_row(mut st, kind, uri_key)
+}
+
+/// Bring Root up already showing destructive command `act` selected and its query typed, so the
+/// question is confirmable from where the eye is. Bound hotkeys and `ctl run` use it.
+priv fn app_show_confirm_command(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    act: SystemAction,
+    slug: str,
+    title: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let hint = cmd_confirm_hotkey_query(act, st.platform)
+    app_show_confirm_row(mut st, mut vs, host, DisplayRowKind.Command, slug, if hint.len() > 0 { hint } else { title }, now_ns)
+}
+
+/// Bring Root up showing a `needsConfirmation` script selected so its second press is visible.
+priv fn app_show_confirm_script(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    uri_key: str,
+    title: str,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    app_show_confirm_row(mut st, mut vs, host, DisplayRowKind.Script, uri_key, title, now_ns)
+}
+
+/// Put the Root row matching `kind` and `uri_key` under the selection, revealing it, so an armed
+/// hotkey's next ↵ runs that item rather than whatever ranked first.
+priv fn app_select_root_row(mut st: LauncherState, kind: DisplayRowKind, uri_key: str) {
+    if !(st.mode is ViewMode.Root) { return () }
+    let lv = root_viewport(st)
+    for i: u64 in 0..st.rows.len() {
+        if st.rows[i].kind == kind && st.rows[i].uri_key == uri_key {
+            st.selected = i
+            st.scroll_y = lv.reveal(st.scroll_y, i)
+            return ()
+        }
+    }
+}
+
+/// A new arm always invalidates the previous frame, even for the same slug.
+@derive(Copy, Eq)
+priv enum ConfirmExposure {
+    Unseen { local: bool }
+    Drawn { at: u64, local: bool }
+}
+
+/// The one rule for every question: the wait counts from the frame that drew it, never from the asking.
+priv fn exposure_drawn(mut e: ConfirmExposure, now_ns: u64) {
+    if e is .Unseen { local } { e = .Drawn { at: now_ns, local } }
+}
+
+priv fn exposure_ready(e: ConfirmExposure, now_ns: u64) -> bool {
+    match e {
+        .Unseen { .. } => false
+        .Drawn { at, local } => now_ns >= at && (local || now_ns - at >= 500_000_000)
+    }
+}
+
+priv fn confirm_drawn(mut vs: LauncherViewState, now_ns: u64) { exposure_drawn(mut vs.confirm_exposure, now_ns) }
+
+priv fn confirm_ready(vs: LauncherViewState, now_ns: u64) -> bool { exposure_ready(vs.confirm_exposure, now_ns) }
+
+/// An ordinary activation can only ask. The two Quit All commands share the
+/// OpenProcesses action, so bind the question to the exact command slug.
+priv fn app_arm_system_confirm(mut st: LauncherState, mut vs: LauncherViewState, slug: str, prompt: str, now_ns: u64) {
+    st.live.plugin_root.inline_confirm = .None
+    app_ask(mut st, prompt, now_ns)
+    vs.confirm_exposure = .Unseen { local: vs.launcher_key }
+    st.overlay.confirm_slug = .Some(slug.clone())
+    st.overlay.toast_until_ns = now_ns + CONFIRM_ARM_TTL_NS
+    st.overlay.feedback.announce = true
+}
+
+priv fn app_confirm_system_key(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, mods: KeyMods, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let slug = st.overlay.confirm_slug ?? return ()
+    if !st.visible || st.live.strip_sel is .Some || st.selected >= root_visible_count(st) || now_ns >= st.overlay.toast_until_ns {
+        let _ = app_clear_system_confirm(mut st)
+        return ()
+    }
+    let row = st.rows[st.selected]
+    if !(row.kind is .Command) || row.uri_key != slug || row.cmd_id.raw.to_u64() >= st.catalog.cmds.len() {
+        let _ = app_clear_system_confirm(mut st)
+        return ()
+    }
+    let cmd = cmd_at(st.catalog.cmds, row.cmd_id)
+    if cmd.slug != slug || !confirm_mods(st.platform, mods) || !confirm_ready(vs, now_ns) { return () }
+    if row.command_words is .WifiOff && cmd.action is .OpenSettings {
+        let _ = app_clear_system_confirm(mut st)
+        return app_wifi_power(mut st, false, now_ns)
+    }
+    if row.command_words is .SetState(ask) && ask.thing == StateThing.Bluetooth && !ask.on && cmd.action is .OpenBluetooth {
+        let _ = app_clear_system_confirm(mut st)
+        return app_linux_bluetooth_power(mut st, false, now_ns)
+    }
+    if row.command_words is .ReviewClear && cmd.action is .OpenClipboard {
+        let _ = app_clear_system_confirm(mut st)
+        app_exec_clip_action(mut st, host, .ClearClips, now_ns)
+        app_refresh_results(mut st, mut vs, host)
+        return ()
+    }
+    if !cmd.confirm { return () }
+    let _ = app_clear_system_confirm(mut st)
+    if !(cmd.action is .ResetAllRanking) {
+        record_root_pick(mut st, cmd.slug, now_epoch_s())
+        save_usage_store(st.home, st.catalog.usage)
+    }
+    if cmd.quit_scope is .Some(scope) { app_run_quit_all_apps(mut st, host, scope, now_ns) }
+    else { app_apply_system_action(mut st, mut vs, host, cmd.action, now_ns) }
+}
+
+/// Only an already displayed question for this exact selection can authorize a script.
+priv enum ScriptReview {
+    Closed
+    Waiting { query: str, selected: u64 }
+    Drawn { query: str, selected: u64 }
+}
+
+priv fn app_script_confirm_drawn(mut st: LauncherState) {
+    if st.overlay.script_review is .Waiting { query, selected } {
+        if st.visible && st.query == query && st.selected == selected && !st.overlay.actions.open && st.overlay.card is .None {
+            st.overlay.script_review = .Drawn { query: query.clone(), selected }
+        }
+    }
+}
+
+priv fn app_is_script_confirm_armed(st: LauncherState, path: str, now_ns: u64) -> bool {
+    st.visible && st.overlay.confirm_until_ns > now_ns
+        && st.overlay.confirm_script is .Some(armed) && armed == path
+        && st.overlay.script_review is .Drawn { query, selected } && query == st.query && selected == st.selected
+}
+
+priv fn app_try_arm_script_confirm(mut st: LauncherState, sc: ScriptCmd, now_ns: u64) -> bool {
+    let approved = app_is_script_confirm_armed(st, sc.path, now_ns)
+    let _ = app_clear_system_confirm(mut st)
+    if !sc.needs_confirmation || approved { return false }
+    st.live.plugin_root.inline_confirm = .None
+    app_ask(mut st, "Press ↵ again to run ${sc.title}", now_ns)
+    st.overlay.confirm_script = .Some(sc.path.clone())
+    st.overlay.script_review = .Waiting { query: st.query.clone(), selected: st.selected }
+    st.overlay.confirm_until_ns = now_ns + CONFIRM_ARM_TTL_NS
+    st.overlay.toast_until_ns = st.overlay.confirm_until_ns
+    st.overlay.feedback.announce = true
+    true
+}
+
+/// The app Switchblade was summoned over: the live Accessibility snapshot, or the last context it saw.
+priv fn app_resolve_frontmost_app(st: LauncherState, host: HostHandle) -> (str, str) needs { Input } {
+    let ax_raw = host_ax_read_context(host)
+    if ax_raw.len() > 0 {
+        let parsed = ContextAttachment.parse_wire(ax_raw)
+        (parsed.bundle_id, parsed.app_name)
+    } else if st.is_live() && st.platform.is_windows() {
+        ("", "")
+    } else {
+        (st.chat.ctx.bundle_id.clone(), st.chat.ctx.app_name.clone())
+    }
+}
+
+priv fn app_hide_running_app(host: HostHandle, a: AppRecord) -> bool needs { Apps } {
+    let target = if a.path.len() > 0 { a.path.clone() } else { a.bundle_id.clone() }
+    if target.len() == 0 { return false }
+    host_app_lifecycle(target, AppLifecycleVerb.Hide)
+}
+
+/// Run one system command that acts inside Switchblade (stateful toggles, app hiding, eject, notifications).
+priv fn app_run_desktop_system_cmd(
+    mut st: LauncherState,
+    mut vs: LauncherViewState,
+    host: HostHandle,
+    act: SystemAction,
+    now_ns: u64,
+) needs { AppServices, std.sys.Clock } {
+    let _ = vs
+    if !cmd_support(act).supports(st.platform) {
+        app_set_toast(mut st, st.platform.unavailable(), now_ns)
+        return ()
+    }
+    if interactive_demo(st) { return demo_system_command(mut st, act, now_ns) }
+    let live_io = st.is_live()
+    if act is SystemAction.KeepAwake {
+        let next = if st.live.sys_cmds.keep_awake is .Off { Awake.On } else { Awake.Off }
+        awake_apply(mut st, host, next, now_ns)
+    } else if act is SystemAction.ToggleHiddenFiles {
+        let next = if live_io {
+            match host_system_toggle_hidden_files() {
+                .Some(on) => on
+                .None => {
+                    app_fail_toast(mut st, "Could not change hidden files", now_ns)
+                    return ()
+                }
+            }
+        } else { !st.live.sys_cmds.hidden_files }
+        st.live.sys_cmds.hidden_files = next
+        app_sync_system_cmds(mut st)
+        if st.mode is ViewMode.Root { app_rebuild_rows(mut st, host) }
+        let manager = if st.platform.is_windows() { "Explorer" } else { "Finder" }
+        app_set_toast(mut st, if next { "Showing hidden files in $manager" } else { "Hiding hidden files in $manager" }, now_ns)
+    } else if act is SystemAction.ToggleMicMute {
+        // Read, then set the opposite by name: the same path as "mute mic".
+        app_mic_request(mut st, host, .None, now_ns)
+    } else if act is SystemAction.EjectAllDisks {
+        if live_io && st.platform.is_linux() { return app_run_linux_eject(mut st, host, now_ns) }
+        let count: u64 = 0
+        if live_io {
+            count = host_system_eject_all_disks() ?? 0
+        } else {
+            count = st.live.sys_cmds.demo_ejectable_disks
+            st.live.sys_cmds.demo_ejectable_disks = 0
+        }
+        app_set_toast(mut st, eject_disks_toast(count), now_ns)
+    } else if act is SystemAction.DismissNotifications {
+        let out = if live_io {
+            host_system_dismiss_notifications()
+        } else {
+            let n = st.live.sys_cmds.demo_notifications
+            st.live.sys_cmds.demo_notifications = 0
+            DismissNotifOutcome.Dismissed { count: n }
+        }
+        app_set_toast(mut st, dismiss_notifications_toast(out, st.platform), now_ns)
+    } else if act is SystemAction.HideOtherApps {
+        if live_io && !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
+        let (front_bid, front_name) = app_resolve_frontmost_app(st, host)
+        let plan = plan_quit_all_apps(st.catalog.cat.apps, QuitAppsScope.ExceptFrontmost, front_bid, front_name)
+        if plan.missing_frontmost || plan.indices.len() == 0 {
+            app_set_toast(mut st, hide_other_apps_toast(0, plan.missing_frontmost), now_ns)
+            return ()
+        }
+        let acted: u64 = 0
+        for idx in plan.indices {
+            if live_io {
+                let a = st.catalog.cat.apps[idx].clone()
+                if app_hide_running_app(host, a) { acted = acted + 1 }
+            } else {
+                acted = acted + 1
+            }
+        }
+        app_set_toast(mut st, hide_other_apps_toast(acted, false), now_ns)
+        app_rebuild_rows(mut st, host)
+    } else if act is SystemAction.UnhideAllApps {
+        if live_io && !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
+        let plan = plan_quit_all_apps(st.catalog.cat.apps, QuitAppsScope.All, "", "")
+        let acted: u64 = 0
+        for idx in plan.indices {
+            if live_io {
+                let a = st.catalog.cat.apps[idx].clone()
+                let target = if a.path.len() > 0 { a.path.clone() } else { a.bundle_id.clone() }
+                if host_app_unhide(target) { acted = acted + 1 }
+            } else {
+                acted = acted + 1
+            }
+        }
+        app_set_toast(mut st, unhide_all_apps_toast(acted), now_ns)
+        app_rebuild_rows(mut st, host)
+    } else if act is SystemAction.QuitFrontmostApp | SystemAction.RestartFrontmostApp {
+        let is_quit = act is SystemAction.QuitFrontmostApp
+        let verb = if is_quit { AppLifecycleVerb.Quit } else { AppLifecycleVerb.Restart }
+        if live_io && !st.rt.synthetic_catalog { host_refresh_running_apps(mut st.catalog.cat) }
+        let (front_bid, front_name) = app_resolve_frontmost_app(st, host)
+        let fb = std.text.trim(front_bid)
+        let fnm = std.text.trim(front_name)
+        if (fb.len() == 0 && fnm.len() == 0) || quit_front_is_self(fb, fnm)
+            || (is_quit && quit_front_is_protected(fb, fnm, st.platform.is_windows())) {
+            app_set_toast(mut st, "No frontmost app detected", now_ns)
+            return ()
+        }
+        let target = fb.clone()
+        let disp_name = if fnm.len() > 0 { fnm.clone() } else { fb.clone() }
+        let matched_idx: Option<u64> = .None
+        for i: u64 in 0..st.catalog.cat.apps.len() {
+            let a = st.catalog.cat.apps[i]
+            if app_matches_frontmost(a, fb, fnm) {
+                if is_quit && app_is_protected_from_quit_all(a) {
+                    app_set_toast(mut st, "No frontmost app detected", now_ns)
+                    return ()
+                }
+                if a.path.len() > 0 {
+                    target = a.path.clone()
+                } else if a.bundle_id.len() > 0 {
+                    target = a.bundle_id.clone()
+                }
+                disp_name = a.title.clone()
+                matched_idx = .Some(i)
+                break ()
+            }
+        }
+        if is_quit && target.len() == 0 {
+            app_set_toast(mut st, "No frontmost app detected", now_ns)
+            return ()
+        }
+        if live_io && !host_app_lifecycle(target, verb) {
+            app_set_lifecycle_failure(mut st, app_lifecycle_failed_toast(verb, disp_name), now_ns)
+            return ()
+        }
+        if !live_io && is_quit {
+            if matched_idx is .Some(idx) { st.catalog.cat.apps[idx].is_running = false }
+        }
+        app_set_toast(mut st, app_lifecycle_toast(verb, disp_name), now_ns)
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+    }
+}
+
+priv fn app_reindex(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    if st.is_live() {
+        if !st.rt.synthetic_catalog { app_apps_rescan(mut st, host, false, false, now_ns) }
+        app_refresh_index_rules(mut st, mut vs, host, now_ns)
+        if !st.idx.rules.issue.is_empty() { return }
+        st.rt.idx_stale = true
+        let generation = app_begin_feedback(mut st)
+        st.rt.reindex_feedback = .Some(generation)
+        return ()
+    }
+    app_refresh_results(mut st, mut vs, host)
+    app_say_count(mut st, "Reindexed apps & 1 file", "Reindexed apps & $$n files", SearchIndex.len(st.idx), now_ns)
+}
+
+priv fn demo_system_command(mut st: LauncherState, act: SystemAction, now_ns: u64) {
+    let title = "this command"
+    for cmd in st.catalog.cmds {
+        if cmd.action == act && cmd.quit_scope is .None { title = cmd.title.clone(); break }
+    }
+    app_set_toast(mut st, "Demo: would run $title", now_ns)
+}
+
+priv fn app_run_session_action(mut st: LauncherState, host: HostHandle, act: SystemAction, now_ns: u64) needs { AppServices, std.sys.Clock } {
+    if st.platform.is_linux() && linux_desk_action(act) { return app_run_linux_action(mut st, host, act, now_ns) }
+    if interactive_demo(st) { return demo_system_command(mut st, act, now_ns) }
+    if (act is SystemAction.Restart | SystemAction.ShutDown | SystemAction.LogOut) && background_quit_reason(st, host) is .Some(reason) {
+        app_set_toast(mut st, reason, now_ns)
+        return
+    }
+    if st.platform.is_windows() && act is SystemAction.OpenTrash {
+        if !Apps.open_url("shell:RecycleBinFolder") {
+            app_fail_toast(mut st, "Couldn't open Recycle Bin", now_ns)
+            return ()
+        }
+        st.panel.reset_to_root_on_show = true
+        app_hide(mut st, host)
+        return ()
+    }
+    let (prog, args) = cmd_program_for(act, st.platform)
+    if prog.len() == 0 {
+        if !st.platform.is_windows() {
+            app_set_toast(mut st, st.platform.unavailable(), now_ns)
+            return ()
+        }
+        if !host_windows_session_action(act) {
+            app_set_toast(mut st, "Windows couldn't complete that action", now_ns)
+            return ()
+        }
+    }
+    st.panel.reset_to_root_on_show = true
+    app_hide(mut st, host)
+    if prog.len() > 0 { run_process(prog, args) }
+}
+
+/// The AppleScript that sets (not flips) the macOS appearance.
+priv fn dark_mode_set_script(on: bool) -> str {
+    let v = if on { "true" } else { "false" }
+    "tell application \"System Events\" to tell appearance preferences to set dark mode to $v"
+}
+
+/// Set an asked state: read it first and switch only when it differs. Never flips a state it cannot read.
+/// False: run the row's command.
+priv fn app_set_state(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, ask: StateAsk, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let word = if ask.on { "on" } else { "off" }
+    match ask.thing {
+        .Wifi => app_wifi_power(mut st, ask.on, now_ns)
+        .Bluetooth => {
+            // The same flag chose the row's words: without it Return opens the Bluetooth list.
+            if !st.live.sys_cmds.bluetooth_direct { return false }
+            if ask.on { app_linux_bluetooth_power(mut st, true, now_ns) }
+            else { app_arm_system_confirm(mut st, mut vs, cmd_slug(.OpenBluetooth), "Turn off Bluetooth? ${confirm_shortcut(st.platform)}", now_ns) }
+        }
+        .StageManager => app_set_toast(mut st, "Keystack can't switch Stage Manager · Use Control Center", now_ns)
+        .DarkMode => {
+            // Linux: the worker reads the scheme where it writes it, then sets it.
+            if st.is_live() && st.platform.is_linux() && !interactive_demo(st) {
+                linux_job_ask(mut st, LinuxJob.Dark { want: .Some(ask.on) })
+                return true
+            }
+            let dark = if st.is_live() { System.is_dark() } else { st.panel.system_dark }
+            if !cmd_support(.ToggleDarkMode).supports(st.platform) { app_set_toast(mut st, st.platform.unavailable(), now_ns) }
+            else if dark == ask.on { app_set_toast(mut st, "Dark Mode is already $word", now_ns) }
+            else if st.is_live() && st.platform.is_macos() && !interactive_demo(st) {
+                // Set, not flip: a change between the read and the script (Auto at sunset) cannot invert it.
+                if !run_process_ok("/usr/bin/osascript", ["-e", dark_mode_set_script(ask.on)]) { app_fail_toast(mut st, "Couldn't change Dark Mode", now_ns) }
+            } else {
+                // Windows reads and writes the theme in one native call.
+                app_run_session_action(mut st, host, .ToggleDarkMode, now_ns)
+                if !st.is_live() { st.panel.system_dark = ask.on }
+            }
+        }
+        .HiddenFiles => {
+            let shown = if st.is_live() { System.hidden_files_status() } else { Option<bool>.Some(st.live.sys_cmds.hidden_files) }
+            if st.platform.is_linux() { app_set_toast(mut st, st.platform.unavailable(), now_ns) }
+            else if shown is .None { app_fail_toast(mut st, "Could not read hidden files", now_ns) }
+            else if shown == .Some(ask.on) { app_set_toast(mut st, if ask.on { "Hidden files are already shown" } else { "Hidden files are already hidden" }, now_ns) }
+            else { app_run_desktop_system_cmd(mut st, mut vs, host, .ToggleHiddenFiles, now_ns) }
+        }
+        .Microphone => app_mic_request(mut st, host, .Some(!ask.on), now_ns)
+        .Sound => {
+            app_audio_reload(mut st)
+            // The mute is a toggle: run it only when the state it flips is known.
+            if !st.live.audio.loaded || st.live.audio.error.len() > 0 { app_fail_toast(mut st, "Couldn't tell whether the sound is on", now_ns) }
+            else if st.live.audio.muted != ask.on { app_set_toast(mut st, "Sound is already $word", now_ns) }
+            else { app_run_audio_command(mut st, host, .AudioToggleMute, now_ns) }
+        }
+    }
+    true
+}

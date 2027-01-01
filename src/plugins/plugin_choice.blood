@@ -1,0 +1,139 @@
+/// Native selection is a host-owned form. Never pass the path, edits or submit event to
+/// a guest. Handles resolve to a bounded snapshot, not a pathname which can be swapped.
+namespace switchblade
+
+priv enum PluginPicking {
+    Editing(plugin.InputSpec)
+    Submitted(plugin.InputSpec)
+}
+
+priv struct PluginChoice {
+    setting: str
+    path: str
+    stamp: std.sys.Stat
+    root: u64
+    replies: Vec<(u64, plugin.HostReply)>
+}
+
+priv fn plugin_choice_reply(choice: Option<PluginChoice>, handle: u64) -> plugin.HostReply {
+    if handle != 0 && choice is .Some(selection) {
+        for pair in selection.replies { if pair.0 == handle { return pair.1.clone() } }
+    }
+    plugin_refusal(.Denied)
+}
+
+priv fn plugin_choice_snapshot(path: str, spec: plugin.InputSpec, first: u64, read: bool) -> Option<PluginChoice> needs { std.sys.Fs, std.os.Libc } {
+    if first == 0 || first > std.u64.MAX - 1026 || path.is_empty() || path.len() >= 4096 { return .None }
+    if !(if std.os.windows() { windows_path_absolute(path) } else { path.starts_with("/") }) { return .None }
+    if plugin.sanitize_text(path, false) != path { return .None }
+    let stamp = (try std.sys.Fs.lstat(path)).ok() ?? return .None
+    let result = PluginChoice { setting: spec.name.clone(), path: path.clone(), stamp, root: first, replies: [] }
+    if !read {
+        if (spec.kind is .File && stamp.kind is .File) || (spec.kind is .Folder && stamp.kind is .Dir) { return .Some(move result) }
+        return .None
+    }
+    let budget = plugin.MAX_PAYLOAD_BYTES - 128
+    if spec.kind is .File {
+        let data = (try std.sys.Fs.read_regular_bounded_nofollow(path, budget)).ok() ?? return .None
+        result.replies.push((first, .Bytes(plugin_bytes_to_vec(data))))
+        return .Some(move result)
+    }
+    if !(spec.kind is .Folder) { return .None }
+    let dir = (try std.os.DirFd.open_dir_nofollow(path)).ok() ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let entries: Vec<plugin.StoreEntry> = []
+    let count: u64 = 0
+    while true {
+        let next = (try cursor.next(dir, mut buf, 16384)).ok() ?? return .None
+        let .Some(entry) = next else { break }
+        count += 1
+        if count > 1024 || entry.name_len + 64 > budget { return .None }
+        budget -= entry.name_len + 64
+        let name = buf.view_of()[entry.name_off..entry.name_off + entry.name_len]
+        let key = host_try_utf8(name) ?? continue
+        if key.is_empty() || key == "." || key == ".." || key.contains("/") || key.contains("\\") { continue }
+        // Each child is opened relative to the pinned directory, never via a concatenated path.
+        let flags = std.sys.open_flags(.ReadNonBlockNoFollow)
+        let fd = (try dir.open_at_bytes(name, flags, 0)).ok() ?? continue
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = (try std.sys.Fs.stat_fd(fd)).ok() ?? continue
+        if !(stat.kind is .File) { continue }
+        let data = (try std.sys.Fs.read_regular_bounded_fd(fd, budget)).ok() ?? return .None
+        budget -= data.len()
+        let handle = first + count
+        entries.push(plugin.StoreEntry { key, value: std.bytes.of_str("$handle") })
+        result.replies.push((handle, .Bytes(plugin_bytes_to_vec(data))))
+    }
+    result.replies.push((first, .Entries(move entries)))
+    .Some(move result)
+}
+
+priv fn plugin_show_picker(mut st: LauncherState, spec: plugin.InputSpec) {
+    let noun = if spec.kind is .Folder { "folder" } else { "file" }
+    let label = if spec.kind is .Folder { "Folder path" } else { "File path" }
+    let hint = if spec.kind is .Folder { "Full path · shares files directly inside · Esc to cancel" } else { "Enter the full path · Esc to cancel" }
+    st.live.plugin.picking = .Some(.Editing(spec.clone()))
+    st.live.plugin.form_values.clear()
+    st.live.plugin.form_secrets.clear()
+    st.live.plugin.pending_confirm = .None
+    st.live.plugin.form_focus = 0
+    st.live.plugin.form_first = 0
+    st.live.plugin.view = .Form(plugin.FormView {
+        title: "Share a $noun with ${st.live.plugin.slug}", submit_label: "Share $noun",
+        fields: [.Text { id: "path", label, placeholder: hint, value: "", error: "" }],
+    })
+    st.dirty = true
+}
+
+priv fn plugin_cancel_picker(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, Store, Notify, std.sys.Clock } {
+    st.live.plugin.picking = .None
+    st.live.plugin.form_values.clear()
+    st.live.plugin.view = .None
+    app_plugin_refresh_view(mut st, host, now_ns)
+    st.dirty = true
+}
+
+priv fn plugin_open_picker(mut st: LauncherState, authority: PluginAuthority, setting: str) {
+    if st.live.plugin.instance_id != authority.instance_id || st.live.plugin.inst is .None
+        || !(st.mode is .Plugin) || !st.visible || st.live.plugin.picking is .Some || st.live.plugin.asking is .Some { return () }
+    for spec in authority.pack.wasm_grants.settings {
+        if spec.name == setting && (spec.kind is .File | .Folder) && (spec.command.is_empty() || spec.command == authority.command) {
+            plugin_show_picker(mut st, spec)
+            return ()
+        }
+    }
+}
+
+priv fn plugin_accept_picker(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let .Some(.Submitted(spec)) = st.live.plugin.picking.clone() else { return () }
+    let id = st.live.plugin.instance_id
+    let .Some(auth) = plugin_current_authority(st, id) else { plugin_cancel_picker(mut st, host, now_ns); return () }
+    if !st.visible || !(st.mode is .Plugin) || st.live.plugin.inst is .None
+        || !OverrideStore.ext_allows(st.overrides, "ext:${auth.pack.slug}/${auth.command}")
+        || !plugin_authorized(st.home, auth, .Pick) {
+        plugin_cancel_picker(mut st, host, now_ns)
+        return ()
+    }
+    let first = st.live.plugin_root.next_choice
+    let path = match plugin_form_get_value(st.live.plugin, "path") { .Some(.Text(text)) => text, _ => "" }
+    let .Some(choice) = plugin_choice_snapshot(path, spec, first, auth.pack.wasm_grants.allows(.ReadChoice)) else {
+        st.live.plugin.picking = .Some(.Editing(spec.clone()))
+        app_set_toast(mut st, "Choose a readable file or folder under 4 MiB", now_ns)
+        return ()
+    }
+    st.live.plugin_root.next_choice += 1025
+    let trigger = plugin.Trigger.Command { name: auth.command.clone(), arg: "" }
+    let prefs = plugin_load_kv(plugin_preferences_path(st.home, auth.pack.slug))
+    let secrets = plugin_load_kv(plugin_secrets_path(st.home, auth.pack.slug))
+    let entry = plugin.SettingEntry { id: spec.name.clone(), value: "$first" }
+    let grants = auth.pack.wasm_grants
+    plugin_cancel_picker(mut st, host, now_ns)
+    if st.live.plugin.instance_id != id || plugin.host.edit_setting(grants, spec.command, entry, mut prefs, mut secrets) is .Err { return () }
+    let .Ok(event) = plugin.host.settings_event(grants, trigger, plugin_filter_prefs(st.live.plugin_root, auth.pack.slug, grants, prefs), secrets) else { return () }
+    let updated = auth.clone()
+    updated.choice = .Some(move choice)
+    st.live.plugin.authority = .Some(move updated)
+    app_plugin_send_event(mut st, host, event, now_ns)
+}

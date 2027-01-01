@@ -1,0 +1,84 @@
+/// The app pins the bundled sample bytes. Remote lists have a separate,
+/// disabled-by-default publisher verification path.
+namespace switchblade
+
+priv const DELIVERY_SAMPLE_HASH: str = "94f3f57b63f4bf3f89b8ae80db65b120d66010b74586febfe946dfdb07a30a05"
+
+@derive(std.Json)
+priv struct DeliveryEntry {
+    slug: str
+    title: str
+    version: str
+    description: str
+    manifest_size: u64
+    manifest_hash: str
+    module_size: u64
+    module_hash: str
+}
+
+@derive(std.Json)
+priv struct DeliveryIndex { schema: u64, sequence: u64, expires: u64 = 0, entries: Vec<DeliveryEntry> }
+
+/// The bundled catalog is pinned by exact bytes. No signature or public test
+/// key participates in this decision, in developer or release builds.
+priv fn delivery_index(raw: str) -> Option<DeliveryIndex> {
+    if raw.is_empty() || raw.len() > 262_144 { return .None }
+    if ext_digest(std.bytes.of_str(raw).view_of()) != DELIVERY_SAMPLE_HASH { return .None }
+    let index = delivery_decode(raw) ?? return .None
+    if index.sequence != 1 { return .None }
+    .Some(move index)
+}
+
+/// Reserved for a future downloader. A production public key, clock, signed
+/// expiry and persistent replay floor are mandatory. No publisher is configured.
+priv const DELIVERY_PUBLISHER_KEY: str = ""
+
+priv fn delivery_remote_index(raw: str, sig: str, now: u64, highest: Option<u64>) -> Option<DeliveryIndex> {
+    let floor = highest ?? return .None
+    if now == 0 || raw.is_empty() || raw.len() > 262_144 || sig.len() != 128 { return .None }
+    let key = release_decode_ed25519_pubkey(DELIVERY_PUBLISHER_KEY) ?? return .None
+    if !verify_ed25519_raw(key, std.bytes.of_str(raw).view_of(), sig) { return .None }
+    let index = delivery_decode(raw) ?? return .None
+    if index.expires <= now || index.sequence <= floor { return .None }
+    .Some(move index)
+}
+
+priv fn delivery_decode(raw: str) -> Option<DeliveryIndex> {
+    let index = (try std.json.decode<DeliveryIndex>(raw)).ok() ?? return .None
+    if index.schema != 1 || index.entries.len() > 256 { return .None }
+    for e in index.entries {
+        if !ext_slug_valid(e.slug) || e.manifest_size == 0 || e.manifest_size > 262_144 || e.module_size > EXT_MAX_WASM_BYTES { return .None }
+    }
+    .Some(move index)
+}
+
+priv fn delivery_matches(entry: DeliveryEntry, text: str, bytes: [u8]) -> bool {
+    if text.len() != entry.manifest_size || bytes.len() != entry.module_size { return false }
+    if ext_digest(std.bytes.of_str(text).view_of()) != entry.manifest_hash { return false }
+    if bytes.len() == 0 { return entry.module_hash.is_empty() }
+    ext_digest(bytes) == entry.module_hash
+}
+
+priv fn delivery_catalog() -> Option<DeliveryIndex> needs { Extensions, std.sys.Fs } {
+    let base = ext_author_resources(Extensions.script_worker_path())
+    if base.is_empty() { return .None }
+    let raw = develop_read("$base/catalog.json", 262_144).to_str() ?? return .None
+    delivery_index(raw)
+}
+
+priv fn delivery_package(slug: str) -> Option<ExtPackage> needs { Extensions, std.sys.Fs } {
+    let index = delivery_catalog() ?? return .None
+    for entry in index.entries {
+        if entry.slug != slug { continue }
+        let folder = "${ext_author_resources(Extensions.script_worker_path())}/plugins/$slug"
+        let text = host_ext_read_manifest("$folder/switchblade.toml")
+        let parsed = parse_ext_manifest(text, true)
+        if !parsed.ok || parsed.manifest.slug != slug || parsed.manifest.version != entry.version { return .None }
+        let file = ext_module_path(parsed.manifest)
+        if !file.is_empty() && !ext_github_part_valid(file) { return .None }
+        let wasm: Vec<u8> = if file.is_empty() { [] } else { Extensions.read_wasm("$folder/$file") }
+        if !delivery_matches(entry, text, wasm.view_of()) { return .None }
+        return .Some(ExtPackage { text, manifest: move parsed.manifest, wasm })
+    }
+    .None
+}

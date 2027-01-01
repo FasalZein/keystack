@@ -1,0 +1,63 @@
+namespace switchblade
+
+// Replay of the NoLoss finding in the model check notes-keep-verify (NotesKeep.tla, real-noloss.cfg).
+test "forced quit keeps a refused own-window draft in a fresh copy" {
+    provide { std.sys.Host, Arena, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live, NoteDisk.Live } {
+            let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-notes-keep")? }
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let host = HostHandle { raw: 0 }
+            let vs = LauncherViewState.new()
+            let st = test_launcher(.Notes, false)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            assert commit_note(st.home, quick_note("", ""), .Save("Garden\nbeans")) is .Saved
+            st.catalog.notes.book = load_notes(st.home)
+            let before = st.catalog.notes.book.items[0]
+            let file = before.file.clone()
+            // WOpen, WType: own_step borrows the entry editor (own_note_take) and types into it.
+            let .Some(ed) = own_note_take(mut st.catalog.notes, file) else { assert false; return }
+            let _ = ed.commit("\nmine")
+            let body = note_editor_body(ed)
+            own_note_put(mut st.catalog.notes, file, move ed)
+            assert own_note_dirty(st.catalog.notes, file)
+            // OtherWrite: another program changes the file.
+            assert commit_note(st.home, before, .Save("Their change")) is .Saved
+            // ForcedQuit: app_quit_request, then own_step with save = should_quit
+            // (own_window_service.blood:261, 294-300), then app_shutdown's note_leave(.Quit).
+            st.should_quit = true
+            st.rt.quit_forced = true
+            app_quit_request(host, mut st, mut vs)
+            assert st.should_quit
+            let flushed = own_note_flush(mut st, file)
+            assert !flushed && own_note_dirty(st.catalog.notes, file)
+            assert own_note_rescue(st, file)
+            own_forget(mut st.catalog.notes, file)
+            assert note_leave(mut st, host, .Quit, 10)
+            let disk = load_notes(st.home)
+            assert !disk.failed && disk.items.any(|n: QuickNote| -> bool { n.text == "Their change" })
+            let kept = own_note_dirty(st.catalog.notes, file) || disk.items.any(|n: QuickNote| -> bool { n.text == body })
+            assert kept
+        }
+    }
+}
+
+test "a writer after the first note read wins over Save, Trash and Restore" {
+    provide { std.sys.Host, switchblade_host.DesktopHost, Store.Live } {
+        let tmp = provide { std.os.Libc } { std.os.temp_dir(std.sys.temp_dir(), "ks-notes-race")? }
+        defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+        let home = resolve_store_home(tmp, tmp)
+        let dir = host_data_path(home, "notes")
+        let .Saved(file) = commit_note(home, quick_note("", ""), .Save("Original")) else { assert false; return }
+        let base = quick_note(file, "Original")
+        let actions: Vec<NoteChange> = [.Save("Draft"), .Trash, .Restore]
+        for action in actions {
+            assert Store.write_private("$dir/$file", base.text)
+            if action is .Restore { assert commit_note(home, base, .Trash) is .Saved }
+            let path = if action is .Restore { "$dir/trash/$file" } else { "$dir/$file" }
+            provide { Store.Racing } {
+                assert commit_note(home, base, action) is .Changed
+            }
+            assert Store.read_private(path) == "Their change"
+        }
+    }
+}

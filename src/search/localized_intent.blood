@@ -1,0 +1,533 @@
+/// Whole-query adapters. Add another vocabulary beside ZH_COMMANDS and translate to
+/// these same intents; never re-enter unrestricted Root with a rewritten query.
+namespace switchblade
+
+priv enum LocalIntent {
+    Command(SystemAction), Inline(str), Timer(str), Translate { source: str, code: str }, Stopwatch,
+    Password, Panda, Battery, CurrencyHint, Release(str), Named(u64),
+}
+
+/// Romanian place names whose English name differs; "ora în Tokio" asks the English question.
+priv const RO_PLACES: [(str, str); 15] = [
+    ("tokio", "tokyo"), ("londra", "london"), ("viena", "vienna"), ("atena", "athens"), ("varsovia", "warsaw"),
+    ("praga", "prague"), ("lisabona", "lisbon"), ("moscova", "moscow"), ("budapesta", "budapest"), ("roma", "rome"),
+    ("bruxelles", "brussels"), ("copenhaga", "copenhagen"), ("pekin", "beijing"), ("ierusalim", "jerusalem"),
+    ("haga", "the hague"),
+]
+
+priv const RO_TIME_HEADS: [str; 12] = [
+    "cat e ceasul in ", "cat este ceasul in ", "cat e ceasul la ", "cat este ceasul la ", "ce ora e in ", "ce ora este in ",
+    "ce ora e la ", "ce ora este la ", "ora exacta in ", "ora exacta la ", "ora in ", "ora la ",
+]
+
+priv const RO_TIMER_HEADS: [str; 3] = ["cronometru ", "temporizator ", "numaratoare inversa "]
+
+priv fn ro_unit(w: str) -> str {
+    match w {
+        "secunda" | "secunde" | "sec" | "s" => "s"
+        "minut" | "minute" | "min" | "m" => "m"
+        "ora" | "ore" | "h" => "h"
+        _ => ""
+    }
+}
+
+priv fn ro_count(w: str) -> Option<u64> {
+    match w {
+        "un" | "o" => .Some(1)
+        "doi" | "doua" => .Some(2)
+        "trei" => .Some(3)
+        "patru" => .Some(4)
+        "cinci" => .Some(5)
+        "zece" => .Some(10)
+        "cincisprezece" => .Some(15)
+        "douazeci" => .Some(20)
+        "treizeci" => .Some(30)
+        _ => {
+            if w.len() == 0 || w.len() > 6 { return .None }
+            for i in 0..w.len() { if !std.text.is_ascii_digit(w.byte(i)) { return .None } }
+            parse_u64(w)
+        }
+    }
+}
+
+/// Romanian timer and clock questions on a lowered, accent-folded query ("cronometru 10 minute",
+/// "ora în Tokyo"), as the English ones. Whole phrases only; a cheap head test comes first.
+priv fn ro_intent(q: str) -> Option<LocalIntent> {
+    if q.len() < 6 || q.len() > 80 { return .None }
+    if !q.starts_with("ora ") && !q.starts_with("ce ora ") && !q.starts_with("cat e") && !q.starts_with("cronometru")
+        && !q.starts_with("temporizator ") && !q.starts_with("numaratoare inversa ") { return .None }
+    if q == "cronometru" { return .Some(.Stopwatch) }
+    for head in RO_TIME_HEADS {
+        if !q.starts_with(head) { continue }
+        let place = std.text.trim(q[head.len()..q.len()])
+        if place.len() < 2 { return .None }
+        for i in 0..place.len() {
+            let b = place.byte(i)
+            if !std.text.is_ascii_lower(b) && b != ' ' && b != '-' { return .None }
+        }
+        for (ro, en) in RO_PLACES { if place == ro { return .Some(.Inline("time in $en")) } }
+        return .Some(.Inline("time in $place"))
+    }
+    for head in RO_TIMER_HEADS {
+        if !q.starts_with(head) { continue }
+        let tail = q[head.len()..q.len()].clone()
+        let words: Vec<str> = [w.clone() for w in tail.split(" ") if w.len() > 0]
+        let at: u64 = if words.len() > 0 && (words[0] == "de" || words[0] == "pentru" || words[0] == "pe") { 1 } else { 0 }
+        if words.len() < at + 2 { return .None }
+        let n = ro_count(words[at]) ?? return .None
+        let unit_at = if words[at + 1] == "de" { at + 2 } else { at + 1 }
+        if unit_at + 1 != words.len() || n == 0 { return .None }
+        let unit = ro_unit(words[unit_at])
+        if unit.len() == 0 { return .None }
+        return .Some(.Timer("timer $n$unit"))
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tn_line_start(t: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && t.byte(i - 1) != '\n' { i -= 1 }
+    i
+}
+
+/// The end of the field that starts at `from` (a `|` or the line end).
+@budget(max_heap_allocs: 0)
+priv fn tn_field_end(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) != '|' && t.byte(i) != '\n' { i += 1 }
+    i
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tn_next_line(t: str, from: u64) -> u64 {
+    let i = from
+    while i < t.len() && t.byte(i) != '\n' { i += 1 }
+    if i < t.len() { i + 1 } else { i }
+}
+
+/// Field `n` (0 key, 1 English title, 2 language, 3 translated title) of the line at `line`.
+priv fn tn_field(line: u64, n: u64) -> str {
+    let t = TRANSLATED_NAMES
+    let at = line
+    for _i in 0..n { at = tn_field_end(t, at) + 1 }
+    t[at..tn_field_end(t, at)].clone()
+}
+
+/// The byte offset of the first line whose key is not below `q` (the table's length when none).
+@budget(max_heap_allocs: 0)
+priv fn tn_lower_bound(q: str) -> u64 {
+    let t = TRANSLATED_NAMES
+    let lo: u64 = 0
+    let hi: u64 = t.len()
+    while lo < hi {
+        let mid = tn_line_start(t, lo + (hi - lo) / 2)
+        if t[mid..tn_field_end(t, mid)].cmp(q) is std.Ordering.Less { lo = tn_next_line(t, mid) } else { hi = mid }
+    }
+    lo
+}
+
+/// The byte offset of the first line of the generated table whose key is `q`: a binary search over
+/// line starts (the tool sorts by `str.cmp`) that reads the one string in place.
+@budget(max_heap_allocs: 0)
+priv fn translated_first(q: str) -> Option<u64> {
+    if q.len() < 2 || q.len() > 240 { return .None }
+    let t = TRANSLATED_NAMES
+    let lo = tn_lower_bound(q)
+    if lo < t.len() && t[lo..tn_field_end(t, lo)] == q { .Some(lo) } else { .None }
+}
+
+/// An English command title wins over the same word in another language.
+@budget(max_heap_allocs: 0)
+priv fn translated_shadowed(cmds: Vec<SystemCmd>, q: str) -> bool {
+    for c in cmds { if c.title_lower == q { return true } }
+    false
+}
+
+/// Built-in commands named by `q` in another language, noted with that name.
+priv fn translated_rows(cmds: Vec<SystemCmd>, ov: OverrideStore, first: u64) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    let key = tn_field(first, 0)
+    let line = first
+    while line < TRANSLATED_NAMES.len() && tn_field(line, 0) == key {
+        let english = tn_field(line, 1)
+        for j: u64 in 0..cmds.len() {
+            if cmds[j].title != english || OverrideStore.is_hidden(ov, cmds[j].slug) { continue }
+            let base = row_from_cmd_rc(cmds, CmdId { raw: j.to_u32() }, OverrideStore.is_pinned(ov, cmds[j].slug), phrase_receipt())
+            rows.push(DisplayRow { subtitle: tn_field(line, 3), ..base })
+            break
+        }
+        line = tn_next_line(TRANSLATED_NAMES, line)
+    }
+    rows
+}
+
+/// At most this many built-in commands found by the start of a translated name or pinyin.
+priv const TRANSLATED_PREFIX_ROWS: u64 = 3
+/// Table rows read per search for those, so a short start shared by many names stays cheap.
+priv const TRANSLATED_PREFIX_SCAN: u64 = 256
+
+/// True when `q` is long enough to look up as the start of a translated name: 3 characters, or 2 Chinese ones.
+@budget(max_heap_allocs: 0)
+priv fn translated_prefix_long_enough(q: str) -> bool {
+    if q.len() > 64 { return false }
+    let chars: u64 = 0
+    for i: u64 in 0..q.len() { if (q.byte(i) & 0xc0) != 0x80 { chars += 1 } }
+    let cjk = q.len() > 0 && q.byte(0) >= 0xe3 && q.byte(0) <= 0xe9
+    chars >= 3 || (cjk && chars >= 2)
+}
+
+/// Built-in commands whose translated name or pinyin starts with `q`, added to `ranked` below every direct hit
+/// (stratum 1, no posterior), at most three, each noted with that name. An exact whole name keeps its own path.
+priv fn translated_prefix_rows(mut ranked: Vec<DisplayRow>, cmds: Vec<SystemCmd>, ov: OverrideStore, q: str, limit: u64) {
+    if !translated_prefix_long_enough(q) || translated_first(q) is .Some { return () }
+    let t = TRANSLATED_NAMES
+    let line = tn_lower_bound(q)
+    let added: u64 = 0
+    let read: u64 = 0
+    while line < t.len() && read < TRANSLATED_PREFIX_SCAN && added < TRANSLATED_PREFIX_ROWS {
+        let key_end = tn_field_end(t, line)
+        if !t[line..key_end].starts_with(q) { break () }
+        let title_end = tn_field_end(t, key_end + 1)
+        let english = t[(key_end + 1)..title_end]
+        for j: u64 in 0..cmds.len() {
+            if cmds[j].title != english { continue }
+            let slug = cmds[j].slug
+            let shown = for r in ranked { if r.uri_key == slug { break true } } else { false }
+            if shown || OverrideStore.is_hidden(ov, slug) { break () }
+            let rk = pack_rank_key(1, 0, 0, 0, TRANSLATED_PREFIX_ROWS - added)
+            let base = row_from_cmd_rc(cmds, CmdId { raw: j.to_u32() }, OverrideStore.is_pinned(ov, slug), RankReceipt { rank_key: rk, stratum: 1, class: MatchClass.Prefix })
+            res_insert_ranked(mut ranked, DisplayRow { subtitle: tn_field(line, 3), ..base }, limit)
+            added += 1
+            break ()
+        }
+        line = tn_next_line(t, line)
+        read += 1
+    }
+}
+
+priv const ZH_COMMANDS: [(str, str, SystemAction); 24] = [
+    ("剪贴板", "剪貼簿", .OpenClipboard), ("剪贴板历史", "剪貼簿歷史", .OpenClipboard),
+    ("剪貼板", "剪貼板歷史", .OpenClipboard), ("表情", "表情符號", .OpenEmoji),
+    ("表情符号", "表情包", .OpenEmoji), ("计时器", "計時器", .OpenTimers),
+    ("定时器", "定時器", .OpenTimers), ("设置", "設定", .OpenSettings),
+    ("偏好设置", "偏好設定", .OpenSettings), ("天气", "天氣", .OpenWeather),
+    ("日历", "行事曆", .OpenSchedule), ("日程", "日曆", .OpenSchedule),
+    ("通讯录", "通訊錄", .OpenContacts), ("联系人", "聯絡人", .OpenContacts),
+    ("翻译", "翻譯", .OpenTranslator), ("词典", "辭典", .OpenDictionary),
+    ("书签", "書籤", .OpenBookmarks), ("搜索文件", "搜尋檔案", .SearchFiles),
+    ("窗口", "視窗", .OpenWindows), ("蓝牙", "藍牙", .OpenBluetooth),
+    ("音量", "音訊", .OpenAudio), ("代码片段", "文字片段", .OpenSnippets),
+    ("计算器历史", "計算機歷史", .OpenCalcHistory), ("系统监视器", "系統監視器", .OpenSystemMonitor),
+]
+
+/// All accepted phrases end in Han text or a percentage. Test the trailing byte
+/// before doing any Unicode work, including for queries that start with numbers.
+@budget(max_heap_allocs: 0)
+priv fn zh_candidate(q: str) -> bool {
+    let n = q.len()
+    if n < 3 || n > 256 { return false }
+    let last = q.byte(n - 1)
+    if last < 128 && last != '%' { return false }
+    for i in 0..n {
+        let b = q.byte(i)
+        if b >= 0xe4 && b <= 0xe9 { return true }
+    }
+    false
+}
+
+priv fn zh_compact(q: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(q.len())
+    let i: u64 = 0
+    while i < q.len() {
+        let b = q.byte(i)
+        if i + 3 <= q.len() && b == 0xe3 && q[i..i + 3] == "　" { i = i + 3; continue }
+        if i + 3 <= q.len() && b == 0xef && q.byte(i + 1) == 0xbc {
+            let tail = q.byte(i + 2)
+            if tail >= 0x81 && tail <= 0xbf { buf.push_byte(tail - 0x60); i = i + 3; continue }
+        }
+        if b != ' ' { buf.push_byte(b) }
+        i = i + 1
+    }
+    bytes_into_str(buf)
+}
+
+priv fn zh_digit(s: str) -> Option<u64> {
+    match s {
+        "零" | "〇" => .Some(0)
+        "一" => .Some(1)
+        "二" | "两" | "兩" => .Some(2)
+        "三" => .Some(3)
+        "四" => .Some(4)
+        "五" => .Some(5)
+        "六" => .Some(6)
+        "七" => .Some(7)
+        "八" => .Some(8)
+        "九" => .Some(9)
+        _ => .None
+    }
+}
+
+priv fn zh_number(s: str) -> Option<str> {
+    if s.len() == 0 || s.len() > 16 { return .None }
+    if zh_digit(s) is .Some(d) { return .Some("$d") }
+    if find_sub_from(s, "十", 0) is .Some(i) {
+        let tens: u64 = if i == 0 { 1 } else { zh_digit(s[0..i]) ?? return .None }
+        let ones: u64 = if i + 3 == s.len() { 0 } else { zh_digit(s[i + 3..s.len()]) ?? return .None }
+        if tens == 0 || (ones == 0 && i + 3 < s.len()) { return .None }
+        return .Some("${tens * 10 + ones}")
+    }
+    let dot = false
+    for i in 0..s.len() {
+        if s.byte(i) == '.' && !dot && i > 0 && i + 1 < s.len() { dot = true; continue }
+        if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+    }
+    .Some(s.clone())
+}
+
+/// Signs belong to amounts, not clock hours, discount factors or durations.
+priv fn zh_amount(s: str) -> Option<str> {
+    if s.starts_with("+") || s.starts_with("-") {
+        let n = zh_number(s[1..s.len()].clone()) ?? return .None
+        if s.starts_with("-") { return .Some("-$n") }
+        return .Some(n.clone())
+    }
+    zh_number(s)
+}
+
+priv fn zh_between(s: str, start: str, end: str) -> Option<str> {
+    if s.len() <= start.len() + end.len() || !s.starts_with(start) || !s.ends_with(end) { return .None }
+    .Some(s[start.len()..s.len() - end.len()].clone())
+}
+
+priv fn zh_currency(name: str) -> str {
+    match name {
+        "美元" | "美金" => "usd"
+        "人民币" | "人民幣" => "cny"
+        "港元" | "港币" | "港幣" => "hkd"
+        "台币" | "台幣" | "臺幣" | "新台币" | "新台幣" | "新臺幣" => "twd"
+        "日元" | "日圆" | "日圓" => "jpy"
+        "欧元" | "歐元" => "eur"
+        "英镑" | "英鎊" => "gbp"
+        "元" => "?"
+        _ => ""
+    }
+}
+
+priv fn zh_conversion(s: str, i: u64, target: str) -> Option<LocalIntent> {
+    let left = s[0..i]
+    if left.ends_with("公里") && target == "英里" {
+        let n = zh_amount(s[0..i - 6].clone()) ?? return .None
+        return .Some(.Inline("$n km to mi"))
+    }
+    let dst = zh_currency(target)
+    if dst.len() == 0 { return .None }
+    for width in ["人民币".len(), "美元".len(), "元".len()] {
+        // A character of another width can end inside this one: never cut it in two.
+        if i <= width || (left.byte(i - width) & 0xc0) == 0x80 { continue }
+        let src = zh_currency(left[i - width..i])
+        if src.len() == 0 { continue }
+        let n = zh_amount(s[0..i - width].clone()) ?? return .None
+        if src == "?" || dst == "?" { return .Some(.CurrencyHint) }
+        return .Some(.Inline("$n $src to $dst"))
+    }
+    .None
+}
+
+priv fn zh_password(q: str) -> bool {
+    if q.len() < 9 || !zh_candidate(q) || (!q.ends_with("码") && !q.ends_with("碼") && !q.ends_with("　")) { return false }
+    zh_password_name(zh_compact(q))
+}
+
+priv fn zh_password_name(s: str) -> bool {
+    s == "新密码" || s == "新密碼" || s == "生成密码" || s == "生成密碼"
+}
+
+priv fn zh_translation_target(q: str) -> Option<u64> {
+    if zh_intent(std.text.trim(q)) is .Some(.Translate { code, .. }) { return tr_lang_find(code) }
+    .None
+}
+
+priv fn zh_intent(q: str) -> Option<LocalIntent> {
+    if !zh_candidate(q) { return .None }
+    let s = zh_compact(q)
+    for (simple, traditional, action) in ZH_COMMANDS {
+        if s == simple || s == traditional { return .Some(.Command(action)) }
+    }
+    if zh_password_name(s) { return .Some(.Password) }
+    match s {
+        "秒表" | "碼錶" | "秒錶" | "码表" => return .Some(.Stopwatch)
+        "熊猫" | "熊貓" | "貓熊" => return .Some(.Panda)
+        "电池电量" | "電池電量" => return .Some(.Battery)
+        "距离圣诞节还有几天" | "距離聖誕節還有幾天" => return .Some(.Inline("days until christmas"))
+        "东京现在几点" | "東京現在幾點" => return .Some(.Inline("time in tokyo"))
+        "元" => return .Some(.CurrencyHint)
+        _ => ()
+    }
+    for (start, end) in [("倒计时", "分钟"), ("倒計時", "分鐘"), ("倒數", "分鐘")] {
+        if zh_between(s, start, end) is .Some(raw) {
+            let n = zh_number(raw) ?? return .None
+            return .Some(.Timer("timer $n min"))
+        }
+    }
+    for (start, end) in [("闹钟", "点"), ("鬧鐘", "點")] {
+        if zh_between(s, start, end) is .Some(raw) {
+            let n = zh_number(raw) ?? return .None
+            let hour = parse_u64(n) ?? return .None
+            if hour > 23 { return .None }
+            return .Some(.Timer("alarm ${hour}:00"))
+        }
+    }
+    for marker in ["点提醒我", "點提醒我"] {
+        if find_sub_from(s, marker, 0) is .Some(i) {
+            if i <= 6 || (!s.starts_with("下午") && !s.starts_with("上午")) { return .None }
+            let n = zh_number(s[6..i].clone()) ?? return .None
+            let hour = parse_u64(n) ?? return .None
+            if hour < 1 || hour > 12 { return .None }
+            let ampm = if s.starts_with("下午") { "pm" } else { "am" }
+            let label = match s[i + marker.len()..s.len()] {
+                "开会" | "開會" => "meeting"
+                "给妈妈打电话" | "給媽媽打電話" | "打电话给妈妈" | "打電話給媽媽" => "call mom"
+                _ => return .None
+            }
+            return .Some(.Timer("remind me at $hour$ampm to $label"))
+        }
+    }
+    for suffix in ["天后是几号", "天後是幾號"] {
+        if s.ends_with(suffix) {
+            let n = zh_number(s[0..s.len() - suffix.len()].clone()) ?? return .None
+            return .Some(.Inline("$n days from now"))
+        }
+    }
+    for separator in ["等于多少", "等於多少", "换成", "換成"] {
+        if find_sub_from(s, separator, 0) is .Some(i) { return zh_conversion(s, i, s[i + separator.len()..s.len()].clone()) }
+    }
+    if s.ends_with("元") && zh_amount(s[0..s.len() - 3].clone()) is .Some { return .Some(.CurrencyHint) }
+    for (marker, end, divisor) in [("的", "%", "100"), ("打", "折", "10")] {
+        if s.ends_with(end) && find_sub_from(s, marker, 0) is .Some(i) {
+            let base = zh_amount(s[0..i].clone()) ?? return .None
+            let factor = zh_number(s[i + marker.len()..s.len() - end.len()].clone()) ?? return .None
+            if divisor == "10" && (parse_u64(factor) ?? 11) > 10 { return .None }
+            return .Some(.Inline("$base * $factor / $divisor"))
+        }
+    }
+    for source in ["早上好", "早安"] {
+        for verb in ["翻译成", "翻譯成"] {
+            let prefix = "把$source$verb"
+            if !s.starts_with(prefix) { continue }
+            let lang = match s[prefix.len()..s.len()] {
+                "英语" | "英語" | "英文" => "en"
+                "日语" | "日語" | "日文" => "ja"
+                _ => return .None
+            }
+            return .Some(.Translate { source: source.clone(), code: lang })
+        }
+    }
+    .None
+}
+
+priv fn localized_intent(q: str) -> Option<LocalIntent> {
+    if release_filter(q) is .Some(filter) { return .Some(.Release(filter.clone())) }
+    if zh_intent(q) is .Some(intent) { return .Some(intent) }
+    if ro_intent(q) is .Some(intent) { return .Some(intent) }
+    if translated_first(q) is .Some(i) { return .Some(.Named(i)) }
+    .None
+}
+
+/// Exact user data wins. Only touch the file index for a complete recognized
+/// phrase; the parallel first-byte array skips unrelated entries cheaply.
+priv fn local_owner(cat: CatalogIndex, idx: SearchIndex, links: Vec<Quicklink>, snippets: Vec<Snippet>, ov: OverrideStore, q: str) -> Option<DisplayRow> {
+    if named_app_row(cat, ov, q, "") is .Some(row) { return .Some(row.clone()) }
+    for link in links {
+        if link.keyword_lower != q && link.name_lower != q { continue }
+        let key = quicklink_key(link)
+        if !OverrideStore.is_hidden(ov, key) { return .Some(row_from_quicklink_rc(link, OverrideStore.is_pinned(ov, key), phrase_receipt())) }
+    }
+    if !part_off(ov.parts, PART_SNIPPETS) && !screen_off(ov.parts, .Snippets) {
+        for snip in snippets {
+            if snip.keyword_lower != q && snip.name_lower != q { continue }
+            let key = snippet_key(snip)
+            if !OverrideStore.is_hidden(ov, key) { return .Some(row_from_snippet(snip, OverrideStore.is_pinned(ov, key), phrase_receipt())) }
+        }
+    }
+    if ov.files_in_search && root_files_on(ov.parts) {
+        for i in 0..idx.entries.len() {
+            if idx.first_bytes[i] != q.byte(0) || idx_name_lower(idx, i) != q { continue }
+            if idx_path_len(idx, i) == 0 { continue }
+            let key = idx_usage_key(idx, i)
+            if OverrideStore.is_hidden(ov, key) { continue }
+            let pinned = OverrideStore.is_pinned(ov, key)
+            return .Some(row_from_slot_rc(idx, EntryId { raw: i.to_u32() }, key, pinned, phrase_receipt()))
+        }
+    }
+    .None
+}
+
+priv fn local_inline(text: str, rates: RateTable, ov: OverrideStore, ctx: RootQueryContext) -> Vec<DisplayRow> {
+    let rows: Vec<DisplayRow> = []
+    let _ = res_collect_inline_answers(mut rows, text, text, [], 0, rates, ov, [], ov.parts, ctx)
+    if rows.len() == 0 && text.contains("twd") && part_rates_on(ov.parts) {
+        return [DisplayRow { kind: .Convert, title: "TWD rate unavailable", subtitle: text.clone(), kind_label: "Currency", copy_text: "", find: .Status }]
+    }
+    rows.truncate(ctx.limit)
+    rows
+}
+
+priv fn local_results(intent: LocalIntent, cmds: Vec<SystemCmd>, emojis: Vec<EmojiEntry>, rates: RateTable, ov: OverrideStore, q: str, ctx: RootQueryContext) -> Vec<DisplayRow> {
+    match intent {
+        .Release(filter) => release_rows(filter, ctx.limit, cmds, ov)
+        .Named(first) => translated_rows(cmds, ov, first)
+        .Command(action) => {
+            let id = visible_phrase_command(cmds, ov, cmd_slug(action)) ?? return []
+            [row_from_cmd_rc(cmds, id, false, phrase_receipt())]
+        }
+        .Stopwatch => [time_power_row(cmds, ov, "stopwatch", ctx) ?? return []]
+        .Password => [random_request_row(q, ctx.dt_memo) ?? return []]
+        .Panda => {
+            if part_off(ov.parts, PART_EMOJI) || OverrideStore.is_hidden(ov, cmd_slug(.OpenEmoji)) { return [] }
+            for item in emojis {
+                if item.glyph == "🐼" && !OverrideStore.is_hidden(ov, item.usage_key) { return [row_from_emoji(item, ov.emoji_skin_tone)] }
+            }
+            []
+        }
+        .Battery => {
+            if part_off(ov.parts, PART_FACTS) { return [] }
+            let id = visible_phrase_command(cmds, ov, cmd_slug(.OpenSystemMonitor)) ?? return []
+            if ctx.fact_value.len() > 0 { return [fact_row(.Battery, ctx.fact_value)] }
+            [row_from_cmd_rc(cmds, id, false, phrase_receipt())]
+        }
+        .Timer(text) => {
+            if OverrideStore.is_hidden(ov, cmd_slug(.OpenTimers)) { return [] }
+            local_inline(text, rates, ov, ctx)
+        }
+        .Inline(text) => local_inline(text, rates, ov, ctx)
+        .CurrencyHint => {
+            if !part_rates_on(ov.parts) { return [] }
+            [DisplayRow { kind: .Transform, title: "Default currency: ${ov.default_currency}", subtitle: "Specify USD, CNY, HKD or TWD", kind_label: "Currency", copy_text: ov.default_currency.clone(), sf_symbol: "questionmark.circle" }]
+        }
+        .Translate { source, code } => {
+            let id = visible_phrase_command(cmds, ov, cmd_slug(.OpenTranslator)) ?? return []
+            let target = tr_lang_find(code) ?? return []
+            let base = row_from_cmd_rc(cmds, id, false, phrase_receipt())
+            [DisplayRow { subtitle: "$source → ${tr_lang_name(target)}", run_label: "Open Translate", command_words: .Scope(source.clone()), ..base }]
+        }
+    }
+}
+
+priv fn localized_rows(cat: CatalogIndex, idx: SearchIndex, cmds: Vec<SystemCmd>, emojis: Vec<EmojiEntry>, links: Vec<Quicklink>, snippets: Vec<Snippet>, scripts: Vec<ScriptCmd>, rates: RateTable, usage: UsageStore, ov: OverrideStore, q: str, ctx: RootQueryContext) -> Option<Vec<DisplayRow>> {
+    if !part_off(ov.parts, PART_CATEGORIES) && browse_category(q) is .Some(action) {
+        if named_app_row(cat, ov, q, "") is .Some(row) { return .Some([row.clone()]) }
+        for link in links { if link.keyword_lower == q { return .None } }
+        for script in scripts { if script.title_lower == q { return .None } }
+        let rows = category_rows(cmds, ov, action, q, usage, ctx)
+        if action is .OpenSnippets { category_snippets(mut rows, snippets, ov, ctx.limit) }
+        if action is .OpenEmoji { category_emoji(mut rows, emojis, ov, ctx.limit) }
+        return .Some(rows)
+    }
+    let intent = localized_intent(q) ?? return .None
+    if intent is .Named(_) && translated_shadowed(cmds, q) { return .None }
+    if local_owner(cat, idx, links, snippets, ov, q) is .Some(owner) { return .Some([owner.clone()]) }
+    let rows = local_results(intent, cmds, emojis, rates, ov, q, ctx)
+    if rows.len() > 0 && rows[0].command_words is .Standard { rows[0].command_words = .ScopedHit }
+    .Some(rows)
+}

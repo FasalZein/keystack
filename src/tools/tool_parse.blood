@@ -1,0 +1,213 @@
+/// Parsers for the tools' machine output. Pure: chunks go in however the pipe split them, and
+/// damaged input becomes a value the run reports, never a crash.
+/// Formats checked against the installed bfd 0.1.2 and bdu 0.1.1 and against
+/// anomalyco/blood apps/{bgrep,bfd,bdu}/README.md (bgrep: ripgrep JSON Lines).
+namespace switchblade
+
+/// One path from `bfd -0`, as the bytes the file system holds (not always UTF-8).
+pub enum ToolNulItem {
+    Path { bytes: Vec<u8> },
+    /// A path longer than the splitter's limit was dropped whole; `bytes` counts what was skipped.
+    Oversize { bytes: u64 },
+}
+
+/// Splits NUL-terminated records. The limit is ACP_MAX_LINE (16 MiB), the repository's limit for
+/// one record read from a child.
+pub struct ToolNulSplit {
+    pub buf: Vec<u8>,
+    pub skipping: bool,
+    pub skipped: u64,
+    pub max: u64,
+}
+
+pub fn ToolNulSplit.new() -> ToolNulSplit {
+    ToolNulSplit { buf: [], skipping: false, skipped: 0, max: ACP_MAX_LINE }
+}
+
+priv fn tool_nul_take(mut s: ToolNulSplit, mut out: Vec<ToolNulItem>) {
+    if s.skipping {
+        out.push(ToolNulItem.Oversize { bytes: s.skipped })
+        s.skipping = false
+        s.skipped = 0
+    } else if s.buf.len() > 0 {
+        out.push(ToolNulItem.Path { bytes: s.buf.clone() })
+    }
+    s.buf = []
+}
+
+/// Feeds one chunk and returns every record it completed, in order. Empty records are skipped.
+pub fn tool_nul_feed(mut s: ToolNulSplit, chunk: [u8]) -> Vec<ToolNulItem> {
+    let out: Vec<ToolNulItem> = []
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == 0 {
+            tool_nul_take(mut s, mut out)
+        } else if s.skipping {
+            s.skipped += 1
+        } else {
+            s.buf.push(b)
+            if s.buf.len() > s.max {
+                s.skipping = true
+                s.skipped = s.buf.len()
+                s.buf = []
+            }
+        }
+    }
+    out
+}
+
+/// Ends the stream: a last record without its NUL still counts.
+pub fn tool_nul_finish(mut s: ToolNulSplit) -> Vec<ToolNulItem> {
+    let out: Vec<ToolNulItem> = []
+    if s.skipping || s.buf.len() > 0 { tool_nul_take(mut s, mut out) }
+    out
+}
+
+pub fn tool_str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+/// One bgrep match line. `line` and `column` are 1-based; `column` is the byte column of the
+/// first matched range. `ranges` are byte offsets [start, end) into `text`.
+pub struct BgrepMatch {
+    pub path: Vec<u8>,
+    pub line: u64,
+    pub column: u64,
+    pub text: Vec<u8>,
+    pub ranges: Vec<(u64, u64)>,
+}
+
+pub enum BgrepRecord {
+    Match { m: BgrepMatch },
+    /// The trailing summary: the search ran to its end.
+    Summary { matches: u64, searched: u64 },
+    /// begin, end, context and any record type a newer bgrep adds.
+    Other,
+    /// Not a JSON object with a `type`; `text` is cut to 200 bytes for the error list.
+    Junk { text: str },
+}
+
+/// ripgrep's "arbitrary data": `{"text": ...}` or, for bytes that are not UTF-8, `{"bytes": base64}`.
+pub fn tool_arbitrary(v: std.json.Value) -> Option<Vec<u8>> {
+    match json_or_null(v, "text").as_str() {
+        .Some(t) => return .Some(tool_str_bytes(t))
+        .None => ()
+    }
+    let b = json_or_null(v, "bytes").as_str() ?? return .None
+    let raw = tool_str_bytes(b)
+    (try std.enc.base64_decode_vec(raw[0..raw.len()], std.enc.Base64.Standard)).ok()
+}
+
+priv fn tool_cut(text: str) -> str {
+    if text.len() <= 200 { return text.clone() }
+    let raw = tool_str_bytes(text)
+    std.text.from_utf8_lossy(raw[0..200])
+}
+
+/// Decodes one JSON line of `bgrep --json`. Never fails.
+pub fn bgrep_parse_line(text: str) -> BgrepRecord {
+    let v = (try std.json.decode<std.json.Value>(text)).ok() ?? return BgrepRecord.Junk { text: tool_cut(text) }
+    let kind = json_or_null(v, "type").as_str() ?? return BgrepRecord.Junk { text: tool_cut(text) }
+    let data = json_or_null(v, "data")
+    if kind == "summary" {
+        let stats = json_or_null(data, "stats")
+        return BgrepRecord.Summary { matches: json_u64(stats, "matches", 0), searched: json_u64(stats, "searches", 0) }
+    }
+    if kind != "match" { return BgrepRecord.Other }
+    let path = tool_arbitrary(json_or_null(data, "path")) ?? return BgrepRecord.Junk { text: tool_cut(text) }
+    let line_text = tool_arbitrary(json_or_null(data, "lines")) ?? []
+    let ranges: Vec<(u64, u64)> = []
+    let subs = json_or_null(data, "submatches")
+    let i: u64 = 0
+    while true {
+        let sm = (try subs.at(i)).ok() ?? break
+        let st = parse_u64(json_num_text(sm, "start") ?? "")
+        let en = parse_u64(json_num_text(sm, "end") ?? "")
+        if st is .Some(a) && en is .Some(b) && a <= b && b <= line_text.len() { ranges.push((a, b)) }
+        i += 1
+    }
+    let column = if ranges.len() > 0 { ranges[0].0 + 1 } else { 1 }
+    BgrepRecord.Match { m: BgrepMatch { path, line: json_u64(data, "line_number", 0), column, text: line_text, ranges } }
+}
+
+/// One row of `bdu --json`. `parent` indexes `BduReport.entries` (None at the top level), so
+/// the rows form a tree under the scan root.
+pub struct BduEntry {
+    pub path: Vec<u8>,
+    pub name: str,
+    pub is_dir: bool,
+    pub bytes: u64,
+    pub items: u64,
+    pub depth: u64,
+    pub parent: Option<u64>,
+}
+
+pub struct BduReport {
+    pub root: str,
+    pub total_bytes: u64,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub error_count: u64,
+    /// Set when the scan root itself could not be opened.
+    pub error: str,
+    /// `--top` cut rows away: `total_entries` counts the uncut list.
+    pub truncated: bool,
+    pub total_entries: u64,
+    pub entries: Vec<BduEntry>,
+}
+
+/// bdu writes lowercase path_raw_hex, but either case is valid. Paths need not be UTF-8.
+pub fn tool_hex_bytes(h: str) -> Option<Vec<u8>> {
+    (try std.enc.hex_decode_vec(h)).ok()
+}
+
+priv fn tool_parent_path(p: [u8]) -> Option<Vec<u8>> {
+    let n = p.len()
+    // A trailing separator is part of the name, not a level.
+    let end = if n > 1 && (p[n - 1] == '/' || p[n - 1] == '\\') { n - 1 } else { n }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p[i] == '/' || p[i] == '\\' { return .Some(p[0..i].to_vec()) }
+    }
+    .None
+}
+
+/// Decodes the one JSON document `bdu --json` prints. None when it is not that document.
+pub fn bdu_parse(text: str) -> Option<BduReport> {
+    let v = (try std.json.decode<std.json.Value>(text)).ok() ?? return .None
+    let root = json_or_null(v, "root").as_str() ?? return .None
+    let r = BduReport {
+        root, total_bytes: json_u64(v, "total_bytes", 0), file_count: json_u64(v, "file_count", 0),
+        dir_count: json_u64(v, "dir_count", 0), error_count: json_u64(v, "error_count", 0),
+        error: json_str(v, "error"), truncated: json_or_null(v, "truncated") is std.json.Value.Bool { value: true },
+        total_entries: json_u64(v, "total_entries", 0), entries: [],
+    }
+    let rows = json_or_null(v, "entries")
+    let i: u64 = 0
+    while true {
+        let e = (try rows.at(i)).ok() ?? break
+        i += 1
+        let name = json_or_null(e, "name").as_str() ?? continue
+        let raw = tool_hex_bytes(json_str(e, "path_raw_hex")) ?? []
+        let path = if raw.len() > 0 { raw } else { tool_str_bytes(json_or_null(e, "path").as_str() ?? continue) }
+        r.entries.push(BduEntry {
+            path, name, is_dir: json_or_null(e, "kind").as_str() == .Some("dir"), bytes: json_u64(e, "bytes", 0),
+            items: json_u64(e, "items", 0), depth: json_u64(e, "depth", 0), parent: .None,
+        })
+    }
+    // Rows arrive largest first; link each to the row holding its parent folder.
+    for k in 0..r.entries.len() {
+        let p = r.entries[k].path.clone()
+        let up = tool_parent_path(p[0..p.len()]) ?? continue
+        for j in 0..r.entries.len() {
+            if j != k && r.entries[j].is_dir && r.entries[j].path == up {
+                r.entries[k].parent = .Some(j)
+                break
+            }
+        }
+    }
+    .Some(r)
+}

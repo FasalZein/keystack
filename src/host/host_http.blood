@@ -1,0 +1,731 @@
+/// Shared async HTTP host boundary, frame codec, request router, and 0600 image-to-PNG wrapper.
+/// Raw `DesktopHost` HTTP calls live in `http_service.blood` (`Http.Live`); image calls live here.
+namespace switchblade
+
+priv const HTTP_NO_REDIRECT: u64 = switchblade_host.HTTP_NO_REDIRECT
+priv const HTTP_STREAM: u64 = switchblade_host.HTTP_STREAM
+priv const HTTP_STOP_HEAD: u64 = switchblade_host.HTTP_STOP_HEAD
+priv const HTTP_PUBLIC_ONLY: u64 = switchblade_host.HTTP_PUBLIC_ONLY
+priv const HTTP_RETAIN_METRICS: u64 = switchblade_host.HTTP_RETAIN_METRICS
+
+priv const HTTP_FRAME_HEADER_LEN: u64 = 20
+priv const HTTP_RFLAG_TRUNCATED: u8 = 1
+priv const HTTP_RFLAG_FROM_CACHE: u8 = 2
+priv const HTTP_RFLAG_METRICS_PRESENT: u8 = 4
+priv const HTTP_DRAIN_INIT_CAP: u64 = 65_536
+priv const HTTP_DRAIN_MAX_CAP: u64 = 16_793_600
+priv const HTTP_DRAIN_MAX_FRAMES: u64 = 2048
+priv const HTTP_MAX_URL_LEN: u64 = 8_192
+priv const HTTP_MAX_HEADERS: u64 = 32
+
+/// One outbound HTTP header line (`name` matches `[A-Za-z0-9-]+`, `value` has no CR/LF/NUL).
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// Outbound HTTP request parameters encoded into the UTF-8 spec wire format.
+pub struct HttpSpec {
+    pub method: str = "GET"
+    pub url: str
+    pub flags: u64 = 0
+    pub timeout_ms: u64 = 10_000
+    pub max_bytes: u64 = 1_048_576
+    pub headers: Vec<HttpHeader> = []
+}
+
+/// Frame kind emitted by `switchblade_mac_http_drain` (`'R'`, `'H'`, `'C'`, `'D'`, `'E'`).
+@derive(Copy, Eq)
+pub enum HttpEventKind {
+    Response,
+    Headers,
+    Chunk,
+    Done,
+    Error,
+}
+
+/// One decoded 20-byte-framed event from the native HTTP queue.
+pub struct HttpEvent {
+    pub kind: HttpEventKind
+    pub rflags: u8 = 0
+    pub status: u16 = 0
+    pub req_id: u64 = 0
+    pub meta: str = ""
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// No frame of the network: the launcher's own answer to a request of an extension (plugin_later.blood).
+    priv answer: Option<plugin.HostReply> = .None
+}
+
+/// Subsystem owning an in-flight HTTP request (extensible for OpenCode, Update).
+@derive(Copy, Eq)
+pub enum HttpOwner {
+    RatesFiatPrimary,
+    RatesFiatFallback,
+    RatesCryptoPrimary,
+    RatesCryptoFallback,
+    LinkPreview { job_id: u64 },
+    OpenCode { op_id: u64 },
+    DirectChat,
+    Weather { seq: u64 },
+    WeatherSuggest { seq: u64 },
+    Stock { seq: u64 },
+    Translate { seq: u64 },
+    Plugin { instance_id: u64, plugin_req_id: u64 },
+    PluginImage { seq: u64 },
+    Account { seq: u64 },
+    GifSearch { seq: u64 },
+    GifMedia { seq: u64 },
+}
+
+/// Active request ID mapped to its owning subsystem.
+@derive(Copy, Eq)
+pub struct HttpPending {
+    pub req_id: u64
+    pub owner: HttpOwner
+}
+
+/// Tracks in-flight request IDs (starting at 1; 0 is reserved as invalid) and their owners.
+pub struct HttpRouter {
+    pub next_id: u64 = 1
+    pub active: Vec<HttpPending> = []
+    pub lp: LinkPreviewNetState = LinkPreviewNetState {}
+    pub oc: OcNetState = OcNetState {}
+    pub wx: WeatherNetState = WeatherNetState {}
+    pub wx_suggest: WeatherSuggestNetState = WeatherSuggestNetState {}
+    pub stock: StockNetState = StockNetState {}
+    pub tr: TranslateNetState = TranslateNetState {}
+    pub oc_enabled: bool = true
+    pub oc_env: OcEnv = OcEnv {}
+    pub oc_synced_url: str = ""
+    pub oc_warm_synced: bool = false
+    pub oc_was_settings: bool = false
+    pub oc_was_chat: bool = false
+    pub oc_pw_cached: bool = false
+    pub oc_pending_launches: Vec<str> = []
+    pub oc_pending_start: bool = false
+    pub oc_pending_probe: bool = false
+    pub oc_reprobe_at_ns: u64 = 0
+    pub gh_token_disabled: bool = false
+    pub fiat_started_ns: u64 = 0
+    pub crypto_started_ns: u64 = 0
+    /// Extension account sign-ins and signed-in accounts (account_session.blood).
+    accounts: Vec<AccountSession> = []
+    /// Extension requests in flight with the token number they left with (account_session.blood).
+    account_sent: Vec<AccountSent> = []
+    /// Extensions whose kept accounts this run has read from disk (account_load_slug).
+    account_loaded: Vec<str> = []
+    /// Accounts this copy renews alone now (account_lock).
+    account_locks: Vec<AccountLock> = []
+    /// Sign In was pressed on an extension's page (account_row.blood).
+    account_ask: Option<AccountAsk> = .None
+    /// A run needs this extension's account first: its page opens in Settings (account_row.blood).
+    account_show: str = ""
+}
+
+/// Allocate the next non-zero request ID.
+pub fn HttpRouter.alloc_id(mut r: HttpRouter) -> u64 {
+    if r.next_id == 0 { r.next_id = 1 }
+    let id = r.next_id
+    r.next_id = r.next_id + 1
+    if r.next_id == 0 { r.next_id = 1 }
+    id
+}
+
+/// Register `req_id` as owned by `owner`.
+pub fn HttpRouter.register(mut r: HttpRouter, req_id: u64, owner: HttpOwner) {
+    r.active.push(HttpPending { req_id, owner })
+}
+
+/// Look up the owner of `req_id` without removing it (used for streaming `Headers`/`Chunk` frames).
+pub fn HttpRouter.find(r: HttpRouter, req_id: u64) -> Option<HttpOwner> {
+    for i in 0..r.active.len() {
+        if r.active[i].req_id == req_id {
+            return .Some(r.active[i].owner)
+        }
+    }
+    .None
+}
+
+/// Remove `req_id` from the active list.
+pub fn HttpRouter.remove(mut r: HttpRouter, req_id: u64) {
+    r.active.retain(|p: HttpPending| -> bool { p.req_id != req_id })
+}
+
+/// Remove and return the owner of `req_id` (used for terminal `Response`/`Done`/`Error` frames).
+pub fn HttpRouter.take(mut r: HttpRouter, req_id: u64) -> Option<HttpOwner> {
+    let found = HttpRouter.find(r, req_id)
+    if found is .Some {
+        HttpRouter.remove(mut r, req_id)
+    }
+    found
+}
+
+/// Apply the proxy policy at the only wire encoder, not at individual callers.
+/// This is not the narrower OpenCode authentication trust decision.
+priv fn http_loopback(url: str) -> bool {
+    let parsed = oca_parse_url(url) ?? return false
+    let host = std.text.lower(parsed.host)
+    if host.starts_with("[") {
+        let ip = (try std.sys.Ipv6Addr.parse(host[1..(host.len() - 1)])).ok() ?? return false
+        return ip.hi == 0 && (ip.lo == 1 || (ip.lo >> 24) == 0xffff7f)
+    }
+    if host.ends_with(".") { host = host[0..(host.len() - 1)].clone() }
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    let ip = (try std.sys.Ipv4Addr.parse(host)).ok() ?? return false
+    ip.octets()[0] == 127
+}
+
+/// Validate and encode `spec` into `<METHOD>\t<URL>\t<FLAGS>\t<TIMEOUT_MS>\t<MAX_BYTES>\n` plus
+/// optional `<Name>: <Value>\n` header lines. Returns `None` on any malformed field or CR/LF/NUL.
+priv fn http_encode_spec(spec: HttpSpec) -> Option<str> {
+    let method_ok = match spec.method {
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => true
+        _ => false
+    }
+    if !method_ok { return .None }
+    if spec.url.len() < 8 || spec.url.len() > HTTP_MAX_URL_LEN { return .None }
+    if !std.text.starts_with(spec.url, "http://") && !std.text.starts_with(spec.url, "https://") {
+        return .None
+    }
+    for i in 0..spec.url.len() {
+        let b = spec.url.byte(i)
+        if b <= ' ' || b == 0x7f { return .None }
+    }
+    if spec.headers.len() > HTTP_MAX_HEADERS { return .None }
+    for i in 0..spec.headers.len() {
+        let name = spec.headers[i].name
+        let val = spec.headers[i].value
+        if name.len() == 0 { return .None }
+        for j in 0..name.len() {
+            let b = name.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return .None }
+        }
+        for j in 0..val.len() {
+            let b = val.byte(j)
+            if b == 0 || b == '\r' || b == '\n' { return .None }
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(spec.url.len() + 64)
+    buf.push_str(spec.method)
+    buf.push_byte('\t')
+    buf.push_str(spec.url)
+    buf.push_byte('\t')
+    buf.push_u64(if http_loopback(spec.url) { spec.flags | switchblade_host.HTTP_NO_PROXY } else { spec.flags })
+    buf.push_byte('\t')
+    buf.push_u64(spec.timeout_ms)
+    buf.push_byte('\t')
+    buf.push_u64(spec.max_bytes)
+    buf.push_byte('\n')
+    for i in 0..spec.headers.len() {
+        buf.push_str(spec.headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(spec.headers[i].value)
+        buf.push_byte('\n')
+    }
+    .Some(bytes_into_str(buf))
+}
+
+/// Decode one 20-byte LE-framed binary message (`kind`, `rflags`, `status`, `req_id`, `meta_len`,
+/// `body_len`, `meta`, `body`). Returns `None` on truncated headers, unknown kind, or length mismatch.
+priv fn http_decode_frame(raw: [u8]) -> Option<HttpEvent> {
+    if raw.len() < HTTP_FRAME_HEADER_LEN { return .None }
+    let kind = match raw[0] {
+        'R' => HttpEventKind.Response
+        'H' => HttpEventKind.Headers
+        'C' => HttpEventKind.Chunk
+        'D' => HttpEventKind.Done
+        'E' => HttpEventKind.Error
+        _ => return .None
+    }
+    let rflags = raw[1]
+    let status = std.bytes.load_u16_le(raw, 2)
+    let req_id = std.bytes.load_u64_le(raw, 4)
+    let meta_len = std.bytes.load_u32_le(raw, 12).to_u64()
+    let body_len = std.bytes.load_u32_le(raw, 16).to_u64()
+    let avail = raw.len() - HTTP_FRAME_HEADER_LEN
+    if meta_len > avail || body_len > avail - meta_len { return .None }
+    let meta_end = HTTP_FRAME_HEADER_LEN + meta_len
+    let meta = if meta_len == 0 {
+        ""
+    } else {
+        host_bytes_to_str(raw[HTTP_FRAME_HEADER_LEN..meta_end], meta_len, false)
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0 { body.push_bytes(raw[meta_end..(meta_end + body_len)]) }
+    .Some(HttpEvent { kind, rflags, status, req_id, meta, body })
+}
+
+/// Look up `key` in newline-delimited `key=val\n` metadata (`""` when absent).
+priv fn http_meta_get(meta: str, key: str) -> str {
+    if meta.len() == 0 || key.len() == 0 { return "" }
+    for line in std.text.split(meta, "\n") {
+        let l = strip_cr(line)
+        if l.len() > key.len() && l.byte(key.len()) == '=' && std.text.starts_with(l, key) {
+            return l[(key.len() + 1)..l.len()].clone()
+        }
+    }
+    ""
+}
+
+/// Submit an async HTTP request through the active `Http` service.
+priv fn host_http_send(host: HostHandle, req_id: u64, spec: HttpSpec, body: [u8]) -> bool needs { Http } {
+    Http.send(host, req_id, spec, body)
+}
+
+/// Cancel an in-flight HTTP request through the active `Http` service.
+priv fn host_http_cancel(host: HostHandle, req_id: u64) -> bool needs { Http } {
+    Http.cancel(host, req_id)
+}
+
+/// Drain queued HTTP frames from the active `Http` service.
+priv fn host_http_drain(host: HostHandle) -> Vec<HttpEvent> needs { Http } {
+    Http.drain(host)
+}
+
+/// Queue async raster-image decoding, proportional scaling within `max_w x max_h` (when > 0), PNG
+/// encoding, and atomic `0600` write to `dest_path`. Posts `'R'` (status 200) or `'E'` on `MENU_HTTP_READY`.
+priv fn host_image_to_png(host: HostHandle, req_id: u64, data: [u8], max_w: u64, max_h: u64, dest_path: str) -> bool needs { Shell } {
+    if host.raw == 0 || req_id == 0 || data.len() == 0 || dest_path.len() == 0 { return false }
+    Shell.image_to_png(host, req_id, data, max_w, max_h, dest_path)
+}
+
+/// Percent-encode `s` per RFC 3986 (unreserved `A-Za-z0-9-_.~` verbatim; all other bytes as `%XX`).
+priv fn http_url_encode(s: str) -> str {
+    std.enc.percent_encode(s, .Component)
+}
+
+/// Open an OpenCode session via its `opencode://session/<sid>` deep link, or on Linux/macOS CLI-only
+/// installs via `opencode --session <sid>` in a terminal. Returns false when nothing could launch.
+priv fn oc_open_session(sid: str) -> bool needs { Shell } {
+    if !oc_sid_is_valid(sid) { return false }
+    if host_is_linux() { return oc_open_session_linux(sid) }
+    if std.os.macos() { return oc_open_session_macos(sid) }
+    open_url_opened("opencode://session/$sid")
+}
+
+priv fn app_oc_report_open_failed(mut st: LauncherState, host: HostHandle, sid: str, now_ns: u64) needs { Clipboard } {
+    let cmd = "opencode --session $sid"
+    if host_write_clipboard(host, cmd) {
+        app_set_toast(mut st, "No opencode:// handler found; copied '$cmd'", now_ns)
+    } else {
+        app_set_toast(mut st, "No opencode:// handler found; run '$cmd'", now_ns)
+    }
+}
+
+/// Drain queued `LaunchOpenCode` requests now, copying the CLI command and showing a toast on failure.
+priv fn app_oc_flush_launches(mut st: LauncherState, host: HostHandle, now_ns: u64) -> bool needs { Shell, Clipboard } {
+    if !app_oc_can_send(st) { st.live.http.oc_pending_launches.clear(); return false }
+    if st.live.http.oc_pending_launches.len() == 0 { return true }
+    let launches = std.mem.take(mut st.live.http.oc_pending_launches)
+    let all_ok = true
+    for sid in launches {
+        if !oc_open_session(sid) {
+            app_oc_report_open_failed(mut st, host, sid, now_ns)
+            all_ok = false
+        }
+    }
+    all_ok
+}
+
+/// Start a locally installed OpenCode app or detached `opencode serve --service` (never via a shell).
+priv fn oc_spawn_detached(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok => true
+            .Err(std.sys.IoDetachError { child: leftover, error: _ }) => {
+                std.sys.IoChild.abort(move leftover)
+                false
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn oc_start_installed(install: OcInstallKind, env: OcEnv) -> bool needs { Apps, std.sys.Fs, std.sys.Process } {
+    match install {
+        OcInstallKind.App { path } => host_open_app_url_ok(path)
+        OcInstallKind.Binary { path } => match oc_start_command(path, env.system_root, std.os.windows()) {
+            .Some(cmd) => oc_spawn_detached(cmd)
+            .None => false
+        }
+        OcInstallKind.None => false
+    }
+}
+
+/// `env` with both homes taken from the store folder `home` when it names neither.
+priv fn oc_env_with_defaults(move env: OcEnv, home: str) -> OcEnv {
+    if env.switchblade_home.len() == 0 && env.home.len() == 0 {
+        let (sb_home, user_home) = oc_split_store_home(home)
+        env.switchblade_home = sb_home
+        env.home = user_home
+    }
+    env
+}
+
+priv fn app_oc_env_for(st: LauncherState) -> OcEnv { oc_env_with_defaults(st.live.http.oc_env.clone(), st.home) }
+
+priv fn app_oc_cancel_op(mut http: HttpRouter, host: HostHandle, op_id: u64) needs { Http } {
+    let cancel_ids: Vec<u64> = []
+    for i in 0..http.active.len() {
+        if http.active[i].owner is HttpOwner.OpenCode { op_id: cur } && cur == op_id {
+            cancel_ids.push(http.active[i].req_id)
+        }
+    }
+    for req_id in cancel_ids {
+        HttpRouter.remove(mut http, req_id)
+        let _ = host_http_cancel(host, req_id)
+    }
+}
+
+/// Execute `OcEffect` values against the shared HTTP router (`Emit` is already buffered in
+/// `http.oc.pending_records` for `app_oc_flush`; `LaunchOpenCode` is queued for the flush step).
+/// Returns false if any `Send` effect was rejected by `host_http_send`.
+priv fn app_oc_run_effects(mut http: HttpRouter, host: HostHandle, move effs: Vec<OcEffect>) -> bool needs { Http } {
+    let all_ok = true
+    for eff in move effs {
+        match eff {
+            OcEffect.Send { op_id, spec, body } => {
+                let req_id = if http.oc_enabled { HttpRouter.alloc_id(mut http) } else { 0 }
+                if req_id != 0 && host_http_send(host, req_id, spec, body.view_of()) {
+                    HttpRouter.register(mut http, req_id, HttpOwner.OpenCode { op_id })
+                } else {
+                    oc_net_drop_failed_send(mut http.oc, op_id)
+                    all_ok = false
+                }
+            }
+            OcEffect.Cancel { op_id } => app_oc_cancel_op(mut http, host, op_id)
+            OcEffect.Emit { .. } => ()
+            OcEffect.LaunchOpenCode { sid } => {
+                if http.oc_enabled && sid.len() > 0 { http.oc_pending_launches.push(sid.clone()) }
+            }
+        }
+    }
+    all_ok
+}
+
+priv fn app_oc_flush(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !app_oc_can_send(st) { app_oc_clear_pending(mut st.live.http); return () }
+    if st.live.http.oc.quick_sids_dirty {
+        st.live.http.oc.quick_sids_dirty = false
+        if st.is_live() && !st.live.http.oc.quick_sids_read_failed { save_quick_sids(st.home, occ_persisted_quick_sids(st.live.http.oc)) }
+    }
+    let failed_launches: Vec<str> = []
+    if st.live.http.oc_pending_launches.len() > 0 {
+        let launches = std.mem.take(mut st.live.http.oc_pending_launches)
+        for sid in launches {
+            if !oc_open_session(sid) {
+                failed_launches.push(sid.clone())
+            }
+        }
+    }
+    if st.live.http.oc.pending_records.len() > 0 {
+        let evs = oc_net_drain(mut st.live.http.oc)
+        if evs.len() > 0 {
+            if failed_launches.len() == 0 {
+                app_apply_opencode_ready(mut st, host, evs, now_ns)
+            } else {
+                // Keep Chat visible when launching OpenCode failed so the user sees the fallback toast,
+                // while still recording the server-side graduation in the session switcher.
+                let kept: Vec<OcEvent> = []
+                for ev in move evs {
+                    if ev is OcEvent.Graduated { sid, title, dir_base } && occ_has_str(failed_launches, sid) {
+                        let upd_ms = chat_next_graduated_ms(st.live.oc_sessions)
+                        let _ = oc_sessions_upsert_graduated(mut st.live.oc_sessions, sid, title, dir_base, upd_ms)
+                    } else {
+                        kept.push(ev)
+                    }
+                }
+                if kept.len() > 0 {
+                    app_apply_opencode_ready(mut st, host, kept, now_ns)
+                }
+            }
+        }
+    }
+    for sid in failed_launches {
+        app_oc_report_open_failed(mut st, host, sid, now_ns)
+    }
+    if st.live.http.oc_pending_start {
+        st.live.http.oc_pending_start = false
+        if st.is_live() {
+            let env = app_oc_env_for(st)
+            let inst = oc_detect_install(env)
+            if oc_start_installed(inst, env) {
+                st.live.http.oc_reprobe_at_ns = now_ns + 1_200_000_000
+            } else {
+                app_fail_toast(mut st, "Couldn't start OpenCode. Check that it is installed.", now_ns)
+            }
+        }
+    }
+    if st.live.http.oc_pending_probe {
+        st.live.http.oc_pending_probe = false
+        if st.is_live() && host.raw != 0 {
+            app_oc_probe(mut st, host, now_ns, true)
+        }
+    }
+}
+
+/// True when `home` has a persisted, valid OpenCode password file.
+priv fn app_oc_has_password_for(home: str) -> bool needs { std.sys.Fs } {
+    let (sb_home, user_home) = oc_split_store_home(home)
+    oc_has_password_at(sb_home, user_home)
+}
+
+/// Persist or clear (`pw == ""`) the OpenCode password file under `home` (`0700` dir / `0600` file).
+priv fn app_oc_set_password_for(home: str, pw: str) -> bool needs { Store, std.sys.Fs } {
+    let (sb_home, user_home) = oc_split_store_home(home)
+    oc_set_password_at(sb_home, user_home, pw)
+}
+
+/// Refresh `st.panel.oc_password_set` from disk and mark dirty when it changed.
+priv fn app_oc_sync_password(mut st: LauncherState) needs { std.sys.Fs } {
+    let has_pw = st.is_live() && app_oc_has_password_for(st.home)
+    st.live.http.oc_pw_cached = has_pw
+    if st.panel.oc_password_set != has_pw {
+        st.panel.oc_password_set = has_pw
+        st.dirty = true
+    }
+}
+
+/// Reload cached OpenCode credentials and reconnect SSE after a password-file write or clear.
+priv fn app_oc_on_password_changed(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { Http, std.sys.Fs } {
+    let env = app_oc_env_ready(st, host) ?? return ()
+    let effs = oc_net_on_password_changed(mut st.live.http.oc, env, now_ns)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+}
+
+/// Save or clear the OpenCode password file and reload live OpenCode client auth on success.
+priv fn app_oc_set_password(mut st: LauncherState, host: HostHandle, pw: str, now_ns: u64) -> bool needs { AppServices, std.sys.Fs } {
+    if !app_oc_set_password_for(st.home, pw) { return false }
+    st.live.http.oc_pw_cached = app_oc_has_password_for(st.home)
+    app_oc_on_password_changed(mut st, host, now_ns)
+    true
+}
+
+/// Apply a custom OpenCode base URL (empty resets to env/default) and reconnect if it changed.
+priv fn app_oc_set_url(mut st: LauncherState, host: HostHandle, url: str, now_ns: u64) -> bool needs { Http, std.sys.Fs } {
+    if screen_off(st.overrides.parts, .Chat) { return true }
+    if !app_oc_can_send(st) { return oc_validate_custom_url(std.text.trim(url)) is .Some }
+    st.live.http.oc_synced_url = url.clone()
+    let env = app_oc_env_for(st)
+    let (ok, effs) = oc_net_set_url(mut st.live.http.oc, std.text.trim(url), env, now_ns)
+    if ok && host.raw != 0 {
+        let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+    }
+    ok
+}
+
+/// Seed OpenCode environment, cached credentials, custom URL, and initial SSE visibility on boot.
+priv fn app_oc_init(mut st: LauncherState, host: HostHandle) needs { Http, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let gh_env = std.os.env("SWITCHBLADE_GITHUB_TOKEN") ?? ""
+    st.live.http.gh_token_disabled = gh_env == "0"
+    if screen_off(st.overrides.parts, .Chat) { return () }
+    let env = oc_env_with_defaults(oc_read_env(), st.home)
+    st.live.http.oc_env = env.clone()
+    st.live.http.oc_enabled = st.overrides.opencode_enabled
+    if !st.overrides.opencode_enabled { st.chat.configured_model = st.overrides.ai_model.clone(); app_oc_sync_password(mut st); return () }
+    oc_load_auth(mut st.live.http.oc.auth, env, true)
+    if st.is_live() { oc_net_seed_quick_sids(mut st.live.http.oc, load_quick_sids(st.home)) }
+    let now_ns = std.sys.Clock.now()
+    let url = st.overrides.opencode_url.clone()
+    let _ = app_oc_set_url(mut st, host, url, now_ns)
+    st.chat.configured_model = st.overrides.ai_model.clone()
+    let ep = oc_resolve_endpoint_cached(st.live.http.oc.auth, env)
+    st.live.http.oc.status.endpoint = ep.base_url
+    st.live.http.oc.status.discovered = st.live.http.oc.auth.custom_url.len() == 0 && !oca_has_env_url(env)
+    st.chat.server = st.live.http.oc.status.clone()
+    if st.visible && host.raw != 0 {
+        st.live.http.oc_warm_synced = true
+        let weffs = oc_net_warm(mut st.live.http.oc, true, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+        app_oc_probe(mut st, host, now_ns, false)
+    }
+    app_oc_sync_password(mut st)
+}
+
+/// Sync panel visibility, custom URL, Settings password indicator, SSE timers, and queued effects.
+priv fn app_oc_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    if screen_off(st.overrides.parts, .Chat) { return () }
+    if !st.overrides.opencode_enabled { app_oc_tick_disabled(mut st, host); return () }
+    if !st.is_live() || host.raw == 0 {
+        app_oc_flush(mut st, host, now_ns)
+        return ()
+    }
+    if !st.live.http.oc.auth.loaded {
+        st.live.http.oc_env = oc_read_env()
+        let env0 = app_oc_env_for(st)
+        oc_load_auth(mut st.live.http.oc.auth, env0, false)
+    }
+    if st.overrides.opencode_url != st.live.http.oc_synced_url {
+        let url = st.overrides.opencode_url.clone()
+        let _ = app_oc_set_url(mut st, host, url, now_ns)
+    }
+    let visible = st.visible || st.catalog.notes.own.chat_open
+    if visible != st.live.http.oc_warm_synced {
+        let want = visible
+        st.live.http.oc_warm_synced = want
+        let env = app_oc_env_for(st)
+        let weffs = oc_net_warm(mut st.live.http.oc, want, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move weffs)
+    }
+    if st.mode is ViewMode.Settings {
+        if !st.live.http.oc_was_settings {
+            app_oc_sync_password(mut st)
+            app_oc_probe(mut st, host, now_ns, true)
+        } else if st.panel.oc_password_set != st.live.http.oc_pw_cached {
+            app_oc_sync_password(mut st)
+        }
+        st.live.http.oc_was_settings = true
+    } else {
+        st.live.http.oc_was_settings = false
+    }
+    if (st.mode is ViewMode.Chat && st.visible) || st.catalog.notes.own.chat_open {
+        if !st.live.http.oc_was_chat {
+            st.chat.configured_model = st.overrides.ai_model.clone()
+            app_oc_probe(mut st, host, now_ns, true)
+        }
+        st.live.http.oc_was_chat = true
+    } else {
+        st.live.http.oc_was_chat = false
+    }
+    if st.live.http.oc_reprobe_at_ns > 0 && now_ns >= st.live.http.oc_reprobe_at_ns {
+        st.live.http.oc_reprobe_at_ns = 0
+        app_oc_probe(mut st, host, now_ns, true)
+    }
+    let has_timer = (st.live.http.oc.waiting_ask is .Some)
+        || (st.live.http.oc.sse_op_id == 0 && st.live.http.oc.sse_retry_at_ns > 0)
+    if has_timer {
+        let env = app_oc_env_for(st)
+        let teffs = oc_net_tick(mut st.live.http.oc, env, now_ns)
+        let _ = app_oc_run_effects(mut st.live.http, host, move teffs)
+    }
+    app_oc_flush(mut st, host, now_ns)
+}
+
+/// Milliseconds until the next pending OpenCode reconnect, cold-SSE wait, or queued flush.
+@budget(max_heap_allocs: 0)
+priv fn app_oc_next_wait_ms(http: HttpRouter, now_ns: u64) -> u64 {
+    if !http.oc_enabled { return OC_NO_WAIT_MS }
+    if http.oc_pending_launches.len() > 0 || http.oc.pending_records.len() > 0 || http.oc_pending_start || http.oc_pending_probe { return 1 }
+    let w = oc_net_next_wait_ms(http.oc, now_ns)
+    if http.oc_reprobe_at_ns > 0 { std.num.min(w, occ_due_ms(http.oc_reprobe_at_ns, now_ns)) } else { w }
+}
+
+/// Cancel every in-flight OpenCode HTTP request and drop pending queued effects.
+priv fn app_oc_shutdown(mut st: LauncherState, host: HostHandle) needs { Http } {
+    let effs = oc_net_shutdown(mut st.live.http.oc)
+    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+    app_oc_clear_pending(mut st.live.http)
+}
+
+/// Put link-preview wire records on their clips and end the fetch each one answers. True when a clip changed.
+priv fn link_apply_wire_records(mut st: LauncherState, recs: Vec<str>, now_s: i64) -> bool {
+    let any_updated = false
+    for rec in recs {
+        if link_parse_wire_record(rec, now_s) is .Some((url, meta)) {
+            if st.live.link_in_flight_url == url { st.live.link_in_flight_url = "" }
+            if ClipboardHistory.set_link_preview(mut st.clipboard, url, meta) {
+                any_updated = true
+            }
+        }
+    }
+    any_updated
+}
+
+/// Apply queued link-preview wire records (e.g. eviction `ERR\t...`), keeping the selected clip.
+priv fn app_apply_lp_errs_at(mut st: LauncherState, recs: Vec<str>, now_s: i64) needs { Store, KeyStore, crypto.Crypto, std.sys.Clock } {
+    if link_apply_wire_records(mut st, recs, now_s) {
+        let _ = app_save_clipboard(mut st)
+        if st.mode is ViewMode.Clipboard { app_refresh_clip_keep_local(mut st, app_selected_clip_id(st), now_s) }
+        if widget_tick_visible(st) && st.live.widgets_cfg.is_enabled(WidgetKind.Clipboard) {
+            app_sync_live_widgets(mut st, now_s)
+        }
+        st.dirty = true
+    }
+}
+
+/// Drain the shared HTTP queue on `MENU_HTTP_READY` and dispatch each frame to its owning subsystem.
+priv fn app_http_on_ready(mut st: LauncherState, mut vs: LauncherViewState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events = host_http_drain(host)
+    let lp_recs = lp_net_drain_pending_errs(mut st.live.http)
+    if events.len() == 0 && lp_recs.len() == 0 { return () }
+    let now_s = now_epoch_s()
+    let tz_s = st.rt.tz_offset_s
+    let rate_recs: Vec<str> = []
+    for i in 0..events.len() {
+        let is_stream_mid = events[i].kind is HttpEventKind.Headers || events[i].kind is HttpEventKind.Chunk
+        let owner = if is_stream_mid {
+            HttpRouter.find(st.live.http, events[i].req_id)
+        } else {
+            HttpRouter.take(mut st.live.http, events[i].req_id)
+        }
+        if owner is .Some(ow) {
+            match ow {
+                HttpOwner.RatesFiatPrimary | HttpOwner.RatesFiatFallback
+                | HttpOwner.RatesCryptoPrimary | HttpOwner.RatesCryptoFallback => {
+                    if rates_net_on_event(mut st.live.http, st.live.rates, host, ow, events[i]) is .Some(rec) {
+                        rate_recs.push(rec)
+                    }
+                }
+                HttpOwner.LinkPreview { job_id } => {
+                    if lp_net_on_event(mut st.live.http, host, job_id, events[i], now_ns, now_s) is .Some(rec) {
+                        lp_recs.push(rec)
+                    }
+                }
+                HttpOwner.DirectChat => if !screen_off(st.overrides.parts, .Chat) { direct_receive(mut st, events[i], now_ns) }
+                HttpOwner.OpenCode { op_id } => if !screen_off(st.overrides.parts, .Chat) && app_oc_can_send(st) {
+                    let env = app_oc_env_for(st)
+                    let effs = oc_net_on_http(mut st.live.http.oc, op_id, events[i], env, now_ns)
+                    let _ = app_oc_run_effects(mut st.live.http, host, move effs)
+                    app_oc_flush(mut st, host, now_ns)
+                }
+                HttpOwner.Weather { seq } => {
+                    if weather_net_on_event(mut st.live.http, host, seq, events[i], now_s, tz_s) is .Some(rec) {
+                        app_weather_apply_record(mut st, rec, now_s, now_ns)
+                    }
+                }
+                HttpOwner.WeatherSuggest { seq } => {
+                    if weather_suggest_net_on_event(mut st.live.http, seq, events[i]) is .Some(rep) {
+                        app_weather_suggest_apply(mut st, move rep)
+                    }
+                }
+                HttpOwner.Stock { seq } => {
+                    if stock_net_on_event(mut st.live.http, host, seq, events[i]) is .Some(rec) {
+                        app_stock_apply_record(mut st, mut vs, host, rec, now_s)
+                    }
+                }
+                HttpOwner.Translate { seq } => {
+                    if translate_net_on_event(mut st.live.http, seq, events[i]) is .Some(reply) {
+                        app_tr_apply_google(mut st, reply, now_ns)
+                    }
+                }
+                HttpOwner.GifSearch { seq } => app_gif_on_search_http(mut st, host, seq, events[i], now_ns)
+                HttpOwner.GifMedia { seq } => app_gif_on_media_http(mut st, host, seq, events[i], now_ns)
+                HttpOwner.Plugin { instance_id, plugin_req_id } => {
+                    app_plugin_on_http(mut st, host, instance_id, plugin_req_id, events[i], now_ns)
+                }
+                HttpOwner.PluginImage { seq } => app_plugin_image_on_http(mut st, host, seq, events[i], now_ns)
+                HttpOwner.Account { seq } => app_account_on_http(mut st, seq, events[i], now_ns / 1_000_000)
+            }
+        }
+    }
+    if rate_recs.len() > 0 {
+        app_rates_apply_records(mut st, host, rate_recs, now_s)
+    }
+    let extra_lp = lp_net_drain_pending_errs(mut st.live.http)
+    if extra_lp.len() > 0 { lp_recs.append_move(move extra_lp) }
+    if lp_recs.len() > 0 {
+        app_apply_link_preview_records(mut st, lp_recs, now_s)
+    }
+    app_oc_flush(mut st, host, now_ns)
+}

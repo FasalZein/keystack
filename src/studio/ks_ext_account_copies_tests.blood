@@ -1,0 +1,470 @@
+/// Two running copies of the app on one made-up home, and the answers of a made-up service that say nothing
+/// about the sign-in. The file they share decides.
+namespace switchblade
+
+/// A second copy that has read nothing yet.
+priv fn ksc_copy(st: LauncherState) -> LauncherState {
+    let other = test_launcher(.Root, false)
+    other.home = st.home.clone()
+    other.catalog.exts.packs = st.catalog.exts.packs.clone()
+    other
+}
+
+/// The other copy signs out and in again as other.demo. Without `refresh` the service gives no refresh token.
+priv fn ksc_other_person(mut other: LauncherState, host: HostHandle, refresh: bool) -> bool needs { Http, Store, Extensions, SignInLock, std.os.Libc, std.sys.Random, std.sys.Clock } {
+    if app_account_sign_out(mut other, "demo", "login", .None) != ACCOUNT_SIGNED_OUT { return false }
+    if app_account_sign_in(mut other, "demo", "login", account_now_ms()) is .Err(_) { return false }
+    let o = ksa_browser(mut other, host)
+    let more = if refresh { "\"refresh_token\":\"other-refresh-9\"," } else { "" }
+    app_account_on_http(mut other, o, asn_reply(o, 200, "{\"access_token\":\"other-access-9\",$more\"expires_in\":3600}"), account_now_ms())
+    app_accounts_step(mut other, host, account_now_ms())
+    let who = other.live.http.accounts[0].who_req
+    if who == 0 { return false }
+    app_account_on_http(mut other, who, asn_reply(who, 200, "{\"login\":\"other.demo\"}"), account_now_ms())
+    ksc_who(other) == "other.demo"
+}
+
+priv fn ksc_who(st: LauncherState) -> str needs { Store } { account_kept_who(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", "login") }
+
+priv fn ksc_refresh(st: LauncherState) -> str needs { Store } { account_kept_refresh(plugin_load_kv(plugin_secrets_path(st.home, "demo")), "open", "login") }
+
+/// A request of the extension that the site answers with 401; gives the renewal it caused, 0 when none.
+priv fn ksc_401(mut st: LauncherState, host: HostHandle, req: u64) -> u64 needs { Http, Store, Extensions, SignInLock, std.sys.Clock } {
+    asn_send(mut st, req, "https://api.example.test/me")
+    asn_answer(mut st, host, req, 401)
+    if st.live.http.accounts.is_empty() { 0 } else { st.live.http.accounts[0].req }
+}
+
+priv fn ksc_renewed(req: u64, n: u64) -> HttpEvent { asn_reply(req, 200, "{\"access_token\":\"demo-access-$n\",\"refresh_token\":\"demo-refresh-$n\",\"expires_in\":3600}") }
+
+test "two copies: a 401 to a token the other copy replaced deletes nothing, and the newer token is used" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-a")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let r = ksc_401(mut st, host, 1)
+            assert r != 0
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            let q = ksc_401(mut other, host, 1)
+            assert q != 0 && other.live.http.accounts[0].uses.refresh == account_mark("demo-refresh-2")
+            app_account_on_http(mut other, q, ksc_renewed(q, 3), account_now_ms())
+            assert ksc_refresh(st) == "demo-refresh-3"
+            // Token 2 is refused here before it worked once: the file holds token 3, which this copy now uses.
+            assert ksc_401(mut st, host, 2) == 0
+            assert ksc_refresh(st) == "demo-refresh-3" && st.live.http.accounts[0].uses.refresh == account_mark("demo-refresh-3") && st.live.http.accounts[0].tokens.signed_in
+            // Token 3 is refused as well: one renewal, and a refusal of what it gave ends the sign-in.
+            let last = ksc_401(mut st, host, 3)
+            assert last != 0
+            app_account_on_http(mut st, last, ksc_renewed(last, 4), account_now_ms())
+            assert ksc_401(mut st, host, 4) == 0 && ksa_empty(st) && st.live.http.accounts[0].note.contains("ended")
+        }
+    }
+}
+
+test "two copies: a new sign-in without a refresh token survives an old 401 of the first copy" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-b")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert ksc_other_person(mut other, host, false)
+            assert ksc_refresh(st).is_empty()
+            assert ksc_401(mut st, host, 1) == 0
+            assert !ksa_empty(st) && ksc_who(st) == "other.demo" && st.live.http.accounts[0].tokens.signed_in
+        }
+    }
+}
+
+test "two copies: the page names what the file holds, opened again or when the window comes to the front" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-c")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert app_account_sign_out(mut other, "demo", "login", .None) == ACCOUNT_SIGNED_OUT && ksa_empty(st)
+            ks_ext_apply(mut k.app, mut st, mut vs, host, .Refresh, std.sys.Clock.now())
+            k.win.invalidate()
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert !ks_test_draw_bytes(k).contains("Signed in as") && ks_test_draw_bytes(k).contains("Not signed in. Opens")
+            assert ksc_other_person(mut other, host, true)
+            // The step of the window at EV_FOCUS.
+            assert ks_account_reread(mut k.app, st)
+            k.win.invalidate()
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signed in as other.demo") && !ks_test_draw_bytes(k).contains("mira.demo")
+            assert ks_window_notice(k.app).contains("Signed in as other.demo")
+            assert !ks_account_reread(mut k.app, st)
+            // Also after this copy renewed with the other person's token.
+            assert ksc_401(mut st, host, 1) == 0
+            let r = ksc_401(mut st, host, 2)
+            assert r != 0 && st.live.http.accounts[0].uses.refresh == account_mark("other-refresh-9")
+            app_account_on_http(mut st, r, ksc_renewed(r, 10), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signed in as other.demo") && ksc_refresh(st) == "demo-refresh-10"
+        }
+    }
+}
+
+test "two copies: Sign Out deletes only the sign-in the question named" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-d")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert ksa_tab(mut k, "Sign Out")
+            kt_key(mut k, .Enter, ui.slab.Mods {})
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert k.app.overlay is .Ask { ask } && ask.title.contains("mira.demo")
+            assert ksc_other_person(mut other, host, true)
+            k.app.pages.settings.ext.account_asked -= DELIVERY_SETTLE_NS
+            kt_key(mut k, .Enter, ui.slab.Mods { cmd: true })
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ksc_refresh(st) == "other-refresh-9" && st.overlay.toast == ACCOUNT_CHANGED
+            assert ks_test_draw_bytes(k).contains("Signed in as other.demo")
+            assert ksa_out(mut k, mut st, mut vs, host) && ksa_empty(st)
+        }
+    }
+}
+
+test "two copies: the front of the window reads the file again" {
+    provide { std.sys.Host, std.os.Libc, AppTest, ui.WindowHost } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-j")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            assert ksc_other_person(mut other, host, true)
+            // ks_window_pump sets this at EV_FOCUS.
+            let slot = KsSlot { life: .Open, shell: .Some(KsShell { sh: ui.WindowShell.headless(.Dark), win: move k, refresh_switches: true }) }
+            ks_window_step(host, mut st, mut vs, mut slot)
+            let .Some(open) = slot.shell else { assert false; return () }
+            assert open.win.app.pages.settings.ext.page is .Package { page } && page.fields[0].account is .Some(a) && a.who == "other.demo"
+            ks_slot_drop(mut slot)
+        }
+    }
+}
+
+test "two copies: a late name is not saved beside another person's tokens" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-e")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            let a = ksa_browser(mut st, host)
+            app_account_on_http(mut st, a, asn_reply(a, 200, KSA_TOKENS), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            let who = st.live.http.accounts[0].who_req
+            assert who != 0
+            let other = ksc_copy(st)
+            assert ksc_other_person(mut other, host, true)
+            app_account_on_http(mut st, who, asn_reply(who, 200, "{\"login\":\"mira.demo\"}"), account_now_ms())
+            assert ksc_who(st) == "other.demo"
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert !ks_test_draw_bytes(k).contains("mira.demo")
+        }
+    }
+}
+
+test "two copies: a renewal that comes back after Sign Out writes nothing, and the next sign-in is used by both" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-f")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let other = ksc_copy(st)
+            let q = ksc_401(mut other, host, 1)
+            assert q != 0 && app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            app_account_on_http(mut other, q, ksc_renewed(q, 4), account_now_ms())
+            assert ksa_empty(st) && !other.live.http.accounts[0].tokens.signed_in && other.live.http.account_locks.is_empty()
+            // The other copy signs in: a 401 here brings this one back to it.
+            assert app_account_sign_in(mut other, "demo", "login", account_now_ms()) is .Ok(_)
+            let o = ksa_browser(mut other, host)
+            app_account_on_http(mut other, o, asn_reply(o, 200, KSA_TOKENS), account_now_ms())
+            assert ksc_401(mut st, host, 3) == 0 && st.live.http.accounts[0].tokens.signed_in
+        }
+    }
+}
+
+test "after many renewals no token of this run is a name, and the name is asked again for the new token" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-g")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            assert app_account_sign_out(mut st, "demo", "login", .None) == ACCOUNT_SIGNED_OUT
+            assert app_account_sign_in(mut st, "demo", "login", account_now_ms()) is .Ok(_)
+            let a = ksa_browser(mut st, host)
+            app_account_on_http(mut st, a, asn_reply(a, 200, "{\"access_token\":\"first-access-1\",\"refresh_token\":\"first-refresh-1\",\"expires_in\":5}"), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            let who = st.live.http.accounts[0].who_req
+            assert who != 0
+            for n: u64 in 2..12 {
+                let r = st.live.http.accounts[0].req
+                assert r != 0
+                let life: u64 = if n == 11 { 3600 } else { 5 }
+                app_account_on_http(mut st, r, asn_reply(r, 200, "{\"access_token\":\"next-access-$n\",\"refresh_token\":\"next-refresh-$n\",\"expires_in\":$life}"), account_now_ms())
+                app_accounts_step(mut st, host, account_now_ms())
+            }
+            app_account_on_http(mut st, who, asn_reply(who, 200, "{\"login\":\"first-access-1\"}"), account_now_ms())
+            app_accounts_step(mut st, host, account_now_ms())
+            let second = st.live.http.accounts[0].who_req
+            assert second != 0 && second != who
+            app_account_on_http(mut st, second, asn_reply(second, 200, "{\"login\":\"is first-access-1\"}"), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert !ks_test_draw_bytes(k).contains("first-access-1") && ksc_who(st).is_empty() && ks_test_draw_bytes(k).contains("Signed in")
+        }
+    }
+}
+
+test "only invalid_grant ends a sign-in: a busy, moved, cut or missing answer keeps the tokens and waits longer each time" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-h")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let odd = [asn_reply(0, 503, "busy"), asn_reply(0, 429, "{\"error\":\"slow_down\"}"), asn_reply(0, 500, "{\"error\":\"invalid_grant\"}"), asn_reply(0, 302, ""), asn_reply(0, 200, "{\"access_token\":\"demo-acc"), asn_reply(0, 400, "not json"), asn_reply(0, 400, "{\"error\":\"invalid_request\"}"), asn_reply(0, 403, "{\"error\":\"invalid_grant\"}"), HttpEvent { kind: .Error }]
+            let pause = ACCOUNT_RETRY_MS
+            let n: u64 = 1
+            for ev in odd {
+                let r = ksc_401(mut st, host, n)
+                assert r != 0
+                let now = account_now_ms()
+                let reply = ev.clone()
+                reply.req_id = r
+                app_account_on_http(mut st, r, reply, now)
+                let s = st.live.http.accounts[0].clone()
+                assert ksc_refresh(st) == "demo-refresh-1" && s.tokens.signed_in && !s.tokens.renewing && s.retry_at == now + pause
+                ksa_turn(mut k, mut st, mut vs, host)
+                let drawn = ks_test_draw_bytes(k)
+                assert !drawn.contains("Signed out") && !drawn.contains("ended") && drawn.contains(if ev.kind is .Error { "Couldn’t reach auth.example.test." } else { "auth.example.test didn’t answer." })
+                assert ksa_tab(mut k, "Sign Out")
+                // In the pause a 401 asks nothing.
+                assert ksc_401(mut st, host, n + 1) == 0
+                st.live.http.accounts[0].retry_at = 0
+                pause = std.num.min(pause * 2, ACCOUNT_RETRY_MAX_MS)
+                n += 2
+            }
+            let good = ksc_401(mut st, host, n)
+            app_account_on_http(mut st, good, ksc_renewed(good, 2), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert st.live.http.accounts[0].retry_wait == 0 && ks_test_draw_bytes(k).contains("Signed in as mira.demo")
+            asn_send(mut st, n + 1, "https://api.example.test/me")
+            asn_answer(mut st, host, n + 1, 200)
+            let over = ksc_401(mut st, host, n + 2)
+            app_account_on_http(mut st, over, asn_reply(over, 401, "{\"error\":\"invalid_grant\"}"), account_now_ms())
+            assert ksa_empty(st) && st.live.http.accounts[0].note == account_signed_out_note("auth.example.test")
+        }
+    }
+}
+
+test "a file that cannot be read for a moment ends nothing, before the renewal and after it" {
+    // Windows has no chmod, so the file or folder cannot be made to refuse.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-i")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let path = plugin_secrets_path(st.home, "demo")
+            for late in [false, true] {
+                let r = if late { ksc_401(mut st, host, 3) } else { 0 }
+                assert !late || r != 0
+                assert shell_exec_ok("/bin/chmod", ["0000", path.clone()])
+                if late { app_account_on_http(mut st, r, asn_reply(r, 400, "{\"error\":\"invalid_grant\"}"), account_now_ms()) }
+                else { assert ksc_401(mut st, host, 1) == 0 }
+                ksa_turn(mut k, mut st, mut vs, host)
+                let blind = ks_test_draw_bytes(k)
+                assert shell_exec_ok("/bin/chmod", ["0600", path.clone()])
+                assert !ksa_empty(st) && st.live.http.accounts[0].tokens.signed_in
+                assert blind.contains(ACCOUNT_UNREAD) && !blind.contains("ended") && !blind.contains("Not signed in")
+                if ks_account_reread(mut k.app, st) { k.win.invalidate() }
+                assert k.app.pages.settings.ext.page is .Package { page } && page.fields[0].account is .Some(a) && a.who == "mira.demo" && a.note.is_empty()
+                st.live.http.accounts[0].retry_at = 0
+            }
+            // Readable again: the next 401 renews as ever.
+            let r = ksc_401(mut st, host, 5)
+            assert r != 0
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            ksa_turn(mut k, mut st, mut vs, host)
+            assert ks_test_draw_bytes(k).contains("Signed in as mira.demo")
+        }
+    }
+}
+
+test "a mark finds its token anywhere in the drawn part of a name, and only there" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let text = ""
+        for _ in 0..(20 + rng.below(80)) { text.push(["a", "b", "é", "0"][rng.below(4)]) }
+        let token = ""
+        for _ in 0..(1 + rng.below(6)) { token.push(["a", "b", "é", "0"][rng.below(4)]) }
+        assert account_marked(text, account_mark(token)) == text.contains(token)
+    }
+}
+
+/// A service that has answered every renewal by the time somebody looks.
+priv layer Http.AccountRenewed: Http {
+    fn send(_host: HostHandle, _req_id: u64, _spec: HttpSpec, _body: [u8]) -> bool { true }
+    fn cancel(_host: HostHandle, _req_id: u64) -> bool { true }
+    fn drain(_host: HostHandle) -> Vec<HttpEvent> { [ksc_renewed(n, 2) for n: u64 in 1..200] }
+}
+
+test "Quit while a renewal is out saves its answer first" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-q")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host) && ksc_401(mut st, host, 1) != 0
+            provide { Http.AccountRenewed } { plugin_saves_at_quit(mut st, host) }
+            assert ksc_refresh(st) == "demo-refresh-2" && st.live.http.accounts[0].req == 0 && st.live.http.account_locks.is_empty()
+        }
+    }
+}
+
+test "a copy that does not know the time of a sign-in reads the file, and what it writes has no time" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, ScriptImage, ExtAccountDisk, Store.Live, SignInLock.Live, Http.AccountRowProof } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-o")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            let st = test_launcher(.Root, false)
+            assert ksa_fixture(mut st, tmp)
+            let host = HostHandle { raw: 1 }
+            let vs = LauncherViewState.new()
+            let k = kt_open(st)
+            k.win.prefer(.Instant)
+            assert ksa_signed(mut k, mut st, mut vs, host)
+            let path = plugin_secrets_path(st.home, "demo")
+            let kv = plugin_load_kv(path)
+            let made = account_uses(kv, "open", "login").since
+            assert made > 0
+            // A renewal keeps the time.
+            let r = ksc_401(mut st, host, 1)
+            app_account_on_http(mut st, r, ksc_renewed(r, 2), account_now_ms())
+            kv = plugin_load_kv(path)
+            assert account_uses(kv, "open", "login").since == made && st.live.http.accounts[0].uses == account_uses(kv, "open", "login")
+            // The keys an older copy reads are as they were, so its requests are filled.
+            assert asn_fills(st, "demo-access-2") && ksc_refresh(st) == "demo-refresh-2"
+            // The writes of an older copy: another person, and the key of the time as it was.
+            let before = kv.rev()
+            assert kv.commit(account_token_ops("open", "login", ["auth.example.test", "api.example.test"], AccountGot { access: "other-access-9", refresh: "other-refresh-9", life_ms: 0 }, 1), .None) is .Ok
+            assert plugin_save_revision(st.home, plugin_manifest(st, "demo"), plugin_kind_file("demo", .Passwords), before, kv) is .Saved
+            assert account_uses(plugin_load_kv(path), "open", "login").since == 0
+            // A renewal there makes none up.
+            assert ksc_401(mut st, host, 2) == 0
+            let q = ksc_401(mut st, host, 3)
+            assert q != 0
+            app_account_on_http(mut st, q, ksc_renewed(q, 10), account_now_ms())
+            let after = plugin_load_kv(path)
+            assert ksc_refresh(st) == "demo-refresh-10" && account_uses(after, "open", "login").since == 0 && after.get(account_since_key("open", "login")) is .None
+        }
+    }
+}
+
+/// Takes the lock, starts a program while it is held, gives it back and says whether the next copy gets it while that
+/// program still runs. With `leak` the program is handed the lock too.
+priv fn ksc_lock_beside_child(home: str, leak: bool) -> bool needs { SignInLock, std.sys.Process, std.os.Libc } {
+    let raw = SignInLock.take(home, "account.demo.1") ?? return false
+    // FD_CLOEXEC off.
+    if leak { let _ = std.os.Libc.fcntl(raw, 2, 0) ?? -1 }
+    let child = std.sys.spawn_io(std.sys.Command { program: "/bin/sleep", args: ["20"], cwd: "/", stdout: .Null, stderr: .Null, timeout_ns: 0 }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false }) ?? {
+        SignInLock.free(raw)
+        return false
+    }
+    let alone = SignInLock.take(home, "account.demo.1") is .None
+    SignInLock.free(raw)
+    let next = SignInLock.take(home, "account.demo.1")
+    std.sys.IoChild.abort(move child)
+    if next is .Some(got) { SignInLock.free(got) }
+    alone && next is .Some(_)
+}
+
+test "the lock of a renewal: one copy at a time, no program the app started keeps it, and its file left behind stops nobody" {
+    // The program beside the lock is /bin/sleep, handed the lock with fcntl; Windows has neither.
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        provide { SignInLock.Live } {
+            let tmp = std.os.temp_dir(std.sys.temp_dir(), "ks-copies-r")?
+            defer { let _ = std.sys.Fs.remove_tree(tmp) ?? () }
+            assert ksc_lock_beside_child(tmp, false)
+            // The same with a program that was handed the lock: the check can see one.
+            assert !ksc_lock_beside_child(tmp, true)
+            // The file is still there, as after a crash, and nobody holds it.
+            assert (try std.sys.Fs.lstat("${host_cache_dir(tmp, "locks")}/account.demo.1.commit.lock")).is_ok()
+            let raw = SignInLock.take(tmp, "account.demo.1") ?? { assert false; return }
+            SignInLock.free(raw)
+        }
+    }
+}

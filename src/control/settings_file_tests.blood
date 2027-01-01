@@ -1,0 +1,281 @@
+namespace switchblade
+
+test "settings file edits preserve every byte outside the selected value and round trip" {
+    let idx = config_find_idx("window_gaps") ?? CONFIG_SPEC_COUNT
+    let rng = std.rand.seeded(20261229)
+    for n: u64 in 0..256 {
+        let eol = if rng.unit() < 0.5 { "\r\n" } else { "\n" }
+        let pad = std.text.repeat(" ", (rng.unit() * 8.0).to_u64())
+        let k = (rng.unit() * 65.0).to_u64()
+        let note = "# note $n$eol"
+        let other = "unknown_$n = ['a#b', '🌙']$eol"
+        let prefix = if rng.unit() < 0.5 { "$note$other" } else { "$other$note" }
+        let left = "$prefix${pad}window_gaps$pad=$pad"
+        let right = "$pad# retained$eol[search]$eol files = false"
+        let next = settings_edit("${left}17$right", idx, "$k", Platform.MacOS).ok() ?? ""
+        assert next == "$left$k$right"
+        assert settings_parse(next) is .Ok(doc) && doc.rows.len() == 2 && doc.rows[0].idx == idx && doc.rows[0].value == "$k" && doc.rows[1].value == "false"
+    }
+}
+
+test "settings TOML is parsed as a whole; secret values never enter diagnostics" {
+    for bad in ["a = ", "a = %", "a = 1__2", "a = 01", "a = 'unterminated", "a = true false", "a = [", "a = ['string', 3]", "a = { key = 'never-echo' }", "gif.klipy_key = 'never-echo'", "gif.giphy_key = 'never-echo'", "window_gaps = 3", "opencode.password = 'never-echo'", "api_token = 'never-echo'"] {
+        assert settings_parse("window_gaps = 2\n$bad") is .Err(msg) && msg.contains("settings.toml:2:") && !msg.contains("never-echo")
+    }
+    assert settings_parse("[opencode]\npassword = 'never-echo'") is .Err(msg) && msg.contains(CFG_PASSWORD_HINT)
+}
+
+test "registry generation is private and idempotent; stale writer rebases onto external edit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_settings")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Root, true)
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.overrides = OverrideStore.new()
+            st.overrides.window_gaps_pt = 9
+            let path = settings_file_path(st.home)
+            assert !settings_file_exists(st.home)
+            assert settings_file_create(st) == .Ok(path.clone())
+            if !std.os.windows() { assert std.sys.Fs.stat(path)?.mode & 511u16 == 384u16 }
+            let source = std.sys.Fs.read_text(path)?
+            assert source.contains("window_gaps = 9\n") && !source.contains("opencode.password")
+            for spec in CONFIG_SPECS {
+                if spec.id is .GifKlipyKey | .GifGiphyKey { assert !source.contains(spec.key) }
+                else if !(spec.store is ConfigStoreKind.ReadOnly) { assert source.contains("${spec.key} = ") && source.contains(spec.desc) }
+            }
+            let edit = "# human edit\r\nwindow_gaps = 4\r\n# search.files = true\r\n"
+            assert host_write_config_text(st.home, SETTINGS_FILE, edit)
+            assert settings_file_create(st) is .Ok && std.sys.Fs.read_text(path)? == edit
+            let changes: Vec<SettingsChange> = [SettingsChange { idx: config_find_idx("search.files") ?? CONFIG_SPEC_COUNT, value: "false" }]
+            assert settings_publish(st.home, source, changes, st.platform) is .Ok
+            let expected = "# human edit\r\nwindow_gaps = 4\r\nsearch.files = false\r\n"
+            assert std.sys.Fs.read_text(path)? == expected
+            let snap = ctl_config_live_snapshot(st)
+            if settings_parse("${expected}accent = 'bogus'\r\n") is .Ok(doc) {
+                assert settings_overlay(mut snap, doc).contains("settings.toml:4:")
+                assert snap.ov.window_gaps_pt == 4 && !snap.ov.files_in_search && snap.ov.accent == st.overrides.accent
+            } else { assert false }
+        }
+    }
+}
+
+test "offline config reads TOML, preserves other lines and mirrors canonical results and resets" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_offline")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = settings_file_path(home)
+            let input = "# mine\nwindow_gaps = 8 # pts\nunknown = true\n[glass]\npreset = 'mist'\n"
+            assert host_write_config_text(home, SETTINGS_FILE, input)
+            let get = ctl_dispatch_offline(home, cfg_test_get_req("window_gaps"))
+            assert get.contains("\"value\":8")
+            let updated = ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "\"16\""))
+            assert updated.contains("\"previous\":8") && updated.contains("\"value\":16")
+            assert std.sys.Fs.read_text(path)? == std.text.replace(input, "8", "16")
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"all\":true}"))
+            assert std.sys.Fs.read_text(path)? == "# mine\nwindow_gaps = 0 # pts\nunknown = true\n[glass]\npreset = \"dusk\"\n"
+        }
+    }
+}
+
+test "live settings watch notices same-size replacement, retains last good state and ignores its own write" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_reload")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Root, true)
+            let host = HostHandle { raw: 0 }
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            assert !settings_file_poll(mut st, host, 1)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 2\n")
+            assert settings_file_poll(mut st, host, 2) && st.overrides.window_gaps_pt == 2
+            let path = settings_file_path(st.home)
+            std.sys.write_text("$tmp/edit", "window_gaps = 5\n")?
+            std.sys.Fs.rename("$tmp/edit", path)?
+            assert settings_file_poll(mut st, host, 3) && st.overrides.window_gaps_pt == 5
+            st.overrides.window_gaps_pt = 6
+            assert settings_file_flush(mut st, true) is .Ok
+            assert std.sys.Fs.read_text(path)? == "window_gaps = 6\n"
+            assert !settings_file_poll(mut st, host, 4)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 7\nbroken")
+            assert settings_file_poll(mut st, host, 5) && st.overrides.window_gaps_pt == 6
+            assert settings_file_last_error(st).contains("settings.toml:2:")
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 70\nsearch.files = false")
+            assert settings_file_poll(mut st, host, 6) && st.overrides.window_gaps_pt == 6 && !st.overrides.files_in_search
+            assert settings_file_last_error(st).contains("settings.toml:1:")
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 7\n")
+            assert settings_file_poll(mut st, host, 7) && st.overrides.window_gaps_pt == 7 && settings_file_last_error(st) == ""
+        }
+    }
+}
+
+/// How often a loop that sleeps exactly as long as it may wakes in a minute, when nothing else wakes it.
+priv fn sf_wakes(mut st: LauncherState, host: HostHandle, watched: bool) -> u64 needs { AppServices, std.sys.Fs, std.sys.Clock } {
+    let ms: u64 = 1_000_000
+    let now: u64 = 1_000 * ms
+    let _ = settings_file_poll(mut st, host, now)
+    let wakes: u64 = 0
+    loop {
+        now += settings_file_wait(st, watched, 60_000, now) * ms
+        if now > 61_000 * ms { return wakes }
+        wakes += 1
+        if now >= st.settings_file.next_ns { let _ = settings_file_poll(mut st, host, now) }
+    }
+}
+
+test "a hidden launcher wakes for the settings file twelve times a minute, and looks at once when it is awake anyway" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_asleep")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Root, true)
+            let host = HostHandle { raw: 0 }
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 2\n")
+            st.visible = true
+            assert sf_wakes(mut st, host, true) == 300
+            st.visible = false
+            assert sf_wakes(mut st, host, false) == 12
+            // The Settings window alone keeps the quick look.
+            assert sf_wakes(mut st, host, true) == 60
+
+            // A turn that comes for another reason sees an edit one second after the last look.
+            let last = st.settings_file.next_ns - SETTINGS_LOOK_HIDDEN_NS
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 15\n")
+            assert st.settings_file.next_ns == last + 1_000_000_000
+            assert settings_file_poll(mut st, host, last + 1_000_000_000) && st.overrides.window_gaps_pt == 15
+            // Asked for at once (a shown launcher, a switched part): no sleep is added.
+            st.settings_file.next_ns = 0
+            assert settings_file_wait(st, false, 60_000, 70_000_000_000) == 1
+            // A shorter sleep for another reason stays as it is.
+            let _ = settings_file_poll(mut st, host, 70_000_000_000)
+            assert settings_file_wait(st, false, 20, 70_000_000_000) == 20
+        }
+    }
+}
+
+test "all defaults including empty AI model round trip as active settings" {
+    for platform in [Platform.MacOS, Platform.Windows, Platform.Linux] {
+        let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform, login_item: false, oc_password_set: false }
+        snap.ov.ai_model = "provider/model"
+        let text = std.bytes.Bytes.with_capacity(4096)
+        for spec in CONFIG_SPECS {
+            if spec.store is ConfigStoreKind.ReadOnly || spec.id is .GifKlipyKey | .GifGiphyKey { continue }
+            text.push_str("${spec.key} = ${config_default_json(spec.id, platform)}\n")
+        }
+        if settings_parse(bytes_into_str(text)) is .Ok(doc) {
+            assert settings_overlay(mut snap, doc) == ""
+            for spec in CONFIG_SPECS { assert config_value_json(spec.id, snap) == config_default_json(spec.id, platform) }
+        } else { assert false }
+    }
+}
+
+test "file does not republish URL credentials, or log a rejected raw value" {
+    let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform: Platform.MacOS, login_item: false, oc_password_set: false }
+    if settings_parse("accent = 'never-echo'") is .Ok(doc) {
+        let e = settings_overlay(mut snap, doc)
+        assert e.contains("accent") && !e.contains("never-echo")
+    } else { assert false }
+    let src = "opencode.url = 'http://demo:never-echo@localhost'"
+    assert settings_parse(src) is .Err(e) && e.contains(CFG_PASSWORD_HINT) && !e.contains("never-echo")
+}
+
+test "offline legacy AI and server commands read and edit the corresponding registry line" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_legacy")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let src = "[opencode]\nai_model = 'demo/test' # saved\nurl = 'http://localhost:6789'"
+            assert host_write_config_text(home, SETTINGS_FILE, src)
+            assert ctl_dispatch_offline(home, "{\"op\":\"ai_model\"}").contains("demo/test")
+            assert ctl_dispatch_offline(home, "{\"op\":\"opencode_url\"}").contains("localhost:6789")
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"ai_model\",\"action\":\"reset\"}"))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"opencode_url\",\"action\":\"reset\"}"))
+            assert std.sys.Fs.read_text(settings_file_path(home))? == "[opencode]\nai_model = \"\" # saved\nurl = \"\""
+        }
+    }
+}
+
+test "live command refuses broken TOML before touching TSV, and merges a racing UI edit" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_live")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let st = test_launcher(ViewMode.Root, false)
+            let host = HostHandle { raw: 0 }
+            st.home = resolve_store_home("/Users/demo", tmp)
+            st.settings_file.enabled = true
+            let path = settings_file_path(st.home)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 3\nbroken")
+            let req = json_parse(cfg_test_set_req("window_gaps", "12")) ?? std.json.Value.Null
+            let bad = ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, req, 1)
+            assert !ctl_response_is_ok(bad) && bad.contains("settings.toml:2:")
+            assert st.overrides.window_gaps_pt == 0 && host_read_config(st.home, "overrides.tsv") is ConfigRead.Missing
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 3 # points\n")
+            assert ctl_response_is_ok(ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, req, 2))
+            assert st.overrides.window_gaps_pt == 12 && load_override_store(st.home).window_gaps_pt == 12
+            assert std.sys.Fs.read_text(path)? == "window_gaps = 12 # points\n"
+            assert !settings_file_poll(mut st, host, 3)
+            st.overrides.window_gaps_pt = 17
+            save_override_store(st.home, mut st.overrides)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 12 # points\nsearch.files = false\n")
+            assert settings_file_flush(mut st, false) is .Ok
+            assert settings_file_poll(mut st, host, 4) && !st.overrides.files_in_search
+            assert std.sys.Fs.read_text(path)? == "window_gaps = 17 # points\nsearch.files = false\n"
+            assert !settings_file_poll(mut st, host, 5)
+            assert host_write_config_text(st.home, SETTINGS_FILE, "window_gaps = 99 # typo\n")
+            let repair = json_parse(cfg_test_set_req("window_gaps", "17")) ?? std.json.Value.Null
+            assert ctl_response_is_ok(ctl_config_dispatch_live(mut st, host, ControlOp.ConfigSet, repair, 6))
+            assert std.sys.Fs.read_text(path)? == "window_gaps = 17 # typo\n"
+        }
+    }
+}
+
+test "out of range signed integers reject only their own setting" {
+    let snap = ConfigSnapshot { ov: OverrideStore.new(), glass: GlassConfig {}, platform: Platform.MacOS, login_item: false, oc_password_set: false }
+    if settings_parse("window_gaps = -1\nsearch.files = false") is .Ok(doc) {
+        assert settings_overlay(mut snap, doc).contains("settings.toml:1:")
+        assert !snap.ov.files_in_search && snap.ov.window_gaps_pt == 0
+    } else { assert false }
+}
+
+test "malformed UTF-8 and non-file targets block edits rather than seeding defaults" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_bad_source")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            let path = settings_file_path(home)
+            std.sys.Fs.make_dir_all(host_config_dir(home))?
+            let bytes: Vec<u8> = [255, 254]
+            std.sys.Fs.write(path, bytes)?
+            assert !ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("window_gaps", "10")))
+            assert std.sys.Fs.read(path)? == bytes
+            assert host_read_config(home, "overrides.tsv") is ConfigRead.Missing
+            std.sys.Fs.rename(path, "$tmp/bad")?
+            std.sys.Fs.make_dir_all(path)?
+            assert settings_read(home) is .Err
+        }
+    }
+}
+
+test "offline reset all mirrors the registry's stored result, including existing platform defaults" {
+    provide { std.sys.Host, std.os.Libc, AppTest } {
+        provide { switchblade_host.DesktopHost, Store.Live } {
+            let tmp = std.os.temp_dir("/tmp", "ks_reset")?
+            defer { let _ = (try std.os.remove_all(tmp)).is_ok() }
+            let home = resolve_store_home("/Users/demo", tmp)
+            assert host_write_config_text(home, SETTINGS_FILE, "# choices\n")
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, cfg_test_set_req("accent", "\"teal\"")))
+            assert ctl_response_is_ok(ctl_dispatch_offline(home, "{\"op\":\"config.reset\",\"all\":true}"))
+            let with_file = ctl_dispatch_offline(home, ctl_op_req_json("config.list"))
+            std.sys.Fs.rename(settings_file_path(home), "$tmp/saved")?
+            assert with_file == ctl_dispatch_offline(home, ctl_op_req_json("config.list"))
+        }
+    }
+}

@@ -1,0 +1,198 @@
+/// Swappable declarative extension and script-command service and its live `DesktopHost` implementation.
+/// Callers depend on `Extensions` so tests and demo runs can substitute deterministic layers without FFI.
+namespace switchblade
+
+/// Safe manifest reads, bundle signature verification, executable lookup, direct-argv runs, deep links, and scripts.
+pub service Extensions {
+    fn read_manifest(path: str) -> str
+    fn read_wasm(path: str) -> Vec<u8>
+    /// What the disk says of a file without reading it: another file, size or time is another stamp. None: read it each time.
+    fn stamp(path: str) -> Option<std.sys.Stat>
+    fn approval_matches(path: str, expected: str) -> bool
+    fn publish(home: str, change: PluginPublication) -> plugin.host.SaveResult
+    fn program_digest(path: str) -> str
+    fn folder(place: FolderPlace, request: plugin.Request) -> plugin.HostReply
+    /// The pin of a named tool, "<digest> <full path>", or empty when no safe one is in the fixed places.
+    /// The pin of a tool; of an app when the name begins with "app:".
+    fn tool_pin(name: str) -> str
+    fn run_program(host: HostHandle, id: str, argv: Vec<str>, expected: str) -> plugin.HostReply
+    fn module_digest(path: str) -> str
+    fn approved_programs(path: str) -> Vec<str>
+    fn script_worker_path() -> str
+    fn verify_app_bundle(app_path: str) -> bool
+    fn resolve_exec(bin: str, app_path: str) -> str
+    fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool
+    fn open_url(url: str) -> bool
+    fn scan_scripts_raw(dir: str, cap: u64) -> str
+    fn run_script(host: HostHandle, path: str, mode_code: u64, ctx: ScriptRunContext) -> bool
+    fn script_read(host: HostHandle) -> str
+}
+
+priv fn ext_publish_file(home: str, change: PluginPublication) -> plugin.host.SaveResult needs { switchblade_host.DesktopHost, std.sys.Fs } {
+    let lock = match plugin_take_lock(home, change.name, .ExclusiveNonBlocking) { .Ok(fd) => move fd, .Err(why) => return if why is .Busy { .Busy } else { .Failed } }
+    defer std.sys.Fs.close_quiet(move lock)
+    let .Ok(target) = plugin_publish_target(home, change) else { return .Conflict }
+    let path = std.bytes.of_str(target)
+    let bytes = std.bytes.of_str(change.text)
+    if switchblade_host.DesktopHost.write_private_file(path.view_of(), bytes.view_of()) != 0 { .Saved } else { .Failed }
+}
+
+/// `Extensions` on the native `DesktopHost` bridge.
+priv const EXT_MAX_WASM_BYTES: u64 = 16_777_216
+
+pub layer Extensions.Live: Extensions needs { switchblade_host.DesktopHost, std.sys.Fs, ScriptImage } {
+    fn script_worker_path() -> str { script_worker() }
+    // Runs where it is called, which can be the drawing thread: never on a disk of another computer.
+    fn folder(place: FolderPlace, request: plugin.Request) -> plugin.HostReply {
+        if plugin_folder_far(place, request) { shared_error(.Timeout, "this disk may not answer in time") } else { plugin_folder_call(place, request) }
+    }
+    fn tool_pin(name: str) -> str { if name.starts_with("app:") { plugin_find_app(name[4..name.len()].clone()) } else { plugin_find_tool(name) } }
+
+    fn read_manifest(path: str) -> str {
+        if path.len() == 0 || path.len() >= 4096 { return "" }
+        provide { Arena } {
+            let pb = std.bytes.of_str(path)
+            let out: [u8] = std.slice.new<u8>(262144, 0)
+            let n = switchblade_host.DesktopHost.ext_read_manifest(pb.view_of(), mut out)
+            if n == 0 { "" } else { host_bytes_to_str(out, n, false) }
+        }
+    }
+
+    fn stamp(path: str) -> Option<std.sys.Stat> { (try std.sys.Fs.stat(path)).ok() }
+    fn approval_matches(path: str, expected: str) -> bool { ext_approval_matches(path, expected) ?? false }
+
+    fn program_digest(path: str) -> str { plugin_system_digest(path, true) }
+
+    // Direct program jobs never use a bundle. Pass the checked file identity
+    // instead, in the final native context slice, only under the plugin: tag.
+    fn run_program(host: HostHandle, id: str, argv: Vec<str>, expected: str) -> plugin.HostReply {
+        let stamp = Vec.zeroed_u8(64)
+        if argv.is_empty() || expected.is_empty() || plugin_image_digest(argv[0], true, mut stamp) != expected { return plugin_refusal(.Denied) }
+        let tag = std.bytes.of_str("plugin:$id")
+        let args = ext_encode_argv_nul(argv)
+        let empty: Vec<u8> = []
+        if host.raw != 0 && switchblade_host.DesktopHost.ext_run_argv(host.raw, tag.view_of(), args.view_of(), script_mode_code(.Silent),
+            empty.view_of(), empty.view_of(), empty.view_of(), stamp.view_of()) != 0 { .Ok } else { plugin_refusal(.Io) }
+    }
+    fn module_digest(path: str) -> str { plugin_system_digest(path, false) }
+    fn approved_programs(path: str) -> Vec<str> { ext_saved_programs(path) ?? [] }
+
+    fn publish(home: str, change: PluginPublication) -> plugin.host.SaveResult {
+        if change.package is .Some(package) && !package.locked {
+            let removal = match plugin_take_lock(home, "extensions", .SharedNonBlocking) { .Ok(fd) => move fd, .Err(why) => return if why is .Busy { .Busy } else { .Failed } }
+            defer std.sys.Fs.close_quiet(move removal)
+            return ext_publish_file(home, change)
+        }
+        ext_publish_file(home, change)
+    }
+
+    fn read_wasm(path: str) -> Vec<u8> {
+        if path.len() == 0 || path.len() >= 4096 { return [] }
+        if ext_script_path(path) {
+            let file = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) ?? return []
+            defer std.sys.Fs.close_quiet(move file)
+            let info = std.sys.Fs.stat_fd(file) ?? return []
+            if !(info.kind is std.sys.FileKind.File) || info.len == 0 || info.len > 65_536 { return [] }
+            let buf = std.bytes.Bytes.with_capacity(info.len + 1)
+            let n = std.sys.Fs.read_at(file, 0, info.len + 1, mut buf) ?? return []
+            if n != info.len { return [] }
+            let source = ext_script_source(buf.view_of()) ?? return []
+            return std.bytes.of_str(source)
+        }
+        if !std.text.lower(path).ends_with(".wasm") { return [] }
+        // Use lstat so symlinks report FileKind.Symlink instead of following to their target.
+        let meta = (try std.sys.Fs.lstat(path)).ok() ?? return []
+        if !(meta.kind is std.sys.FileKind.File) || meta.len == 0 || meta.len > EXT_MAX_WASM_BYTES { return [] }
+        let bytes = std.sys.Fs.read(path) ?? return []
+        if bytes.len() > EXT_MAX_WASM_BYTES { [] } else { bytes }
+    }
+
+    fn verify_app_bundle(app_path: str) -> bool {
+        if app_path.len() == 0 || app_path.len() >= 4096 { return false }
+        let pb = std.bytes.of_str(app_path)
+        switchblade_host.DesktopHost.ext_verify_app_bundle(pb.view_of()) != 0
+    }
+
+    fn resolve_exec(bin: str, app_path: str) -> str {
+        if bin.len() == 0 || bin.len() >= 1024 { return "" }
+        provide { Arena } {
+            let bb = std.bytes.of_str(bin)
+            let ab = std.bytes.of_str(app_path)
+            let out: [u8] = std.slice.new<u8>(2048, 0)
+            let n = switchblade_host.DesktopHost.ext_check_exec(bb.view_of(), ab.view_of(), mut out)
+            if n == 0 { "" } else { host_bytes_to_str(out, n, true) }
+        }
+    }
+
+    fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool {
+        if host.raw == 0 || tag.len() == 0 || argv.len() == 0 || argv[0].len() == 0 { return false }
+        let tb = std.bytes.of_str(tag)
+        let ab = ext_encode_argv_nul(argv)
+        let ib = std.bytes.of_str(ctx.stdin_text)
+        let cb = std.bytes.of_str(ctx.cwd)
+        let sb = std.bytes.of_str(ctx.selection)
+        let apb = std.bytes.of_str(ctx.app_path)
+        switchblade_host.DesktopHost.ext_run_argv(
+            host.raw,
+            tb.view_of(),
+            ab.view_of(),
+            mode_code,
+            ib.view_of(),
+            cb.view_of(),
+            sb.view_of(),
+            apb.view_of(),
+        ) != 0
+    }
+
+    fn open_url(url: str) -> bool {
+        let trimmed = std.text.trim(url)
+        if !ext_url_allowed(trimmed) { return false }
+        let b = std.bytes.of_str(trimmed)
+        switchblade_host.DesktopHost.open_url(b.view_of()) != 0
+    }
+
+    fn scan_scripts_raw(dir: str, cap: u64) -> str {
+        let buf_cap = if cap == 0 { HostReadOp.ScanScripts.default_cap() } else { cap }
+        host_read_str_args(HostReadOp.ScanScripts, 0, dir, "", buf_cap, false)
+    }
+
+    fn run_script(host: HostHandle, path: str, mode_code: u64, ctx: ScriptRunContext) -> bool {
+        let pb = std.bytes.of_str(path)
+        let (ab, wire_mode) = script_encode_run_args(mode_code, ctx)
+        let ib = std.bytes.of_str(ctx.stdin_text)
+        let cb = std.bytes.of_str(ctx.cwd)
+        let sb = std.bytes.of_str(ctx.selection)
+        switchblade_host.DesktopHost.run_script(host.raw, pb.view_of(), wire_mode, ab.view_of(), ib.view_of(), cb.view_of(), sb.view_of()) != 0
+    }
+
+    fn script_read(host: HostHandle) -> str {
+        HostReadOp.ScriptRead.read(host.raw)
+    }
+}
+
+/// Demo `Extensions` layer that avoids reading manifests or executing binaries and accepts validated URL opens.
+pub layer Extensions.Demo: Extensions {
+    fn read_manifest(path: str) -> str { let _ = path; "" }
+    fn read_wasm(path: str) -> Vec<u8> { let _ = path; [] }
+    fn stamp(_path: str) -> Option<std.sys.Stat> { .None }
+    fn approval_matches(_path: str, _expected: str) -> bool { false }
+    fn publish(_home: str, _change: PluginPublication) -> plugin.host.SaveResult { .Failed }
+    fn program_digest(_path: str) -> str { "" }
+    fn folder(_place: FolderPlace, _request: plugin.Request) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn tool_pin(_name: str) -> str { "" }
+    fn run_program(_host: HostHandle, _id: str, _argv: Vec<str>, _expected: str) -> plugin.HostReply { plugin_refusal(.Denied) }
+    fn module_digest(_path: str) -> str { "" }
+    fn approved_programs(_path: str) -> Vec<str> { [] }
+    fn script_worker_path() -> str { "" }
+    fn verify_app_bundle(app_path: str) -> bool { let _ = app_path; false }
+    fn resolve_exec(bin: str, app_path: str) -> str { let _ = bin; let _ = app_path; "" }
+    fn run_argv(host: HostHandle, tag: str, argv: Vec<str>, mode_code: u64, ctx: ExtRunContext) -> bool {
+        let _ = host; let _ = tag; let _ = argv; let _ = mode_code; let _ = ctx; false
+    }
+    fn open_url(url: str) -> bool { ext_url_allowed(url) }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str { let _ = dir; let _ = cap; "" }
+    fn run_script(host: HostHandle, path: str, mode_code: u64, ctx: ScriptRunContext) -> bool {
+        let _ = host; let _ = path; let _ = mode_code; let _ = ctx; false
+    }
+    fn script_read(host: HostHandle) -> str { let _ = host; "" }
+}

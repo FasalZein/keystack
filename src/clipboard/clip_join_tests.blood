@@ -1,0 +1,239 @@
+/// clipboard.tsv is never written over blindly: a second running copy's rows are joined.
+namespace switchblade
+
+test "two copies saving one clipboard.tsv keep each other's copies and deletions, plain and encrypted" {
+    provide { std.sys.Host, AppTest } {
+        for enc in [false, true] {
+            let td = std.r#test.TempDir.with_prefix("sb-join")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let a = test_launcher(ViewMode.Clipboard, false)
+                a.home = home.clone()
+                a.clipboard = ClipboardHistory.new()
+                ClipboardHistory.set_recording(mut a.clipboard, true)
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic shared", 1000)
+                assert app_save_clipboard(mut a)
+                if enc { assert app_set_clip_encrypt(mut a, true) is .Ok(true) }
+                // The second copy starts from the same file.
+                let b = test_launcher(ViewMode.Clipboard, false)
+                b.home = home.clone()
+                b.overrides = a.overrides.clone()
+                let (hb, kb) = load_clipboard_history_with_key(home, enc)
+                b.clipboard = hb
+                b.rt.clip_enc_key = kb
+                ClipboardHistory.set_recording(mut b.clipboard, true)
+                assert b.clipboard.items.len() == 1
+                // Each copies something and saves; neither drops the other's copy.
+                assert ClipboardHistory.record(mut a.clipboard, "synthetic from a", 2000)
+                assert app_save_clipboard(mut a)
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic from b", 3000)
+                assert app_save_clipboard(mut b)
+                let (h1, _) = load_clipboard_history_with_key(home, enc)
+                assert h1.items.len() == 3
+                // A deletes the shared clip; B saves later and the deleted clip does not come back.
+                let gone = clip_find_id(a.clipboard.items, a.clipboard.items[a.clipboard.items.len() - 1].id) ?? 0
+                let _ = (try a.clipboard.items.remove(gone)).ok()
+                assert app_save_clipboard(mut a)
+                assert ClipboardHistory.record(mut b.clipboard, "synthetic later from b", 4000)
+                assert app_save_clipboard(mut b)
+                let (h2, _) = load_clipboard_history_with_key(home, enc)
+                let texts: Vec<str> = []
+                for e in h2.items { texts.push(e.text.clone()) }
+                assert !texts.contains("synthetic shared")
+                assert texts.contains("synthetic from a") && texts.contains("synthetic from b") && texts.contains("synthetic later from b")
+                assert h2.items.len() == 3
+            }
+        }
+    }
+}
+
+
+test "an older sealed file, a plain file under encryption and a file our key does not open take no deletions" {
+    provide { std.sys.Host, AppTest } {
+        for case_no in [0u64, 1, 2] {
+            let td = std.r#test.TempDir.with_prefix("sb-join-foreign")?
+            let home = resolve_store_home("/unused", td.path().clone())
+            defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+            let tsv_path = host_data_path(home, "clipboard.tsv")
+            provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+                let st = test_launcher(ViewMode.Clipboard, false)
+                st.home = home.clone()
+                st.clipboard = ClipboardHistory.new()
+                ClipboardHistory.set_recording(mut st.clipboard, true)
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic first", 1000)
+                assert app_save_clipboard(mut st)
+                let plain = std.sys.Fs.read(tsv_path)?
+                assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+                let old = std.sys.Fs.read(tsv_path)?
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic second", 2000)
+                assert app_save_clipboard(mut st)
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic third", 3000)
+                assert app_save_clipboard(mut st)
+                // A backup put back while running, a plain file, or a file sealed with another key.
+                if case_no == 0 { assert Store.write_private_bytes(tsv_path, old.view_of()) }
+                else if case_no == 1 { assert Store.write_private_bytes(tsv_path, plain.view_of()) }
+                else {
+                    let other: Vec<u8> = []
+                    for _ in 0..32 { other.push(0x17) }
+                    let sealed = clip_enc_seal(other.view_of(), CLIP_ENC_KIND_HISTORY, "clipboard.tsv", std.bytes.of_str("").view_of()).ok() ?? []
+                    assert Store.write_private_bytes(tsv_path, sealed.view_of())
+                }
+                assert ClipboardHistory.record(mut st.clipboard, "synthetic fourth", 4000)
+                assert app_save_clipboard(mut st)
+                assert st.clipboard.items.len() == 4
+                let (h, _) = load_clipboard_history_with_key(home, true)
+                assert h.items.len() == 4
+            }
+        }
+    }
+}
+
+test "after a join the stack, selection and list follow the joined rows" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-join-view")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let a = test_launcher(ViewMode.Clipboard, false)
+            a.home = home.clone()
+            a.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut a.clipboard, true)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic one", 1000)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic two", 2000)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic three", 3000)
+            assert app_save_clipboard(mut a)
+            let b = test_launcher(ViewMode.Clipboard, false)
+            b.home = home.clone()
+            let (hb, _) = load_clipboard_history_with_key(home, false)
+            b.clipboard = hb
+            ClipboardHistory.set_recording(mut b.clipboard, true)
+            // B deletes the two newest and saves.
+            let _ = (try b.clipboard.items.remove(0)).ok()
+            let _ = (try b.clipboard.items.remove(0)).ok()
+            assert app_save_clipboard(mut b)
+            // A has the oldest selected, the newest in the stack, and the list scrolled.
+            app_refresh_clip_keep_at(mut a, .None, 3000)
+            assert a.input.clip_indices.len() == 3
+            a.selected = 2
+            a.clipboard.paste_stack = [a.clipboard.items[0].id]
+            a.dirty = false
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic four", 4000)
+            let keep_id = a.clipboard.items[3].id
+            app_refresh_clip_keep_at(mut a, .Some(keep_id), 4000)
+            assert clip_selected_item_idx(a) is .Some(c0) && a.clipboard.items[c0].id == keep_id
+            assert app_save_clipboard(mut a)
+            assert a.clipboard.items.len() == 2
+            assert a.clipboard.paste_stack.len() == 0
+            assert a.input.clip_indices.len() == 2
+            assert a.selected < 2
+            assert clip_selected_item_idx(a) is .Some(ci) && a.clipboard.items[ci].id == keep_id
+            assert a.dirty
+        }
+    }
+}
+
+/// For timing, run this with n = 5000 and 3000-byte texts; it is small here as a differential check.
+test "join timing: the largest history with long texts, and the extra read of an ordinary sealed save" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-join-time")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let long = std.text.repeat("x", 3000)
+            let base = ClipboardHistory.new()
+            base.max_items = .Unlimited
+            ClipboardHistory.set_recording(mut base, true)
+            let n: u64 = 500
+            for i: u64 in 0..n { let _ = ClipboardHistory.record(mut base, "$long $i", (1000 + i).to_i64()) }
+            let ours = base.clone()
+            let theirs = base.clone()
+            let _ = ClipboardHistory.record(mut theirs, "$long their", 999_999)
+            let ref_rows = base.clone()
+            let tr = std.perf.now_ns()
+            clip_join_merge_pairs(mut ref_rows, base, theirs)
+            let t0 = std.perf.now_ns()
+            clip_join_merge(mut ours, base, theirs, false)
+            let t1 = std.perf.now_ns()
+            std.sys.Stdio.eprintln("JOIN_TIME rows=${base.items.len()} merged=${ours.items.len()} pairs_ms=${(t0 - tr) / 1_000_000} map_ms=${(t1 - t0) / 1_000_000}")
+            assert ours.items.len() == base.items.len() + 1
+            // Differential: the map join gives the same rows as the pairwise reference.
+            assert ref_rows.items.len() == ours.items.len()
+            for i: u64 in 0..ours.items.len() { assert clip_join_key(ours.items[i]) == clip_join_key(ref_rows.items[i]) }
+            let st = test_launcher(ViewMode.Clipboard, false)
+            st.home = home.clone()
+            st.clipboard = ours
+            assert app_set_clip_encrypt(mut st, true) is .Ok(true)
+            let t2 = std.perf.now_ns()
+            assert app_save_clipboard(mut st)
+            let t3 = std.perf.now_ns()
+            let _ = clip_disk_read(home, "clipboard.tsv", true, st.rt.clip_enc_key.view_of(), st.clipboard.disk_gen)
+            let t4 = std.perf.now_ns()
+            std.sys.Stdio.eprintln("SAVE_TIME save_ms=${(t3 - t2) / 1_000_000} extra_read_ms=${(t4 - t3) / 1_000_000}")
+        }
+    }
+}
+
+
+/// The first, pairwise join (every row against every row), kept as the reference for the map join.
+priv fn clip_join_merge_pairs(mut h: ClipboardHistory, base: ClipboardHistory, theirs: ClipboardHistory) {
+    let keep: Vec<ClipEntry> = []
+    for e in h.items {
+        let k = clip_join_key(e)
+        let b = cj_find(base.items, k)
+        match cj_find(theirs.items, k) {
+            .Some(t) => {
+                let row = e.clone()
+                if b is .Some(bi) && base.items[bi].pinned == e.pinned { row.pinned = theirs.items[t].pinned }
+                keep.push(row)
+            }
+            .None => if !(b is .Some(bi) && base.items[bi].pinned == e.pinned) { keep.push(e.clone()) }
+        }
+    }
+    for t in theirs.items {
+        let k = clip_join_key(t)
+        if cj_find(h.items, k) is .Some || cj_find(base.items, k) is .Some { continue }
+        let row = t.clone()
+        let at: u64 = loop (i: u64 = 0) {
+            if i >= keep.len() || keep[i].copied_at_s < row.copied_at_s { break i }
+            continue(i + 1)
+        }
+        let _ = (try keep.insert(at, row)).ok()
+    }
+    h.items = keep
+}
+
+priv fn cj_find(items: Vec<ClipEntry>, key: str) -> Option<u64> {
+    for i: u64 in 0..items.len() { if clip_join_key(items[i]) == key { return .Some(i) } }
+    .None
+}
+
+test "a pin and a name survive the next start when two copies recorded the same words" {
+    provide { std.sys.Host, AppTest } {
+        let td = std.r#test.TempDir.with_prefix("sb-clip-twice")?
+        let home = resolve_store_home("/unused", td.path().clone())
+        defer { let _ = std.r#test.TempDir.close(move td) ?? () }
+        provide { switchblade_host.DesktopHost, Store.Live, switchblade_crypto.Live, MemKeyCtlLive(true), MemKeyStore } {
+            let a = test_launcher(ViewMode.Clipboard, false)
+            a.home = home.clone()
+            a.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut a.clipboard, true)
+            let b = test_launcher(ViewMode.Clipboard, false)
+            b.home = home.clone()
+            b.clipboard = ClipboardHistory.new()
+            ClipboardHistory.set_recording(mut b.clipboard, true)
+            assert ClipboardHistory.record(mut a.clipboard, "synthetic words", 1000)
+            assert app_save_clipboard(mut a)
+            assert ClipboardHistory.record(mut b.clipboard, "synthetic words", 1001)
+            assert app_save_clipboard(mut b)
+            let id = a.clipboard.items[0].id
+            assert ClipboardHistory.toggle_pin(mut a.clipboard, id)
+            a.clipboard.items[0].name = "My name"
+            assert app_save_clipboard(mut a)
+            let file = std.sys.Fs.read_text(host_data_path(home, "clipboard.tsv"))?
+            let (h, _) = load_clipboard_history_with_key(home, false)
+            let said = "rows in file: ${std.text.split(std.text.trim(file), "\n").len() - 1}, after the start: ${h.items.len()} clip, pinned ${h.items[0].pinned}, name '${h.items[0].name}'"
+            assert said == "rows in file: 1, after the start: 1 clip, pinned true, name 'My name'"
+        }
+    }
+}

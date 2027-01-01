@@ -1,0 +1,79 @@
+/// Reload Scripts and the `scripts.scan_path` toggle read on a worker: a dead `$PATH` mount never holds the frame.
+namespace switchblade
+
+/// A scripts folder on a sleeping disk: the scan answers after 300 ms, with no programs.
+priv layer SlowScripts: SlowReads needs { std.sys.Clock } {
+    fn apps_for_file_raw(path: str) -> str { let _ = path; "" }
+    fn scan_scripts_raw(dir: str, cap: u64) -> str {
+        let _ = dir; let _ = cap
+        std.sys.Clock.sleep(std.time.millis(300))
+        ""
+    }
+}
+
+priv fn sr_live() -> LauncherState {
+    let st = test_launcher(ViewMode.Root, false)
+    st.platform = Platform.Linux
+    st.visible = true
+    st.home = "/tmp/sb-scripts-rescan-home"
+    st.overrides.scripts_scan_path = true
+    st
+}
+
+/// Runs the scripts mail frame once per 1 ms turn until the rescan landed or `ms` passed; every turn returns at once.
+priv fn sr_mail_land(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewState, ms: u64) needs { std.os.Libc, SlowReads, AppServices, std.sys.Threads, std.sys.Fs, std.sys.Clock } {
+    let reads = read_mailboxes_new()
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until && st.catalog.scripts.rescan.pending {
+        let t0 = std.sys.Clock.now()
+        app_scripts_mail_frame(host, mut st, mut vs, mut reads, t0)
+        assert std.sys.Clock.now() - t0 < 50_000_000
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    st.rt.quit_exit = .Record
+    let _ = quit_close_readers(mut st, move reads)
+}
+
+test "Reload Scripts only queues, and its slow scan lands from a worker with the count" {
+    provide { std.sys.Host, std.os.Libc, Arena, AppTest, std.tasks.PoolTasks, std.sys.Threads.Live } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = sr_live()
+        st.catalog.scripts = ScriptCatalog.demo()
+        let began = std.sys.Clock.now()
+        app_reload_scripts(mut st, mut vs, host, 100)
+        assert std.sys.Clock.now() - began < 100_000_000
+        assert st.overlay.toast.is_empty() && st.catalog.scripts.rescan.pending && st.catalog.scripts.items.len() > 1
+        provide { SlowScripts } { sr_mail_land(host, mut st, mut vs, 2000) }
+        assert std.sys.Clock.now() - began >= 300_000_000
+        // The worker's answer replaced the old catalog.
+        assert st.catalog.scripts.items.len() == 0 && st.overlay.toast == "Loaded 0 scripts"
+        assert !st.catalog.scripts.rescan.pending
+    }
+}
+
+test "a scripts scan lands only for the newest ask, with every owed tail" {
+    provide { std.sys.Host, AppTest } {
+        let host = HostHandle { raw: 0 }
+        let vs = LauncherViewState.new()
+        let st = sr_live()
+        app_reload_scripts(mut st, mut vs, host, 100)
+        let first = st.catalog.scripts.rescan.asked
+        app_apply_scripts_scan_path(mut st, host)
+        let second = st.catalog.scripts.rescan.asked
+        assert second == first + 1 && st.catalog.scripts.rescan.rows && st.catalog.scripts.rescan.count
+        // The answer to the older ask was read with the old scan_path: dropped, the newer one stays owed.
+        assert !app_scripts_land(mut st, mut vs, host, first, ScriptCatalog.demo(), 110)
+        assert st.catalog.scripts.items.len() == 0 && st.catalog.scripts.rescan.pending && st.overlay.toast.is_empty()
+        assert app_scripts_land(mut st, mut vs, host, second, ScriptCatalog.demo(), 120)
+        assert !st.catalog.scripts.rescan.pending && st.overlay.toast.starts_with("Loaded ")
+        // Landed once: a late copy does nothing.
+        st.overlay.toast = ""
+        assert !app_scripts_land(mut st, mut vs, host, second, ScriptCatalog.new(), 130)
+        assert st.catalog.scripts.items.len() > 1 && st.overlay.toast.is_empty()
+        // Demo reads nothing and answers at once.
+        let demo = test_launcher(ViewMode.Root, true)
+        app_reload_scripts(mut demo, mut vs, host, 140)
+        assert !demo.catalog.scripts.rescan.pending && demo.overlay.toast.starts_with("Loaded ")
+    }
+}
